@@ -1,0 +1,270 @@
+// include/arcflare/RoutingPQ.h
+// K=16 4-bit global product quantizer with AVX2 vpshufb batch routing.
+//
+// Why K=16: 4-bit codes fit 16 centroids → the entire per-subspace LUT fits in one 16-byte half
+// of a 256-bit vpshufb register. A single _mm256_shuffle_epi8 looks up 32 codes simultaneously —
+// 16× faster per subspace than a K=256 PQ table walk.
+//
+// Why global (not cluster-local): the codebook is trained on the full SRHT-rotated dataset once,
+// so the per-query LUT is constant across cluster switches during beam search. No rebuild needed.
+//
+// Distance model — two LUT modes:
+//   IP mode:   LUT[s][c] = <q_rot_sub_s, centroid_{s,c}>.
+//              L2² = ||q_rot||² + ||x||² - 2·sum_s LUT[s][code_s].
+//              Caller must supply per-neighbor ||x||² and the per-query ||q_rot||².
+//   dist mode: LUT[s][c] = ||q_rot_sub_s - centroid_{s,c}||².
+//              Approximated L2² = sum_s LUT[s][code_s].
+//              Eliminates per-neighbor ||x||² reads — fewer L3 cache misses during beam search.
+//
+// Packed neighbor-code layout: codes for a ROUTING_PQ_BLOCK=16 neighbor block are stored
+// transposed and nibble-packed so that vpshufb can process all neighbors of one subspace
+// in a single instruction.
+
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+#include <algorithm>
+
+#if defined(__AVX2__)
+#  include <immintrin.h>
+#endif
+
+namespace ArcFlare {
+
+// 16 neighbors packed per SIMD block — matches the 16-lane uint16 accumulator width in the AVX2 kernel.
+static constexpr int ROUTING_PQ_BLOCK = 16;
+// 16 centroids per subspace — 4-bit codes, enabling a single _mm256_shuffle_epi8 per subspace.
+static constexpr int ROUTING_PQ_K     = 16;
+
+// Encode one SRHT-rotated sub-vector to its nearest 4-bit centroid code.
+// cb_sub layout: code × D_sub (16 centroids of one subspace, row-major, K=16).
+// Accumulates ||chosen_centroid||² into recon_norm_sq, which the caller uses to compute
+// per-neighbor ||x_pq||² = sum_s ||centroid_{s,code_s}||² for the IP-mode distance formula.
+inline uint8_t gpq4_encode_sub(const float* sv, const float* cb_sub /* [16][D_sub] */,
+                               int D_sub, float& recon_norm_sq) {
+    float best = std::numeric_limits<float>::max();
+    uint8_t bc = 0;
+    for (int code = 0; code < ROUTING_PQ_K; ++code) {
+        const float* c = cb_sub + (size_t)code * D_sub;
+        float d = 0.f;
+        for (int dd = 0; dd < D_sub; ++dd) { float df = sv[dd] - c[dd]; d += df * df; }
+        if (d < best) { best = d; bc = (uint8_t)code; }
+    }
+    const float* bcptr = cb_sub + (size_t)bc * D_sub;
+    for (int dd = 0; dd < D_sub; ++dd) recon_norm_sq += bcptr[dd] * bcptr[dd];
+    return bc;
+}
+
+// Per-query uint8 LUT for the vpshufb batch kernel.
+// Stores quantized inner-product (or distance) values for all M*16 (subspace, centroid) pairs,
+// interleaved in pairs of subspaces to match the block layout expected by gpq4_batch_ip_avx2.
+// `scale` and `total_offset` reconstruct float scores from the uint8 accumulation.
+struct RoutingPQLUT {
+    std::vector<uint8_t> planes;   // [((M+1)/2) * 32], two subspaces packed per 32-byte plane
+    float scale        = 1.f;      // global range / 255 — dequantization multiplier
+    float total_offset = 0.f;      // sum of per-subspace min offsets — dequantization addend
+    int   M            = 0;        // number of PQ subspaces
+
+    void resize(int m) {
+        M = m;
+        planes.assign((size_t)((m + 1) / 2) * 32, 0);
+    }
+};
+
+// Build the per-subspace float inner-product table: ip[s*16 + c] = <q_rot_sub_s, centroid_{s,c}>.
+// cb_T layout: [M][D_sub][K] (transposed — dimension is the outer stride, code is the inner stride).
+// The transposed layout lets AVX2 FMA accumulate all K=16 IP values in one pass over dimensions.
+inline void gpq4_ip_table(const float* q_rot, int M, const float* cb_T /* [M][D_sub][K] */,
+                          int D_sub, float* ip /* [M*16] */) {
+    for (int s = 0; s < M; ++s) {
+        const float* q  = q_rot + (size_t)s * D_sub;
+        const float* cb = cb_T  + (size_t)s * D_sub * ROUTING_PQ_K;
+        float* out = ip + (size_t)s * ROUTING_PQ_K;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (int d = 0; d < D_sub; ++d) {
+            __m256 qd = _mm256_set1_ps(q[d]);
+            const float* c = cb + (size_t)d * ROUTING_PQ_K;
+            a0 = _mm256_fmadd_ps(qd, _mm256_loadu_ps(c),     a0);
+            a1 = _mm256_fmadd_ps(qd, _mm256_loadu_ps(c + 8), a1);
+        }
+        _mm256_storeu_ps(out,     a0);
+        _mm256_storeu_ps(out + 8, a1);
+#else
+        for (int c = 0; c < ROUTING_PQ_K; ++c) {
+            float dot = 0.f;
+            for (int d = 0; d < D_sub; ++d) dot += q[d] * cb[(size_t)d * ROUTING_PQ_K + c];
+            out[c] = dot;
+        }
+#endif
+    }
+}
+
+// Build the per-subspace squared-distance table: dist[s*16 + c] = ||q_rot_sub_s - centroid_{s,c}||².
+// In dist mode the approximate L2² is sum_s dist[s][code_s], with no per-neighbor ||x||² needed.
+// This eliminates one memory read per neighbor during beam search, reducing L3 cache pressure.
+inline void gpq4_dist_table(const float* q_rot, int M, const float* cb_T /* [M][D_sub][K] */,
+                            int D_sub, float* dist /* [M*16] */) {
+    for (int s = 0; s < M; ++s) {
+        const float* q  = q_rot + (size_t)s * D_sub;
+        const float* cb = cb_T  + (size_t)s * D_sub * ROUTING_PQ_K;
+        float* out = dist + (size_t)s * ROUTING_PQ_K;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (int d = 0; d < D_sub; ++d) {
+            __m256 qd = _mm256_set1_ps(q[d]);
+            const float* c = cb + (size_t)d * ROUTING_PQ_K;
+            __m256 df0 = _mm256_sub_ps(qd, _mm256_loadu_ps(c));
+            __m256 df1 = _mm256_sub_ps(qd, _mm256_loadu_ps(c + 8));
+            a0 = _mm256_fmadd_ps(df0, df0, a0);
+            a1 = _mm256_fmadd_ps(df1, df1, a1);
+        }
+        _mm256_storeu_ps(out,     a0);
+        _mm256_storeu_ps(out + 8, a1);
+#else
+        for (int c = 0; c < ROUTING_PQ_K; ++c) {
+            float dsum = 0.f;
+            for (int d = 0; d < D_sub; ++d) {
+                float df = q[d] - cb[(size_t)d * ROUTING_PQ_K + c];
+                dsum += df * df;
+            }
+            out[c] = dsum;
+        }
+#endif
+    }
+}
+
+// Quantize the float IP table to uint8 for vpshufb consumption.
+// Quantization strategy: find the global max range across all subspaces; scale each subspace
+// relative to that range so the uint8 step size is uniform across subspaces, enabling a single
+// scale + total_offset pair to dequantize the summed uint8 accumulator back to float.
+// Interleaved plane layout: subspace 2s and 2s+1 are packed into one 32-byte plane (low/high 16 bytes).
+inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& out) {
+    out.resize(M);
+    float gmax_range = 0.f;
+    static thread_local std::vector<float> mins_tl, maxs_tl;
+    mins_tl.resize(M); maxs_tl.resize(M);
+    for (int s = 0; s < M; ++s) {
+        float lo = ip[s * 16 + 0], hi = lo;
+        for (int c = 1; c < ROUTING_PQ_K; ++c) {
+            float v = ip[s * 16 + c];
+            lo = std::min(lo, v); hi = std::max(hi, v);
+        }
+        mins_tl[s] = lo; maxs_tl[s] = hi;
+        gmax_range = std::max(gmax_range, hi - lo);
+    }
+    const float scale = (gmax_range > 1e-20f) ? (gmax_range / 255.f) : 1.f;
+    const float inv   = 1.f / scale;
+    out.scale = scale;
+    float toff = 0.f;
+    for (int s = 0; s < M; ++s) {
+        const int plane = s / 2;
+        const int half  = (s & 1) * 16;
+        uint8_t* dst = out.planes.data() + (size_t)plane * 32 + half;
+        const float off = mins_tl[s];
+        toff += off;
+        for (int c = 0; c < ROUTING_PQ_K; ++c) {
+            float q = (ip[s * 16 + c] - off) * inv;
+            int qi = (int)(q + 0.5f);
+            dst[c] = (uint8_t)(qi < 0 ? 0 : qi > 255 ? 255 : qi);
+        }
+    }
+    out.total_offset = toff;
+}
+
+// Pack up to ROUTING_PQ_BLOCK=16 neighbors' 4-bit codes into the transposed block layout.
+// Output layout: grouped by (subspace-pair plane, neighbor-pair nibble) so that the
+// vpshufb kernel can read all neighbors of one subspace pair in a single 16-byte load.
+// Neighbor n is stored as nibble (n&1) in byte (n/2) within its plane-half.
+inline void gpq4_pack_block(const uint8_t* codes /* [16*M] */, int M, int n_real,
+                            uint8_t* block /* [((M+1)/2)*16] */) {
+    const int planes = (M + 1) / 2;
+    std::memset(block, 0, (size_t)planes * 16);
+    for (int n = 0; n < n_real && n < ROUTING_PQ_BLOCK; ++n) {
+        for (int s = 0; s < M; ++s) {
+            const int plane = s / 2;
+            const int half  = (s & 1) * 8;
+            const uint8_t code = codes[(size_t)n * M + s] & 0x0f;
+            uint8_t* dst = block + (size_t)plane * 16 + half + (n / 2);
+            if (n & 1) *dst |= (code << 4);
+            else       *dst |= code;
+        }
+    }
+}
+
+// Scalar fallback for the batch IP kernel — correctness reference and non-AVX2 path.
+// Unpacks nibbles, performs table lookup, accumulates per-neighbor scores, then dequantizes.
+inline void gpq4_batch_ip_scalar(const uint8_t* block, const RoutingPQLUT& lut,
+                                 float* out_ip /* [16] */) {
+    const int planes = (lut.M + 1) / 2;
+    const float scale = lut.scale, toff = lut.total_offset;
+    for (int n = 0; n < ROUTING_PQ_BLOCK; ++n) {
+        uint32_t acc = 0;
+        for (int p = 0; p < planes; ++p) {
+            const uint8_t* le = lut.planes.data() + (size_t)p * 32;
+            uint8_t be = block[(size_t)p * 16 + (n / 2)];
+            uint8_t ce = (n & 1) ? (be >> 4) : (be & 0x0f);
+            acc += le[ce];
+            uint8_t bo = block[(size_t)p * 16 + 8 + (n / 2)];
+            uint8_t co = (n & 1) ? (bo >> 4) : (bo & 0x0f);
+            acc += le[16 + co];
+        }
+        out_ip[n] = (float)acc * scale + toff;
+    }
+}
+
+#if defined(__AVX2__)
+// AVX2 batch kernel: compute <q, x_pq> for all 16 neighbors of `block` using vpshufb.
+//
+// Core trick: for each 32-byte LUT plane (two subspaces × 16 entries each), load the
+// 16 packed nibble-codes as 16-bit lanes, isolate the low and high 4-bit halves, then
+// use _mm256_shuffle_epi8 (vpshufb) to look up all 32 table entries in one instruction.
+// Even neighbors use the low nibble (low half of the plane); odd neighbors use the high nibble
+// (high half), selected by shifting bits 4-7 into the low nibble position before shuffling.
+// Accumulates uint16 per-neighbor scores across planes, then FMA-dequantizes to float.
+inline void gpq4_batch_ip_avx2(const uint8_t* __restrict block,
+                               const RoutingPQLUT& lut,
+                               float* __restrict out_ip /* [16] */) {
+    const int planes = (lut.M + 1) / 2;
+    const __m256i mask0F = _mm256_set1_epi16(0x000f);
+    const __m256i maskF0 = _mm256_set1_epi16(0x00f0);
+    __m256i acc_even = _mm256_setzero_si256();
+    __m256i acc_odd  = _mm256_setzero_si256();
+    const uint8_t* lp = lut.planes.data();
+    for (int p = 0; p < planes; ++p) {
+        __m256i lookup = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
+        __m256i packed = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block + (size_t)p * 16)));
+        __m256i lo  = _mm256_and_si256(packed, mask0F);
+        __m256i hi  = _mm256_slli_epi16(_mm256_and_si256(packed, maskF0), 4);
+        __m256i obj = _mm256_or_si256(lo, hi);
+        __m256i v   = _mm256_shuffle_epi8(lookup, obj);
+        acc_even = _mm256_adds_epu16(acc_even, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
+        acc_odd  = _mm256_adds_epu16(acc_odd,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+    }
+    __m256i evlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 0));
+    __m256i evhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 1));
+    __m256i odlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 0));
+    __m256i odhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 1));
+    __m256i tlo  = _mm256_add_epi32(evlo, odlo);
+    __m256i thi  = _mm256_add_epi32(evhi, odhi);
+    const __m256 vscale = _mm256_set1_ps(lut.scale);
+    const __m256 voff   = _mm256_set1_ps(lut.total_offset);
+    __m256 flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff);
+    __m256 fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff);
+    _mm256_storeu_ps(out_ip,     flo);
+    _mm256_storeu_ps(out_ip + 8, fhi);
+}
+#endif // __AVX2__
+
+// ISA dispatch: AVX2 vpshufb path or scalar fallback.
+inline void gpq4_batch_ip(const uint8_t* block, const RoutingPQLUT& lut, float* out_ip) {
+#if defined(__AVX2__)
+    gpq4_batch_ip_avx2(block, lut, out_ip);
+#else
+    gpq4_batch_ip_scalar(block, lut, out_ip);
+#endif
+}
+
+} // namespace ArcFlare

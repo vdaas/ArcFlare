@@ -1,0 +1,264 @@
+// include/arcflare/AsymDist.h
+// Asymmetric Distance Computation (ADC) kernels for ArcFlare's multi-tier index.
+//
+// Three tiers of distance approximation with increasing accuracy and cost:
+//
+//   Tier-1 (sign bits):  tier1_adc_fast_d — inner-product estimate from 1-bit sign encoding.
+//     Uses the RaBitQ result: E[⟨q_unit, sign(x)⟩] = sqrt(2/π) per bit, so the inverse
+//     scale RABITQ_SCALE = sqrt(π/2) recovers the expected inner product. Fast enough for
+//     the beam-search inner loop on D=128 vectors via AVX-512VNNI or AVX2.
+//
+//   Tier-2 (PQ nibbles): tier2_adc_scalar — 4-bit codebook lookup (see AsymDistTable.h for LUT build).
+//
+//   SQ8 refinement:      dot_s8_s8 — symmetric int8 dot product for final reranking.
+//
+// All tier-1 paths compute the same formula Σᵢ q[i]·(2·bit[i]-1), exploiting the identity
+//   Σᵢ q[i]·(2b[i]-1) = 2·Σ_{b=1} q[i] − Σᵢ q[i] = 2·sum_pos − q_sum
+// so that only the masked sum over set bits need be computed, with q_sum as a precomputed bias.
+#pragma once
+#include <cstdint>
+#include <cmath>
+#include <cstring>
+
+// SIMD includes — compile with appropriate flags
+#if defined(__AVX512VNNI__) || defined(__AVX512F__) || defined(__AVX2__)
+#  include <immintrin.h>
+#endif
+
+namespace ArcFlare {
+
+// RaBitQ inner-product scale: sqrt(π/2) ≈ 1.2533.
+// For a unit-sphere vector x, each rotated component has E[|xᵢ|] = sqrt(2/π) (half-normal).
+// A 1-bit sign encoding has E[⟨q, sign(x)⟩] = sqrt(2/π)·||q||, so multiplying the
+// popcount result by RABITQ_SCALE / (127·√D) recovers the expected inner product.
+// Full ADC distance formula: d ≈ ||r_q||² + ||r_x||² − 2·||r_q||·||r_x||·RABITQ_SCALE·adc/(127·√D)
+// where r_q = q_rot − centroid and r_x = x_rot − centroid.
+static constexpr float RABITQ_SCALE = 1.2533141373f;
+
+// ============================================================
+// Tier-1: sign-bits inner-product approximation
+// Computes Σᵢ q_int8[i] · (2·bit[i] − 1) where bit[i] is the i-th sign bit.
+// The result, scaled by RABITQ_SCALE / (127·√D), approximates the true inner product.
+// ============================================================
+
+// Scalar reference implementation. bit[i] extracted from tier1[i/8] bit-field.
+inline float tier1_adc_scalar(const int8_t* q_int8, const uint8_t* tier1, int D = 128) {
+    int32_t acc = 0;
+    for (int i = 0; i < D; ++i) {
+        int bit = (tier1[i>>3] >> (i&7)) & 1;
+        acc += (int32_t)q_int8[i] * (bit ? 1 : -1);
+    }
+    return (float)acc;
+}
+
+#if defined(__AVX512VNNI__)
+// AVX-512VNNI tier-1 ADC for D=128.
+//
+// Key identity: Σᵢ q[i]·(2b[i]−1) = 2·Σ_{b[i]=1} q[i] − Σᵢ q[i] = 2·sum_pos − q_sum
+//
+// Steps:
+//   1. Expand 64 sign bits to uint8 indicators via _mm512_maskz_set1_epi8 (0→0x00, 1→0x01).
+//      lo64 covers bits 0..63, hi64 covers bits 64..127.
+//   2. vpdpbusd (dpbusd): unsigned(indicators) × signed(q_int8) → accumulates sum_pos.
+//      Using unsigned×signed allows the VNNI path without sign-extension overhead.
+//   3. sum_pos = Σ_{b[i]=1} q_int8[i]; result = 2·sum_pos − q_sum.
+//
+// q_sum = Σᵢ q_int8[i] must be precomputed by compute_residual_and_tier1.
+inline float tier1_adc_vnni(const int8_t* __restrict__ q_int8,
+                             const uint8_t* __restrict__ tier1,
+                             int32_t q_sum) {
+    uint64_t lo64, hi64;
+    memcpy(&lo64, tier1,     8);
+    memcpy(&hi64, tier1 + 8, 8);
+
+    __m512i exp0 = _mm512_maskz_set1_epi8((__mmask64)lo64, (int8_t)1);
+    __m512i exp1 = _mm512_maskz_set1_epi8((__mmask64)hi64, (int8_t)1);
+
+    __m512i acc = _mm512_setzero_si512();
+    acc = _mm512_dpbusd_epi32(acc, exp0, _mm512_loadu_si512(q_int8));
+    acc = _mm512_dpbusd_epi32(acc, exp1, _mm512_loadu_si512(q_int8 + 64));
+
+    int32_t sum_pos = _mm512_reduce_add_epi32(acc);
+    return (float)(2 * sum_pos - q_sum);
+}
+#endif // __AVX512VNNI__
+
+#if defined(__AVX2__)
+// AVX2 tier-1 ADC for D=128. Processes 4 blocks of 32 dimensions each.
+//
+// Bit expansion (BYTE_SHUF + BIT_MASK):
+//   1. bits32 = 4 bytes covering 32 sign bits.
+//   2. set1_epi32(bits32): broadcast to all 8 int32 lanes.
+//   3. shuffle_epi8(BYTE_SHUF): distribute byte 0 to lanes 0-7, byte 1 to 8-15, etc.
+//      (each byte covers 8 consecutive dimensions)
+//   4. AND with BIT_MASK (rotating bit-isolators [0x80,0x40,...,0x01,...]):
+//      lane i retains bit (i%8) of the appropriate byte → isolates sign bit i.
+//   5. cmpeq_epi8(ZERO) XOR ALLFF: convert non-zero to 0xFF, zero to 0x00.
+//   6. AND with q_int8: zero out q values where sign bit = 0.
+//   7. cvtepi8_epi16 + add_epi16: widen and accumulate sum_pos (int16 avoids overflow for 32 terms).
+// Result: 2·sum_pos − q_sum (same identity as VNNI path).
+inline float tier1_adc_avx2(const int8_t* __restrict__ q_int8,
+                              const uint8_t* __restrict__ tier1,
+                              int32_t q_sum) {
+    static const __m256i BIT_MASK = _mm256_set_epi8(
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01,
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01,
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01,
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01
+    );
+    static const __m256i BYTE_SHUF = _mm256_set_epi8(
+        3,3,3,3,3,3,3,3, 2,2,2,2,2,2,2,2,
+        1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0
+    );
+    const __m256i ALLFF = _mm256_set1_epi8((int8_t)0xFF);
+    const __m256i ZERO  = _mm256_setzero_si256();
+
+    __m256i acc_lo = ZERO, acc_hi = ZERO;
+
+    for (int blk = 0; blk < 4; ++blk) {
+        __m256i q = _mm256_loadu_si256((const __m256i*)(q_int8 + blk * 32));
+
+        uint32_t bits32;
+        memcpy(&bits32, tier1 + blk * 4, 4);
+        __m256i b = _mm256_set1_epi32((int)bits32);
+        b = _mm256_shuffle_epi8(b, BYTE_SHUF);
+        b = _mm256_and_si256(b, BIT_MASK);
+        b = _mm256_xor_si256(_mm256_cmpeq_epi8(b, ZERO), ALLFF);
+
+        __m256i q_masked = _mm256_and_si256(q, b);
+
+        acc_lo = _mm256_add_epi16(acc_lo,
+            _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q_masked, 0)));
+        acc_hi = _mm256_add_epi16(acc_hi,
+            _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q_masked, 1)));
+    }
+
+    __m256i acc16 = _mm256_add_epi16(acc_lo, acc_hi);
+    __m256i acc32 = _mm256_add_epi32(
+        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc16, 0)),
+        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc16, 1)));
+    __m128i s = _mm_add_epi32(
+        _mm256_extracti128_si256(acc32, 0),
+        _mm256_extracti128_si256(acc32, 1));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    int32_t sum_pos = _mm_cvtsi128_si32(s);
+
+    return (float)(2 * sum_pos - q_sum);
+}
+#endif // __AVX2__
+
+inline float tier1_adc_fast(const int8_t* q_int8, const uint8_t* tier1, int32_t q_sum = 0) {
+#if defined(__AVX512VNNI__)
+    return tier1_adc_vnni(q_int8, tier1, q_sum);
+#elif defined(__AVX2__)
+    return tier1_adc_avx2(q_int8, tier1, q_sum);
+#else
+    (void)q_sum;
+    return tier1_adc_scalar(q_int8, tier1, 128);
+#endif
+}
+
+inline float tier1_adc_fast_d(const int8_t* q_int8, const uint8_t* tier1,
+                               int32_t q_sum, int D) {
+    if (D == 128) {
+        return tier1_adc_fast(q_int8, tier1, q_sum);
+    }
+    (void)q_sum;
+    return tier1_adc_scalar(q_int8, tier1, D);
+}
+
+// ============================================================
+// Tier-2: 4-bit nibble ADC (scalar path)
+// lut[code][subspace]: precomputed inner-product scores for each nibble value and subspace.
+// Iterates over 32 nibbles; subspace = d/2 (pairs of nibbles share a subspace).
+// ============================================================
+
+inline float tier2_adc_scalar(const int8_t lut[16][16], const uint8_t* tier2) {
+    int32_t acc = 0;
+    for (int d = 0; d < 32; ++d) {
+        uint8_t nibble;
+        if (d & 1) nibble = (tier2[d>>1] >> 4) & 0xF;
+        else        nibble =  tier2[d>>1]        & 0xF;
+        acc += (int32_t)lut[nibble][d >> 1];
+    }
+    return (float)acc;
+}
+
+// ============================================================
+// Symmetric int8 dot product Σᵢ x[i]·y[i] over D elements.
+// Used for SQ8 reranking after beam search (both vectors are int8-quantized).
+//
+// VNNI path: vpdpbusd requires one operand to be unsigned.
+//   Bias trick: xu = x + 128 shifts int8 [-127,127] to uint8 [1,255].
+//   Correction: dot(xu, y) = dot(x+128, y) = dot(x,y) + 128·Σy, so
+//   sum_y is accumulated simultaneously via dpbusd(ones), then subtracted.
+//   This avoids int16 widening and processes 64 elements per dpbusd.
+//
+// AVX2 path: sign-extends int8 → int16, uses madd_epi16 (multiplies and adds pairs).
+// ============================================================
+inline int32_t dot_s8_s8(const int8_t* __restrict__ x,
+                         const int8_t* __restrict__ y, int D) {
+#if defined(__AVX512VNNI__)
+    __m512i acc = _mm512_setzero_si512();
+    __m512i ssy = _mm512_setzero_si512();
+    const __m512i bias = _mm512_set1_epi8((char)(uint8_t)128);
+    const __m512i ones = _mm512_set1_epi8(1);
+    int i = 0;
+    for (; i + 64 <= D; i += 64) {
+        __m512i xv = _mm512_loadu_si512((const void*)(x + i));
+        __m512i yv = _mm512_loadu_si512((const void*)(y + i));
+        __m512i xu = _mm512_add_epi8(xv, bias);
+        acc = _mm512_dpbusd_epi32(acc, xu, yv);
+        ssy = _mm512_dpbusd_epi32(ssy, _mm512_add_epi8(yv, bias), ones);
+    }
+    int32_t dot_biased = _mm512_reduce_add_epi32(acc);
+    int32_t sum_yb     = _mm512_reduce_add_epi32(ssy);
+    int processed = i;
+    int32_t sum_y = sum_yb - 128 * processed;
+    int32_t dot = dot_biased - 128 * sum_y;
+    for (; i < D; ++i) dot += (int32_t)x[i] * (int32_t)y[i];
+    return dot;
+#elif defined(__AVX2__)
+    __m256i acc = _mm256_setzero_si256();
+    int i = 0;
+    for (; i + 16 <= D; i += 16) {
+        __m256i xv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(x + i)));
+        __m256i yv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(y + i)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(xv, yv));
+    }
+    __m128i lo = _mm256_castsi256_si128(acc);
+    __m128i hi = _mm256_extracti128_si256(acc, 1);
+    __m128i s  = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    int32_t dot = _mm_cvtsi128_si32(s);
+    for (; i < D; ++i) dot += (int32_t)x[i] * (int32_t)y[i];
+    return dot;
+#else
+    int32_t dot = 0;
+    for (int i = 0; i < D; ++i) dot += (int32_t)x[i] * (int32_t)y[i];
+    return dot;
+#endif
+}
+
+// Encode float vector → symmetric int8 with per-vector max-absolute-value scale.
+// Scale = 127 / max(|v[i]|): maps the largest-magnitude component to exactly ±127.
+// Symmetric range [-127, 127] (not [-128, 127]) preserves the dot_s8_s8 symmetry invariant.
+// Returns mx = max(|v[i]|) so the caller can recover true distances from int8 dot products.
+inline float sq8_encode_sym(const float* __restrict__ v, int8_t* __restrict__ out, int D) {
+    float mx = 0.f;
+    for (int i = 0; i < D; ++i) { float a = std::fabs(v[i]); if (a > mx) mx = a; }
+    const float inv = (mx > 0.f) ? (127.f / mx) : 0.f;
+    for (int i = 0; i < D; ++i) {
+        int q = (int)std::lround(v[i] * inv);
+        out[i] = (int8_t)(q < -127 ? -127 : (q > 127 ? 127 : q));
+    }
+    return mx;
+}
+
+} // namespace ArcFlare

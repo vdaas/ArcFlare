@@ -1,0 +1,308 @@
+// include/arcflare/SRHT.h
+// Structured Randomized Hadamard Transform (SRHT).
+//
+// Computes y = (1/√D) · H · D_rand · x, where:
+//   D_rand = random ±1 diagonal matrix (diag_): independently sign-flips each input dimension,
+//            breaking the Hadamard matrix's structured symmetry so the rotation is data-oblivious.
+//   H      = Walsh-Hadamard Transform (WHT): orthogonal, O(D log D), computed in-place.
+//
+// Purpose: maps input vectors to an approximately isotropic distribution so that sign
+// quantization errors are uniform across all dimensions. Without this rotation, non-negative
+// vectors (e.g. SIFT histograms after L2 normalization) would map most sign bits to zero,
+// making the sign encoding useless.
+//
+// D=128 specialization (apply_avx512_d128 / apply_avx2_d128):
+//   All 7 WHT butterfly stages are unrolled into register-only SIMD passes — no intermediate
+//   writes between stages. Each stage uses vector permutes (shuffle_f32x4 / permute_ps) and
+//   blend masks to implement the (a,b)→(a+b, a-b) butterfly over 8-wide (AVX2) or 16-wide
+//   (AVX-512) lanes. The final stage fuses the stride-1 butterfly with the 1/√D scale.
+//
+// Invariant: D must be a power of 2 and ≥ 2.
+#pragma once
+#include <cstdint>
+#include <cmath>
+#include <vector>
+#include <random>
+#include <cassert>
+
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__)
+#  include <immintrin.h>
+#endif
+
+namespace ArcFlare {
+
+class SRHT {
+public:
+    // Construct from a pre-generated ±1 diagonal vector (e.g. loaded from a saved index).
+    // diag.size() must be a power of 2 and ≥ 2.
+    explicit SRHT(std::vector<float> diag)
+        : D_((int)diag.size()), diag_(std::move(diag))
+    {
+        assert((D_ & (D_ - 1)) == 0 && D_ >= 2);
+        inv_sqrt_D_ = 1.f / std::sqrt((float)D_);
+    }
+
+    // Construct with a randomly generated ±1 diagonal seeded by `seed`.
+    // Each entry is independently ±1 (Rademacher distribution).
+    // The same seed must be used at both index-build time and query time.
+    SRHT(int D, uint64_t seed)
+        : D_(D)
+    {
+        assert((D & (D - 1)) == 0 && D >= 2);
+        diag_.resize(D);
+        std::mt19937_64 rng(seed);
+        for (int i = 0; i < D; ++i)
+            diag_[i] = (rng() & 1) ? 1.f : -1.f;
+        inv_sqrt_D_ = 1.f / std::sqrt((float)D);
+    }
+
+    // Apply the full SRHT: y = (1/√D) · H · D_rand · x.
+    // Dispatches to D=128 SIMD path (AVX-512 or AVX2) when available, else generic.
+    void apply(const float* __restrict__ x, float* __restrict__ y) const {
+#if defined(__AVX512F__)
+        if (D_ == 128) { apply_avx512_d128(x, y); return; }
+#elif defined(__AVX2__)
+        if (D_ == 128) { apply_avx2_d128(x, y); return; }
+#endif
+        static thread_local std::vector<float> tmp;
+        tmp.resize(static_cast<size_t>(D_));
+        for (int i = 0; i < D_; ++i) tmp[i] = diag_[i] * x[i];
+        wht(tmp.data(), D_);
+        for (int i = 0; i < D_; ++i) y[i] = tmp[i] * inv_sqrt_D_;
+    }
+
+    // Apply WHT + scale without the D_rand diagonal: y = (1/√D) · H · x.
+    // Used when the diagonal has already been applied (e.g. query preprocessing variants).
+    void apply_hadamard_only(const float* __restrict__ x, float* __restrict__ y) const {
+        std::vector<float> tmp(x, x + D_);
+        wht(tmp.data(), D_);
+        for (int i = 0; i < D_; ++i) y[i] = tmp[i] * inv_sqrt_D_;
+    }
+
+    int dim() const { return D_; }
+    const std::vector<float>& diag() const { return diag_; }
+
+    void serialize(std::vector<float>& out) const { out = diag_; }
+    void deserialize(const std::vector<float>& in) {
+        assert((int)in.size() == D_);
+        diag_ = in;
+        inv_sqrt_D_ = 1.f / std::sqrt((float)D_);
+    }
+
+private:
+    int D_;
+    float inv_sqrt_D_;
+    std::vector<float> diag_;
+
+    // Walsh-Hadamard Transform, in-place, unnormalized.
+    // Butterfly decomposition: for each stride len (from n/2 down to 1), computes
+    // all non-overlapping (a,b) → (a+b, a-b) pairs. Total n·log₂(n) additions.
+    // The 1/√D normalization is applied by the caller after the full transform.
+    static void wht(float* x, int n) {
+        for (int len = n >> 1; len >= 1; len >>= 1) {
+            for (int i = 0; i < n; i += len << 1) {
+                for (int j = 0; j < len; ++j) {
+                    float a = x[i + j];
+                    float b = x[i + j + len];
+                    x[i + j]       = a + b;
+                    x[i + j + len] = a - b;
+                }
+            }
+        }
+    }
+
+#if defined(__AVX512F__)
+    // D=128 SRHT via AVX-512F. Executes all 7 WHT butterfly stages in-register
+    // using 512-bit ZMM registers (16 floats each), with no intermediate memory stores.
+    //
+    // Stage 1 (stride=64): fused D_rand multiply + first butterfly.
+    //   a = diag[i]*x[i], b = diag[i+64]*x[i+64]; y[i]=a+b, y[i+64]=a-b.
+    //   16-wide loads cover all 128 elements in 4 iterations over i in [0,64).
+    //
+    // Stages 2-3 (stride=32, 16): nested add/sub butterfly within y[0..127].
+    //
+    // Stage 4 (stride=8): _mm512_shuffle_f32x4(0x4E) swaps 256-bit halves [A|B|C|D]→[C|D|A|B],
+    //   making y[i] and y[i+8] adjacent in the two halves. Blend 0xFF00 writes sums
+    //   into the lower 8 lanes and differences (perm-v) into the upper 8.
+    //
+    // Stage 5 (stride=4): shuffle_f32x4(0xB1) swaps adjacent 128-bit chunks [A|B|C|D]→[B|A|D|C].
+    //   Same blend pattern 0xFF00.
+    //
+    // Stage 6 (stride=2): permute_ps(0x44)=[a,b,a,b] and permute_ps(0xEE)=[c,d,c,d] per lane.
+    //   Blend 0xCCCC interleaves sums (even positions) and differences (odd positions).
+    //
+    // Stage 7 (stride=1) + scale: permute_ps(0xA0)=[a,a,c,c] and permute_ps(0xF5)=[b,b,d,d],
+    //   blend 0xAAAA (odd positions from diff), multiply both sum and diff by inv_sqrt_D_.
+    void apply_avx512_d128(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+
+        // Stage 1: D_rand multiply + stride=64 butterfly
+        for (int i = 0; i < 64; i += 16) {
+            __m512 da = _mm512_loadu_ps(diag + i);
+            __m512 db = _mm512_loadu_ps(diag + i + 64);
+            __m512 xa = _mm512_loadu_ps(x + i);
+            __m512 xb = _mm512_loadu_ps(x + i + 64);
+            __m512 a  = _mm512_mul_ps(da, xa);
+            __m512 b  = _mm512_mul_ps(db, xb);
+            _mm512_storeu_ps(y + i,      _mm512_add_ps(a, b));
+            _mm512_storeu_ps(y + i + 64, _mm512_sub_ps(a, b));
+        }
+
+        // Stage 2: stride=32 butterfly (two 64-element halves, each 16-wide)
+        for (int blk = 0; blk < 128; blk += 64) {
+            for (int i = 0; i < 32; i += 16) {
+                __m512 a = _mm512_loadu_ps(y + blk + i);
+                __m512 b = _mm512_loadu_ps(y + blk + i + 32);
+                _mm512_storeu_ps(y + blk + i,      _mm512_add_ps(a, b));
+                _mm512_storeu_ps(y + blk + i + 32, _mm512_sub_ps(a, b));
+            }
+        }
+
+        // Stage 3: stride=16 butterfly (four 32-element blocks, each a single ZMM pair)
+        for (int blk = 0; blk < 128; blk += 32) {
+            __m512 a = _mm512_loadu_ps(y + blk);
+            __m512 b = _mm512_loadu_ps(y + blk + 16);
+            _mm512_storeu_ps(y + blk,      _mm512_add_ps(a, b));
+            _mm512_storeu_ps(y + blk + 16, _mm512_sub_ps(a, b));
+        }
+
+        // Stage 4: stride=8 butterfly via 256-bit half-swap.
+        // shuffle_f32x4(0x4E): [A|B|C|D] → [C|D|A|B] swaps 256-bit halves within ZMM.
+        // Lower 8 lanes (mask=0) take sum, upper 8 (mask=1) take perm-v = y[8..15]-y[0..7].
+        for (int blk = 0; blk < 128; blk += 16) {
+            __m512 v    = _mm512_loadu_ps(y + blk);
+            __m512 perm = _mm512_shuffle_f32x4(v, v, 0x4E);
+            __m512 s    = _mm512_add_ps(v, perm);
+            __m512 d    = _mm512_sub_ps(perm, v);
+            _mm512_storeu_ps(y + blk, _mm512_mask_blend_ps(0xFF00, s, d));
+        }
+
+        // Stage 5: stride=4 butterfly via 128-bit chunk swap.
+        // shuffle_f32x4(0xB1): [A|B|C|D] → [B|A|D|C] swaps adjacent 128-bit chunks.
+        for (int i = 0; i < 128; i += 16) {
+            __m512 v    = _mm512_loadu_ps(y + i);
+            __m512 perm = _mm512_shuffle_f32x4(v, v, 0xB1);
+            __m512 s    = _mm512_add_ps(v, perm);
+            __m512 d    = _mm512_sub_ps(perm, v);
+            _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(0xF0F0, s, d));
+        }
+
+        // Stage 6: stride=2 butterfly within each 128-bit lane.
+        // permute_ps(0x44)=[a,b,a,b], permute_ps(0xEE)=[c,d,c,d] per lane.
+        // Blend 0xCCCC: even positions ← sum (a+c, b+d), odd positions ← diff (a-c, b-d).
+        for (int i = 0; i < 128; i += 16) {
+            __m512 v  = _mm512_loadu_ps(y + i);
+            __m512 ga = _mm512_permute_ps(v, 0x44);
+            __m512 gb = _mm512_permute_ps(v, 0xEE);
+            __m512 s  = _mm512_add_ps(ga, gb);
+            __m512 d  = _mm512_sub_ps(ga, gb);
+            _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(0xCCCC, s, d));
+        }
+
+        // Stage 7: stride=1 butterfly + 1/√D scale (fused to save a pass).
+        // permute_ps(0xA0)=[a,a,c,c], permute_ps(0xF5)=[b,b,d,d] per lane.
+        // Blend 0xAAAA: even positions ← (a+b)/√D, odd ← (a-b)/√D.
+        const __m512 scale_v = _mm512_set1_ps(inv_sqrt_D_);
+        for (int i = 0; i < 128; i += 16) {
+            __m512 v  = _mm512_loadu_ps(y + i);
+            __m512 ga = _mm512_permute_ps(v, 0xA0);
+            __m512 gb = _mm512_permute_ps(v, 0xF5);
+            __m512 s  = _mm512_mul_ps(_mm512_add_ps(ga, gb), scale_v);
+            __m512 d  = _mm512_mul_ps(_mm512_sub_ps(ga, gb), scale_v);
+            _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(0xAAAA, s, d));
+        }
+    }
+#endif // __AVX512F__
+
+#if defined(__AVX2__)
+    // D=128 SRHT via AVX2. Same 7-stage WHT structure as apply_avx512_d128 but with
+    // 256-bit YMM registers (8 floats). Stages 1-4 use sequential load/store pairs
+    // across multiple block iterations; stages 5-7 use in-register permutes and blends.
+    //
+    // Stage 5 (stride=4): permute2f128(v, v, 1) swaps 128-bit halves, blend 0xF0 selects
+    //   sums into lower 4 and differences into upper 4 lanes.
+    // Stage 6 (stride=2): permute_ps(0x44/0xEE) + blend 0xCC (same as AVX-512 stage 6).
+    // Stage 7 (stride=1) + scale: permute_ps(0xA0/0xF5) + blend 0xAA + multiply.
+    void apply_avx2_d128(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+
+        // Stage 1: D_rand multiply + stride=64 butterfly
+        for (int i = 0; i < 64; i += 8) {
+            __m256 da = _mm256_loadu_ps(diag + i);
+            __m256 db = _mm256_loadu_ps(diag + i + 64);
+            __m256 xa = _mm256_loadu_ps(x + i);
+            __m256 xb = _mm256_loadu_ps(x + i + 64);
+            __m256 a  = _mm256_mul_ps(da, xa);
+            __m256 b  = _mm256_mul_ps(db, xb);
+            _mm256_storeu_ps(y + i,      _mm256_add_ps(a, b));
+            _mm256_storeu_ps(y + i + 64, _mm256_sub_ps(a, b));
+        }
+
+        // Stage 2: stride=32
+        for (int blk = 0; blk < 128; blk += 64) {
+            for (int i = 0; i < 32; i += 8) {
+                __m256 a = _mm256_loadu_ps(y + blk + i);
+                __m256 b = _mm256_loadu_ps(y + blk + i + 32);
+                _mm256_storeu_ps(y + blk + i,      _mm256_add_ps(a, b));
+                _mm256_storeu_ps(y + blk + i + 32, _mm256_sub_ps(a, b));
+            }
+        }
+
+        // Stage 3: stride=16
+        for (int blk = 0; blk < 128; blk += 32) {
+            for (int i = 0; i < 16; i += 8) {
+                __m256 a = _mm256_loadu_ps(y + blk + i);
+                __m256 b = _mm256_loadu_ps(y + blk + i + 16);
+                _mm256_storeu_ps(y + blk + i,      _mm256_add_ps(a, b));
+                _mm256_storeu_ps(y + blk + i + 16, _mm256_sub_ps(a, b));
+            }
+        }
+
+        // Stage 4: stride=8
+        for (int blk = 0; blk < 128; blk += 16) {
+            __m256 a = _mm256_loadu_ps(y + blk);
+            __m256 b = _mm256_loadu_ps(y + blk + 8);
+            _mm256_storeu_ps(y + blk,     _mm256_add_ps(a, b));
+            _mm256_storeu_ps(y + blk + 8, _mm256_sub_ps(a, b));
+        }
+
+        // Stage 5: stride=4 via 128-bit half-swap.
+        // permute2f128(v, v, 1) swaps [A|B] → [B|A] within each YMM.
+        // Blend 0xF0: lower 4 lanes ← sum, upper 4 ← perm-v (y[4..7]-y[0..3]).
+        for (int i = 0; i < 128; i += 8) {
+            __m256 v    = _mm256_loadu_ps(y + i);
+            __m256 perm = _mm256_permute2f128_ps(v, v, 1);
+            __m256 s    = _mm256_add_ps(v, perm);
+            __m256 d    = _mm256_sub_ps(perm, v);
+            _mm256_storeu_ps(y + i, _mm256_blend_ps(s, d, 0xF0));
+        }
+
+        // Stage 6: stride=2 butterfly within each 128-bit lane.
+        // permute_ps(0x44)=[a,b,a,b], permute_ps(0xEE)=[c,d,c,d].
+        // Blend 0xCC: positions 0,1 ← sum, 2,3 ← diff per lane.
+        for (int i = 0; i < 128; i += 8) {
+            __m256 v  = _mm256_loadu_ps(y + i);
+            __m256 ga = _mm256_permute_ps(v, 0x44);
+            __m256 gb = _mm256_permute_ps(v, 0xEE);
+            __m256 s  = _mm256_add_ps(ga, gb);
+            __m256 d  = _mm256_sub_ps(ga, gb);
+            _mm256_storeu_ps(y + i, _mm256_blend_ps(s, d, 0xCC));
+        }
+
+        // Stage 7: stride=1 butterfly + 1/√D scale (fused).
+        // permute_ps(0xA0)=[a,a,c,c], permute_ps(0xF5)=[b,b,d,d] per lane.
+        // Blend 0xAA: even positions ← (a+b)/√D, odd ← (a-b)/√D.
+        const __m256 scale_v = _mm256_set1_ps(inv_sqrt_D_);
+        for (int i = 0; i < 128; i += 8) {
+            __m256 v  = _mm256_loadu_ps(y + i);
+            __m256 ga = _mm256_permute_ps(v, 0xA0);
+            __m256 gb = _mm256_permute_ps(v, 0xF5);
+            __m256 s  = _mm256_mul_ps(_mm256_add_ps(ga, gb), scale_v);
+            __m256 d  = _mm256_mul_ps(_mm256_sub_ps(ga, gb), scale_v);
+            _mm256_storeu_ps(y + i, _mm256_blend_ps(s, d, 0xAA));
+        }
+    }
+#endif // __AVX2__
+};
+
+} // namespace ArcFlare

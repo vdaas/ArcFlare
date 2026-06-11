@@ -1,0 +1,220 @@
+// include/arcflare/SearchContext.h
+// Per-query scratch space and thread-safe pool for ArcFlare beam search.
+//
+// SearchContext holds all temporary buffers needed for a single query: rotated query vectors,
+// ADC state, PQ lookup tables, visited-set, beam pool, and result buffers. Buffers are
+// allocated on first use and retained for reuse across queries (capacity preserved).
+//
+// SearchContextPool: mutex-guarded free list; threads call acquire()/release() to borrow contexts.
+// SearchContextGuard: RAII wrapper that automatically returns the context on scope exit.
+//
+// ASYMDIST_SLOTS: the last ASYMDIST_SLOTS ADC states (one per cluster) are cached so that
+// switching between recently-visited clusters during beam search avoids recomputing q_int8/q_sum.
+#pragma once
+#include <vector>
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <memory>
+#include <cstdint>
+#include <cstring>
+#include <cstddef>
+#include <utility>
+#include "arcflare/AsymDistTable.h"    // ArcFlare::AsymDistQueryState
+#include "arcflare/RoutingPQ.h"   // ArcFlare::RoutingPQLUT
+
+namespace ArcFlare {
+
+// ef-bounded sorted-array beam frontier (ascending by distance).
+// The "checked" bit (MSB of id) marks nodes that have been expanded (popped) —
+// avoids a separate visited set just for the frontier.
+// cur_ tracks the leftmost unchecked node for O(1) pop of the next candidate.
+struct BeamPool {
+    struct Node { uint32_t id; float dist; };
+    std::vector<Node> data_;
+    int size_     = 0;   // current number of candidates
+    int cur_      = 0;   // index of next candidate to pop
+    int ef_       = 0;   // beam width (max candidates retained)
+    int capacity_ = 0;   // allocated capacity (== ef_)
+
+    // MSB mask: strips the checked bit to recover the true node ID.
+    static constexpr uint32_t kMask = 0x7fffffffu;
+    static inline uint32_t rawid(uint32_t id)   { return id & kMask; }
+    static inline bool      checked(uint32_t id){ return (id >> 31) & 1u; }
+
+    // Reset for a new query with beam width ef.
+    void reset(int ef) {
+        ef_ = ef;
+        capacity_ = ef;
+        size_ = cur_ = 0;
+        if ((int)data_.size() < capacity_ + 1) data_.resize(capacity_ + 1);
+    }
+
+    // Binary search for the insertion position (first index where data_[i].dist <= dist).
+    inline int find_bsearch(float dist) const {
+        int lo = 0, hi = size_;
+        while (lo < hi) { int mid = (lo + hi) >> 1;
+            if (data_[mid].dist > dist) hi = mid; else lo = mid + 1; }
+        return lo;
+    }
+
+    // Insert candidate (u, dist). Returns false if dist >= worst candidate and pool is full.
+    inline bool insert(uint32_t u, float dist) {
+        if (size_ == capacity_ && dist >= data_[size_ - 1].dist) return false;
+        int lo = find_bsearch(dist);
+        std::memmove(&data_[lo + 1], &data_[lo], (size_ - lo) * sizeof(Node));
+        data_[lo] = {u, dist};
+        if (size_ < capacity_) ++size_;
+        if (lo < cur_) cur_ = lo;
+        return true;
+    }
+
+    // Mark the current-best candidate as expanded (set MSB), advance cur_ past checked nodes,
+    // and return the raw node ID for neighbor expansion.
+    inline uint32_t pop() {
+        data_[cur_].id |= (1u << 31);
+        int pre = cur_;
+        while (cur_ < size_ && checked(data_[cur_].id)) ++cur_;
+        return rawid(data_[pre].id);
+    }
+    // True when an unexpanded candidate remains within the ef_ window.
+    inline bool has_next() const { return cur_ < size_ && cur_ < ef_; }
+};
+
+// Neighbor candidate from coarse seeding: cluster ID + node ID within that cluster.
+struct NbrCand { uint32_t cid; uint32_t id; };
+// Scored candidate from seeding: (approximate distance, node ID).
+struct SeedScore { float score; uint32_t id; };
+
+// Number of cached ADC states. Beam search typically revisits the same few clusters;
+// caching 8 states avoids recomputing q_int8/q_sum on every cluster switch.
+constexpr int ASYMDIST_SLOTS = 8;
+
+// Cached per-cluster ADC query state.
+struct AsymDistSlotMeta {
+    uint32_t cid       = UINT32_MAX; // cluster ID this slot is cached for (UINT32_MAX = empty)
+    float    q_norm_sq = 0.f;        // ||q_rot||² for this cluster's coordinate frame
+    float    q_norm    = 0.f;        // ||q_rot|| (used in Angular score computation)
+    int32_t  q_sum     = 0;          // sum of quantized query components (for tier-1 ADC bias correction)
+};
+static_assert(offsetof(AsymDistSlotMeta, cid)       == 0,  "AsymDistSlotMeta field order changed");
+static_assert(offsetof(AsymDistSlotMeta, q_norm_sq) == 4,  "AsymDistSlotMeta field order changed");
+static_assert(offsetof(AsymDistSlotMeta, q_norm)    == 8,  "AsymDistSlotMeta field order changed");
+static_assert(offsetof(AsymDistSlotMeta, q_sum)     == 12, "AsymDistSlotMeta field order changed");
+static_assert(sizeof(AsymDistSlotMeta) == 16, "AsymDistSlotMeta size changed");
+
+struct SearchParameters {
+    int   k                = 10;    // number of nearest neighbors to return
+    int   ef               = 0;     // beam width (candidates retained in frontier); 0 = auto
+    int   max_visits       = 0;     // hard cap on node expansions; 0 = unlimited
+    float gamma_enq        = 0.2f;  // enqueue threshold: only enqueue neighbors within gamma_enq × best_dist
+    float gamma_term       = 0.4f;  // termination threshold: stop when frontier worst > gamma_term × best_dist
+    float k_prime_factor   = -1.0f; // over-fetch factor for candidate pool; -1 = disabled
+    int   rerank_factor    = 0;     // fetch rerank_factor × k candidates for exact reranking; 0 = disabled
+    int   rerank_n         = 0;     // explicit candidate count for exact reranking (overrides rerank_factor)
+    int   refine_mult      = 0;     // multiplier for PQ refinement pass; 0 = disabled
+    int   rerank_sq8       = 0;     // candidate count for SQ8 dot-product reranking pass; 0 = disabled
+    int   n_cluster_probe  = 4;     // number of clusters to probe for beam seeding
+    int   n_probe          = 0;     // total probe count across 2-level centroid search; 0 = use n_cluster_probe
+    int   seeds            = 0;     // total initial seed nodes for beam start; 0 = auto
+    int   n_cluster_seeds  = 0;     // number of clusters to draw seeds from; 0 = auto
+    int   seeds_per_cluster= 0;     // seeds taken from each cluster; 0 = auto
+    bool  seed_cap_topk    = false; // if true, cap seeds to k (avoids over-seeding for small k)
+    float term_eps         = -1.0f; // early exit threshold for float reranking distance; -1 = disabled
+    float term_eps_fp16    = -1.0f; // early exit threshold for fp16 reranking distance; -1 = disabled
+};
+
+// Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
+struct SearchContext {
+    // Query vector buffers
+    std::vector<float>  q_normalized;        // L2-normalized query (Angular metric)
+    std::vector<float>  q_padded;            // query zero-padded to rotation dimension
+    std::vector<float>  q_rot;               // query after SRHT rotation
+    std::vector<float>  q_res;               // query residual w.r.t. assigned centroid
+    std::vector<float>  q_res_init;          // initial residual (before iterative refinement)
+
+    // Tier-1 asymmetric distance (ADC) state
+    AsymDistQueryState  adc;                 // active ADC state: int8 query + q_sum for tier-1_adc
+    std::vector<float>  q_norm_lut;          // rotated query for LUT-mode routing (separate path)
+    std::vector<float>  q_padded_lut;        // padded query for LUT routing
+    std::vector<float>  q_rot_lut;           // rotated query for LUT routing
+    std::vector<float>  routing_pq_ip_scratch; // float IP table scratch [M*K] for RoutingPQ
+
+    // Tier-2 PQ lookup tables
+    std::vector<float>  t2_lut;              // tier-2 PQ LUT for the probe cluster
+    std::vector<float>  t2_lut_probe;        // tier-2 PQ LUT for the seeding cluster (may differ)
+    std::vector<float>  global_lut;          // global PQ LUT (dist-mode, no per-neighbor norm)
+
+    // RoutingPQ batch routing
+    RoutingPQLUT        batch_lut;           // uint8 vpshufb LUT for the current query
+    std::vector<float>  batch_ip;            // float IP scores output from gpq4_batch_ip [16]
+
+    // Cached ADC states for recently visited clusters (avoids recompute on cluster switch)
+    std::vector<int8_t> adc_int8;                               // int8 query per slot [SLOTS × D]
+    std::array<AsymDistSlotMeta, ASYMDIST_SLOTS> adc_meta;      // metadata for each cached slot
+
+    // SQ8 routing
+    std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
+
+    // Beam search state
+    BeamPool            lp;                  // sorted candidate frontier (ef-bounded)
+    std::vector<std::pair<float,uint32_t>> results; // final result buffer [(dist, id)]
+    std::vector<float>  block_ip;            // per-block IP scores from batch routing
+
+    // Seeding buffers
+    std::vector<NbrCand>    nbr_buf;         // neighbor candidates from coarse seeding
+    std::vector<SeedScore>  scored;          // scored candidates before beam start
+    std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
+    std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
+
+    // Visited-set
+    std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
+    std::vector<uint16_t>   vis_ver;         // versioned visited array (node→epoch, avoids clear)
+    uint16_t                vis_cur = 0;     // current epoch tag for versioned visited set
+    std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch
+};
+
+// Thread-safe pool of SearchContext objects.
+// Threads acquire a context before a query and release it after — reusing allocations across queries.
+// All contexts are owned by the pool (deleted in the destructor).
+class SearchContextPool {
+public:
+    SearchContextPool() = default;
+    SearchContextPool(const SearchContextPool&) = delete;
+    SearchContextPool& operator=(const SearchContextPool&) = delete;
+    SearchContextPool(SearchContextPool&&) = delete;
+    SearchContextPool& operator=(SearchContextPool&&) = delete;
+    ~SearchContextPool() { for (auto* c : all_) delete c; }
+    SearchContext* acquire() {
+        std::lock_guard<std::mutex> g(m_);
+        if (free_.empty()) {
+            auto owned = std::make_unique<SearchContext>();
+            all_.push_back(owned.get());
+            return owned.release();
+        }
+        auto* c = free_.back(); free_.pop_back(); return c;
+    }
+    void release(SearchContext* c) {
+        std::lock_guard<std::mutex> g(m_);
+        free_.push_back(c);
+    }
+private:
+    std::mutex m_;
+    std::vector<SearchContext*> free_;
+    std::vector<SearchContext*> all_;
+};
+
+// RAII acquire/release — acquires a context on construction, returns it on destruction.
+struct SearchContextGuard {
+    SearchContextPool& pool; SearchContext* ctx;
+    explicit SearchContextGuard(SearchContextPool& p) : pool(p), ctx(p.acquire()) {}
+    ~SearchContextGuard() { pool.release(ctx); }
+    SearchContextGuard(const SearchContextGuard&) = delete;
+    SearchContextGuard& operator=(const SearchContextGuard&) = delete;
+    SearchContextGuard(SearchContextGuard&&) = delete;
+    SearchContextGuard& operator=(SearchContextGuard&&) = delete;
+    SearchContext& operator*()  { return *ctx; }
+    SearchContext* operator->() { return ctx; }
+};
+
+} // namespace ArcFlare

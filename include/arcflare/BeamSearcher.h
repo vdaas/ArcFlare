@@ -1,0 +1,171 @@
+// include/arcflare/BeamSearcher.h
+// Greedy beam searcher over ArcFlare's SoAGraph proximity graph.
+//
+// Navigates the graph using signDist (sign-quantized Hamming distance) for fast routing.
+// Two adaptive thresholds control the search, both relative to d_k (the running
+// k-th nearest distance seen so far):
+//   gamma_enq:  skip neighbor u when d(q,u) > (1+gamma_enq)*d_k  — prunes cold branches
+//   gamma_term: halt expansion when d(q,x) > (1+gamma_term)*d_k  — stops the outer loop
+//
+// k_prime_factor controls overexploration: k_prime = k * k_prime_factor candidates
+// are kept internally; only the top-k are returned. Higher factor improves recall.
+//
+// Sign data for neighbors is prefetched PREFETCH_DIST=16 steps ahead during neighbor
+// iteration, overlapping sign_mag_data_ DRAM latency with distance computation.
+#pragma once
+
+#include "arcflare/SignDistance.h"
+#include "arcflare/SoAGraph.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <queue>
+#include "arcflare/unordered_dense.h"
+#include <vector>
+
+namespace ArcFlare {
+
+struct SearchResult {
+    uint32_t id;               // SoAGraph node_id
+    float    distance;         // final distance after ADC or SQ8 refinement
+    float    routing_distance; // signDist from beam routing (before refinement)
+};
+
+struct RouteStats {
+    uint32_t hop_count = 0;      // nodes popped from the candidate queue
+    uint32_t routing_calls  = 0; // signDist evaluations (seeds + expansions)
+    uint32_t visited_n = 0;      // total unique nodes touched
+};
+
+// Stateless beam searcher — all search state is stack-allocated in route().
+class BeamSearcher {
+public:
+    // Fraction above d_k at which a neighbor is skipped without enqueue.
+    // Smaller = more aggressive pruning, fewer signDist calls, lower recall.
+    float gamma_enq      = 0.15f;
+    // Fraction above d_k at which beam expansion halts.
+    // Larger = more thorough search, better recall, more signDist calls.
+    float gamma_term     = 0.35f;
+    // Overexploration multiplier: keeps k_prime = k * k_prime_factor candidates
+    // internally, returning only top-k. Improves recall without changing k.
+    float k_prime_factor = 2.0f;
+
+    // Beam-search the graph and return up to k_prime node IDs sorted ascending by signDist.
+    // query_bq: interleaved sign+magnitude words from SignQuantizer::encode(),
+    //           length = 2 * graph.words() uint64_t.
+    // k: result count target; internal pool size is k * k_prime_factor.
+    // entry_points: seed nodes injected by Index (cluster members or global entry points).
+    // Caller re-ranks results with tier-1/tier-2 ADC or SQ8 exact distances.
+    std::vector<uint32_t> route(
+        const uint64_t* query_bq,
+        int k,
+        const SoAGraph& graph,
+        const std::vector<uint32_t>& entry_points,
+        RouteStats* stats = nullptr) const
+    {
+        const int k_prime = static_cast<int>(k * k_prime_factor);
+        if (k <= 0) return {};
+        if (k_prime <= 0) return {};
+        const int words   = graph.words();
+        const int D       = words * 64;
+
+        using Entry = std::pair<float, uint32_t>;
+        // cand_q: min-heap of candidates to expand; always processes the closest first.
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> cand_q;
+        // result_q: max-heap capped at k_prime; evicts worst when full.
+        std::priority_queue<Entry> result_q;
+        // dk_tracker: min-heap of top-k distances seen; top() = current d_k.
+        std::priority_queue<float> dk_tracker;
+        ankerl::unordered_dense::set<uint32_t> visited;
+        visited.reserve(entry_points.size() * 16);
+
+        float d_k = std::numeric_limits<float>::infinity();
+
+        auto update_dk = [&](float dist) {
+            if (dk_tracker.size() < static_cast<size_t>(k)) {
+                dk_tracker.push(dist);
+                if (dk_tracker.size() == static_cast<size_t>(k))
+                    d_k = dk_tracker.top();
+            } else if (dist < dk_tracker.top()) {
+                dk_tracker.pop();
+                dk_tracker.push(dist);
+                d_k = dk_tracker.top();
+            }
+        };
+
+        for (uint32_t ep : entry_points) {
+            if (ep >= static_cast<uint32_t>(graph.size()) || graph.isTombstone(ep))
+                continue;
+            if (visited.count(ep)) continue;
+            float d = signDist(query_bq, graph.getNodeSign(ep), words, D);
+            if (stats) ++stats->routing_calls;
+            cand_q.push({d, ep});
+            visited.insert(ep);
+        }
+
+        while (!cand_q.empty()) {
+            auto [dist_qx, x] = cand_q.top();
+            cand_q.pop();
+            if (stats) ++stats->hop_count;
+
+            // Termination: best remaining candidate is beyond the gamma_term frontier.
+            if (dk_tracker.size() >= static_cast<size_t>(k) &&
+                dist_qx > (1.0f + gamma_term) * d_k) {
+                break;
+            }
+
+            if (result_q.size() < static_cast<size_t>(k_prime)) {
+                result_q.push({dist_qx, x});
+                update_dk(dist_qx);
+            } else if (dist_qx < result_q.top().first) {
+                result_q.pop();
+                result_q.push({dist_qx, x});
+                update_dk(dist_qx);
+            }
+
+            auto neighbors = graph.getNeighbors(x);
+            constexpr int PREFETCH_DIST = 16;
+            for (size_t ni = 0; ni < neighbors.size(); ++ni) {
+                uint32_t u = neighbors[ni];
+                // Prefetch sign data for a future neighbor to overlap DRAM latency
+                // with the current signDist computation.
+                if (ni + PREFETCH_DIST < neighbors.size()) {
+                    uint32_t nxt = neighbors[ni + PREFETCH_DIST];
+                    __builtin_prefetch(graph.getNodeSign(nxt), 0, 1);
+                }
+                if (graph.isTombstone(u)) continue;
+                if (visited.count(u)) continue;
+                visited.insert(u);
+
+                float d_qu = signDist(query_bq, graph.getNodeSign(u), words, D);
+                if (stats) ++stats->routing_calls;
+
+                // Skip neighbors too far from the current k-th nearest frontier.
+                if (dk_tracker.size() >= static_cast<size_t>(k) &&
+                    d_qu > (1.0f + gamma_enq) * d_k) {
+                    continue;
+                }
+
+                cand_q.push({d_qu, u});
+            }
+        }
+
+        std::vector<Entry> rv;
+        rv.reserve(result_q.size());
+        while (!result_q.empty()) {
+            rv.push_back(result_q.top());
+            result_q.pop();
+        }
+        std::sort(rv.begin(), rv.end());
+
+        if (stats) stats->visited_n = static_cast<uint32_t>(visited.size());
+
+        std::vector<uint32_t> ids;
+        ids.reserve(rv.size());
+        for (auto& [d, id] : rv) ids.push_back(id);
+        return ids;
+    }
+};
+
+} // namespace ArcFlare

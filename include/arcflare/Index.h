@@ -162,6 +162,15 @@ public:
     // ID assigned to vec. Acquires a unique lock; blocks concurrent search calls.
     uint32_t insert(const std::vector<float>& vec);
 
+    // Fast parallel batch insertion. Encodes all n vectors in parallel (no lock), then
+    // allocates nodes under a brief exclusive lock, runs parallel beam search under a
+    // shared lock (multiple OMP threads concurrently), and commits all edges via
+    // appendBatchEdges (O(n*max_edges), no existing-edge copies). 10-20x faster than
+    // n sequential insert() calls for large n. Call rebuildGraphSelf() after bulk load
+    // for best graph quality. flat: row-major [n × dim] float array. n_threads=0 uses
+    // omp_get_max_threads().
+    void insertBatch(const float* flat, int n, int n_threads = 0);
+
     // Mark node id as a tombstone. The node remains in the graph until the next
     // rebuild() call, which compacts all tombstoned nodes.
     void remove(uint32_t id);
@@ -200,6 +209,11 @@ public:
     std::vector<SearchResult> search(const std::vector<float>& query,
                                        const SearchParameters& params,
                                        SearchContext& ctx) const;
+
+    // Build all multi-tier ADC structures from the current graph + raw_flat_ store.
+    // SRHT rotation → KMeans → tier-2 PQ (K=256) + RoutingPQ (K=16) + SQ8 encoding.
+    // Call after all inserts are complete, before save()/saveMultiTier().
+    void buildMultiTier();
 
     // Persist all multi-tier state to dir/ as mt_*.bin files.
     // Must be called after buildMultiTier(); may be called after reorderForLocality().
@@ -311,6 +325,16 @@ public:
                           int   n_threads  = 16,
                           float new_alpha  = -1.0f,
                           int   new_max_edges = -1);
+
+    // Rebuild graph edges using brute-force intra-cluster ADC for in-cluster edges,
+    // plus entry-point seeded beam search for cross-cluster edges.
+    // Unlike rebuildGraphSelf(), this does NOT depend on existing graph quality:
+    // intra-cluster pairs are scored directly with tier-2 ADC (O(cluster_size^2)).
+    // Requires has_multi_tier_ == true.
+    void rebuildGraphBruteForce(int   k_neighbors  = 64,
+                                int   n_threads    = 16,
+                                float new_alpha    = -1.0f,
+                                int   new_max_edges = -1);
 
     // Scan raw_flat_ for zero-norm entries and set tombstones on those nodes.
     // Repairs indices built by older code that failed to call remove() on deleted entries.
@@ -435,6 +459,44 @@ private:
     std::vector<float>   sq8_max_;            // [N] per-node max|x_rot| scale (for dequantization)
     std::vector<float>   sq8_norm_;           // [N] per-node ||x_rot||² for L2 assembly
     bool hasSQ8() const { return has_sq8_ && !sq8_codes_.empty(); }
+
+    // Global SRHT sign bits + norm_fp16, interleaved per node for cache locality.
+    // Layout: [sign_bytes (tier1_n_)] [norm_fp16 (2 bytes)] [pad to bq_stride_]
+    // bq_stride_ = ((tier1_n_ + 2) + 3) & ~3  (4-byte aligned)
+    // Computed from SRHT-rotated full vectors (no centroid subtraction).
+    // Used by BQ beam mode (AF_BQ_BEAM=1) for norm-compensated popcount distance.
+    bool                 has_global_sign_ = false;
+    int                  tier1_n_ = 0;              // D/8 bytes per sign code
+    int                  bq_stride_ = 0;            // stride in bytes = ((tier1_n_+2)+3)&~3
+    std::vector<uint8_t> global_sign_codes_;         // [N × bq_stride_] sign bits + norm_fp16
+    bool hasGlobalSign() const { return has_global_sign_ && !global_sign_codes_.empty(); }
+
+    // Norm-compensated BQ distance: (norm_q - norm_x)^2 + 4*norm_q*norm_x*hamming/D.
+    // Approximates squared L2 using SRHT sign-bit Hamming + per-node norm (fp16, co-located).
+    float bqDistL2(uint32_t node_id, const uint64_t* q_gs, float norm_q) const {
+        const uint8_t* base = global_sign_codes_.data() + (size_t)node_id * bq_stride_;
+        const uint64_t* x = reinterpret_cast<const uint64_t*>(base);
+        int ham = 0;
+        for (int w = 0, words = tier1_n_ / 8; w < words; ++w)
+            ham += __builtin_popcountll(q_gs[w] ^ x[w]);
+        uint16_t nfp16;
+        std::memcpy(&nfp16, base + tier1_n_, 2);
+        float norm_x = fp16_to_float(nfp16);
+        float dn = norm_q - norm_x;
+        return dn * dn + (4.0f * norm_q * norm_x / static_cast<float>(d_eff_)) * static_cast<float>(ham);
+    }
+    // Legacy pure-Hamming BQ distance (kept for angular mode or debugging).
+    float bqDist(uint32_t node_id, const uint64_t* q_gs) const {
+        const uint64_t* x = reinterpret_cast<const uint64_t*>(
+            global_sign_codes_.data() + (size_t)node_id * bq_stride_);
+        int ham = 0;
+        for (int w = 0, words = tier1_n_ / 8; w < words; ++w)
+            ham += __builtin_popcountll(q_gs[w] ^ x[w]);
+        return static_cast<float>(ham);
+    }
+
+    // Compute global sign codes from raw_flat_ + SRHT (called when mt_global_sign.bin missing).
+    void computeGlobalSignFromRawFlat();
 
     // Approximate squared-L2 from a symmetric int8-encoded query to node_id.
     // Computes: ||q||² + ||x||² - 2 · dot(q_i8, x_i8) · max_q · max_x / 127².

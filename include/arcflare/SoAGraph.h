@@ -68,6 +68,19 @@ public:
         offsets_.push_back(static_cast<uint32_t>(edge_ids_.size()));
     }
 
+    // Commit neighbor lists for nodes [base_id .. base_id+adj.size()-1] which must all
+    // have zero edges (just added via addNode() + finalizeCSR()). Appends edges in order
+    // and patches offsets_ in-place. O(total edges in adj) — no shifting of existing data.
+    void appendBatchEdges(uint32_t base_id,
+                          const std::vector<std::vector<uint32_t>>& adj) {
+        assert(base_id + adj.size() + 1 == offsets_.size());
+        for (size_t i = 0; i < adj.size(); ++i) {
+            offsets_[base_id + i] = static_cast<uint32_t>(edge_ids_.size());
+            edge_ids_.insert(edge_ids_.end(), adj[i].begin(), adj[i].end());
+        }
+        offsets_.back() = static_cast<uint32_t>(edge_ids_.size());
+    }
+
     // Bulk-replace all CSR edges from an adjacency list. Rebuilds offsets_ and edge_ids_.
     // adj.size() must equal state_.size(). Used by applyPermutation() and rebuild().
     void resetEdges(const std::vector<std::vector<uint32_t>>& adj) {
@@ -360,6 +373,10 @@ public:
 
     VectorRecordConstView getRecordConstView(uint32_t node_id) const {
         return vrec_const_view(vrec_flat_.data(), node_id, vrec_tier1_n_, vrec_tier2_n_);
+    }
+
+    VectorRecordView getRecordMutView(uint32_t node_id) {
+        return vrec_view(vrec_flat_.data(), node_id, vrec_tier1_n_, vrec_tier2_n_);
     }
 
     void prefetchRecord(uint32_t node_id) const {

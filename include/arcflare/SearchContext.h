@@ -122,6 +122,11 @@ struct SearchParameters {
     bool  seed_cap_topk    = false; // if true, cap seeds to k (avoids over-seeding for small k)
     float term_eps         = -1.0f; // early exit threshold for float reranking distance; -1 = disabled
     float term_eps_fp16    = -1.0f; // early exit threshold for fp16 reranking distance; -1 = disabled
+    // Cap on how many members to score per probed cluster (L2 batch mode).
+    // 0 = default (use l2_batch_topk: score all members, pick top-N_CLUSTER_SEEDS).
+    // > 0 = score only the first cap_cluster_members of each cluster (fast prefix scan).
+    // Use during rebuildGraphSelf to avoid O(N^2) scoring when n_probe = K_clusters.
+    int   cap_cluster_members = 0;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
@@ -155,6 +160,10 @@ struct SearchContext {
 
     // SQ8 routing
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
+
+    // BQ beam routing
+    std::vector<uint64_t> q_global_sign;    // packed SRHT full-vector sign bits (D/64 words)
+    float                 q_bq_norm = 0.f; // ||q_rot|| for norm-compensated L2 BQ distance
 
     // Beam search state
     BeamPool            lp;                  // sorted candidate frontier (ef-bounded)

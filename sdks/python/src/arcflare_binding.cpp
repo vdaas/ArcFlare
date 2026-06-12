@@ -1,0 +1,226 @@
+// sdks/python/src/arcflare_binding.cpp
+// nanobind Python extension for ArcFlare.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+
+#include "arcflare/Index.h"
+#include "arcflare/SignQuantizer.h"
+#include "arcflare/SoAGraph.h"
+#include "arcflare/SearchContext.h"
+#include "arcflare/MetricType.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace nb = nanobind;
+namespace fs = std::filesystem;
+
+using Float2D  = nb::ndarray<nb::numpy, float,   nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+using Float1D  = nb::ndarray<nb::numpy, float,   nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using Int64_2D = nb::ndarray<nb::numpy, int64_t, nb::ndim<2>>;
+using Int64_1D = nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>;
+
+// ----------------------------------------------------------------------------
+// Helper: allocate an owned numpy int64 array and return as ndarray
+// ----------------------------------------------------------------------------
+static Int64_1D make_int64_1d(const std::vector<ArcFlare::SearchResult>& results,
+                               int k)
+{
+    int64_t* buf = new int64_t[k];
+    for (int i = 0; i < k; ++i)
+        buf[i] = (i < static_cast<int>(results.size())) ?
+                 static_cast<int64_t>(results[i].id) : -1;
+    nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+    return Int64_1D(buf, {static_cast<size_t>(k)}, owner);
+}
+
+// ----------------------------------------------------------------------------
+// Wrapper class
+// ----------------------------------------------------------------------------
+class PyArcFlare {
+public:
+    PyArcFlare(int dim, float alpha, int max_edges, bool angular,
+               int k_clusters, int n_entry_points, int n_cluster_seeds)
+    {
+        prop_.dimension       = dim;
+        prop_.alpha           = alpha;
+        prop_.max_edges       = max_edges;
+        prop_.k_clusters      = k_clusters;
+        prop_.n_entry_points  = n_entry_points;
+        prop_.n_cluster_seeds = n_cluster_seeds;
+        prop_.gamma_enq       = 0.15f;
+        prop_.gamma_term      = 0.35f;
+        prop_.k_prime_factor  = 2.0f;
+        prop_.metric = angular ? ArcFlare::MetricType::Angular
+                                : ArcFlare::MetricType::L2;
+    }
+
+    // Build from a [N × D] float32 numpy array.
+    void build(Float2D data, int n_threads, int batch_size)
+    {
+        const int n = static_cast<int>(data.shape(0));
+        const int d = static_cast<int>(data.shape(1));
+        if (d != prop_.dimension)
+            throw std::invalid_argument("data dimension mismatch");
+
+        const float* flat = data.data();
+
+        // SignQuantizer
+        ArcFlare::SignQuantizer bq;
+        bq.init(d);
+        bq.setRandomRotation(42);
+        {
+            int ns = std::min(n, 50000);
+            std::vector<const float*> ptrs(ns);
+            for (int i = 0; i < ns; ++i)
+                ptrs[i] = flat + static_cast<size_t>(i) * d;
+            bq.calibrateTau(ptrs, ns, prop_.metric);
+        }
+
+        // SoAGraph (words = D/64)
+        auto graph = std::make_unique<ArcFlare::SoAGraph>(d / 64);
+
+        // Construct index
+        index_ = std::make_unique<ArcFlare::ArcFlareIndex>(
+            prop_, std::move(bq), std::move(graph),
+            std::vector<uint32_t>{}, std::vector<uint16_t>{});
+
+#ifdef _OPENMP
+        if (n_threads <= 0) n_threads = omp_get_max_threads();
+#else
+        n_threads = 1;
+#endif
+        for (int b = 0; b < n; b += batch_size) {
+            int bn = std::min(batch_size, n - b);
+            index_->insertBatch(flat + static_cast<size_t>(b) * d, bn, n_threads);
+        }
+
+        index_->buildMultiTier();
+    }
+
+    void save(const std::string& dir)
+    {
+        if (!index_) throw std::runtime_error("index not built");
+        fs::create_directories(dir);
+        index_->save(dir + "/aqindex");
+        index_->saveMultiTier(dir);
+    }
+
+    void load(const std::string& dir)
+    {
+        index_ = std::make_unique<ArcFlare::ArcFlareIndex>(
+            ArcFlare::ArcFlareIndex::load(dir + "/aqindex"));
+        index_->loadMultiTier(dir);
+    }
+
+    // Single query → 1-D int64 array of k IDs.
+    Int64_1D search(Float1D query, int k,
+                    float gamma_enq, float gamma_term,
+                    int n_probe, int max_visits, int rerank_factor)
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        int d = static_cast<int>(query.shape(0));
+        std::vector<float> qvec(query.data(), query.data() + d);
+
+        ArcFlare::SearchParameters params;
+        params.k             = k;
+        params.gamma_enq     = gamma_enq;
+        params.gamma_term    = gamma_term;
+        params.rerank_factor = rerank_factor;
+        params.max_visits    = max_visits;
+        if (n_probe > 0) params.n_probe = n_probe;
+
+        ArcFlare::SearchContext ctx;
+        auto results = index_->search(qvec, params, ctx);
+        return make_int64_1d(results, k);
+    }
+
+    // Batch query → 2-D int64 array [NQ × k].
+    Int64_2D search_batch(Float2D queries, int k,
+                           float gamma_enq, float gamma_term,
+                           int n_probe, int max_visits, int rerank_factor)
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        const int nq = static_cast<int>(queries.shape(0));
+        const int d  = static_cast<int>(queries.shape(1));
+        const float* flat = queries.data();
+
+        ArcFlare::SearchParameters params;
+        params.k             = k;
+        params.gamma_enq     = gamma_enq;
+        params.gamma_term    = gamma_term;
+        params.rerank_factor = rerank_factor;
+        params.max_visits    = max_visits;
+        if (n_probe > 0) params.n_probe = n_probe;
+
+        int64_t* buf = new int64_t[nq * k];
+        // One context per call (single-threaded batch)
+        ArcFlare::SearchContext ctx;
+        for (int qi = 0; qi < nq; ++qi) {
+            std::vector<float> qvec(flat + static_cast<size_t>(qi) * d,
+                                    flat + static_cast<size_t>(qi) * d + d);
+            auto results = index_->search(qvec, params, ctx);
+            for (int i = 0; i < k; ++i)
+                buf[qi * k + i] = (i < static_cast<int>(results.size())) ?
+                                   static_cast<int64_t>(results[i].id) : -1;
+        }
+        nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+        return Int64_2D(buf,
+                        {static_cast<size_t>(nq), static_cast<size_t>(k)},
+                        owner);
+    }
+
+    size_t size() const { return index_ ? index_->size() : 0; }
+
+private:
+    ArcFlare::ArcFlareIndex::Property        prop_;
+    std::unique_ptr<ArcFlare::ArcFlareIndex> index_;
+};
+
+
+NB_MODULE(arcflare_ext, m) {
+    m.doc() = "ArcFlare ANN index — nanobind Python bindings";
+
+    nb::class_<PyArcFlare>(m, "ArcFlare")
+        .def(nb::init<int, float, int, bool, int, int, int>(),
+             nb::arg("dim"),
+             nb::arg("alpha")            = 1.2f,
+             nb::arg("max_edges")        = 64,
+             nb::arg("angular")          = false,
+             nb::arg("k_clusters")       = 256,
+             nb::arg("n_entry_points")   = 8,
+             nb::arg("n_cluster_seeds")  = 32)
+        .def("build",  &PyArcFlare::build,
+             nb::arg("data"),
+             nb::arg("n_threads")  = 0,
+             nb::arg("batch_size") = 50000)
+        .def("save",   &PyArcFlare::save,  nb::arg("dir"))
+        .def("load",   &PyArcFlare::load,  nb::arg("dir"))
+        .def("search", &PyArcFlare::search,
+             nb::arg("query"),
+             nb::arg("k"),
+             nb::arg("gamma_enq")     = 0.20f,
+             nb::arg("gamma_term")    = 0.40f,
+             nb::arg("n_probe")       = 0,
+             nb::arg("max_visits")    = 0,
+             nb::arg("rerank_factor") = 0)
+        .def("search_batch", &PyArcFlare::search_batch,
+             nb::arg("queries"),
+             nb::arg("k"),
+             nb::arg("gamma_enq")     = 0.20f,
+             nb::arg("gamma_term")    = 0.40f,
+             nb::arg("n_probe")       = 0,
+             nb::arg("max_visits")    = 0,
+             nb::arg("rerank_factor") = 0)
+        .def("__len__", &PyArcFlare::size);
+}

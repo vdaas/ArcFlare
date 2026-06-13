@@ -71,11 +71,31 @@ inline float l2_sq(const float* __restrict__ a, const float* __restrict__ b, int
 
 // Squared L2 between float32 query `a` and fp16-packed database vector `x` (dimension D).
 // Used for exact reranking against the fp16 raw_flat_ store.
+// AVX-512F: _mm512_cvtph_ps converts 16 fp16 per instruction (2× throughput vs AVX2 path).
 // F16C path: _mm256_cvtph_ps converts 8 fp16 values per instruction; scalar fallback via fp16_to_float().
 // The ~0.1% precision loss from fp16 is acceptable for ranking (comparison-only; not used as a final score).
 inline float l2_sq_f32_fp16(const float* __restrict__ a,
                             const uint16_t* __restrict__ x, int D) {
-#if defined(__AVX2__) && defined(__F16C__)
+#if defined(__AVX512F__)
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= D; i += 32) {
+        __m512 xb0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i)));
+        __m512 xb1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 16)));
+        __m512 d0  = _mm512_sub_ps(_mm512_loadu_ps(a + i),      xb0);
+        __m512 d1  = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16), xb1);
+        s0 = _mm512_fmadd_ps(d0, d0, s0);
+        s1 = _mm512_fmadd_ps(d1, d1, s1);
+    }
+    for (; i + 16 <= D; i += 16) {
+        __m512 xb = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i)));
+        __m512 d  = _mm512_sub_ps(_mm512_loadu_ps(a + i), xb);
+        s0 = _mm512_fmadd_ps(d, d, s0);
+    }
+    float r = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    for (; i < D; ++i) { float d = a[i] - fp16_to_float(x[i]); r += d * d; }
+    return r;
+#elif defined(__AVX2__) && defined(__F16C__)
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
     int i = 0;
     for (; i + 16 <= D; i += 16) {

@@ -56,13 +56,16 @@ public:
     //           length = 2 * graph.words() uint64_t.
     // k: result count target; internal pool size is k * k_prime_factor.
     // entry_points: seed nodes injected by Index (cluster members or global entry points).
+    // max_visits: cap on nodes expanded (0 = unlimited). Use during graph construction
+    //             to bound build time; set 0 at query time for full traversal.
     // Caller re-ranks results with tier-1/tier-2 ADC or SQ8 exact distances.
     std::vector<uint32_t> route(
         const uint64_t* query_bq,
         int k,
         const SoAGraph& graph,
         const std::vector<uint32_t>& entry_points,
-        RouteStats* stats = nullptr) const
+        RouteStats* stats = nullptr,
+        int max_visits = 0) const
     {
         const int k_prime = static_cast<int>(k * k_prime_factor);
         if (k <= 0) return {};
@@ -114,6 +117,11 @@ public:
                 dist_qx > (1.0f + gamma_term) * d_k) {
                 break;
             }
+
+            // Hard cap on visited nodes — used during graph construction to bound
+            // build time when the graph is large and fully connected.
+            if (max_visits > 0 && static_cast<int>(visited.size()) >= max_visits)
+                break;
 
             if (result_q.size() < static_cast<size_t>(k_prime)) {
                 result_q.push({dist_qx, x});

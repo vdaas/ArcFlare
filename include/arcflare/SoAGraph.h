@@ -272,14 +272,34 @@ public:
         auto n     = static_cast<uint32_t>(state_.size());
         auto w     = static_cast<uint32_t>(words_);
         auto edges = static_cast<uint32_t>(edge_ids_.size());
+
+        const size_t expected_sign = static_cast<size_t>(n) * words_ * 2;
+        if (sign_mag_data_.size() < expected_sign) {
+            fprintf(stderr, "[SoAGraph::serialize] FATAL: sign_mag_data_.size()=%zu < expected %zu (n=%u w=%d)\n",
+                    sign_mag_data_.size(), expected_sign, n, words_);
+            throw std::runtime_error("SoAGraph::serialize: sign_mag_data_ undersized");
+        }
+
+        auto check = [&](const char* label) {
+            if (!os) {
+                fprintf(stderr, "[SoAGraph::serialize] write error after %s\n", label);
+                throw std::runtime_error(std::string("SoAGraph::serialize: write error after ") + label);
+            }
+        };
+
         os.write(reinterpret_cast<const char*>(&n),     sizeof(n));
         os.write(reinterpret_cast<const char*>(&w),     sizeof(w));
         os.write(reinterpret_cast<const char*>(&edges), sizeof(edges));
+        check("header");
         os.write(reinterpret_cast<const char*>(state_.data()),    n * sizeof(State));
+        check("state");
         os.write(reinterpret_cast<const char*>(offsets_.data()),  (n + 1) * sizeof(uint32_t));
+        check("offsets");
         os.write(reinterpret_cast<const char*>(edge_ids_.data()), edges * sizeof(uint32_t));
+        check("edge_ids");
         os.write(reinterpret_cast<const char*>(sign_mag_data_.data()),
-                 static_cast<std::streamsize>(static_cast<size_t>(n) * words_ * 2 * sizeof(uint64_t)));
+                 static_cast<std::streamsize>(expected_sign * sizeof(uint64_t)));
+        check("sign_mag_data");
     }
 
     void deserialize(std::istream& is) {

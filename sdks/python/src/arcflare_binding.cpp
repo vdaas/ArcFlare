@@ -116,6 +116,28 @@ public:
         index_->saveMultiTier(dir);
     }
 
+    void rebuild_brute_force(int k_neighbors, int n_threads, float new_alpha, int new_max_edges)
+    {
+        if (!index_) throw std::runtime_error("index not built");
+        index_->rebuildGraphBruteForce(k_neighbors, n_threads, new_alpha, new_max_edges);
+    }
+
+    void rebuild_self(int k_search, float gamma, int n_threads, float new_alpha, int new_max_edges)
+    {
+        if (!index_) throw std::runtime_error("index not built");
+        index_->rebuildGraphSelf(k_search, gamma, n_threads, new_alpha, new_max_edges);
+    }
+
+    void reorder_locality(const std::string& mode)
+    {
+        if (!index_) throw std::runtime_error("index not built");
+        ArcFlare::ArcFlareIndex::ReorderMode m = ArcFlare::ArcFlareIndex::ReorderMode::GORDER;
+        if (mode == "bfs")    m = ArcFlare::ArcFlareIndex::ReorderMode::BFS;
+        else if (mode == "rcm")    m = ArcFlare::ArcFlareIndex::ReorderMode::RCM;
+        else if (mode == "gorder") m = ArcFlare::ArcFlareIndex::ReorderMode::GORDER;
+        index_->reorderForLocality(m);
+    }
+
     void load(const std::string& dir)
     {
         index_ = std::make_unique<ArcFlare::ArcFlareIndex>(
@@ -126,7 +148,8 @@ public:
     // Single query → 1-D int64 array of k IDs.
     Int64_1D search(Float1D query, int k,
                     float gamma_enq, float gamma_term,
-                    int n_probe, int max_visits, int rerank_factor)
+                    int n_probe, int max_visits, int rerank_factor,
+                    int n_cluster_probe = 0, int ef = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -139,16 +162,19 @@ public:
         params.rerank_factor = rerank_factor;
         params.max_visits    = max_visits;
         if (n_probe > 0) params.n_probe = n_probe;
+        if (n_cluster_probe > 0) params.n_cluster_probe = n_cluster_probe;
+        if (ef > 0) params.ef = ef;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
         return make_int64_1d(results, k);
     }
 
-    // Batch query → 2-D int64 array [NQ × k].
+    // Batch query → 2-D int64 array [NQ × k]. OpenMP-parallel: one SearchContext per thread.
     Int64_2D search_batch(Float2D queries, int k,
                            float gamma_enq, float gamma_term,
-                           int n_probe, int max_visits, int rerank_factor)
+                           int n_probe, int max_visits, int rerank_factor,
+                           int n_threads = 0, int n_cluster_probe = 0, int ef = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -162,18 +188,44 @@ public:
         params.rerank_factor = rerank_factor;
         params.max_visits    = max_visits;
         if (n_probe > 0) params.n_probe = n_probe;
+        if (n_cluster_probe > 0) params.n_cluster_probe = n_cluster_probe;
+        if (ef > 0) params.ef = ef;
 
-        int64_t* buf = new int64_t[nq * k];
-        // One context per call (single-threaded batch)
-        ArcFlare::SearchContext ctx;
-        for (int qi = 0; qi < nq; ++qi) {
-            std::vector<float> qvec(flat + static_cast<size_t>(qi) * d,
-                                    flat + static_cast<size_t>(qi) * d + d);
-            auto results = index_->search(qvec, params, ctx);
-            for (int i = 0; i < k; ++i)
-                buf[qi * k + i] = (i < static_cast<int>(results.size())) ?
-                                   static_cast<int64_t>(results[i].id) : -1;
+        int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
+
+        {
+            nb::gil_scoped_release release;
+#ifdef _OPENMP
+            if (n_threads > 0) omp_set_num_threads(n_threads);
+            #pragma omp parallel
+            {
+                ArcFlare::SearchContext ctx;
+                #pragma omp for schedule(dynamic, 4)
+                for (int qi = 0; qi < nq; ++qi) {
+                    std::vector<float> qvec(flat + static_cast<size_t>(qi) * d,
+                                            flat + static_cast<size_t>(qi) * d + d);
+                    auto results = index_->search(qvec, params, ctx);
+                    for (int i = 0; i < k; ++i)
+                        buf[static_cast<size_t>(qi) * k + i] =
+                            (i < static_cast<int>(results.size())) ?
+                            static_cast<int64_t>(results[i].id) : -1;
+                }
+            }
+#else
+            (void)n_threads;
+            ArcFlare::SearchContext ctx;
+            for (int qi = 0; qi < nq; ++qi) {
+                std::vector<float> qvec(flat + static_cast<size_t>(qi) * d,
+                                        flat + static_cast<size_t>(qi) * d + d);
+                auto results = index_->search(qvec, params, ctx);
+                for (int i = 0; i < k; ++i)
+                    buf[static_cast<size_t>(qi) * k + i] =
+                        (i < static_cast<int>(results.size())) ?
+                        static_cast<int64_t>(results[i].id) : -1;
+            }
+#endif
         }
+
         nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
         return Int64_2D(buf,
                         {static_cast<size_t>(nq), static_cast<size_t>(k)},
@@ -209,18 +261,36 @@ NB_MODULE(arcflare_ext, m) {
         .def("search", &PyArcFlare::search,
              nb::arg("query"),
              nb::arg("k"),
-             nb::arg("gamma_enq")     = 0.20f,
-             nb::arg("gamma_term")    = 0.40f,
-             nb::arg("n_probe")       = 0,
-             nb::arg("max_visits")    = 0,
-             nb::arg("rerank_factor") = 0)
+             nb::arg("gamma_enq")       = 0.20f,
+             nb::arg("gamma_term")      = 0.40f,
+             nb::arg("n_probe")         = 0,
+             nb::arg("max_visits")      = 0,
+             nb::arg("rerank_factor")   = 0,
+             nb::arg("n_cluster_probe") = 0,
+             nb::arg("ef")              = 0)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
-             nb::arg("gamma_enq")     = 0.20f,
-             nb::arg("gamma_term")    = 0.40f,
-             nb::arg("n_probe")       = 0,
-             nb::arg("max_visits")    = 0,
-             nb::arg("rerank_factor") = 0)
+             nb::arg("gamma_enq")       = 0.20f,
+             nb::arg("gamma_term")      = 0.40f,
+             nb::arg("n_probe")         = 0,
+             nb::arg("max_visits")      = 0,
+             nb::arg("rerank_factor")   = 0,
+             nb::arg("n_threads")       = 0,
+             nb::arg("n_cluster_probe") = 0,
+             nb::arg("ef")              = 0)
+        .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
+             nb::arg("k_neighbors")  = 64,
+             nb::arg("n_threads")    = 0,
+             nb::arg("new_alpha")    = -1.0f,
+             nb::arg("new_max_edges") = -1)
+        .def("rebuild_self", &PyArcFlare::rebuild_self,
+             nb::arg("k_search")     = 40,
+             nb::arg("gamma")        = 0.30f,
+             nb::arg("n_threads")    = 0,
+             nb::arg("new_alpha")    = -1.0f,
+             nb::arg("new_max_edges") = -1)
+        .def("reorder_locality", &PyArcFlare::reorder_locality,
+             nb::arg("mode") = "gorder")
         .def("__len__", &PyArcFlare::size);
 }

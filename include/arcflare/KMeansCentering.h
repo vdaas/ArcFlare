@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #if defined(__AVX2__) || defined(__AVX__)
 #  include <immintrin.h>
@@ -131,7 +132,7 @@ public:
     // Return the nearest centroid using the fp16 centroid cache (built lazily on first call).
     // Prefetches ahead by PREFETCH_DIST=24 centroids to hide L3 latency on large K.
     uint32_t nearest_fp16(const float* x) const {
-        if (centroids_fp16_.size() != (size_t)K_ * D_) build_fp16_cache();
+        std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
         float best_dist = std::numeric_limits<float>::max();
         uint32_t best = 0;
         const uint16_t* cp = centroids_fp16_.data();
@@ -150,7 +151,7 @@ public:
     // Falls back to nearest_fp16() when K < 64 (no super-structure built).
     // probe: number of super-centroids to expand (clamped to [1, 32]).
     uint32_t nearest_2level(const float* x, int probe = 4) const {
-        if (super_centroids_.empty()) build_2level();
+        std::call_once(once_2level_, [this]{ build_2level(); });
         if (S_ == 0) return nearest_fp16(x);
         constexpr int MAXP = 32;
         int P = probe < 1 ? 1 : (probe > MAXP ? MAXP : probe);
@@ -181,7 +182,7 @@ public:
 
     // Pre-build the 2-level super-centroid structure. Called explicitly after training
     // to pay the build cost offline rather than on the first query.
-    void buildCoarseQuantizer() const { if (super_centroids_.empty()) build_2level(); }
+    void buildCoarseQuantizer() const { std::call_once(once_2level_, [this]{ build_2level(); }); }
 
     uint32_t num_clusters() const { return K_; }
     int dim() const { return D_; }
@@ -204,6 +205,8 @@ private:
     mutable std::vector<float>    super_centroids_;
     mutable std::vector<uint32_t> super_off_;
     mutable std::vector<uint32_t> super_members_;
+    mutable std::once_flag        once_2level_;
+    mutable std::once_flag        once_fp16_;
 
     // Build the fp16 centroid cache for nearest_fp16(). Called lazily on first fp16 lookup.
     void build_fp16_cache() const {

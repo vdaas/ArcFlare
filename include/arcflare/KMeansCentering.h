@@ -146,6 +146,42 @@ public:
         return best;
     }
 
+    // Return the top-n nearest centroids using fp16 cache, sorted ascending by distance.
+    // Exhaustive scan over all K centroids — exact nearest-n result.
+    // For K=256 this costs ~2μs (64KB fp16 scan), comparable to nearest_2level overhead.
+    // out must hold at least n entries. Returns actual count written (min(n, K_)).
+    int nearest_n_fp16(const float* x, int n, uint32_t* out) const {
+        std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
+        if (n <= 0) return 0;
+        const int K = static_cast<int>(K_);
+        n = std::min(n, K);
+        using Entry = std::pair<float, uint32_t>;
+        // Max-heap of size n to track top-n nearest.
+        std::vector<Entry> heap;
+        heap.reserve(static_cast<size_t>(n));
+        const uint16_t* cp = centroids_fp16_.data();
+        constexpr int PREFETCH_DIST = 24;
+        for (uint32_t k = 0; k < K_; ++k) {
+            if (k + PREFETCH_DIST < K_)
+                __builtin_prefetch(cp + (size_t)(k + PREFETCH_DIST) * D_, 0, 1);
+            float d = l2_sq_f32_fp16(x, cp + (size_t)k * D_, D_);
+            if ((int)heap.size() < n) {
+                heap.push_back({d, k});
+                if ((int)heap.size() == n)
+                    std::make_heap(heap.begin(), heap.end()); // max-heap
+            } else if (d < heap[0].first) {
+                std::pop_heap(heap.begin(), heap.end());
+                heap.back() = {d, k};
+                std::push_heap(heap.begin(), heap.end());
+            }
+        }
+        std::sort_heap(heap.begin(), heap.end()); // ascending
+        const int cnt = static_cast<int>(heap.size());
+        for (int i = 0; i < cnt; ++i)
+            out[i] = heap[i].second;
+        return cnt;
+    }
+
     // Return the nearest centroid via 2-level hierarchical search.
     // Finds the P closest super-centroids, then linear-scans all their member fine-centroids.
     // Falls back to nearest_fp16() when K < 64 (no super-structure built).

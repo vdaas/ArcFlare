@@ -149,7 +149,7 @@ public:
     Int64_1D search(Float1D query, int k,
                     float gamma_enq, float gamma_term,
                     int n_probe, int max_visits, int rerank_factor,
-                    int n_cluster_probe = 0, int ef = 0)
+                    int n_cluster_probe = 0, int ef = 0, int cap_cluster_members = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -164,6 +164,7 @@ public:
         if (n_probe > 0) params.n_probe = n_probe;
         if (n_cluster_probe > 0) params.n_cluster_probe = n_cluster_probe;
         if (ef > 0) params.ef = ef;
+        if (cap_cluster_members > 0) params.cap_cluster_members = cap_cluster_members;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -174,7 +175,8 @@ public:
     Int64_2D search_batch(Float2D queries, int k,
                            float gamma_enq, float gamma_term,
                            int n_probe, int max_visits, int rerank_factor,
-                           int n_threads = 0, int n_cluster_probe = 0, int ef = 0)
+                           int n_threads = 0, int n_cluster_probe = 0, int ef = 0,
+                           int cap_cluster_members = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -190,6 +192,7 @@ public:
         if (n_probe > 0) params.n_probe = n_probe;
         if (n_cluster_probe > 0) params.n_cluster_probe = n_cluster_probe;
         if (ef > 0) params.ef = ef;
+        if (cap_cluster_members > 0) params.cap_cluster_members = cap_cluster_members;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -261,24 +264,26 @@ NB_MODULE(arcflare_ext, m) {
         .def("search", &PyArcFlare::search,
              nb::arg("query"),
              nb::arg("k"),
-             nb::arg("gamma_enq")       = 0.20f,
-             nb::arg("gamma_term")      = 0.40f,
-             nb::arg("n_probe")         = 0,
-             nb::arg("max_visits")      = 0,
-             nb::arg("rerank_factor")   = 0,
-             nb::arg("n_cluster_probe") = 0,
-             nb::arg("ef")              = 0)
+             nb::arg("gamma_enq")            = 0.20f,
+             nb::arg("gamma_term")           = 0.40f,
+             nb::arg("n_probe")              = 0,
+             nb::arg("max_visits")           = 0,
+             nb::arg("rerank_factor")        = 0,
+             nb::arg("n_cluster_probe")      = 0,
+             nb::arg("ef")                   = 0,
+             nb::arg("cap_cluster_members")  = 0)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
-             nb::arg("gamma_enq")       = 0.20f,
-             nb::arg("gamma_term")      = 0.40f,
-             nb::arg("n_probe")         = 0,
-             nb::arg("max_visits")      = 0,
-             nb::arg("rerank_factor")   = 0,
-             nb::arg("n_threads")       = 0,
-             nb::arg("n_cluster_probe") = 0,
-             nb::arg("ef")              = 0)
+             nb::arg("gamma_enq")            = 0.20f,
+             nb::arg("gamma_term")           = 0.40f,
+             nb::arg("n_probe")              = 0,
+             nb::arg("max_visits")           = 0,
+             nb::arg("rerank_factor")        = 0,
+             nb::arg("n_threads")            = 0,
+             nb::arg("n_cluster_probe")      = 0,
+             nb::arg("ef")                   = 0,
+             nb::arg("cap_cluster_members")  = 0)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

@@ -1595,11 +1595,21 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     {
         auto& probe_clusters = ctx.probe_clusters;
         probe_clusters.clear();
-        probe_clusters.push_back(initial_cid);
-        if (initial_cid < cluster_neighbors_.size()) {
-            for (uint32_t c2 : cluster_neighbors_[initial_cid]) {
-                if (static_cast<int>(probe_clusters.size()) >= n_probe) break;
-                probe_clusters.push_back(c2);
+        // Exact top-n_probe clusters via exhaustive fp16 centroid scan.
+        // For K=256 this is ~2μs but guarantees truly nearest clusters,
+        // avoiding coverage gaps from "neighbors of initial_cid" expansion.
+        if (use_coarse_e && n_probe > 1 && kmeans_ &&
+            kmeans_->num_clusters() >= static_cast<uint32_t>(n_probe)) {
+            probe_clusters.resize(static_cast<size_t>(n_probe));
+            kmeans_->nearest_n_fp16(ctx.q_rot.data(), n_probe,
+                                    probe_clusters.data());
+        } else {
+            probe_clusters.push_back(initial_cid);
+            if (initial_cid < cluster_neighbors_.size()) {
+                for (uint32_t c2 : cluster_neighbors_[initial_cid]) {
+                    if (static_cast<int>(probe_clusters.size()) >= n_probe) break;
+                    probe_clusters.push_back(c2);
+                }
             }
         }
 
@@ -1634,18 +1644,24 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             // cap_cluster_members > 0 disables l2_batch_topk and limits scoring to the first N
             // members per cluster — avoids O(N^2) during rebuildGraphSelf with n_probe=K_clusters.
             const int cap_mbrs = params.cap_cluster_members;
-            // SQ8 beam is accurate enough that exhaustive seeding is unnecessary;
-            // taking N_CLUSTER_SEEDS via RoutingPQ is sufficient and avoids O(N^2).
-            const bool l2_batch_topk = !is_angular_ && use_batch && !use_sq8 && (cap_mbrs <= 0) &&
-                                       members.size() > static_cast<size_t>(N_CLUSTER_SEEDS);
+            // Effective number of members to score per cluster.
+            // cap_mbrs > 0: only score the first N members (sorted nearest-to-centroid),
+            // which are highest quality and avoids O(N^2) during rebuildGraphSelf.
+            // cap_mbrs = 0: score all members (legacy exhaustive mode).
             const size_t take = is_angular_
                 ? ((angular_capped && !seed_cap_topk)
                        ? static_cast<size_t>(seed_cap)
                        : members.size())
                 : (cap_mbrs > 0
                        ? std::min(members.size(), static_cast<size_t>(cap_mbrs))
-                       : (l2_batch_topk ? members.size()
-                                        : std::min(members.size(), static_cast<size_t>(N_CLUSTER_SEEDS))));
+                       : members.size());
+            // When take > N_CLUSTER_SEEDS, use nth_element per cluster so we insert only
+            // the top N_CLUSTER_SEEDS into scored (avoids blowing up fp16 re-score work).
+            // This now also applies when cap_mbrs > 0, so e.g. cap=512 scores 512 with
+            // RoutingPQ then selects top 128 via nth_element — ~8x less RoutingPQ than
+            // the legacy all-members path while keeping the same fp16 re-scoring cost.
+            const bool l2_batch_topk = !is_angular_ && use_batch && !use_sq8 &&
+                                       take > static_cast<size_t>(N_CLUSTER_SEEDS);
             // SQ8 hybrid: use tier-2 ADC for seed scoring instead of coarse RoutingPQ.
             const bool sq8_hybrid_seed = use_sq8 && !is_angular_ && !use_bq;
             // BQ beam: score seeds with global-sign Hamming distance (ultra-fast, consistent with beam).

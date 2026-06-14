@@ -1456,6 +1456,13 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
               : (max_visits > 0 ? std::max(k_beam * 4, max_visits)
                                 : std::max(k_beam * 16, 128));
     if (lp_ef < k_out) lp_ef = k_out;
+    // Angular: ef < max_edges causes a recall cliff because the beam frontier
+    // cannot hold all neighbors of each expanded node (max_edges slots), so
+    // the bridge node at rank max_edges-1 is never expanded and the true NN is
+    // unreachable.  Clamp lp_ef to max_edges so the bridge is always expanded.
+    // L2 is unaffected; only the angular (inner-product) path hits this cliff.
+    if (is_angular_ && lp_ef < (int)prop_.max_edges)
+        lp_ef = (int)prop_.max_edges;
     if (use_batch_e) lp.reset(lp_ef, params.pool_extra);
 
     int adc_cache_hand = 1;
@@ -2269,7 +2276,14 @@ post_dabs:
         // Angular metrics cluster vectors by direction; neighbours of top results
         // are disproportionately likely to be true answers not yet scored.
         // Sort results by stored distance so we expand the truly-best candidates.
-        const size_t default_expand = 200;
+        // At ef < 100 (below minimum benchmarked ef), results.size() ≈ ef, so
+        // expand_from = min(EXPAND_N, ef) is already small. But using ef/2+1 as
+        // the default reduces partial_sort work and makes expansion proportional
+        // to the beam effort at new low-ef operating points.
+        // Threshold: lp_ef < 100 keeps all existing benchmarks (min ef=100) intact.
+        const size_t default_expand = (lp_ef < 100)
+            ? static_cast<size_t>(lp_ef / 2 + 1)
+            : 200;
         const size_t EXPAND_N = is_angular_
             ? (params.angular_expand_n > 0
                ? static_cast<size_t>(params.angular_expand_n)

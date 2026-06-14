@@ -2897,7 +2897,14 @@ void ArcFlareIndex::buildMultiTier() {
         while (d_pow2 < d_eff_) d_pow2 <<= 1;
         d_eff_ = d_pow2;
     }
-    if (routing_pq_m_ <= 0) routing_pq_m_ = m_pq_;
+    if (routing_pq_m_ <= 0) {
+        // Target D_sub=16: K=16 centroids over 16 dims gives dramatically better
+        // precision than K=16 over 64 dims (GIST-960 baseline), eliminating the
+        // need for AF_FP16_BEAM rescoring.  For D_eff > 512, prefer M=D_eff/16
+        // over tier-2 m_pq_.  For lower dims, m_pq_ is already adequate.
+        const int auto_m = d_eff_ / 16;
+        routing_pq_m_ = (d_eff_ > 512 && auto_m > m_pq_) ? auto_m : m_pq_;
+    }
 
     const int D_sub_t2  = d_eff_ / m_pq_;
     const int D_sub_rpq = d_eff_ / routing_pq_m_;
@@ -2938,7 +2945,7 @@ void ArcFlareIndex::buildMultiTier() {
     {
         pca_ = std::make_unique<PCAProjector>(D, d_eff_, 0);
         std::vector<float> comp((size_t)d_eff_ * D, 0.f);
-        for (int i = 0; i < d_eff_; ++i) comp[(size_t)i * D + i] = 1.f;
+        for (int i = 0; i < std::min(D, d_eff_); ++i) comp[(size_t)i * D + i] = 1.f;
         std::vector<float> mean(D, 0.f);
         std::vector<float> eig(d_eff_, 1.f);
         pca_->set_state(std::move(comp), std::move(mean), std::move(eig));

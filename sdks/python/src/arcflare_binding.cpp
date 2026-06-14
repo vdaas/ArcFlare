@@ -131,12 +131,14 @@ public:
 
     // Rebuild the multi-tier index with a different k_clusters value.
     // Use after load() to refit K-means/PQ without rebuilding the graph.
-    void rebuild_multi_tier(int k_clusters, int n_threads)
+    void rebuild_multi_tier(int k_clusters, int routing_pq_m, int n_threads)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         (void)n_threads;
         if (k_clusters > 0)
             index_->prop().k_clusters = k_clusters;
+        if (routing_pq_m > 0)
+            index_->setRoutingPQM(routing_pq_m);
         index_->buildMultiTier();
     }
 
@@ -350,8 +352,9 @@ NB_MODULE(arcflare_ext, m) {
         .def("build_multi_tier", &PyArcFlare::build_multi_tier,
              nb::arg("n_threads") = 0)
         .def("rebuild_multi_tier", &PyArcFlare::rebuild_multi_tier,
-             nb::arg("k_clusters") = 0,
-             nb::arg("n_threads")  = 0)
+             nb::arg("k_clusters")   = 0,
+             nb::arg("routing_pq_m") = 0,
+             nb::arg("n_threads")    = 0)
         .def("rebuild_self", &PyArcFlare::rebuild_self,
              nb::arg("k_search")     = 40,
              nb::arg("gamma")        = 0.30f,

@@ -74,12 +74,13 @@ public:
         std::vector<uint32_t> counts(K_);
 
         for (int iter = 0; iter < max_iter; ++iter) {
-            bool changed = false;
+            int any_changed = 0;
+#pragma omp parallel for schedule(static) reduction(|:any_changed)
             for (size_t i = 0; i < n; ++i) {
                 uint32_t best = nearest(data + idx[i] * D_);
-                if (best != assignments[i]) { assignments[i] = best; changed = true; }
+                if (best != assignments[i]) { assignments[i] = best; any_changed = 1; }
             }
-            if (!changed && iter > 0) break;
+            if (!any_changed && iter > 0) break;
 
             std::fill(new_centroids.begin(), new_centroids.end(), 0.f);
             std::fill(counts.begin(), counts.end(), 0u);

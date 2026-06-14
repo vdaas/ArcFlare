@@ -233,6 +233,7 @@ public:
     // more vpshufb iterations per neighbor but more accurate distance estimate.
     // Falls back to m_pq_ for indices built without an explicit routing_pq_m_ field.
     int  routingPQM()    const { return routing_pq_m_ > 0 ? routing_pq_m_ : m_pq_; }
+    void setRoutingPQM(int m) { routing_pq_m_ = m; }
     // RoutingPQ sub-vector dimension: dEff() / routingPQM(). Falls back to 8 if M=0.
     int  gpq4DSub()      const { int m = routingPQM(); return m > 0 ? dEff() / m : 8; }
 

@@ -1245,6 +1245,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const int M_PQ  = (m_pq_ > 0) ? m_pq_ : 16;
     const int D_orig = (int)query.size();
 
+    // use_batch_e governs seeding-phase LUT build — always true when RoutingPQ present
+    // so that coarse_dist can use routingPQDist even when d_eff < 128.
     const bool use_batch_e  = hasRoutingPQ() && cfg_.batch_routing;
     const bool use_global_e = (has_global_pq_ && cfg_.use_global_routing) && !use_batch_e;
     const bool use_coarse_e = use_batch_e || use_global_e;
@@ -1525,7 +1527,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                                ctx.t2_lut.data());
     }
 
-    const bool use_batch = hasRoutingPQ() && cfg_.batch_routing;
+    // BeamPool (use_batch) only for d_eff >= 128: at small d_eff the pool explores
+    // far fewer nodes at equal ef than cand_q HNSW-like expansion.
+    // RoutingPQ is still built and used for coarse_dist seeding regardless.
+    const bool use_batch = hasRoutingPQ() && cfg_.batch_routing && (d_eff_ >= 128);
     const bool use_global_pq = (has_global_pq_ && cfg_.use_global_routing) && !use_batch;
 
     // --- Phase 5: Build routing LUT ---
@@ -1539,7 +1544,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // dist_lut mode encodes L2² directly; IP mode needs per-node norm_sq.
     float q_ns_batch = 0.f;
     const bool use_dist_lut = use_batch && cfg_.dist_lut;
-    if (use_batch) {
+    // Build RoutingPQ LUT when BeamPool is active OR when RoutingPQ drives coarse seeding
+    // (use_batch=false but hasRoutingPQ=true).  Without this, ctx.batch_ip is empty and
+    // batch_dist1/routingPQDist would access a zero-size buffer → segfault.
+    const bool need_routing_lut = use_batch || (hasRoutingPQ() && !use_global_pq);
+    if (need_routing_lut) {
         ctx.batch_ip.resize((size_t)routingPQM() * ROUTING_PQ_K);
         AF_MARK();
         q_ns_batch = buildGlobalLUT16(query, ctx.batch_lut, ctx, ctx.batch_ip.data(), use_dist_lut);
@@ -1572,9 +1581,13 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         return routingPQDist(id, ctx.batch_ip.data(), q_ns_batch);
     };
     auto coarse_dist = [&](uint32_t id) -> float {
-        return use_batch ? batch_dist1(id) : route_dist(id);
+        // When RoutingPQ is present but BeamPool is disabled (d_eff < 128),
+        // still use batch_dist1 (routingPQDist) for seeding precision.
+        if (use_batch || (hasRoutingPQ() && !use_global_pq)) return batch_dist1(id);
+        return route_dist(id);
     };
-    const bool use_coarse = use_batch || use_global_pq;
+    // use_coarse: true when any coarse quantizer drives seeding.
+    const bool use_coarse = use_batch || use_global_pq || hasRoutingPQ();
 
     AF_ADD(setup);
 
@@ -2897,6 +2910,12 @@ void ArcFlareIndex::buildMultiTier() {
         while (d_pow2 < d_eff_) d_pow2 <<= 1;
         d_eff_ = d_pow2;
     }
+    // Ensure D_sub >= 8 for meaningful PQ quantization.
+    // GloVe-25 (d_eff=32) with m_pq=16 gives D_sub=2 which is too coarse;
+    // cap to m_pq=4 (D_sub=8) in that case.
+    if (m_pq_ > 0 && d_eff_ / m_pq_ < 8) {
+        m_pq_ = std::max(1, d_eff_ / 8);
+    }
     if (routing_pq_m_ <= 0) {
         // Target D_sub=16: K=16 centroids over 16 dims gives dramatically better
         // precision than K=16 over 64 dims (GIST-960 baseline), eliminating the
@@ -2905,6 +2924,11 @@ void ArcFlareIndex::buildMultiTier() {
         const int auto_m = d_eff_ / 16;
         routing_pq_m_ = (d_eff_ > 512 && auto_m > m_pq_) ? auto_m : m_pq_;
     }
+    // RoutingPQ is always built: it provides coarse_dist for seeding precision.
+    // For small d_eff (< 128), BeamPool (use_batch) is disabled at search time
+    // because it explores far fewer nodes than cand_q at equal ef.  We still
+    // need RoutingPQ here for accurate coarse-dist seeding (especially angular).
+    const bool build_routing_pq = true;
 
     const int D_sub_t2  = d_eff_ / m_pq_;
     const int D_sub_rpq = d_eff_ / routing_pq_m_;
@@ -2983,7 +3007,8 @@ void ArcFlareIndex::buildMultiTier() {
                            tier2_codebook_T_.data());
     fprintf(stderr, "[buildMultiTier] Tier-2 PQ done\n");
 
-    // Step 6: Train RoutingPQ codebook (K=16)
+    // Step 6: Train RoutingPQ codebook (K=16) — only for d_eff >= 128
+    if (build_routing_pq) {
     fprintf(stderr, "[buildMultiTier] Training RoutingPQ (M=%d K=16 D_sub=%d)...\n",
             routing_pq_m_, D_sub_rpq);
     routing_pq_codebook_.resize((size_t)routing_pq_m_ * ROUTING_PQ_K * D_sub_rpq);
@@ -3008,6 +3033,11 @@ void ArcFlareIndex::buildMultiTier() {
     build_tier2_codebook_T(routing_pq_codebook_.data(), routing_pq_m_, ROUTING_PQ_K, D_sub_rpq,
                            routing_pq_codebook_T_.data());
     fprintf(stderr, "[buildMultiTier] RoutingPQ done\n");
+    } else {
+        routing_pq_codebook_.clear();
+        routing_pq_codebook_T_.clear();
+        fprintf(stderr, "[buildMultiTier] RoutingPQ skipped (d_eff=%d < 128)\n", d_eff_);
+    }
 
     // Step 7: Allocate SQ8, RoutingPQ, and global sign code arrays
     const int sq8_dim = (d_eff_ + 63) & ~63;
@@ -3015,8 +3045,13 @@ void ArcFlareIndex::buildMultiTier() {
     sq8_codes_.assign((size_t)N * sq8_dim, int8_t(0));
     sq8_max_.assign(N, 0.f);
     sq8_norm_.assign(N, 0.f);
-    routing_pq_codes_.assign((size_t)N * routing_pq_m_, uint8_t(0));
-    routing_pq_norm_sq_.assign(N, 0.f);
+    if (build_routing_pq) {
+        routing_pq_codes_.assign((size_t)N * routing_pq_m_, uint8_t(0));
+        routing_pq_norm_sq_.assign(N, 0.f);
+    } else {
+        routing_pq_codes_.clear();
+        routing_pq_norm_sq_.clear();
+    }
     tier1_n_   = tier1_n;
     bq_stride_ = ((tier1_n_ + 2) + 3) & ~3;   // 4-byte align; holds sign bytes + norm_fp16 (2 bytes)
     global_sign_codes_.assign((size_t)N * bq_stride_, uint8_t(0));
@@ -3077,16 +3112,18 @@ void ArcFlareIndex::buildMultiTier() {
         rec.set_norm_fp16(float_to_fp16(std::sqrt(res_nsq)));
         rec.set_centroid_id(cid);
 
-        // RoutingPQ codes (K=16) on SRHT-rotated vector
-        float rpq_nsq = 0.f;
-        for (int s = 0; s < routing_pq_m_; ++s) {
-            const float* sv = xrot + s * D_sub_rpq;
-            const float* cb = routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq;
-            float recon_nsq = 0.f;
-            routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
-            rpq_nsq += recon_nsq;
+        // RoutingPQ codes (K=16) on SRHT-rotated vector (only when build_routing_pq)
+        if (build_routing_pq) {
+            float rpq_nsq = 0.f;
+            for (int s = 0; s < routing_pq_m_; ++s) {
+                const float* sv = xrot + s * D_sub_rpq;
+                const float* cb = routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq;
+                float recon_nsq = 0.f;
+                routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
+                rpq_nsq += recon_nsq;
+            }
+            routing_pq_norm_sq_[i] = rpq_nsq;
         }
-        routing_pq_norm_sq_[i] = rpq_nsq;
 
         // SQ8 encoding of SRHT-rotated vector
         float nsq = 0.f;
@@ -3109,8 +3146,12 @@ void ArcFlareIndex::buildMultiTier() {
     fprintf(stderr, "[buildMultiTier] Encoding done\n");
 
     // Step 9: Build contiguous routing PQ neighbor-code store in graph
-    graph_->buildRoutingPQ(routing_pq_m_, routing_pq_codes_.data(), routing_pq_norm_sq_.data());
-    has_routing_pq_ = graph_->hasRoutingPQ();
+    if (build_routing_pq) {
+        graph_->buildRoutingPQ(routing_pq_m_, routing_pq_codes_.data(), routing_pq_norm_sq_.data());
+        has_routing_pq_ = graph_->hasRoutingPQ();
+    } else {
+        has_routing_pq_ = false;
+    }
     has_global_pq_  = false;
     has_sq8_        = !sq8_codes_.empty();
 

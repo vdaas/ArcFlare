@@ -503,7 +503,7 @@ public:
         bool got_hdr = (fread(hdr, sizeof(hdr), 1, f) == 1);
         bool new_fmt = got_hdr
             && hdr[3] == (uint32_t)(hdr[1] + hdr[2] + 6)
-            && hdr[1] >= 8 && hdr[1] <= 128
+            && hdr[1] >= 1 && hdr[1] <= 128
             && (hdr[1] & (hdr[1] - 1)) == 0
             && hdr[2] >= 1 && hdr[2] <= 64
             && sz == (long)(16 + (uint64_t)hdr[0] * hdr[3]);

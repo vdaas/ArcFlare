@@ -65,9 +65,15 @@ public:
         if (D_ == 128) { apply_avx2_d128(x, y); return; }
 #endif
         static thread_local std::vector<float> tmp;
-        tmp.resize(static_cast<size_t>(D_));
+        // WHT requires power-of-2 size; zero-pad to next power-of-2 if needed.
+        int wht_n = D_;
+        if ((wht_n & (wht_n - 1)) != 0) {
+            wht_n = 1;
+            while (wht_n < D_) wht_n <<= 1;
+        }
+        tmp.assign(static_cast<size_t>(wht_n), 0.f);
         for (int i = 0; i < D_; ++i) tmp[i] = diag_[i] * x[i];
-        wht(tmp.data(), D_);
+        wht(tmp.data(), wht_n);
         for (int i = 0; i < D_; ++i) y[i] = tmp[i] * inv_sqrt_D_;
     }
 

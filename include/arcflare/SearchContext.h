@@ -43,9 +43,11 @@ struct BeamPool {
     static inline bool      checked(uint32_t id){ return (id >> 31) & 1u; }
 
     // Reset for a new query with beam width ef.
-    void reset(int ef) {
+    // pool_extra: extra capacity beyond ef — candidates beyond ef are scored but not expanded,
+    // and are flushed into results after the beam terminates for recall improvement at near-zero cost.
+    void reset(int ef, int pool_extra = 0) {
         ef_ = ef;
-        capacity_ = ef;
+        capacity_ = ef + pool_extra;
         size_ = cur_ = 0;
         if ((int)data_.size() < capacity_ + 1) data_.resize(capacity_ + 1);
     }
@@ -127,6 +129,20 @@ struct SearchParameters {
     // > 0 = score only the first cap_cluster_members of each cluster (fast prefix scan).
     // Use during rebuildGraphSelf to avoid O(N^2) scoring when n_probe = K_clusters.
     int   cap_cluster_members = 0;
+    // Extra pool capacity beyond ef for fp16 beam: candidates at positions ef..ef+pool_extra are
+    // scored during the beam but never expanded, then flushed into results after the beam terminates.
+    // Improves recall at near-zero additional cost when missed top-k sit just beyond the ef boundary.
+    int   pool_extra       = 0;
+    // Adaptive ef for fp16 beam: if the best-seed fp16 L2² after seeding exceeds this threshold,
+    // the beam ef is extended to adaptive_ef_extended before the main loop starts.
+    // Enables fast ef for easy queries and thorough ef for hard queries.
+    // -1.0 = disabled.
+    float adaptive_ef_threshold  = -1.0f;
+    int   adaptive_ef_extended   = 0;  // extended ef value; 0 = disabled
+    // Angular post-beam expansion: number of top candidates whose neighbors are visited
+    // after the beam loop to recover nearby points missed by the beam's approximate routing.
+    // 0 = use default (200). Only active for angular metric indices.
+    int   angular_expand_n = 0;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

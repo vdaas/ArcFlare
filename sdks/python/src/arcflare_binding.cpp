@@ -87,8 +87,8 @@ public:
             bq.calibrateTau(ptrs, ns, prop_.metric);
         }
 
-        // SoAGraph (words = D/64)
-        auto graph = std::make_unique<ArcFlare::SoAGraph>(d / 64);
+        // SoAGraph (words = ceil(D/64) to cover all dimensions)
+        auto graph = std::make_unique<ArcFlare::SoAGraph>((d + 63) / 64);
 
         // Construct index
         index_ = std::make_unique<ArcFlare::ArcFlareIndex>(
@@ -122,6 +122,24 @@ public:
         index_->rebuildGraphBruteForce(k_neighbors, n_threads, new_alpha, new_max_edges);
     }
 
+    void build_multi_tier(int n_threads)
+    {
+        if (!index_) throw std::runtime_error("index not built");
+        (void)n_threads;  // buildMultiTier uses OMP_NUM_THREADS internally
+        index_->buildMultiTier();
+    }
+
+    // Rebuild the multi-tier index with a different k_clusters value.
+    // Use after load() to refit K-means/PQ without rebuilding the graph.
+    void rebuild_multi_tier(int k_clusters, int n_threads)
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        (void)n_threads;
+        if (k_clusters > 0)
+            index_->prop().k_clusters = k_clusters;
+        index_->buildMultiTier();
+    }
+
     void rebuild_self(int k_search, float gamma, int n_threads, float new_alpha, int new_max_edges)
     {
         if (!index_) throw std::runtime_error("index not built");
@@ -151,7 +169,9 @@ public:
                     int n_probe, int max_visits, int rerank_factor,
                     int n_cluster_probe = 0, int ef = 0, int cap_cluster_members = 0,
                     float term_eps = -1.0f, float term_eps_fp16 = -1.0f,
-                    int n_cluster_seeds = 0)
+                    int n_cluster_seeds = 0, int pool_extra = 0,
+                    float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
+                    int rerank_sq8 = 0, int angular_expand_n = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -163,13 +183,18 @@ public:
         params.gamma_term    = gamma_term;
         params.rerank_factor = rerank_factor;
         params.max_visits    = max_visits;
-        if (n_probe > 0) params.n_probe = n_probe;
+        if (n_probe != 0) params.n_probe = n_probe;  // negative → graph_entry (HNSW-like bypass)
         if (n_cluster_probe > 0) params.n_cluster_probe = n_cluster_probe;
         if (ef > 0) params.ef = ef;
         if (cap_cluster_members > 0) params.cap_cluster_members = cap_cluster_members;
         if (term_eps >= 0.0f) params.term_eps = term_eps;
         if (term_eps_fp16 >= 0.0f) params.term_eps_fp16 = term_eps_fp16;
         if (n_cluster_seeds > 0) params.n_cluster_seeds = n_cluster_seeds;
+        if (pool_extra > 0) params.pool_extra = pool_extra;
+        if (adaptive_ef_threshold >= 0.0f) params.adaptive_ef_threshold = adaptive_ef_threshold;
+        if (adaptive_ef_extended > 0) params.adaptive_ef_extended = adaptive_ef_extended;
+        if (rerank_sq8 > 0) params.rerank_sq8 = rerank_sq8;
+        if (angular_expand_n > 0) params.angular_expand_n = angular_expand_n;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -183,7 +208,9 @@ public:
                            int n_threads = 0, int n_cluster_probe = 0, int ef = 0,
                            int cap_cluster_members = 0,
                            float term_eps = -1.0f, float term_eps_fp16 = -1.0f,
-                           int n_cluster_seeds = 0)
+                           int n_cluster_seeds = 0, int pool_extra = 0,
+                           float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
+                           int rerank_sq8 = 0, int angular_expand_n = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -196,13 +223,18 @@ public:
         params.gamma_term    = gamma_term;
         params.rerank_factor = rerank_factor;
         params.max_visits    = max_visits;
-        if (n_probe > 0) params.n_probe = n_probe;
+        if (n_probe != 0) params.n_probe = n_probe;  // negative → graph_entry (HNSW-like bypass)
         if (n_cluster_probe > 0) params.n_cluster_probe = n_cluster_probe;
         if (ef > 0) params.ef = ef;
         if (cap_cluster_members > 0) params.cap_cluster_members = cap_cluster_members;
         if (term_eps >= 0.0f) params.term_eps = term_eps;
         if (term_eps_fp16 >= 0.0f) params.term_eps_fp16 = term_eps_fp16;
         if (n_cluster_seeds > 0) params.n_cluster_seeds = n_cluster_seeds;
+        if (pool_extra > 0) params.pool_extra = pool_extra;
+        if (adaptive_ef_threshold >= 0.0f) params.adaptive_ef_threshold = adaptive_ef_threshold;
+        if (adaptive_ef_extended > 0) params.adaptive_ef_extended = adaptive_ef_extended;
+        if (rerank_sq8 > 0) params.rerank_sq8 = rerank_sq8;
+        if (angular_expand_n > 0) params.angular_expand_n = angular_expand_n;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -284,7 +316,12 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("cap_cluster_members")  = 0,
              nb::arg("term_eps")             = -1.0f,
              nb::arg("term_eps_fp16")        = -1.0f,
-             nb::arg("n_cluster_seeds")      = 0)
+             nb::arg("n_cluster_seeds")      = 0,
+             nb::arg("pool_extra")           = 0,
+             nb::arg("adaptive_ef_threshold")= -1.0f,
+             nb::arg("adaptive_ef_extended") = 0,
+             nb::arg("rerank_sq8")           = 0,
+             nb::arg("angular_expand_n")     = 0)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -299,12 +336,22 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("cap_cluster_members")  = 0,
              nb::arg("term_eps")             = -1.0f,
              nb::arg("term_eps_fp16")        = -1.0f,
-             nb::arg("n_cluster_seeds")      = 0)
+             nb::arg("n_cluster_seeds")      = 0,
+             nb::arg("pool_extra")           = 0,
+             nb::arg("adaptive_ef_threshold")= -1.0f,
+             nb::arg("adaptive_ef_extended") = 0,
+             nb::arg("rerank_sq8")           = 0,
+             nb::arg("angular_expand_n")     = 0)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,
              nb::arg("new_alpha")    = -1.0f,
              nb::arg("new_max_edges") = -1)
+        .def("build_multi_tier", &PyArcFlare::build_multi_tier,
+             nb::arg("n_threads") = 0)
+        .def("rebuild_multi_tier", &PyArcFlare::rebuild_multi_tier,
+             nb::arg("k_clusters") = 0,
+             nb::arg("n_threads")  = 0)
         .def("rebuild_self", &PyArcFlare::rebuild_self,
              nb::arg("k_search")     = 40,
              nb::arg("gamma")        = 0.30f,

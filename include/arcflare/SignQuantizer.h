@@ -29,9 +29,9 @@ class SignQuantizer {
   // Initialize for the given dimension. Must call before any other method.
   // dim must be a positive multiple of 64.
   void init(int dim) {
-    assert(dim > 0 && dim % 64 == 0 && "Dimension must be a positive multiple of 64");
+    assert(dim > 0 && "Dimension must be positive");
     dim_          = dim;
-    words_        = dim / 64;
+    words_        = (dim + 63) / 64;  // ceil to cover all bits
     tau_          = 0.0f;
     sigma_        = 1.0f;
     rotation_dim_ = 0;

@@ -282,6 +282,9 @@ public:
     const uint16_t* rawFlat() const { return raw_flat_.empty() ? nullptr : raw_flat_.data(); }
     // Input vector dimension (prop_.dimension).
     int dim() const { return prop_.dimension; }
+    // Read/write access to the property bag; use prop().k_clusters = N before
+    // calling buildMultiTier() to rebuild with a different cluster count.
+    Property& prop() { return prop_; }
 
     // Diagnostic: read-only access to the KMeans quantizer. Returns nullptr when no
     // multi-tier state is loaded. Use to validate centroid assignment offline.

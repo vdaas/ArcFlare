@@ -190,7 +190,7 @@ std::vector<SearchResult> ArcFlareIndex::search(
     if (static_cast<int>(query.size()) < prop_.dimension)
         throw std::invalid_argument("ArcFlareIndex::search: query dimension mismatch");
     const int D = prop_.dimension;
-    const int words = D / 64;
+    const int words = (D + 63) / 64;
 
     // Encode query to 2-plane sign representation for beam navigation.
     std::vector<uint64_t> q_bq(static_cast<size_t>(words) * 2);
@@ -301,7 +301,7 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
     if (static_cast<int>(vec.size()) < prop_.dimension)
         throw std::invalid_argument("ArcFlareIndex::insert: vector dimension mismatch");
     const int D = prop_.dimension;
-    const int words = D / 64;
+    const int words = (D + 63) / 64;
 
     // Step 1: 2-plane sign encoding for graph routing.
     // Allocate ceil(D/64)*2 words so encode() can safely write all dim_ bits.
@@ -364,7 +364,7 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
 void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
     if (n <= 0) return;
     const int D     = prop_.dimension;
-    const int words = D / 64;
+    const int words = (D + 63) / 64;
     // Encode output must hold ceil(D/64)*2 words; when D is not a multiple of 64,
     // SignQuantizer::encode iterates to dim_ and writes beyond words*2, so we
     // allocate the rounded-up count to avoid heap corruption in parallel contexts.
@@ -410,9 +410,15 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
                 prop_.metric == ArcFlare::MetricType::Cosine) {
                 float ns = 0.f;
                 for (int j = 0; j < D; ++j) ns += v[j] * v[j];
-                float inv = (ns > 0.f) ? (1.f / std::sqrt(ns)) : 1.f;
-                for (int j = 0; j < D; ++j)
-                    raw_flat_.push_back(float_to_fp16(v[j] * inv));
+                if (ns < 1e-12f) {
+                    // Zero-norm vector: fixHoleTombstones() will tombstone this node
+                    // after load(). Store zeros so the tombstone scan detects it.
+                    for (int j = 0; j < D; ++j) raw_flat_.push_back(0u);
+                } else {
+                    float inv = 1.f / std::sqrt(ns);
+                    for (int j = 0; j < D; ++j)
+                        raw_flat_.push_back(float_to_fp16(v[j] * inv));
+                }
             } else {
                 for (int j = 0; j < D; ++j)
                     raw_flat_.push_back(float_to_fp16(v[j]));
@@ -716,7 +722,7 @@ ArcFlareIndex ArcFlareIndex::load(const std::string& path) {
     SignQuantizer bq;
     bq.deserialize(is);
 
-    auto graph = std::make_unique<SoAGraph>(prop.dimension / 64);
+    auto graph = std::make_unique<SoAGraph>((prop.dimension + 63) / 64);
     graph->deserialize(is);
 
     uint32_t n_ep = 0;
@@ -742,8 +748,14 @@ ArcFlareIndex ArcFlareIndex::load(const std::string& path) {
     if (!is)
         throw std::runtime_error("ArcFlareIndex::load: stream error reading " + path);
 
-    return ArcFlareIndex(prop, std::move(bq), std::move(graph),
+    ArcFlareIndex idx(prop, std::move(bq), std::move(graph),
                       std::move(entry_points), std::move(raw_flat));
+    // Tombstone zero-norm vectors: for angular metric, zero-norm training vectors
+    // are stored as all-zeros in raw_flat_.  L2(normalized_q, zero_v)^2 = 1.0,
+    // which is LESS than L2 to true NN (cos~0.36 → L2^2~1.27), so they flood
+    // the beam pool and collapse recall.  fixHoleTombstones() marks them dead.
+    idx.fixHoleTombstones();
+    return idx;
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,7 +1083,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
             std::memcpy(&nv[(size_t)o2n[i] * stride], &vec[(size_t)i * stride], stride * sizeof(T));
         vec.swap(nv);
     };
-    permute_rows(raw_flat_,          (size_t)dEff());
+    permute_rows(raw_flat_,          (size_t)prop_.dimension);  // stride = original dim, not d_eff_
     permute_rows(routing_pq_codes_,        (size_t)routingPQM());
     permute_rows(routing_pq_norm_sq_,      1);
     if (has_global_pq_) { permute_rows(global_codes_, (size_t)m_pq_); permute_rows(global_pq_norm_sq_, 1); }
@@ -1229,6 +1241,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const int k_out  = k;
 
     const int D     = (d_eff_ > 0) ? d_eff_ : prop_.dimension;
+    const int Draw  = prop_.dimension;  // raw_flat_ stride: always original dim, not d_eff_
     const int M_PQ  = (m_pq_ > 0) ? m_pq_ : 16;
     const int D_orig = (int)query.size();
 
@@ -1236,7 +1249,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_global_e = (has_global_pq_ && cfg_.use_global_routing) && !use_batch_e;
     const bool use_coarse_e = use_batch_e || use_global_e;
     // SQ8 hybrid: use tier-2 ADC seeding (accurate) + SQ8 beam (fast) for L2 metric.
-    const bool use_sq8_e    = use_batch_e && cfg_.use_sq8 && hasSQ8() && !is_angular_;
+    const bool use_sq8_e    = use_batch_e && cfg_.use_sq8 && hasSQ8();
     // BQ beam: global sign Hamming for seeding and beam expansion — ultra-fast popcount.
     // Seeding uses BQ distance; beam loop replaces SQ8 with 2×popcountll per neighbor.
     static const bool bq_beam_env  = []{ const char* e = std::getenv("AF_BQ_BEAM");  return e && e[0]=='1'; }();
@@ -1272,7 +1285,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // BQ beam: compute packed global sign bits from SRHT-rotated query.
     // q_global_sign[w] bit b = 1 iff q_rot[w*64+b] > 0.
     if (use_bq_e) {
-        const int words64 = D / 64;
+        const int words64 = (D + 63) / 64;
         ctx.q_global_sign.assign(static_cast<size_t>(words64), uint64_t(0));
         float bq_nsq = 0.f;
         for (int b = 0; b < D; ++b) {
@@ -1443,7 +1456,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
               : (max_visits > 0 ? std::max(k_beam * 4, max_visits)
                                 : std::max(k_beam * 16, 128));
     if (lp_ef < k_out) lp_ef = k_out;
-    if (use_batch_e) lp.reset(lp_ef);
+    if (use_batch_e) lp.reset(lp_ef, params.pool_extra);
 
     int adc_cache_hand = 1;
     if (!use_coarse_e || use_sq8_e) {
@@ -1529,6 +1542,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // sq8_encode_sym: per-vector max-abs scale → int8 ∈ [-127, 127].
     // q_nsq_sq8 = ||q_rot||² for the SQ8 L2² formula.
     const bool use_sq8 = use_batch && cfg_.use_sq8 && hasSQ8();
+    // Angular: use SQ8 for seeding only; beam uses faster RoutingPQ batch + optional SQ8 re-rank.
+    // L2: SQ8 for both seeding and beam (unchanged).
+    const bool use_sq8_beam = use_sq8 && !is_angular_;
     const bool use_bq  = use_bq_e;
     float q_max_sq8 = 0.f, q_nsq_sq8 = 0.f;
     const bool need_sq8_q = (use_sq8 || (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();
@@ -1556,12 +1572,21 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     AF_ADD(setup);
 
     const int coarse_seeds_env = params.seeds;
+    // In batch/coarse mode, honor prop_.n_cluster_seeds (set at build time).
+    // The old fallback of 32 was too small for high-dimensional angular datasets
+    // (e.g. GloVe-100: ~4700 members/cluster, top-32 misses many true neighbors).
+    const int coarse_seeds_default = (params.n_cluster_seeds > 0) ? params.n_cluster_seeds
+                                                                   : prop_.n_cluster_seeds;
     const int N_CLUSTER_SEEDS =
-        use_coarse ? (coarse_seeds_env > 0 ? coarse_seeds_env : 32)
-                   : ((params.n_cluster_seeds > 0) ? params.n_cluster_seeds
-                                                   : prop_.n_cluster_seeds);
+        use_coarse ? (coarse_seeds_env > 0 ? coarse_seeds_env : coarse_seeds_default)
+                   : coarse_seeds_default;
     const bool batch_angular = is_angular_ && use_coarse;
-    const int angular_default = batch_angular ? 1 : 20;
+    // For angular in batch/coarse mode (RoutingPQ), use n_cluster_probe as the default
+    // probe count so that nearest_n_fp16 scans the same number of clusters as the
+    // 2-level quantizer used to find initial_cid.  The old default of 1 caused
+    // catastrophically low recall for large K (K=1024: 9%) because only one cluster
+    // was seeded instead of the n_cluster_probe clusters the caller requested.
+    const int angular_default = batch_angular ? n_cluster_probe : 20;
     const int n_probe = (params.n_probe > 0) ? params.n_probe
                                              : (is_angular_ ? angular_default : 3);
 
@@ -1574,8 +1599,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     //   Angular + seed_cap_topk: use nth_element within each cluster to select
     //   top seeds_per_cluster instead of taking a contiguous prefix — avoids
     //   bias toward nodes ordered early in the cluster members list.
-    const bool graph_entry = cfg_.graph_entry;
-    if (graph_entry && use_batch) {
+    // n_probe < 0: bypass K-means cluster seeding, seed directly from global entry_points.
+    // Removes the SRHT + centroid scan cost → HNSW-like per-query latency at low recall.
+    const bool graph_entry = cfg_.graph_entry || (params.n_probe < 0);
+    if (graph_entry) {
         auto& scored = ctx.scored;
         scored.clear();
         for (uint32_t ep : entry_points_) {
@@ -1588,7 +1615,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         for (const auto& s : scored) {
             if (is_visited(s.id)) continue;
             mark_visited(s.id);
-            lp.insert(s.id, s.score);
+            if (use_batch) lp.insert(s.id, s.score);
+            else                cand_q.push({s.score, s.id});
         }
         goto seeds_done;
     }
@@ -1635,34 +1663,26 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             const float* lut_p = is_angular_ ? ctx.t2_lut_probe.data() : ctx.t2_lut.data();
             const bool seed_cap_topk = params.seed_cap_topk;
             const int seed_cap = params.seeds_per_cluster;
-            const bool angular_capped =
-                is_angular_ && seed_cap > 0 &&
-                members.size() > static_cast<size_t>(seed_cap);
-            // For L2 batch mode, score all members so we take the RoutingPQ-nearest
-            // N_CLUSTER_SEEDS (not the first N by insertion order, which are unrelated
-            // to query proximity and produce essentially random seeds).
-            // cap_cluster_members > 0 disables l2_batch_topk and limits scoring to the first N
-            // members per cluster — avoids O(N^2) during rebuildGraphSelf with n_probe=K_clusters.
+            // angular_capped is disabled: cluster_members_ is sorted by
+            // L2(raw_flat_[id], srht_centroid) which mixes original-space vectors
+            // with SRHT-rotated centroids, producing wrong "centroid-nearest" order.
+            // Correct fix: score all members with RoutingPQ (correct SRHT space),
+            // then select top-N_CLUSTER_SEEDS via nth_element — same as L2 batch mode.
+            const bool angular_capped = false;
             const int cap_mbrs = params.cap_cluster_members;
-            // Effective number of members to score per cluster.
-            // cap_mbrs > 0: only score the first N members (sorted nearest-to-centroid),
-            // which are highest quality and avoids O(N^2) during rebuildGraphSelf.
-            // cap_mbrs = 0: score all members (legacy exhaustive mode).
+            // For angular: always score all members so RoutingPQ selects top seeds
+            // from the full cluster (not from a wrongly-sorted prefix).
+            // For L2: cap_mbrs > 0 limits to first N centroid-nearest members.
             const size_t take = is_angular_
-                ? ((angular_capped && !seed_cap_topk)
-                       ? static_cast<size_t>(seed_cap)
-                       : members.size())
+                ? members.size()
                 : (cap_mbrs > 0
                        ? std::min(members.size(), static_cast<size_t>(cap_mbrs))
                        : members.size());
-            // When take > N_CLUSTER_SEEDS, use nth_element per cluster so we insert only
-            // the top N_CLUSTER_SEEDS into scored (avoids blowing up fp16 re-score work).
-            // This now also applies when cap_mbrs > 0, so e.g. cap=512 scores 512 with
-            // RoutingPQ then selects top 128 via nth_element — ~8x less RoutingPQ than
-            // the legacy all-members path while keeping the same fp16 re-scoring cost.
-            const bool l2_batch_topk = !is_angular_ && use_batch && !use_sq8 &&
+            // Apply nth_element for both angular and L2 batch modes when cluster is large.
+            const bool l2_batch_topk = use_batch && !use_sq8_beam &&
                                        take > static_cast<size_t>(N_CLUSTER_SEEDS);
             // SQ8 hybrid: use tier-2 ADC for seed scoring instead of coarse RoutingPQ.
+            // Only for L2 (non-angular); angular uses RoutingPQ seeding + SQ8 beam.
             const bool sq8_hybrid_seed = use_sq8 && !is_angular_ && !use_bq;
             // BQ beam: score seeds with global-sign Hamming distance (ultra-fast, consistent with beam).
             const bool bq_seed = use_bq;
@@ -1734,8 +1754,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         if (use_fp16_beam && !raw_flat_.empty()) {
             for (auto& s : scored) {
                 if (s.id < static_cast<uint32_t>(N) &&
-                    static_cast<size_t>(s.id) * D + D <= raw_flat_.size())
-                    s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * D, D);
+                    static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                    s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
             }
             std::sort(scored.begin(), scored.end(),
                       [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
@@ -1744,7 +1764,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         {
             // BQ beam: seeds ranked by BQ Hamming, insert with BQ distance for consistency.
             // SQ8 hybrid: seeds ranked by tier-2 ADC, insert with SQ8 distance.
-            const bool sq8_hybrid_insert = use_sq8 && !is_angular_ && !use_bq;
+            const bool sq8_hybrid_insert = use_sq8_beam && !use_bq;
             const bool bq_insert = use_bq;
             const uint64_t* q_gs_ins = use_bq ? ctx.q_global_sign.data() : nullptr;
             for (const auto& s : scored) {
@@ -1765,7 +1785,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     d = adc_dist(rec);
                 }
                 if (use_batch) lp.insert(s.id, d);
-                else           cand_q.push({d, s.id});
+                else                cand_q.push({d, s.id});
                 graph_->prefetchOffset(s.id);
             }
 
@@ -1780,6 +1800,27 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
 seeds_done:
     AF_ADD(seed);
+
+    // Adaptive ef: if best seed fp16 L2² exceeds threshold, extend ef before beam.
+    // Hard queries (distant nearest-neighbor) benefit from a wider beam; easy queries
+    // finish at the base ef with no extra cost.
+    if (use_fp16_beam && params.adaptive_ef_threshold >= 0.0f &&
+        params.adaptive_ef_extended > lp_ef && lp.size_ > 0) {
+        float best_seed = lp.data_[0].dist;
+        if (best_seed > params.adaptive_ef_threshold) {
+            int new_ef = params.adaptive_ef_extended;
+            if ((int)lp.data_.size() < new_ef + 1) lp.data_.resize(new_ef + 1);
+            lp.ef_       = new_ef;
+            lp.capacity_ = new_ef + params.pool_extra;
+        }
+    }
+
+    // Exact fp16 L2² distance for a stored vector id vs. the query.
+    // Used in beam loop early termination, pool flush, and angular expansion.
+    auto exact_fp16 = [&](uint32_t id) -> float {
+        if ((size_t)id * Draw + Draw > raw_flat_.size()) return std::numeric_limits<float>::max();
+        return l2_sq_f32_fp16(q_ptr, raw_flat_.data() + (size_t)id * Draw, Draw);
+    };
 
     // --- Phase 8: Beam loop ---
     if (use_batch) {
@@ -1806,10 +1847,6 @@ seeds_done:
         const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
         std::priority_queue<float> dk_fp16;
-        auto exact_fp16 = [&](uint32_t id) -> float {
-            if ((size_t)id * D + D > raw_flat_.size()) return std::numeric_limits<float>::max();
-            return l2_sq_f32_fp16(q_ptr, raw_flat_.data() + (size_t)id * D, D);
-        };
         while (lp.has_next()) {
             float dx = lp.data_[lp.cur_].dist;
             if (term_eps >= 0.0f && lp.size_ >= k_out &&
@@ -1823,15 +1860,16 @@ seeds_done:
                     break;
             }
             uint32_t x = lp.pop();
+            uint32_t nxt_prefetched = UINT32_MAX; // track which fp16 vector was prefetched for next frontier
             if (lp.cur_ < lp.size_) {
                 uint32_t nxt = BeamPool::rawid(lp.data_[lp.cur_].id);
+                if (use_fp16_beam) nxt_prefetched = nxt;
                 if (use_fp16_beam) {
-                    if ((size_t)nxt * D + D <= raw_flat_.size()) {
-                        const uint16_t* p = raw_flat_.data() + (size_t)nxt * D;
-                        __builtin_prefetch(p, 0, 1);
-                        if (D > 32) __builtin_prefetch(p + 32,  0, 1);
-                        if (D > 64) __builtin_prefetch(p + 64,  0, 1);
-                        if (D > 96) __builtin_prefetch(p + 96,  0, 1);
+                    if ((size_t)nxt * Draw + Draw <= raw_flat_.size()) {
+                        const uint16_t* p = raw_flat_.data() + (size_t)nxt * Draw;
+                        const int n_cl_f = (Draw * 2 + 63) / 64;  // fp16 bytes, ceil to 64B lines
+                        for (int cl = 0; cl < n_cl_f; ++cl)
+                            __builtin_prefetch(p + 32 * cl, 0, 1);  // p is uint16_t*, +32 = +64B
                     }
                 } else {
                     graph_->prefetchRoutingPQ(nxt);
@@ -1862,18 +1900,17 @@ seeds_done:
                 const uint32_t* fp_ids = fp_nbrs.data;
                 const size_t    fp_cnt = fp_nbrs.size();
                 if (fp_cnt == 0) continue;
-                constexpr int PFAH = 12;
+                // PFAH=20: ~600 cycle effective DRAM latency (64-thread bank contention) / 25 cycles compute.
+                constexpr int PFAH = 20;
                 // Stride in uint16_t units per cache line (64 bytes / 2 bytes = 32 elements)
                 constexpr int CL = 32;
-                // Number of cache lines to prefetch per fp16 vector (D=128 → 256 bytes = 4 lines)
-                const int n_cl = (D * 2 + 63) / 64;
+                // Number of cache lines per fp16 vector: D fp16s = D*2 bytes, ceil to 64B lines
+                const int n_cl = (Draw * 2 + 63) / 64;
                 auto prefetch_vec = [&](uint32_t id) __attribute__((always_inline)) {
-                    if (id < N && (size_t)id * D + D <= raw_flat_.size()) {
-                        const uint16_t* p = raw_flat_.data() + (size_t)id * D;
-                        __builtin_prefetch(p, 0, 1);
-                        if (n_cl > 1) __builtin_prefetch(p + CL,     0, 1);
-                        if (n_cl > 2) __builtin_prefetch(p + CL * 2, 0, 1);
-                        if (n_cl > 3) __builtin_prefetch(p + CL * 3, 0, 1);
+                    if (id < N && (size_t)id * Draw + Draw <= raw_flat_.size()) {
+                        const uint16_t* p = raw_flat_.data() + (size_t)id * Draw;
+                        for (int cl = 0; cl < n_cl; ++cl)
+                            __builtin_prefetch(p + CL * cl, 0, 1);
                     }
                 };
                 for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
@@ -1887,6 +1924,58 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     lp.insert(u, exact_fp16(u));
+                }
+                // Re-prefetch actual next frontier if insertion reset lp.cur_ to a new node.
+                // The prefetch issued earlier targeted `nxt` but lp.insert() may have moved
+                // lp.cur_ to a newly inserted node with better distance.
+                if (lp.cur_ < lp.size_) {
+                    uint32_t new_front = BeamPool::rawid(lp.data_[lp.cur_].id);
+                    if (new_front != nxt_prefetched)
+                        prefetch_vec(new_front);
+                }
+                continue;
+            }
+
+            // SQ8 fast path: use getNeighbors() directly, skipping RoutingPQ block overhead.
+            // fp16 beam: 1 DRAM access (raw_flat_); SQ8 should be 1 (sq8_codes_), not 2 (rpqBlocks + sq8_codes_).
+            if (use_sq8_beam) {
+                const SoAGraph::PackedGraphNode* sq8_pn = use_packed ? graph_->getPackedNode(x) : nullptr;
+                const uint32_t sq8_deg = graph_->neighborCount(x);
+                const uint32_t* sq8_ids;
+                size_t sq8_cnt;
+                SoAGraph::NeighborView sq8_csr{nullptr, 0};
+                if (sq8_pn && sq8_deg <= SoAGraph::PACKED_NODE_MAX_NBRS && sq8_pn->n_nbrs == sq8_deg) {
+                    sq8_ids = sq8_pn->nbrs;
+                    sq8_cnt = sq8_pn->n_nbrs;
+                } else {
+                    sq8_csr = graph_->getNeighbors(x);
+                    sq8_ids = sq8_csr.data;
+                    sq8_cnt = sq8_csr.size();
+                }
+                if (sq8_cnt == 0) continue;
+                constexpr int SQ8_PFAH = 20;
+                const int sq8_cl = (sq8_dim_align_ + 63) / 64;
+                auto prefetch_sq8 = [&](uint32_t id) __attribute__((always_inline)) {
+                    if (id < N) {
+                        const int8_t* p = sq8_codes_.data() + (size_t)id * sq8_dim_align_;
+                        for (int cl = 0; cl < sq8_cl; ++cl)
+                            __builtin_prefetch(p + 64 * cl, 0, 1);
+                        // Prefetch sq8_norm_ and sq8_max_ (separate arrays, independent cache lines)
+                        __builtin_prefetch(&sq8_norm_[id], 0, 1);
+                        __builtin_prefetch(&sq8_max_[id], 0, 1);
+                    }
+                };
+                for (int pf = 0; pf < SQ8_PFAH && (size_t)pf < sq8_cnt; ++pf)
+                    prefetch_sq8(sq8_ids[pf]);
+                for (size_t ni = 0; ni < sq8_cnt; ++ni) {
+                    if ((size_t)(ni + SQ8_PFAH) < sq8_cnt)
+                        prefetch_sq8(sq8_ids[ni + SQ8_PFAH]);
+                    uint32_t u = sq8_ids[ni];
+                    if (u >= N) [[unlikely]] continue;
+                    if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                    if (is_visited(u)) continue;
+                    mark_visited(u);
+                    lp.insert(u, sq8_dist1(u));
                 }
                 continue;
             }
@@ -1924,13 +2013,23 @@ seeds_done:
                 }
                 continue;
             }
-            if (use_sq8) {
+            if (use_sq8_beam) {
+                // PFAH=20 for SQ8: same lookahead structure as fp16 beam.
+                // sq8_dim_align_=128 → 2 cache lines (64B each) per vector.
+                constexpr int SQ8_PFAH = 20;
+                const int sq8_cl = (sq8_dim_align_ + 63) / 64;
+                auto prefetch_sq8 = [&](uint32_t id) __attribute__((always_inline)) {
+                    if (id < N) {
+                        const int8_t* p = sq8_codes_.data() + (size_t)id * sq8_dim_align_;
+                        __builtin_prefetch(p, 0, 1);
+                        if (sq8_cl > 1) __builtin_prefetch(p + 64, 0, 1);
+                    }
+                };
+                for (int pf = 0; pf < SQ8_PFAH && (size_t)pf < n_nbrs; ++pf)
+                    prefetch_sq8(nbr_ids[pf]);
                 for (size_t ni = 0; ni < n_nbrs; ++ni) {
-                    uint32_t u = nbr_ids[ni];
-                    if (u < N) __builtin_prefetch(
-                        sq8_codes_.data() + (size_t)u * sq8_dim_align_, 0, 1);
-                }
-                for (size_t ni = 0; ni < n_nbrs; ++ni) {
+                    if ((size_t)(ni + SQ8_PFAH) < n_nbrs)
+                        prefetch_sq8(nbr_ids[ni + SQ8_PFAH]);
                     uint32_t u = nbr_ids[ni];
                     if (u >= N || graph_->isTombstone(u)) continue;
                     if (is_visited(u)) continue;
@@ -1994,11 +2093,13 @@ seeds_done:
         // Flush unexpanded pool candidates into results before reranking.
         // After early termination (quality gate or ef_ expansion cap), nodes that were
         // inserted into the pool but never expanded are still valid nearest-neighbor
-        // candidates — their routing distances are valid scores, and including them
-        // improves recall at no extra search cost.
+        // candidates. Recompute fp16 distances for accurate ranking alongside expanded nodes.
         for (int i = lp.cur_; i < lp.size_; ++i) {
-            if (!BeamPool::checked(lp.data_[i].id))
-                results.push_back({lp.data_[i].dist, BeamPool::rawid(lp.data_[i].id)});
+            if (!BeamPool::checked(lp.data_[i].id)) {
+                uint32_t uid = BeamPool::rawid(lp.data_[i].id);
+                float d = use_fp16_beam ? exact_fp16(uid) : lp.data_[i].dist;
+                results.push_back({d, uid});
+            }
         }
         AF_ADD(dabs);
         AF_CNT(hops, n_visits);
@@ -2024,7 +2125,7 @@ seeds_done:
         if (!cand_q.empty()) {
             uint32_t nxt = cand_q.top().second;
             if (use_batch) { graph_->prefetchRoutingPQ(nxt); graph_->prefetchNeighbors(nxt); }
-            else           { graph_->prefetchRecord(nxt); graph_->prefetchNeighbors(nxt); }
+            else                { graph_->prefetchRecord(nxt);    graph_->prefetchNeighbors(nxt); }
         }
         graph_->prefetchNeighbors(x);
 
@@ -2163,11 +2264,21 @@ post_dabs:
     AF_ADD(refine);
 
     {
-        // Angular expansion: traverse neighbours of top-200 approximate results
+        // Angular expansion: traverse neighbours of top-EXPAND_N approximate results
         // to recover true near-neighbours that the beam loop may have missed.
         // Angular metrics cluster vectors by direction; neighbours of top results
         // are disproportionately likely to be true answers not yet scored.
-        const size_t EXPAND_N = is_angular_ ? 200 : 0;
+        // Sort results by stored distance so we expand the truly-best candidates.
+        const size_t default_expand = 200;
+        const size_t EXPAND_N = is_angular_
+            ? (params.angular_expand_n > 0
+               ? static_cast<size_t>(params.angular_expand_n)
+               : default_expand)
+            : 0;
+        if (EXPAND_N > 0 && results.size() > 1) {
+            const size_t sort_n = std::min(EXPAND_N, results.size());
+            std::partial_sort(results.begin(), results.begin() + sort_n, results.end());
+        }
         const size_t expand_from = std::min(EXPAND_N, results.size());
         for (size_t ei = 0; ei < expand_from; ++ei) {
             uint32_t node = results[ei].second;
@@ -2176,7 +2287,11 @@ post_dabs:
                 if (is_visited(u)) continue;
                 mark_visited(u);
                 float d_u;
-                if (use_coarse) {
+                // Use fp16 distance when use_fp16_beam is active so that
+                // expansion candidates have distances on the same scale as beam results.
+                if (use_fp16_beam && !raw_flat_.empty()) {
+                    d_u = exact_fp16(u);
+                } else if (use_coarse) {
                     d_u = coarse_dist(u);
                 } else {
                     auto rec_u = graph_->getRecordConstView(u);
@@ -2193,7 +2308,18 @@ post_dabs:
     {
         const int sq8_rr = params.rerank_sq8;
         if (sq8_rr > 0 && use_batch && need_sq8_q && results.size() > (size_t)sq8_rr) {
-            for (auto& [d, id] : results) d = sq8Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
+            constexpr int SQ8_RR_PF = 6;
+            const int nr = static_cast<int>(results.size());
+            for (int ri = 0; ri < nr; ++ri) {
+                if (ri + SQ8_RR_PF < nr) {
+                    uint32_t nxt = static_cast<uint32_t>(results[ri + SQ8_RR_PF].second);
+                    if (nxt < N)
+                        __builtin_prefetch(sq8_codes_.data() + (size_t)nxt * sq8_dim_align_, 0, 1);
+                }
+                results[ri].first = sq8Dist(
+                    static_cast<uint32_t>(results[ri].second),
+                    ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
+            }
             std::nth_element(results.begin(), results.begin() + sq8_rr, results.end());
             results.resize(sq8_rr);
         }
@@ -2204,9 +2330,9 @@ post_dabs:
         std::vector<std::pair<float,int>> ex; ex.reserve(results.size());
         for (size_t i = 0; i < results.size(); ++i) {
             uint32_t id = results[i].second;
-            if ((size_t)id * D + D > raw_flat_.size() || graph_->isTombstone(id)) continue;
-            const uint16_t* v = raw_flat_.data() + (size_t)id * D;
-            ex.push_back({ l2_sq_f32_fp16(q_ptr, v, D), (int)i });
+            if ((size_t)id * Draw + Draw > raw_flat_.size() || graph_->isTombstone(id)) continue;
+            const uint16_t* v = raw_flat_.data() + (size_t)id * Draw;
+            ex.push_back({ l2_sq_f32_fp16(q_ptr, v, Draw), (int)i });
         }
         size_t kk = std::min((size_t)k_out, ex.size());
         std::partial_sort(ex.begin(), ex.begin() + kk, ex.end(),
@@ -2221,16 +2347,22 @@ post_dabs:
         constexpr int RERANK_PF = 4;
         const int nr = static_cast<int>(results.size());
         for (int ri = 0; ri < nr; ++ri) {
-            if (ri + RERANK_PF < nr) {
+            // fp16 beam: distances in results[] are exact fp16 L2², skip recomputation.
+            if (!use_fp16_beam && ri + RERANK_PF < nr) {
                 uint32_t nxt = results[ri + RERANK_PF].second;
-                if (static_cast<size_t>(nxt) * D + D <= raw_flat_.size())
-                    __builtin_prefetch(raw_flat_.data() + static_cast<size_t>(nxt) * D, 0, 1);
+                if (static_cast<size_t>(nxt) * Draw + Draw <= raw_flat_.size())
+                    __builtin_prefetch(raw_flat_.data() + static_cast<size_t>(nxt) * Draw, 0, 1);
             }
             auto& [approx_d, id] = results[ri];
-            if (static_cast<size_t>(id) * D + D > raw_flat_.size()) continue;
+            if (static_cast<size_t>(id) * Draw + Draw > raw_flat_.size()) continue;
             if (graph_->isTombstone(static_cast<uint32_t>(id))) continue;
-            const uint16_t* vec = raw_flat_.data() + static_cast<size_t>(id) * D;
-            float exact_sq = l2_sq_f32_fp16(q_ptr, vec, D);
+            float exact_sq;
+            if (use_fp16_beam) {
+                exact_sq = approx_d;
+            } else {
+                const uint16_t* vec = raw_flat_.data() + static_cast<size_t>(id) * Draw;
+                exact_sq = l2_sq_f32_fp16(q_ptr, vec, Draw);
+            }
             final_results.push_back({id, exact_sq, approx_d});
         }
     }
@@ -2265,7 +2397,7 @@ post_dabs:
 // Each zero-norm node is tombstoned via removeNode() and counted.
 // ---------------------------------------------------------------------------
 int ArcFlareIndex::fixHoleTombstones() {
-    const int D = (d_eff_ > 0) ? d_eff_ : prop_.dimension;
+    const int D = prop_.dimension;  // raw_flat_ stride is always original dim
     const size_t N = graph_->size();
     int n_fixed = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -2323,7 +2455,7 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
 
     const size_t N    = graph_->size();
     const int    D    = prop_.dimension;
-    const int    words = D / 64;
+    const int    words = (D + 63) / 64;
 
     AlphaRNGPruner pruner(prop_.alpha, prop_.kappa);
     const float   tau  = bq_.tau();
@@ -2466,7 +2598,7 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
 
     const size_t N    = graph_->size();
     const int    D    = prop_.dimension;
-    const int    words = D / 64;
+    const int    words = (D + 63) / 64;
     const int    max_adj = prop_.max_edges;
     AlphaRNGPruner pruner(prop_.alpha, prop_.kappa);
     const float   tau  = bq_.tau();
@@ -2730,28 +2862,37 @@ void ArcFlareIndex::buildMultiTier() {
     is_angular_ = (prop_.metric == MetricType::Angular ||
                    prop_.metric == MetricType::Cosine);
     if (m_pq_ <= 0) m_pq_ = 16;
-    d_eff_ = D;  // no PCA reduction
+    d_eff_ = D;
+    // Round d_eff_ up to the next power-of-2 so that SRHT applies WHT correctly
+    // and PQ subspace sizes (d_eff_/m_pq_) are exact integer divisors.
+    {
+        int d_pow2 = 1;
+        while (d_pow2 < d_eff_) d_pow2 <<= 1;
+        d_eff_ = d_pow2;
+    }
     if (routing_pq_m_ <= 0) routing_pq_m_ = m_pq_;
 
     const int D_sub_t2  = d_eff_ / m_pq_;
     const int D_sub_rpq = d_eff_ / routing_pq_m_;
 
-    fprintf(stderr, "[buildMultiTier] N=%zu D=%d m_pq=%d routing_pq_m=%d D_sub=%d\n",
-            N, D, m_pq_, routing_pq_m_, D_sub_t2);
+    fprintf(stderr, "[buildMultiTier] N=%zu D=%d d_eff=%d m_pq=%d routing_pq_m=%d D_sub=%d\n",
+            N, D, d_eff_, m_pq_, routing_pq_m_, D_sub_t2);
 
-    // Step 1: SRHT rotation of all stored vectors
-    srht_ = std::make_unique<SRHT>(D, 42ULL);
-    std::vector<float> all_rotated((size_t)N * D);
+    // Step 1: SRHT rotation of all stored vectors (using d_eff_ which is power-of-2)
+    srht_ = std::make_unique<SRHT>(d_eff_, 42ULL);
+    std::vector<float> all_rotated((size_t)N * d_eff_);
     {
-        std::vector<float> tmp(D);
+        // Zero-pad input to d_eff_ when D < d_eff_ (non-power-of-2 original D).
+        std::vector<float> tmp(d_eff_, 0.f);
         for (size_t i = 0; i < N; ++i) {
             if (graph_->isTombstone((uint32_t)i)) {
-                std::fill(all_rotated.data() + i*D, all_rotated.data() + (i+1)*D, 0.f);
+                std::fill(all_rotated.data() + i*d_eff_, all_rotated.data() + (i+1)*d_eff_, 0.f);
                 continue;
             }
             const uint16_t* h = raw_flat_.data() + i * D;
             for (int d = 0; d < D; ++d) tmp[d] = fp16_to_float(h[d]);
-            srht_->apply(tmp.data(), all_rotated.data() + i * D);
+            if (d_eff_ > D) std::fill(tmp.data() + D, tmp.data() + d_eff_, 0.f);
+            srht_->apply(tmp.data(), all_rotated.data() + i * d_eff_);
         }
     }
     fprintf(stderr, "[buildMultiTier] SRHT rotation done\n");
@@ -2776,8 +2917,9 @@ void ArcFlareIndex::buildMultiTier() {
         pca_->set_state(std::move(comp), std::move(mean), std::move(eig));
     }
 
-    // Step 4: Allocate VectorRecord store (tier1_n=D/8 sign bytes, tier2_n=m_pq_ PQ bytes)
-    const int tier1_n = D / 8;
+    // Step 4: Allocate VectorRecord store (tier1_n=d_eff_/8 sign bytes, tier2_n=m_pq_ PQ bytes)
+    // Use d_eff_ (power-of-2) so sign bits cover all SRHT-rotated dimensions evenly.
+    const int tier1_n = d_eff_ / 8;
     const int tier2_n = m_pq_;
     graph_->reserveVrecords(N, tier1_n, tier2_n);
 
@@ -2789,7 +2931,7 @@ void ArcFlareIndex::buildMultiTier() {
         std::vector<std::vector<float>> sub_data(m_pq_);
         for (int s = 0; s < m_pq_; ++s) sub_data[s].resize((size_t)N * D_sub_t2);
         for (size_t i = 0; i < N; ++i) {
-            const float* xr = all_rotated.data() + i * D;
+            const float* xr = all_rotated.data() + i * d_eff_;
             for (int s = 0; s < m_pq_; ++s)
                 std::copy(xr + s * D_sub_t2, xr + (s+1) * D_sub_t2,
                           sub_data[s].data() + i * D_sub_t2);
@@ -2815,7 +2957,7 @@ void ArcFlareIndex::buildMultiTier() {
         std::vector<std::vector<float>> sub_data(routing_pq_m_);
         for (int s = 0; s < routing_pq_m_; ++s) sub_data[s].resize((size_t)N * D_sub_rpq);
         for (size_t i = 0; i < N; ++i) {
-            const float* xr = all_rotated.data() + i * D;
+            const float* xr = all_rotated.data() + i * d_eff_;
             for (int s = 0; s < routing_pq_m_; ++s)
                 std::copy(xr + s * D_sub_rpq, xr + (s+1) * D_sub_rpq,
                           sub_data[s].data() + i * D_sub_rpq);
@@ -2868,30 +3010,30 @@ void ArcFlareIndex::buildMultiTier() {
 #ifdef _OPENMP
     #pragma omp parallel
     {
-    std::vector<float> res(D);
+    std::vector<float> res(d_eff_);
     #pragma omp for schedule(dynamic, 1024)
 #else
     {
-    std::vector<float> res(D);
+    std::vector<float> res(d_eff_);
 #endif
     for (size_t i = 0; i < N; ++i) {
         if (graph_->isTombstone((uint32_t)i)) continue;
 
-        const float* xrot = all_rotated.data() + i * D;
+        const float* xrot = all_rotated.data() + i * d_eff_;
 
         // Centroid assignment and residual
         uint32_t cid = kmeans_->nearest_public(xrot);
         kmeans_->get_residual(xrot, cid, res.data());
 
         float res_nsq = 0.f;
-        for (int d = 0; d < D; ++d) res_nsq += res[d] * res[d];
+        for (int d = 0; d < d_eff_; ++d) res_nsq += res[d] * res[d];
 
         // Fill VectorRecord
         auto rec = graph_->getRecordMutView((uint32_t)i);
 
-        // tier1: one sign bit per residual dimension
+        // tier1: one sign bit per residual dimension (d_eff_ bits)
         std::fill(rec.tier1(), rec.tier1() + tier1_n, uint8_t(0));
-        for (int b = 0; b < D; ++b)
+        for (int b = 0; b < d_eff_; ++b)
             if (res[b] > 0.f) rec.tier1()[b >> 3] |= (uint8_t)(1u << (b & 7));
 
         // tier2: K=256 PQ code per subspace (8-bit)
@@ -2914,14 +3056,14 @@ void ArcFlareIndex::buildMultiTier() {
 
         // SQ8 encoding of SRHT-rotated vector
         float nsq = 0.f;
-        for (int d = 0; d < D; ++d) nsq += xrot[d] * xrot[d];
+        for (int d = 0; d < d_eff_; ++d) nsq += xrot[d] * xrot[d];
         sq8_norm_[i] = nsq;
         sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
 
         // Global sign: SRHT-rotated full vector sign bits (no centroid subtraction) + norm_fp16.
         // Layout per node: [sign_bytes (tier1_n)][norm_fp16 (2)][pad to bq_stride_]
         uint8_t* gs = global_sign_codes_.data() + i * bq_stride_;
-        for (int b = 0; b < D; ++b)
+        for (int b = 0; b < d_eff_; ++b)
             if (xrot[b] > 0.f) gs[b >> 3] |= (uint8_t)(1u << (b & 7));
         {
             uint16_t nfp16 = float_to_fp16(std::sqrt(nsq));

@@ -1791,10 +1791,16 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     d = adc_dist(rec);
                 }
                 if (use_batch) {
-                    // scored is distance-sorted; once insert rejects (pool full & d >= worst),
-                    // all subsequent entries will also be rejected — break to avoid marking
-                    // O(N) nodes as visited and starving the beam loop of unexplored nodes.
-                    if (!lp.insert(s.id, d)) break;
+                    // scored is sorted by s.score.  When d == s.score (fp16-beam and coarse
+                    // paths), a rejected insert means all subsequent entries are also worse →
+                    // break early to avoid O(N) mark_visited calls that starve the beam loop.
+                    // For bq/sq8 paths d is recomputed independently and may not follow the
+                    // same order as s.score, so fall through to the next entry on rejection.
+                    const bool d_is_score_ordered = !bq_insert && !sq8_hybrid_insert;
+                    if (!lp.insert(s.id, d)) {
+                        if (d_is_score_ordered) break;
+                        continue;
+                    }
                     mark_visited(s.id);
                 } else {
                     mark_visited(s.id);

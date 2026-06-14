@@ -1776,7 +1776,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             const uint64_t* q_gs_ins = use_bq ? ctx.q_global_sign.data() : nullptr;
             for (const auto& s : scored) {
                 if (is_visited(s.id)) continue;
-                mark_visited(s.id);
                 float d;
                 if (use_fp16_beam && !raw_flat_.empty()) {
                     d = s.score;  // already exact fp16 L2 from re-scoring above
@@ -1791,8 +1790,16 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     maybe_rebuild_adc(rec.centroid_id());
                     d = adc_dist(rec);
                 }
-                if (use_batch) lp.insert(s.id, d);
-                else                cand_q.push({d, s.id});
+                if (use_batch) {
+                    // scored is distance-sorted; once insert rejects (pool full & d >= worst),
+                    // all subsequent entries will also be rejected — break to avoid marking
+                    // O(N) nodes as visited and starving the beam loop of unexplored nodes.
+                    if (!lp.insert(s.id, d)) break;
+                    mark_visited(s.id);
+                } else {
+                    mark_visited(s.id);
+                    cand_q.push({d, s.id});
+                }
                 graph_->prefetchOffset(s.id);
             }
 

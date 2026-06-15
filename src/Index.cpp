@@ -2934,8 +2934,8 @@ void ArcFlareIndex::buildMultiTier() {
     }
     if (routing_pq_m_ <= 0) {
         // Target D_sub=8: more blocks → denser encoding → better seeding precision.
-        // Cap at 64 to avoid excessive LUT size for high-dimensional data.
-        routing_pq_m_ = std::min(d_eff_ / 8, 64);
+        // Cap at 64 (LUT size), floor at 1 (guard against d_eff_ < 8 → division by zero).
+        routing_pq_m_ = std::max(1, std::min(d_eff_ / 8, 64));
     }
     // RoutingPQ is always built: it provides coarse_dist for seeding precision.
     // For small d_eff (< 128), BeamPool (use_batch) is disabled at search time

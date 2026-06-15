@@ -1267,9 +1267,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_sq8_e    = use_batch_e && cfg_.use_sq8 && hasSQ8();
     // BQ beam: global sign Hamming for seeding and beam expansion — ultra-fast popcount.
     // Seeding uses BQ distance; beam loop replaces SQ8 with 2×popcountll per neighbor.
+    // Angular mode: uses pure Hamming (bqDist) instead of norm-compensated bqDistL2,
+    // since angular distance is approximated by sign-bit Hamming (LSH theory).
     static const bool bq_beam_env  = []{ const char* e = std::getenv("AF_BQ_BEAM");  return e && e[0]=='1'; }();
     static const bool fp16_beam_env = []{ const char* e = std::getenv("AF_FP16_BEAM"); return e && e[0]=='1'; }();
-    const bool use_bq_e       = bq_beam_env  && hasGlobalSign() && !is_angular_;
+    const bool use_bq_e       = bq_beam_env  && hasGlobalSign();
     const bool use_fp16_beam  = fp16_beam_env && !raw_flat_.empty();
 
     // --- Phase 1: Query setup ---
@@ -1299,16 +1301,24 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
     // BQ beam: compute packed global sign bits from SRHT-rotated query.
     // q_global_sign[w] bit b = 1 iff q_rot[w*64+b] > 0.
+    // Angular: skip norm — bqDist uses pure Hamming without norm correction.
     if (use_bq_e) {
         const int words64 = (D + 63) / 64;
         ctx.q_global_sign.assign(static_cast<size_t>(words64), uint64_t(0));
-        float bq_nsq = 0.f;
-        for (int b = 0; b < D; ++b) {
-            if (ctx.q_rot[b] > 0.f)
-                ctx.q_global_sign[b >> 6] |= (uint64_t(1) << (b & 63));
-            bq_nsq += ctx.q_rot[b] * ctx.q_rot[b];
+        if (!is_angular_) {
+            float bq_nsq = 0.f;
+            for (int b = 0; b < D; ++b) {
+                if (ctx.q_rot[b] > 0.f)
+                    ctx.q_global_sign[b >> 6] |= (uint64_t(1) << (b & 63));
+                bq_nsq += ctx.q_rot[b] * ctx.q_rot[b];
+            }
+            ctx.q_bq_norm = std::sqrt(bq_nsq);
+        } else {
+            for (int b = 0; b < D; ++b)
+                if (ctx.q_rot[b] > 0.f)
+                    ctx.q_global_sign[b >> 6] |= (uint64_t(1) << (b & 63));
+            ctx.q_bq_norm = 0.f;
         }
-        ctx.q_bq_norm = std::sqrt(bq_nsq);
     }
     // SymphonyQG: build sign+mag interleaved query encoding for co-located neighbor scoring.
     // Used in the non-batch beam loop when neighbor codes are available.
@@ -1777,7 +1787,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 if (ep >= N || graph_->isTombstone(ep)) continue;
                 float d_approx;
                 if (bq_seed) {
-                    d_approx = bqDistL2(ep, q_gs, ctx.q_bq_norm);
+                    d_approx = is_angular_ ? bqDist(ep, q_gs)
+                                           : bqDistL2(ep, q_gs, ctx.q_bq_norm);
                 } else if (use_coarse && !sq8_hybrid_seed) {
                     d_approx = coarse_dist(ep);
                 } else {
@@ -1845,7 +1856,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 if (use_fp16_beam && !raw_flat_.empty()) {
                     d = s.score;  // already exact fp16 L2 from re-scoring above
                 } else if (bq_insert) {
-                    d = bqDistL2(s.id, q_gs_ins, ctx.q_bq_norm);
+                    d = is_angular_ ? bqDist(s.id, q_gs_ins)
+                                    : bqDistL2(s.id, q_gs_ins, ctx.q_bq_norm);
                 } else if (sq8_hybrid_insert) {
                     d = sq8_dist1(s.id);
                 } else if (use_coarse) {
@@ -2089,12 +2101,14 @@ seeds_done:
                     if (u < N) __builtin_prefetch(
                         global_sign_codes_.data() + (size_t)u * bq_stride_, 0, 1);
                 }
+                const uint64_t* q_gs_beam = ctx.q_global_sign.data();
                 for (size_t ni = 0; ni < n_nbrs; ++ni) {
                     uint32_t u = nbr_ids[ni];
                     if (u >= N || graph_->isTombstone(u)) continue;
                     if (is_visited(u)) continue;
                     mark_visited(u);
-                    lp.insert(u, bqDistL2(u, ctx.q_global_sign.data(), ctx.q_bq_norm));
+                    lp.insert(u, is_angular_ ? bqDist(u, q_gs_beam)
+                                             : bqDistL2(u, q_gs_beam, ctx.q_bq_norm));
                 }
                 continue;
             }

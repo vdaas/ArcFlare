@@ -481,21 +481,35 @@ private:
         const uint8_t* base = global_sign_codes_.data() + (size_t)node_id * bq_stride_;
         const uint64_t* x = reinterpret_cast<const uint64_t*>(base);
         int ham = 0;
-        for (int w = 0, words = tier1_n_ / 8; w < words; ++w)
+        const int full_words = tier1_n_ / 8;
+        for (int w = 0; w < full_words; ++w)
             ham += __builtin_popcountll(q_gs[w] ^ x[w]);
+        // Partial last word (D < 64): mask off bytes beyond tier1_n_.
+        // bq_stride_ >= tier1_n_+2 guarantees x[full_words] is in bounds when rem>0.
+        const int rem = tier1_n_ % 8;
+        if (rem > 0) {
+            uint64_t mask = (uint64_t(1) << (rem * 8)) - 1;
+            ham += __builtin_popcountll((q_gs[full_words] ^ x[full_words]) & mask);
+        }
         uint16_t nfp16;
         std::memcpy(&nfp16, base + tier1_n_, 2);
         float norm_x = fp16_to_float(nfp16);
         float dn = norm_q - norm_x;
         return dn * dn + (4.0f * norm_q * norm_x / static_cast<float>(d_eff_)) * static_cast<float>(ham);
     }
-    // Legacy pure-Hamming BQ distance (kept for angular mode or debugging).
+    // Pure-Hamming BQ distance for angular mode (LSH approximation of cosine distance).
     float bqDist(uint32_t node_id, const uint64_t* q_gs) const {
         const uint64_t* x = reinterpret_cast<const uint64_t*>(
             global_sign_codes_.data() + (size_t)node_id * bq_stride_);
         int ham = 0;
-        for (int w = 0, words = tier1_n_ / 8; w < words; ++w)
+        const int full_words = tier1_n_ / 8;
+        for (int w = 0; w < full_words; ++w)
             ham += __builtin_popcountll(q_gs[w] ^ x[w]);
+        const int rem = tier1_n_ % 8;
+        if (rem > 0) {
+            uint64_t mask = (uint64_t(1) << (rem * 8)) - 1;
+            ham += __builtin_popcountll((q_gs[full_words] ^ x[full_words]) & mask);
+        }
         return static_cast<float>(ham);
     }
 

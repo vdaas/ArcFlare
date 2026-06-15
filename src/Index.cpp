@@ -1698,9 +1698,24 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 : (cap_mbrs > 0
                        ? std::min(members.size(), static_cast<size_t>(cap_mbrs))
                        : members.size());
-            // Apply nth_element for both angular and L2 batch modes when cluster is large.
-            const bool l2_batch_topk = use_batch && !use_sq8_beam &&
-                                       take > static_cast<size_t>(N_CLUSTER_SEEDS);
+            // Apply nth_element when a coarse quantizer (RoutingPQ or global PQ) is available
+            // and average cluster size is small enough that nth_element selects reliably.
+            // Gate on avg_cluster_size <= N_CLUSTER_SEEDS*10: K=256 (avg~4600) exceeds
+            // this threshold and RoutingPQ at d_eff=32 has insufficient precision to pick
+            // top-128 accurately, collapsing recall.  K=1024 (avg~1155) is within bounds.
+            const uint32_t K_clust = kmeans_ ? kmeans_->num_clusters() : 0;
+            const size_t avg_cluster_size = (N > 0 && K_clust > 0)
+                ? N / static_cast<size_t>(K_clust) : take;
+            const bool topk_cluster_safe =
+                (avg_cluster_size <= static_cast<size_t>(N_CLUSTER_SEEDS) * 10);
+            // nth_element: apply when:
+            //   (a) use_batch (BeamPool, d_eff>=128): original condition, always safe, OR
+            //   (b) use_coarse && topk_cluster_safe: extends to angular K>=1024 where
+            //       avg_cluster_size <= N_CLUSTER_SEEDS*10 (avg~1155 <= 1280 for K=1024).
+            //       K=256 angular (avg~4600) is excluded to avoid recall collapse.
+            const bool l2_batch_topk = !use_sq8_beam &&
+                                       take > static_cast<size_t>(N_CLUSTER_SEEDS) &&
+                                       (use_batch || (use_coarse && topk_cluster_safe));
             // SQ8 hybrid: use tier-2 ADC for seed scoring instead of coarse RoutingPQ.
             // Only for L2 (non-angular); angular uses RoutingPQ seeding + SQ8 beam.
             const bool sq8_hybrid_seed = use_sq8 && !is_angular_ && !use_bq;
@@ -1713,7 +1728,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             } else if (!use_coarse || sq8_hybrid_seed) {
                 for (size_t mi = 0; mi < take; ++mi)
                     if (members[mi] < N) graph_->prefetchRecord(members[mi]);
-            } else if (use_batch) {
+            } else if (use_batch || need_routing_lut) {
                 for (size_t mi = 0; mi < take; ++mi)
                     if (members[mi] < N) __builtin_prefetch(&routing_pq_norm_sq_[members[mi]], 0, 1);
             }
@@ -1738,8 +1753,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 (stage_topk ? clus_buf : scored).push_back({d_approx, ep});
             }
             if (stage_topk) {
-                const int topk_limit = (angular_capped && seed_cap_topk) ? seed_cap
-                                                                          : N_CLUSTER_SEEDS;
+                const int topk_base = (angular_capped && seed_cap_topk) ? seed_cap
+                                                                         : N_CLUSTER_SEEDS;
+                const int topk_limit = topk_base;
                 if (clus_buf.size() > static_cast<size_t>(topk_limit)) {
                     std::nth_element(clus_buf.begin(),
                                      clus_buf.begin() + topk_limit,

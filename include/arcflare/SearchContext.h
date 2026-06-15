@@ -180,6 +180,10 @@ struct SearchContext {
     // BQ beam routing
     std::vector<uint64_t> q_global_sign;    // packed SRHT full-vector sign bits (D/64 words)
     float                 q_bq_norm = 0.f; // ||q_rot|| for norm-compensated L2 BQ distance
+    // sign+mag interleaved encoding of q_rot for signDist (SymphonyQG co-located search).
+    // Layout: [sign₀, mag₀, sign₁, mag₁, …] — words*2 uint64_t. Built when neighbor
+    // codes are available; empty otherwise (signDist path is skipped).
+    std::vector<uint64_t> q_sign_mag;
 
     // Beam search state
     BeamPool            lp;                  // sorted candidate frontier (ef-bounded)

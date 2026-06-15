@@ -18,15 +18,15 @@
 // enabling the deinterleave step (unpacklo/unpackhi) to operate on hot data.
 //
 // Three SIMD paths selected at compile time:
-//   AF_AVX512 + VPOPCNTDQ  — 512-bit popcnt, 8 logical words per iteration
-//   AF_AVX512 or AF_AVX2   — 256-bit deinterleave + scalar __builtin_popcountll, 4 words/iter
-//   generic                — scalar loop, word-by-word
+//   __AVX512F__ + VPOPCNTDQ — 512-bit popcnt, 8 logical words per iteration
+//   __AVX512F__ or __AVX2__ — 256-bit deinterleave + scalar __builtin_popcountll, 4 words/iter
+//   generic                 — scalar loop, word-by-word
 #pragma once
 
 #include <cassert>
 #include <cstdint>
 
-#if defined(AF_AVX512) || defined(AF_AVX2)
+#if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
 #endif
 
@@ -36,7 +36,7 @@ namespace ArcFlare {
 // AVX-512 path — requires AVX512F + AVX512VPOPCNTDQ
 // Processes 8 logical words (16 uint64_t from the interleaved array) per iteration.
 // ---------------------------------------------------------------------------
-#if defined(AF_AVX512) && defined(__AVX512VPOPCNTDQ__)
+#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
 
 inline float signDist(const uint64_t* __restrict__ p,
                       const uint64_t* __restrict__ q,
@@ -73,7 +73,7 @@ inline float signDist(const uint64_t* __restrict__ p,
 // ---------------------------------------------------------------------------
 // AVX2 path — deinterleave 4 logical words per iteration, scalar popcount on result.
 // ---------------------------------------------------------------------------
-#elif defined(AF_AVX512) || defined(AF_AVX2)
+#elif defined(__AVX512F__) || defined(__AVX2__)
 
 inline float signDist(const uint64_t* __restrict__ p,
                       const uint64_t* __restrict__ q,

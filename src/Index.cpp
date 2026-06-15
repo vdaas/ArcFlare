@@ -199,7 +199,8 @@ std::vector<SearchResult> ArcFlareIndex::search(
     std::shared_lock<std::shared_mutex> lock(graph_->mutex());
 
     // Navigate the graph using sign-bit routing distances.
-    auto cand_ids = searcher_.route(q_bq.data(), k, *graph_, entry_points_);
+    // Use co-located neighbor codes (SymphonyQG) when available for cache efficiency.
+    auto cand_ids = searcher_.route_colocated(q_bq.data(), k, *graph_, entry_points_);
 
     // Prefetch fp16 vectors 8 candidates ahead to overlap memory latency with scoring.
     constexpr int PREFETCH_AHEAD = 8;
@@ -755,6 +756,18 @@ ArcFlareIndex ArcFlareIndex::load(const std::string& path) {
     // which is LESS than L2 to true NN (cos~0.36 → L2^2~1.27), so they flood
     // the beam pool and collapse recall.  fixHoleTombstones() marks them dead.
     idx.fixHoleTombstones();
+
+    // Build co-located neighbor codes for SymphonyQG-style cache-efficient search.
+    // Memory estimate: N * avg_degree * words*2 * 8 bytes.
+    // For N=1.2M, degree=64, words=2: ~2.4 GB -- skip on OOM.
+    if (idx.graph_ && idx.graph_->size() > 0 && !idx.graph_->hasNeighborCodes()) {
+        try {
+            idx.graph_->buildNeighborCodes();
+        } catch (const std::bad_alloc&) {
+            fprintf(stderr, "[ArcFlare] buildNeighborCodes: skipped (insufficient memory)\n");
+        }
+    }
+
     return idx;
 }
 
@@ -1237,7 +1250,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
     AF_T0();
 
-    const int k_beam = (rerank_factor > 1) ? k * rerank_factor : k;
+    int k_beam = (rerank_factor > 1) ? k * rerank_factor : k;
     const int k_out  = k;
 
     const int D     = (d_eff_ > 0) ? d_eff_ : prop_.dimension;
@@ -1296,6 +1309,25 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             bq_nsq += ctx.q_rot[b] * ctx.q_rot[b];
         }
         ctx.q_bq_norm = std::sqrt(bq_nsq);
+    }
+    // SymphonyQG: build sign+mag interleaved query encoding for co-located neighbor scoring.
+    // Used in the non-batch beam loop when neighbor codes are available.
+    // Encodes ctx.q_rot (already SRHT-rotated) directly — bq_.encode() would double-rotate.
+    // Skip when d_eff>=128 with RoutingPQ: those use the batch beam loop (rpqBlocks),
+    // which already provides co-located access — the non-batch path is never reached.
+    if ((d_eff_ < 128 || !hasRoutingPQ()) && graph_ && graph_->hasNeighborCodes() && bq_.words() > 0) {
+        const int words_sm = (D + 63) / 64;
+        ctx.q_sign_mag.assign(static_cast<size_t>(words_sm) * 2, uint64_t(0));
+        const float tau_raw = bq_.tau() * bq_.sigma();
+        for (int b = 0; b < D; ++b) {
+            float v = ctx.q_rot[b];
+            if (v < 0.f)
+                ctx.q_sign_mag[static_cast<size_t>(b >> 6) * 2]     |= (uint64_t(1) << (b & 63));
+            if (std::abs(v) > tau_raw)
+                ctx.q_sign_mag[static_cast<size_t>(b >> 6) * 2 + 1] |= (uint64_t(1) << (b & 63));
+        }
+    } else if (!ctx.q_sign_mag.empty()) {
+        ctx.q_sign_mag.clear();
     }
 
     // --- Phase 2: Coarse cluster routing ---
@@ -1620,7 +1652,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     //   top seeds_per_cluster instead of taking a contiguous prefix — avoids
     //   bias toward nodes ordered early in the cluster members list.
     // n_probe < 0: bypass K-means cluster seeding, seed directly from global entry_points.
-    // Removes the SRHT + centroid scan cost → HNSW-like per-query latency at low recall.
+    // ArcFlare's graph is built with IVF-assisted Vamana, so it lacks the long-range
+    // cross-cluster edges that HNSW uses for navigation. Benchmarks confirm that
+    // graph-only entry from 32 distributed entry_points_ cannot route to true NNs
+    // across cluster boundaries (recall stalls at ~0.015 even at ef=5000).
+    // The d_eff<=48 auto-bypass was removed: IVF centroid routing is required for recall.
     const bool graph_entry = cfg_.graph_entry || (params.n_probe < 0);
     if (graph_entry) {
         auto& scored = ctx.scored;
@@ -2157,10 +2193,22 @@ seeds_done:
     }
 
     // Non-batch beam loop (priority queue, used when RoutingPQ is not available).
+    // Enclosed in a block so that goto post_dabs (from the batch path above) legally
+    // skips over the block-local variable declarations without a C++ initialization error.
+    {
+    const int words = (D + 63) / 64;
     // gamma_term gate: stop if the frontier distance exceeds (1+gamma_term)*d_k;
     //   a factor of 2 soft gate is applied first for early coarse rejection.
     // gamma_enq gate: skip neighbours whose estimated distance exceeds (1+gamma_enq)*d_k.
     // Neighbours are grouped by centroid_id before scoring to batch ADC state switches.
+    //
+    // CRINN-style convergence detection (arXiv:2508.02091): count consecutive iterations
+    // without d_k improvement. When the result frontier stagnates, terminate early.
+    // Adaptive gamma_term: after k_beam/2 stagnation steps, tighten gamma_term by 0.5×
+    // to prune the beam frontier more aggressively.
+    float gamma_term_l = gamma_term;
+    int no_improvement_count = 0;
+    const int no_improvement_limit = k_beam * 2;
     while (!cand_q.empty()) {
         if (n_visits >= visit_budget) break;
 
@@ -2169,7 +2217,7 @@ seeds_done:
         if (graph_->isTombstone(x)) continue;
 
         if (dk_tracker.size() >= static_cast<size_t>(k_beam) &&
-            dist_x > (1.f + gamma_term) * d_k * 2.0f) break;
+            dist_x > (1.f + gamma_term_l) * d_k * 2.0f) break;
 
         if (!cand_q.empty()) {
             uint32_t nxt = cand_q.top().second;
@@ -2181,14 +2229,14 @@ seeds_done:
         auto rec_x = graph_->getRecordConstView(x);
 
         if (dk_tracker.size() >= static_cast<size_t>(k_beam) &&
-            dist_x > (1.f + gamma_term) * d_k) {
+            dist_x > (1.f + gamma_term_l) * d_k) {
             if (use_coarse) {
                 break;
             } else if (!is_angular_) {
                 float nx2  = fp16_to_float(rec_x.norm_fp16());
                 float t2ip = tier2_adc_pq_m(ctx.t2_lut.data(), rec_x.tier2(), M_PQ);
                 float d_t2 = q_norm_sq_initial + nx2 * nx2 - 2.0f * t2ip;
-                if (d_t2 > (1.f + gamma_term) * d_k) break;
+                if (d_t2 > (1.f + gamma_term_l) * d_k) break;
             } else {
                 break;
             }
@@ -2205,6 +2253,7 @@ seeds_done:
         ++n_visits;
 
         results.push_back({d_approx, x});
+        const float d_k_prev = d_k;
         dk_tracker.push(d_approx);
         if (static_cast<int>(dk_tracker.size()) > k_beam) {
             dk_tracker.pop();
@@ -2212,10 +2261,44 @@ seeds_done:
         } else if (static_cast<int>(dk_tracker.size()) == k_beam) {
             d_k = dk_tracker.top();
         }
+        // CRINN convergence check: only when frontier is full and gamma_term is non-negative.
+        if (gamma_term_l >= 0.0f && dk_tracker.size() >= static_cast<size_t>(k_beam)) {
+            if (d_k < d_k_prev) {
+                no_improvement_count = 0;
+            } else {
+                ++no_improvement_count;
+                if (no_improvement_count == k_beam / 2 && gamma_term_l > 0.0f)
+                    gamma_term_l *= 0.5f;
+                if (no_improvement_count >= no_improvement_limit) break;
+            }
+        }
 
         auto neighbors = graph_->getNeighbors(x);
         const size_t n_nbrs = neighbors.size();
 
+        // SymphonyQG: score neighbors sequentially via co-located sign+mag codes.
+        // Eliminates random DRAM access into per-node data (records or routing tables).
+        const uint64_t* nbr_codes_x =
+            ctx.q_sign_mag.empty() ? nullptr : graph_->getNeighborCodes(x);
+        if (nbr_codes_x != nullptr) {
+            const size_t wstride = static_cast<size_t>(words) * 2;
+            constexpr int PFAH = 8;
+            for (size_t ni = 0; ni < n_nbrs; ++ni) {
+                if (ni + PFAH < n_nbrs)
+                    __builtin_prefetch(nbr_codes_x + (ni + PFAH) * wstride, 0, 1);
+                uint32_t u = neighbors[ni];
+                if (u >= N || graph_->isTombstone(u)) continue;
+                if (is_visited(u)) continue;
+                mark_visited(u);
+                float d_u = signDist(ctx.q_sign_mag.data(),
+                                     nbr_codes_x + ni * wstride, words, D);
+                if (static_cast<int>(dk_tracker.size()) >= k_beam &&
+                    d_u > (1.f + gamma_enq) * d_k)
+                    continue;
+                cand_q.push({d_u, u});
+                graph_->prefetchOffset(u);
+            }
+        } else {
         constexpr int PFDIST = 8;
         for (size_t pf = 0; pf < std::min((size_t)PFDIST, n_nbrs); ++pf)
             graph_->prefetchRecord(neighbors[pf]);
@@ -2254,7 +2337,9 @@ seeds_done:
             cand_q.push({d_u, u});
             graph_->prefetchOffset(u);
         }
+        } // end SymphonyQG else
     }
+    } // end non-batch beam loop block
 
     AF_ADD(dabs);
 

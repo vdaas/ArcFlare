@@ -174,6 +174,118 @@ public:
         for (auto& [d, id] : rv) ids.push_back(id);
         return ids;
     }
+
+    // SymphonyQG-style beam search using co-located neighbor codes for cache efficiency.
+    // Each node's neighbors' sign_mag codes are stored contiguously in graph, so the inner
+    // loop walks sequential memory instead of making random accesses into sign_mag_data_.
+    // Falls back to standard route() if neighbor codes have not been built.
+    std::vector<uint32_t> route_colocated(
+        const uint64_t* query_bq,
+        int k,
+        const SoAGraph& graph,
+        const std::vector<uint32_t>& entry_points,
+        RouteStats* stats = nullptr,
+        int max_visits = 0) const
+    {
+        if (!graph.hasNeighborCodes()) {
+            return route(query_bq, k, graph, entry_points, stats, max_visits);
+        }
+
+        const int k_prime = static_cast<int>(k * k_prime_factor);
+        if (k <= 0 || k_prime <= 0) return {};
+        const int words = graph.words();
+        const int D     = words * 64;
+
+        using Entry = std::pair<float, uint32_t>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> cand_q;
+        std::priority_queue<Entry> result_q;
+        std::priority_queue<float> dk_tracker;
+        ankerl::unordered_dense::set<uint32_t> visited;
+        visited.reserve(entry_points.size() * 16);
+
+        float d_k = std::numeric_limits<float>::infinity();
+
+        auto update_dk = [&](float dist) {
+            if (dk_tracker.size() < static_cast<size_t>(k)) {
+                dk_tracker.push(dist);
+                if (dk_tracker.size() == static_cast<size_t>(k))
+                    d_k = dk_tracker.top();
+            } else if (dist < dk_tracker.top()) {
+                dk_tracker.pop();
+                dk_tracker.push(dist);
+                d_k = dk_tracker.top();
+            }
+        };
+
+        for (uint32_t ep : entry_points) {
+            if (ep >= static_cast<uint32_t>(graph.size()) || graph.isTombstone(ep)) continue;
+            if (visited.count(ep)) continue;
+            float d = signDist(query_bq, graph.getNodeSign(ep), words, D);
+            if (stats) ++stats->routing_calls;
+            cand_q.push({d, ep});
+            visited.insert(ep);
+        }
+
+        int no_improvement_count = 0;
+        const int no_improvement_limit = k_prime * 2;
+
+        while (!cand_q.empty()) {
+            auto [dist_qx, x] = cand_q.top();
+            cand_q.pop();
+            if (stats) ++stats->hop_count;
+
+            if (dk_tracker.size() >= static_cast<size_t>(k) &&
+                dist_qx > (1.0f + gamma_term) * d_k) break;
+            if (max_visits > 0 && static_cast<int>(visited.size()) >= max_visits) break;
+
+            bool improved = false;
+            if (result_q.size() < static_cast<size_t>(k_prime)) {
+                result_q.push({dist_qx, x}); update_dk(dist_qx); improved = true;
+            } else if (dist_qx < result_q.top().first) {
+                result_q.pop(); result_q.push({dist_qx, x}); update_dk(dist_qx); improved = true;
+            }
+            no_improvement_count = improved ? 0 : no_improvement_count + 1;
+            if (no_improvement_count >= no_improvement_limit) break;
+
+            auto neighbors = graph.getNeighbors(x);
+            // Co-located codes: sequential memory — no random access into sign_mag_data_
+            const uint64_t* nbr_codes = graph.getNeighborCodes(x);
+            const size_t n_nbrs = neighbors.size();
+            const size_t wstride = static_cast<size_t>(words) * 2;
+
+            // Smaller prefetch distance than standard route(): codes are already sequential,
+            // so L2 hardware prefetcher handles most of the latency hiding automatically.
+            constexpr int PREFETCH_DIST = 8;
+            for (size_t ni = 0; ni < n_nbrs; ++ni) {
+                uint32_t u = neighbors[ni];
+                if (ni + PREFETCH_DIST < n_nbrs) {
+                    __builtin_prefetch(nbr_codes + (ni + PREFETCH_DIST) * wstride, 0, 1);
+                }
+                if (graph.isTombstone(u)) continue;
+                if (visited.count(u)) continue;
+                visited.insert(u);
+
+                // Use co-located code directly — no random access to sign_mag_data_
+                const uint64_t* u_code = nbr_codes + ni * wstride;
+                float d_qu = signDist(query_bq, u_code, words, D);
+                if (stats) ++stats->routing_calls;
+
+                if (dk_tracker.size() >= static_cast<size_t>(k) &&
+                    d_qu > (1.0f + gamma_enq) * d_k) continue;
+                cand_q.push({d_qu, u});
+            }
+        }
+
+        std::vector<Entry> rv;
+        rv.reserve(result_q.size());
+        while (!result_q.empty()) { rv.push_back(result_q.top()); result_q.pop(); }
+        std::sort(rv.begin(), rv.end());
+        if (stats) stats->visited_n = static_cast<uint32_t>(visited.size());
+        std::vector<uint32_t> ids;
+        ids.reserve(rv.size());
+        for (auto& [d, id] : rv) ids.push_back(id);
+        return ids;
+    }
 };
 
 } // namespace ArcFlare

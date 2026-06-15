@@ -414,6 +414,45 @@ public:
 
     bool hasVrecords() const { return !vrec_flat_.empty(); }
 
+    // ---- SymphonyQG: co-located neighbor sign_mag codes ----
+    // buildNeighborCodes() concatenates each node's neighbors' sign_mag data into
+    // a single contiguous array. After calling it, getNeighborCodes(node_id) returns
+    // a pointer to [n_neighbors * words_*2] uint64_t in sequential memory, enabling
+    // cache-efficient beam search without random accesses into sign_mag_data_.
+    // Must be called after finalizeCSR(). Not serialized — rebuild after load().
+    void buildNeighborCodes() {
+        finalizeCSR();
+        const size_t N = static_cast<size_t>(state_.size());
+        size_t total = 0;
+        for (size_t i = 0; i < N; ++i)
+            total += getNeighbors(static_cast<uint32_t>(i)).size();
+        neighbor_codes_.resize(total * static_cast<size_t>(words_) * 2);
+        neighbor_codes_offsets_.resize(N + 1);
+
+        size_t off = 0;
+        const size_t wstride = static_cast<size_t>(words_) * 2;
+        for (size_t i = 0; i < N; ++i) {
+            neighbor_codes_offsets_[i] = off;
+            auto nbrs = getNeighbors(static_cast<uint32_t>(i));
+            for (uint32_t nbr : nbrs) {
+                const uint64_t* src = sign_mag_data_.data() + static_cast<size_t>(nbr) * wstride;
+                std::copy(src, src + wstride, neighbor_codes_.data() + off);
+                off += wstride;
+            }
+        }
+        neighbor_codes_offsets_[N] = off;
+    }
+
+    // Returns pointer to sequential sign_mag codes for all neighbors of node_id.
+    // Length = getNeighbors(node_id).size() * words_*2 uint64_t.
+    // Returns nullptr if buildNeighborCodes() was not called.
+    const uint64_t* getNeighborCodes(uint32_t node_id) const {
+        if (neighbor_codes_.empty()) return nullptr;
+        return neighbor_codes_.data() + neighbor_codes_offsets_[node_id];
+    }
+
+    bool hasNeighborCodes() const { return !neighbor_codes_.empty(); }
+
     // ---- Routing PQ: contiguous per-node neighbor-code store ----
     // rpq_blocks_ packs each node's neighbors' RoutingPQ codes in 16-wide blocks
     // for vpshufb batch scoring. See buildRoutingPQ() for the block layout.
@@ -551,6 +590,14 @@ private:
     // Block layout: ((M+1)/2)*16 bytes of 4-bit codes + 32 bytes of 16 × bf16 norms.
     // Enables vpshufb batch scoring of 16 neighbors with M/2 shuffles per block.
     std::vector<uint8_t>  rpq_blocks_;
+
+    // SymphonyQG co-located neighbor codes:
+    // neighbor_codes_[neighbor_codes_offsets_[i] .. neighbor_codes_offsets_[i+1]-1] holds
+    // the sign_mag words for all neighbors of node i in edge order.
+    // Length per neighbor = words_*2 uint64_t. Built by buildNeighborCodes().
+    // Not serialized — rebuild after load() via buildNeighborCodes().
+    std::vector<uint64_t> neighbor_codes_;
+    std::vector<size_t>   neighbor_codes_offsets_;  // [N+1] offsets into neighbor_codes_
 };
 
 // Pack neighbor RoutingPQ codes into 16-wide blocks for vpshufb batch scoring.

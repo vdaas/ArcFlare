@@ -2933,12 +2933,9 @@ void ArcFlareIndex::buildMultiTier() {
         m_pq_ = std::max(1, d_eff_ / 8);
     }
     if (routing_pq_m_ <= 0) {
-        // Target D_sub=16: K=16 centroids over 16 dims gives dramatically better
-        // precision than K=16 over 64 dims (GIST-960 baseline), eliminating the
-        // need for AF_FP16_BEAM rescoring.  For D_eff > 512, prefer M=D_eff/16
-        // over tier-2 m_pq_.  For lower dims, m_pq_ is already adequate.
-        const int auto_m = d_eff_ / 16;
-        routing_pq_m_ = (d_eff_ > 512 && auto_m > m_pq_) ? auto_m : m_pq_;
+        // Target D_sub=8: more blocks → denser encoding → better seeding precision.
+        // Cap at 64 to avoid excessive LUT size for high-dimensional data.
+        routing_pq_m_ = std::min(d_eff_ / 8, 64);
     }
     // RoutingPQ is always built: it provides coarse_dist for seeding precision.
     // For small d_eff (< 128), BeamPool (use_batch) is disabled at search time

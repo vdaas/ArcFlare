@@ -1190,7 +1190,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_global_e = (has_global_pq_ && global_routing_build) && !use_batch_e;
     const bool use_coarse_e = use_batch_e || use_global_e;
     // SQ8 hybrid: use tier-2 ADC seeding (accurate) + SQ8 beam (fast) for L2 metric.
-    const bool use_sq8_e    = use_batch_e && sq8_routing_build && hasSQ8();
+    // fp16 beam overrides SQ8: seeding uses RoutingPQ then fp16 L2 re-scores all candidates,
+    // so the expensive tier-2 ADC init and SQ8 query encoding are unnecessary.
+    const bool use_sq8_e    = use_batch_e && sq8_routing_build && hasSQ8() && !fp16_beam_build;
     // BQ beam: global sign Hamming for seeding and beam expansion — ultra-fast popcount.
     // Seeding uses BQ distance; beam loop replaces SQ8 with 2×popcountll per neighbor.
     // Angular mode: uses pure Hamming (bqDist) instead of norm-compensated bqDistL2,
@@ -1594,7 +1596,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // LVQ (AF_LVQ=1): encodes q_res_init (= q_rot - centroid[initial_cid]) so that
     // sq8Dist approximates ||(q-c)-(x-c)||² ≈ ||q-x||².
     // Standard: encodes q_rot; q_nsq_sq8 = ||q_rot||².
-    const bool use_sq8 = use_batch && sq8_routing_build && hasSQ8();
+    // fp16 beam: disable SQ8 routing — RoutingPQ seeds are fp16-rescored anyway,
+    // and skipping SQ8 avoids the O(D) sq8_encode + tier-2 LUT build per query.
+    const bool use_sq8 = use_batch && sq8_routing_build && hasSQ8() && !fp16_beam_build;
     // Angular: use SQ8 for seeding only; beam uses faster RoutingPQ batch + optional SQ8 re-rank.
     // L2: SQ8 for both seeding and beam (unchanged).
     const bool use_sq8_beam = use_sq8 && !is_angular_;
@@ -1631,7 +1635,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         return globalPQDist(id, ctx.global_lut.data(), q_ns_global);
     };
     auto batch_dist1 = [&](uint32_t id) -> float {
-        if (use_sq8)      return sq8_dist1(id);
+        // fp16 beam re-scores all seeding candidates with exact fp16 L2 anyway,
+        // so skip the expensive SQ8 dot-product (O(D)) in favour of cheap RoutingPQ (O(M_PQ)).
+        if (use_sq8 && !use_fp16_beam) return sq8_dist1(id);
         if (use_dist_lut) return routingPQDistL2(id, ctx.batch_ip.data());
         return routingPQDist(id, ctx.batch_ip.data(), q_ns_batch);
     };
@@ -1895,8 +1901,38 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         // RoutingPQ ranking is approximate; replacing insertion distances with
         // exact fp16 L2 gives the beam loop correct ordering from the start,
         // enabling faster convergence at the same ef.
+        // Use 4-way batch to amortise the query vector load across 4 DB vectors.
         if (use_fp16_beam && !raw_flat_.empty()) {
-            for (auto& s : scored) {
+            const size_t ns = scored.size();
+            size_t ni = 0;
+            float bd[4];
+            for (; ni + 4 <= ns; ni += 4) {
+                // All 4 IDs must be in-bounds; fall through to scalar for tail.
+                if (scored[ni].id   < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni].id)   * Draw + Draw <= raw_flat_.size() &&
+                    scored[ni+1].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+1].id) * Draw + Draw <= raw_flat_.size() &&
+                    scored[ni+2].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+2].id) * Draw + Draw <= raw_flat_.size() &&
+                    scored[ni+3].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+3].id) * Draw + Draw <= raw_flat_.size()) {
+                    l2_sq_f32_fp16_4x(q_ptr,
+                        raw_flat_.data() + static_cast<size_t>(scored[ni].id)   * Draw,
+                        raw_flat_.data() + static_cast<size_t>(scored[ni+1].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(scored[ni+2].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(scored[ni+3].id) * Draw,
+                        Draw, bd);
+                    scored[ni].score   = bd[0];
+                    scored[ni+1].score = bd[1];
+                    scored[ni+2].score = bd[2];
+                    scored[ni+3].score = bd[3];
+                } else {
+                    for (int k = 0; k < 4; ++k) {
+                        auto& s = scored[ni + k];
+                        if (s.id < static_cast<uint32_t>(N) &&
+                            static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                            s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                    }
+                }
+            }
+            for (; ni < ns; ++ni) {
+                auto& s = scored[ni];
                 if (s.id < static_cast<uint32_t>(N) &&
                     static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
                     s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);

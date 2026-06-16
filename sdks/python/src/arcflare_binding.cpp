@@ -150,6 +150,12 @@ public:
         index_->rebuildGraphSelf(k_search, gamma, n_threads, new_alpha, new_max_edges);
     }
 
+    void compact_tombstones()
+    {
+        if (!index_) throw std::runtime_error("index not built");
+        index_->rebuild();
+    }
+
     void reorder_locality(const std::string& mode)
     {
         if (!index_) throw std::runtime_error("index not built");
@@ -366,5 +372,7 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("new_max_edges") = -1)
         .def("reorder_locality", &PyArcFlare::reorder_locality,
              nb::arg("mode") = "gorder")
+        .def("compact_tombstones", &PyArcFlare::compact_tombstones,
+             "Compact tombstoned nodes (required before reorder_locality)")
         .def("__len__", &PyArcFlare::size);
 }

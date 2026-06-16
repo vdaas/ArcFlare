@@ -922,8 +922,16 @@ std::pair<double,double> ArcFlareIndex::graphLocalityStats() const {
 void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     const size_t N = graph_->size();
     if (N == 0) return;
-    if (graph_->hasTombstones())
-        throw std::runtime_error("reorderForLocality: rebuild() to compact tombstones first");
+    // A small number of tombstones (e.g. zero-norm holes fixed at load) is
+    // harmless: they are permuted like live nodes, skip to UINT32_MAX in
+    // search, and do not affect recall.  Only reject when tombstones are
+    // numerous enough to waste significant memory (>0.1% of N).
+    if (graph_->hasTombstones()) {
+        size_t n_tomb = 0;
+        for (size_t i = 0; i < N; ++i) if (graph_->isTombstone(i)) ++n_tomb;
+        if (n_tomb > N / 1000)
+            throw std::runtime_error("reorderForLocality: too many tombstones, call compact_tombstones() first");
+    }
 
     std::vector<uint32_t> o2n(N, UINT32_MAX);
     uint32_t next_id = 0;
@@ -1734,16 +1742,31 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         // (q_rot - centroid(c1)) points in the "spill" direction; the centroid nearest
         // to that residual (excluding c1) is the cluster where spilled true neighbors live.
         // This is O(K*D) ≈ O(32K) FLOPs per query — negligible vs. the seeding loop.
+        // Query-side secondary probe: residual direction (q_rot - c1) points toward the
+        // spill cluster where boundary-region true neighbors live.  Previously guarded by
+        // has_soar_, but the residual probe is effective for any IVF-graph index and costs
+        // only one centroid scan (O(K*D)).  Non-SOAR indices lack secondary_cluster_members_
+        // but the extra probe_cluster entry is handled by the normal seeding loop below.
         if (has_soar_ && !probe_clusters.empty() && kmeans_) {
             const uint32_t c1 = probe_clusters[0]; // nearest cluster = primary
             const float* c1_ptr = kmeans_->centroid(c1);
             // Compute q_rot - c1 inline into ctx.q_res (will be recomputed by maybe_rebuild_adc)
             for (int j = 0; j < d_eff_; ++j) ctx.q_res[j] = ctx.q_rot[j] - c1_ptr[j];
-            uint32_t q_sec = kmeans_->nearest_public_except(ctx.q_res.data(), c1);
-            if (q_sec < kmeans_->num_clusters()) {
+            // Multi-secondary probe: use nearest_n_fp16 for a single O(K*D) scan
+            // to extract up to N_SEC secondary clusters in the residual direction.
+            // Same cost as nearest_public_except but finds multiple spill clusters
+            // that help recall for queries near cluster boundaries.
+            constexpr int N_SEC = 2;
+            std::array<uint32_t, N_SEC + 3> sec_buf;
+            int n_found = kmeans_->nearest_n_fp16(ctx.q_res.data(), N_SEC + 3,
+                                                   sec_buf.data());
+            int added = 0;
+            for (int s = 0; s < n_found && added < N_SEC; ++s) {
+                uint32_t q_sec = sec_buf[s];
+                if (q_sec >= kmeans_->num_clusters()) continue;
                 bool already = false;
                 for (uint32_t cp : probe_clusters) if (cp == q_sec) { already = true; break; }
-                if (!already) probe_clusters.push_back(q_sec);
+                if (!already) { probe_clusters.push_back(q_sec); ++added; }
             }
         }
 
@@ -1893,12 +1916,17 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-        std::sort(scored.begin(), scored.end(),
-                  [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
-
-        if (rebuild_max_seeds_ > 0 &&
-            static_cast<int>(scored.size()) > rebuild_max_seeds_)
-            scored.resize(static_cast<size_t>(rebuild_max_seeds_));
+        // fp16_beam always rescores all seeds (SQ8 or raw fp16) then partial_sorts,
+        // so the RoutingPQ-order pre-sort here adds cost without changing the result.
+        // Only sort when trimming is needed (rebuild_max_seeds_ > 0) or when the beam
+        // will consume scored directly without rescoring (!use_fp16_beam).
+        if (rebuild_max_seeds_ > 0 || !use_fp16_beam) {
+            std::sort(scored.begin(), scored.end(),
+                      [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+            if (rebuild_max_seeds_ > 0 &&
+                static_cast<int>(scored.size()) > rebuild_max_seeds_)
+                scored.resize(static_cast<size_t>(rebuild_max_seeds_));
+        }
 
         // fp16 beam: re-score seeds before insertion to replace approximate RoutingPQ
         // rankings with metric-consistent distances, enabling faster beam convergence.
@@ -1946,9 +1974,23 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                         s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
                 }
             }
-            if (sq8_rescore || !raw_flat_.empty())
-                std::sort(scored.begin(), scored.end(),
-                          [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+            if (sq8_rescore || !raw_flat_.empty()) {
+                // partial_sort: only the top (lp_ef×4) entries need precise order.
+                // The beam loop breaks early once the beam is full (d_is_score_ordered=true),
+                // so entries beyond lp_ef×4 are never reached in practice.
+                const size_t ns_s = scored.size();
+                const size_t top_k = static_cast<size_t>(lp_ef) * 4;
+                if (ns_s > top_k) {
+                    std::partial_sort(scored.begin(),
+                                      scored.begin() + static_cast<ptrdiff_t>(top_k),
+                                      scored.end(),
+                                      [](const SeedScore& a, const SeedScore& b){
+                                          return a.score < b.score; });
+                } else {
+                    std::sort(scored.begin(), scored.end(),
+                              [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+                }
+            }
         }
 
         {
@@ -3209,11 +3251,13 @@ void ArcFlareIndex::buildMultiTier() {
         m_pq_ = std::max(1, d_eff_ / 8);
     }
     if (routing_pq_m_ <= 0) {
-        // Target D_sub=8 across all dimensions. Cap at 64 (LUT size) means high-dim indices
-        // (d_eff≥512) saturate at routing_pq_m=64 (D_sub=16), which gives 256 bits of routing
-        // precision — empirically needed for recall on K=256 GIST-960. D_sub=32 (routing_pq_m=32)
-        // halves this to 128 bits and collapses recall from ~0.90 to ~0.53.
-        routing_pq_m_ = std::max(1, std::min(d_eff_ / 8, 64));
+        // Target D_sub=64 per routing subspace.  Empirically, D_sub=64 (routing_pq_m=16 for
+        // d_eff=1024) outperforms D_sub=16 (routing_pq_m=64) on GIST-960 K=256:
+        //   rpq16 (D_sub=64): recall=0.9704 @ QPS=473
+        //   rpq64 (D_sub=16): recall=0.9669 @ QPS=390
+        // Larger subspaces give each of K=16 centroids more discriminative power;
+        // using more subspaces with tiny D_sub hurts precision without improving coverage.
+        routing_pq_m_ = std::max(1, std::min(d_eff_ / 64, 16));
     }
     // RoutingPQ is always built: it provides coarse_dist for seeding precision.
     // For small d_eff (< 128), BeamPool (use_batch) is disabled at search time

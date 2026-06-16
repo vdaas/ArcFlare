@@ -1604,7 +1604,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_sq8_beam = use_sq8 && !is_angular_;
     const bool use_bq  = use_bq_e;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
-    const bool need_sq8_q = (use_sq8 || (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();
+    // fp16 beam: also encode q_sq8 for seeding re-score (SQ8 ≈ 50% bandwidth vs fp16).
+    // Non-LVQ only: LVQ SQ8 is per-cluster and requires full cache setup.
+    const bool need_sq8_q = (use_sq8 || (params.rerank_sq8 > 0 && use_batch) ||
+                              (!lvq_build && fp16_beam_build && hasSQ8())) && hasSQ8();
     if (need_sq8_q) {
         ctx.q_sq8.assign((size_t)sq8_dim_align_, 0);
         if (lvq_build && !ctx.q_res_init.empty()) {
@@ -1897,48 +1900,55 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             static_cast<int>(scored.size()) > rebuild_max_seeds_)
             scored.resize(static_cast<size_t>(rebuild_max_seeds_));
 
-        // fp16 beam: re-score seeds with exact fp16 L2 before insertion.
-        // RoutingPQ ranking is approximate; replacing insertion distances with
-        // exact fp16 L2 gives the beam loop correct ordering from the start,
-        // enabling faster convergence at the same ef.
-        // Use 4-way batch to amortise the query vector load across 4 DB vectors.
-        if (use_fp16_beam && !raw_flat_.empty()) {
-            const size_t ns = scored.size();
-            size_t ni = 0;
-            float bd[4];
-            for (; ni + 4 <= ns; ni += 4) {
-                // All 4 IDs must be in-bounds; fall through to scalar for tail.
-                if (scored[ni].id   < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni].id)   * Draw + Draw <= raw_flat_.size() &&
-                    scored[ni+1].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+1].id) * Draw + Draw <= raw_flat_.size() &&
-                    scored[ni+2].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+2].id) * Draw + Draw <= raw_flat_.size() &&
-                    scored[ni+3].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+3].id) * Draw + Draw <= raw_flat_.size()) {
-                    l2_sq_f32_fp16_4x(q_ptr,
-                        raw_flat_.data() + static_cast<size_t>(scored[ni].id)   * Draw,
-                        raw_flat_.data() + static_cast<size_t>(scored[ni+1].id) * Draw,
-                        raw_flat_.data() + static_cast<size_t>(scored[ni+2].id) * Draw,
-                        raw_flat_.data() + static_cast<size_t>(scored[ni+3].id) * Draw,
-                        Draw, bd);
-                    scored[ni].score   = bd[0];
-                    scored[ni+1].score = bd[1];
-                    scored[ni+2].score = bd[2];
-                    scored[ni+3].score = bd[3];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        auto& s = scored[ni + k];
-                        if (s.id < static_cast<uint32_t>(N) &&
-                            static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
-                            s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+        // fp16 beam: re-score seeds before insertion to replace approximate RoutingPQ
+        // rankings with metric-consistent distances, enabling faster beam convergence.
+        // SQ8 path (preferred): ~50% bandwidth vs fp16 (960B vs 1920B per vector).
+        // fp16 fallback: exact L2, 4-way batch to amortise query vector load.
+        if (use_fp16_beam) {
+            const bool sq8_rescore = hasSQ8() && need_sq8_q && !ctx.q_sq8.empty();
+            if (sq8_rescore) {
+                for (auto& s : scored) {
+                    if (s.id < static_cast<uint32_t>(N))
+                        s.score = sq8_dist1(s.id);
+                }
+            } else if (!raw_flat_.empty()) {
+                const size_t ns = scored.size();
+                size_t ni = 0;
+                float bd[4];
+                for (; ni + 4 <= ns; ni += 4) {
+                    if (scored[ni].id   < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni].id)   * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+1].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+1].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+2].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+2].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+3].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+3].id) * Draw + Draw <= raw_flat_.size()) {
+                        l2_sq_f32_fp16_4x(q_ptr,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni].id)   * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+1].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+2].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+3].id) * Draw,
+                            Draw, bd);
+                        scored[ni].score   = bd[0];
+                        scored[ni+1].score = bd[1];
+                        scored[ni+2].score = bd[2];
+                        scored[ni+3].score = bd[3];
+                    } else {
+                        for (int k = 0; k < 4; ++k) {
+                            auto& s = scored[ni + k];
+                            if (s.id < static_cast<uint32_t>(N) &&
+                                static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                                s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                        }
                     }
                 }
+                for (; ni < ns; ++ni) {
+                    auto& s = scored[ni];
+                    if (s.id < static_cast<uint32_t>(N) &&
+                        static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                        s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                }
             }
-            for (; ni < ns; ++ni) {
-                auto& s = scored[ni];
-                if (s.id < static_cast<uint32_t>(N) &&
-                    static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
-                    s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
-            }
-            std::sort(scored.begin(), scored.end(),
-                      [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+            if (sq8_rescore || !raw_flat_.empty())
+                std::sort(scored.begin(), scored.end(),
+                          [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
         }
 
         {

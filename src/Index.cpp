@@ -2608,7 +2608,7 @@ post_dabs:
             for (; ri + 4 <= nr; ri += 4) {
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 4; ++pf) {
-                    int pi = ri + pf + RERANK_PF;
+                    int pi = ri + 4 + pf + RERANK_PF;
                     if (pi < nr) {
                         uint32_t nxt = static_cast<uint32_t>(results[pi].second);
                         if (static_cast<size_t>(nxt) * Draw + Draw <= raw_flat_.size())

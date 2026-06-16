@@ -57,11 +57,15 @@ public:
     }
 
     // Apply the full SRHT: y = (1/√D) · H · D_rand · x.
-    // Dispatches to D=128 SIMD path (AVX-512 or AVX2) when available, else generic.
+    // Dispatches to D=32/64/128 SIMD path (AVX-512 or AVX2) when available, else generic.
     void apply(const float* __restrict__ x, float* __restrict__ y) const {
 #if defined(__AVX512F__)
+        if (D_ == 32)  { apply_avx2_d32(x, y);   return; }
+        if (D_ == 64)  { apply_avx2_d64(x, y);   return; }
         if (D_ == 128) { apply_avx512_d128(x, y); return; }
 #elif defined(__AVX2__)
+        if (D_ == 32)  { apply_avx2_d32(x, y);  return; }
+        if (D_ == 64)  { apply_avx2_d64(x, y);  return; }
         if (D_ == 128) { apply_avx2_d128(x, y); return; }
 #endif
         static thread_local std::vector<float> tmp;
@@ -307,6 +311,160 @@ private:
             __m256 d  = _mm256_mul_ps(_mm256_sub_ps(ga, gb), scale_v);
             _mm256_storeu_ps(y + i, _mm256_blend_ps(s, d, 0xAA));
         }
+    }
+
+    // D=32 SRHT via AVX2. All 32 floats fit in 4 YMM registers (ymm0..ymm3).
+    // 5 WHT butterfly stages, fully in-register with no intermediate stores.
+    //
+    // Stage 1 (stride=16): cross-register butterfly between (r0,r2) and (r1,r3).
+    //   a0=r0+r2, a1=r1+r3 (sum halves), a2=r0-r2, a3=r1-r3 (diff halves).
+    //
+    // Stage 2 (stride=8): cross-register butterfly between adjacent pairs.
+    //   b0=a0+a1, b1=a0-a1, b2=a2+a3, b3=a2-a3.
+    //
+    // Stages 3-5 (stride=4,2,1): same as D=128 stages 5-7, applied per-register.
+    //   Stage 3: permute2f128(v,v,1) swaps 128-bit halves, blend 0xF0.
+    //   Stage 4: permute_ps(0x44/0xEE) + blend 0xCC.
+    //   Stage 5 + scale: permute_ps(0xA0/0xF5) + blend 0xAA + multiply.
+    void apply_avx2_d32(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+
+        // Load and apply D_rand diagonal: r[i] = diag[i*8..(i+1)*8-1] * x[i*8..(i+1)*8-1]
+        __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(diag),      _mm256_loadu_ps(x));
+        __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(diag + 8),  _mm256_loadu_ps(x + 8));
+        __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(diag + 16), _mm256_loadu_ps(x + 16));
+        __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(diag + 24), _mm256_loadu_ps(x + 24));
+
+        // Stage 1 (stride=16): butterfly between upper/lower 16-element halves
+        __m256 a0 = _mm256_add_ps(r0, r2);
+        __m256 a1 = _mm256_add_ps(r1, r3);
+        __m256 a2 = _mm256_sub_ps(r0, r2);
+        __m256 a3 = _mm256_sub_ps(r1, r3);
+
+        // Stage 2 (stride=8): butterfly between adjacent 8-element registers
+        __m256 b0 = _mm256_add_ps(a0, a1);
+        __m256 b1 = _mm256_sub_ps(a0, a1);
+        __m256 b2 = _mm256_add_ps(a2, a3);
+        __m256 b3 = _mm256_sub_ps(a2, a3);
+
+        // Stage 3 (stride=4): 128-bit half-swap, same as D=128 stage 5.
+        // permute2f128(v, v, 1) swaps [A|B] → [B|A], blend 0xF0 selects sum/diff.
+        auto s3 = [](const __m256 v) -> __m256 {
+            __m256 p = _mm256_permute2f128_ps(v, v, 1);
+            return _mm256_blend_ps(_mm256_add_ps(v, p), _mm256_sub_ps(p, v), 0xF0);
+        };
+        b0 = s3(b0); b1 = s3(b1); b2 = s3(b2); b3 = s3(b3);
+
+        // Stage 4 (stride=2): within-lane shuffle, same as D=128 stage 6.
+        // permute_ps(0x44)=[a,b,a,b], permute_ps(0xEE)=[c,d,c,d], blend 0xCC.
+        auto s4 = [](const __m256 v) -> __m256 {
+            __m256 ga = _mm256_permute_ps(v, 0x44);
+            __m256 gb = _mm256_permute_ps(v, 0xEE);
+            return _mm256_blend_ps(_mm256_add_ps(ga, gb), _mm256_sub_ps(ga, gb), 0xCC);
+        };
+        b0 = s4(b0); b1 = s4(b1); b2 = s4(b2); b3 = s4(b3);
+
+        // Stage 5 (stride=1) + 1/√D scale: same as D=128 stage 7.
+        // permute_ps(0xA0)=[a,a,c,c], permute_ps(0xF5)=[b,b,d,d], blend 0xAA.
+        const __m256 sc = _mm256_set1_ps(inv_sqrt_D_);
+        auto s5 = [&](const __m256 v) -> __m256 {
+            __m256 ga = _mm256_permute_ps(v, 0xA0);
+            __m256 gb = _mm256_permute_ps(v, 0xF5);
+            return _mm256_blend_ps(
+                _mm256_mul_ps(_mm256_add_ps(ga, gb), sc),
+                _mm256_mul_ps(_mm256_sub_ps(ga, gb), sc), 0xAA);
+        };
+        b0 = s5(b0); b1 = s5(b1); b2 = s5(b2); b3 = s5(b3);
+
+        _mm256_storeu_ps(y,      b0);
+        _mm256_storeu_ps(y + 8,  b1);
+        _mm256_storeu_ps(y + 16, b2);
+        _mm256_storeu_ps(y + 24, b3);
+    }
+
+    // D=64 SRHT via AVX2. All 64 floats fit in 8 YMM registers (ymm0..ymm7).
+    // 6 WHT butterfly stages, fully in-register with no intermediate stores.
+    //
+    // Stage 1 (stride=32): cross-register butterfly between (r0,r4)..(r3,r7).
+    //   a[i] = r[i] + r[i+4], a[i+4] = r[i] - r[i+4], for i in 0..3.
+    //
+    // Stage 2 (stride=16): cross-register butterfly between (a0,a2),(a1,a3),(a4,a6),(a5,a7).
+    //   b[0]=a0+a2, b[1]=a1+a3, b[2]=a0-a2, b[3]=a1-a3,
+    //   b[4]=a4+a6, b[5]=a5+a7, b[6]=a4-a6, b[7]=a5-a7.
+    //
+    // Stage 3 (stride=8): cross-register butterfly between adjacent pairs.
+    //   c[0]=b0+b1, c[1]=b0-b1, c[2]=b2+b3, c[3]=b2-b3,
+    //   c[4]=b4+b5, c[5]=b4-b5, c[6]=b6+b7, c[7]=b6-b7.
+    //
+    // Stages 4-6 (stride=4,2,1): same as D=32 stages 3-5, applied per-register.
+    void apply_avx2_d64(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+
+        // Load and apply D_rand diagonal
+        __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(diag),      _mm256_loadu_ps(x));
+        __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(diag + 8),  _mm256_loadu_ps(x + 8));
+        __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(diag + 16), _mm256_loadu_ps(x + 16));
+        __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(diag + 24), _mm256_loadu_ps(x + 24));
+        __m256 r4 = _mm256_mul_ps(_mm256_loadu_ps(diag + 32), _mm256_loadu_ps(x + 32));
+        __m256 r5 = _mm256_mul_ps(_mm256_loadu_ps(diag + 40), _mm256_loadu_ps(x + 40));
+        __m256 r6 = _mm256_mul_ps(_mm256_loadu_ps(diag + 48), _mm256_loadu_ps(x + 48));
+        __m256 r7 = _mm256_mul_ps(_mm256_loadu_ps(diag + 56), _mm256_loadu_ps(x + 56));
+
+        // Stage 1 (stride=32): butterfly between upper/lower 32-element halves
+        __m256 a0 = _mm256_add_ps(r0, r4); __m256 a4 = _mm256_sub_ps(r0, r4);
+        __m256 a1 = _mm256_add_ps(r1, r5); __m256 a5 = _mm256_sub_ps(r1, r5);
+        __m256 a2 = _mm256_add_ps(r2, r6); __m256 a6 = _mm256_sub_ps(r2, r6);
+        __m256 a3 = _mm256_add_ps(r3, r7); __m256 a7 = _mm256_sub_ps(r3, r7);
+
+        // Stage 2 (stride=16): butterfly between 16-element groups
+        __m256 b0 = _mm256_add_ps(a0, a2); __m256 b2 = _mm256_sub_ps(a0, a2);
+        __m256 b1 = _mm256_add_ps(a1, a3); __m256 b3 = _mm256_sub_ps(a1, a3);
+        __m256 b4 = _mm256_add_ps(a4, a6); __m256 b6 = _mm256_sub_ps(a4, a6);
+        __m256 b5 = _mm256_add_ps(a5, a7); __m256 b7 = _mm256_sub_ps(a5, a7);
+
+        // Stage 3 (stride=8): butterfly between adjacent 8-element registers
+        __m256 c0 = _mm256_add_ps(b0, b1); __m256 c1 = _mm256_sub_ps(b0, b1);
+        __m256 c2 = _mm256_add_ps(b2, b3); __m256 c3 = _mm256_sub_ps(b2, b3);
+        __m256 c4 = _mm256_add_ps(b4, b5); __m256 c5 = _mm256_sub_ps(b4, b5);
+        __m256 c6 = _mm256_add_ps(b6, b7); __m256 c7 = _mm256_sub_ps(b6, b7);
+
+        // Stage 4 (stride=4): 128-bit half-swap, same as D=32 stage 3.
+        auto s4 = [](const __m256 v) -> __m256 {
+            __m256 p = _mm256_permute2f128_ps(v, v, 1);
+            return _mm256_blend_ps(_mm256_add_ps(v, p), _mm256_sub_ps(p, v), 0xF0);
+        };
+        c0=s4(c0); c1=s4(c1); c2=s4(c2); c3=s4(c3);
+        c4=s4(c4); c5=s4(c5); c6=s4(c6); c7=s4(c7);
+
+        // Stage 5 (stride=2): within-lane shuffle, same as D=32 stage 4.
+        auto s5 = [](const __m256 v) -> __m256 {
+            __m256 ga = _mm256_permute_ps(v, 0x44);
+            __m256 gb = _mm256_permute_ps(v, 0xEE);
+            return _mm256_blend_ps(_mm256_add_ps(ga, gb), _mm256_sub_ps(ga, gb), 0xCC);
+        };
+        c0=s5(c0); c1=s5(c1); c2=s5(c2); c3=s5(c3);
+        c4=s5(c4); c5=s5(c5); c6=s5(c6); c7=s5(c7);
+
+        // Stage 6 (stride=1) + 1/√D scale: same as D=32 stage 5.
+        const __m256 sc = _mm256_set1_ps(inv_sqrt_D_);
+        auto s6 = [&](const __m256 v) -> __m256 {
+            __m256 ga = _mm256_permute_ps(v, 0xA0);
+            __m256 gb = _mm256_permute_ps(v, 0xF5);
+            return _mm256_blend_ps(
+                _mm256_mul_ps(_mm256_add_ps(ga, gb), sc),
+                _mm256_mul_ps(_mm256_sub_ps(ga, gb), sc), 0xAA);
+        };
+        c0=s6(c0); c1=s6(c1); c2=s6(c2); c3=s6(c3);
+        c4=s6(c4); c5=s6(c5); c6=s6(c6); c7=s6(c7);
+
+        _mm256_storeu_ps(y,      c0);
+        _mm256_storeu_ps(y + 8,  c1);
+        _mm256_storeu_ps(y + 16, c2);
+        _mm256_storeu_ps(y + 24, c3);
+        _mm256_storeu_ps(y + 32, c4);
+        _mm256_storeu_ps(y + 40, c5);
+        _mm256_storeu_ps(y + 48, c6);
+        _mm256_storeu_ps(y + 56, c7);
     }
 #endif // __AVX2__
 };

@@ -122,10 +122,12 @@ public:
         index_->rebuildGraphBruteForce(k_neighbors, n_threads, new_alpha, new_max_edges);
     }
 
-    void build_multi_tier(int n_threads)
+    void build_multi_tier(int n_threads, int routing_pq_m = 0)
     {
         if (!index_) throw std::runtime_error("index not built");
         (void)n_threads;  // buildMultiTier uses OMP_NUM_THREADS internally
+        if (routing_pq_m > 0)
+            index_->setRoutingPQM(routing_pq_m);
         index_->buildMultiTier();
     }
 
@@ -350,7 +352,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("new_alpha")    = -1.0f,
              nb::arg("new_max_edges") = -1)
         .def("build_multi_tier", &PyArcFlare::build_multi_tier,
-             nb::arg("n_threads") = 0)
+             nb::arg("n_threads") = 0,
+             nb::arg("routing_pq_m") = 0)
         .def("rebuild_multi_tier", &PyArcFlare::rebuild_multi_tier,
              nb::arg("k_clusters")   = 0,
              nb::arg("routing_pq_m") = 0,

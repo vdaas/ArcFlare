@@ -54,6 +54,29 @@ target_compile_options(arcflare_ext PRIVATE
   -Wall -Wextra
 )
 
+# Optional feature flags (mirror parent CMakeLists.txt options)
+option(AF_SOAR "Enable SOAR spilled orthogonality-amplified residual multi-assignment" OFF)
+option(AF_LVQ "Enable LVQ-8: encode centroid residual instead of full xrot in SQ8" OFF)
+option(AF_BATCH_LOW_DIM "Enable BeamPool batch routing for d_eff<128 (experimental)" OFF)
+option(AF_BATCH_ROUTING  "K=16 RoutingPQ vpshufb batch scoring (default ON)" ON)
+option(AF_DIST_LUT       "Accumulate L2² directly into LUT (default ON)" ON)
+option(AF_USE_GLOBAL_ROUTING "Use K=256 global PQ for coarse routing" OFF)
+option(AF_SQ8            "SQ8 symmetric int8 routing in beam loop" OFF)
+option(AF_GRAPH_ENTRY    "Skip cluster seeding; use entry_points_ directly" OFF)
+option(AF_VERSIONED_VIS  "Versioned uint16 visited array instead of bitset" OFF)
+option(AF_SEED_CAP_TOPK  "Top-k seed selection per cluster via nth_element" OFF)
+option(AF_BQ_BEAM        "BQ global-sign Hamming beam mode" OFF)
+option(AF_FP16_BEAM      "FP16 exact distance for early-termination gate" OFF)
+option(AF_PACKED         "Cache-aligned packed node overlay for beam search" OFF)
+
+foreach(_flag AF_SOAR AF_LVQ AF_BATCH_LOW_DIM AF_BATCH_ROUTING AF_DIST_LUT
+              AF_USE_GLOBAL_ROUTING AF_SQ8 AF_GRAPH_ENTRY AF_VERSIONED_VIS
+              AF_SEED_CAP_TOPK AF_BQ_BEAM AF_FP16_BEAM AF_PACKED)
+  if(${_flag})
+    target_compile_definitions(arcflare_ext PRIVATE ${_flag})
+  endif()
+endforeach()
+
 if(OpenMP_CXX_FOUND)
   target_link_libraries(arcflare_ext PRIVATE OpenMP::OpenMP_CXX)
 endif()

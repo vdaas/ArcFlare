@@ -130,6 +130,26 @@ public:
         return nearest(x);
     }
 
+    // Return the nearest centroid index excluding exclude_id.
+    // Used by SOAR to find the secondary cluster for the orthogonal residual component.
+    uint32_t nearest_public_except(const float* x, uint32_t exclude_id) const {
+        float best_dist = std::numeric_limits<float>::max();
+        uint32_t best = exclude_id; // fallback: return exclude_id if K==1
+        const float* cp = centroids_.data();
+        constexpr int PREFETCH_DIST = 24;
+        for (uint32_t k = 0; k < K_; ++k) {
+            if (k == exclude_id) continue;
+            if (k + PREFETCH_DIST < K_) {
+                const float* pp = cp + (k + PREFETCH_DIST) * D_;
+                __builtin_prefetch(pp,      0, 1);
+                __builtin_prefetch(pp + 16, 0, 1);
+            }
+            float d = l2sq(x, cp + k * D_, D_);
+            if (d < best_dist) { best_dist = d; best = k; }
+        }
+        return best;
+    }
+
     // Return the nearest centroid using the fp16 centroid cache (built lazily on first call).
     // Prefetches ahead by PREFETCH_DIST=24 centroids to hide L3 latency on large K.
     uint32_t nearest_fp16(const float* x) const {

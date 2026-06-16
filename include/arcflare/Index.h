@@ -56,39 +56,12 @@ namespace ArcFlare {
 // SearchConfig (ef, gamma, rerank_factor), these describe WHICH routing pipeline to
 // run and never vary between queries. Stored as a member to avoid re-reading the
 // process-global singleton on every search call.
-struct IndexConfig {
-    // AF_USE_GLOBAL_ROUTING: use the K=256 global PQ codebook (Stage A) for routing.
-    // More accurate per-node scores than K=16 RoutingPQ, but LUT build is 16× more work.
-    // Falls back to RoutingPQ (batch_routing) when false.
-    bool use_global_routing = false;
-
-    // AF_BATCH_ROUTING: use K=16 RoutingPQ with vpshufb batch scoring (Stage B/C).
-    // Scores all neighbors of a beam node in one 16-entry table lookup per subspace.
-    // Primary high-QPS routing path. Requires hasRoutingPQ().
-    bool batch_routing      = true;
-
-    // AF_DIST_LUT: store squared-L2 distances in the per-query LUT instead of IPs.
-    // In IP mode the beam loop computes L2 = ||q||² + ||x||² - 2·IP, requiring a
-    // per-neighbor norm gather. In dist mode the kernel accumulates L2 directly —
-    // no norm read, fewer cache misses in the beam inner loop.
-    bool dist_lut           = true;
-
-    // AF_SQ8: symmetric int8 routing (pyglass SQ8P scheme).
-    // Routes with a single signed int8 dot product (one vpdpbusd pass) instead of
-    // the RoutingPQ IP + recon-norm gather. Slightly faster at equivalent M, slightly
-    // less accurate. Requires hasSQ8().
-    bool use_sq8            = false;
-
-    // AF_GRAPH_ENTRY: skip cluster-based seeding; begin beam search from entry_points_
-    // directly. Removes the KMeans probe step — useful for indices without KMeans or
-    // to isolate the pure graph-walk cost in benchmarks.
-    bool graph_entry        = false;
-
-    // AF_VERSIONED_VIS: track visited nodes with a versioned uint16 array (stamp-based
-    // O(1) clear) instead of a bitset (O(N/64) clear). Faster per-query reset at the
-    // cost of an extra per-node uint16 load during the is-visited check.
-    bool versioned_vis      = false;
-};
+// IndexConfig: formerly held runtime-resolved bool flags from SearchConfig.
+// All code-path routing flags are now compile-time preprocessor macros:
+//   AF_USE_GLOBAL_ROUTING, AF_BATCH_ROUTING (default ON), AF_DIST_LUT (default ON),
+//   AF_SQ8, AF_GRAPH_ENTRY, AF_VERSIONED_VIS, AF_BQ_BEAM, AF_FP16_BEAM, AF_PACKED.
+// Struct retained as an empty placeholder for binary-compatibility (cfg_ member still exists).
+struct IndexConfig {};
 
 class ArcFlareIndex {
 public:
@@ -359,9 +332,6 @@ private:
 
     // Build-time invariant parameters. Read by both insert and search paths.
     Property                        prop_;
-    // Structural routing flags, resolved once from searchConfig() at index construction.
-    // Immutable after the constructor body runs.
-    IndexConfig                     cfg_;
     // 2-plane sign/magnitude quantizer. Encodes every inserted vector into Tier-1 bits.
     SignQuantizer                   bq_;
     // Structure-of-arrays graph: sign bit planes + CSR adjacency + VectorRecord flat store
@@ -464,6 +434,13 @@ private:
     std::vector<float>   sq8_norm_;           // [N] per-node ||x_rot||² for L2 assembly
     bool hasSQ8() const { return has_sq8_ && !sq8_codes_.empty(); }
 
+    // SOAR: secondary cluster assignment (Spilled Orthogonality-Amplified Residual).
+    // Each vector is assigned to a secondary cluster whose centroid is closest to the
+    // orthogonal component of the residual (residual minus its projection onto c1).
+    // Enabled at buildMultiTier time when AF_SOAR=1; persisted in mt_soar_cids.bin.
+    bool                   has_soar_      = false;
+    std::vector<uint32_t>  secondary_cid_; // [N] secondary cluster ID per vector
+
     // Global SRHT sign bits + norm_fp16, interleaved per node for cache locality.
     // Layout: [sign_bytes (tier1_n_)] [norm_fp16 (2 bytes)] [pad to bq_stride_]
     // bq_stride_ = ((tier1_n_ + 2) + 3) & ~3  (4-byte aligned)
@@ -555,6 +532,10 @@ private:
     // cluster_members_[c] = sorted list of node IDs assigned to cluster c. Used by the
     // cluster seeding step to enumerate candidate beam seeds for each probed cluster.
     mutable std::vector<std::vector<uint32_t>> cluster_members_;
+    // secondary_cluster_members_[c] = node IDs whose SOAR secondary cluster is c,
+    // sorted by L2 distance to centroid[c] (nearest first).
+    // Populated when has_soar_ is true; enables probed-cluster SOAR seeding.
+    mutable std::vector<std::vector<uint32_t>> secondary_cluster_members_;
     // cluster_neighbors_[c] = nearby cluster IDs for cluster c (precomputed inter-cluster
     // graph). Enables 2-level KMeans probe: check clusters adjacent to the top match.
     mutable std::vector<std::vector<uint32_t>> cluster_neighbors_;

@@ -26,6 +26,12 @@ class AlphaRNGPruner {
 public:
     float alpha_base;  // base strictness (Vamana alpha ≈ 1.2); higher = sparser graph
     float kappa;       // tau-scaling coefficient; 0 disables noise adaptation
+    // Angular diversity threshold (cosine of minimum angle between accepted neighbors).
+    // Candidate u is pruned if it forms an angle < arccos(angle_cos_threshold) with any
+    // already-accepted neighbor v (i.e. they point in nearly the same direction from p).
+    // -1.0 = disabled (default, no behavior change from prior versions).
+    // Recommended: 0.95 (~18°) for low-dim; 0.90 (~26°) for high-dim.
+    float angle_cos_threshold = -1.0f;
 
     AlphaRNGPruner(float alpha = 1.2f, float kap = 1.0f)
         : alpha_base(alpha), kappa(kap) {}
@@ -58,20 +64,43 @@ public:
     {
         std::vector<uint32_t> accepted;
         accepted.reserve(candidates.size());
+        // d(p, accepted[i]) — only populated when angle_cos_threshold >= 0.
+        std::vector<float> accepted_dists;
+        if (angle_cos_threshold >= 0.0f) accepted_dists.reserve(candidates.size());
+
         for (auto& [uid, d_pu] : candidates) {
             bool dominated = false;
             if (dist_fn) {
                 float threshold = pruningThreshold(d_pu, tau);
                 if (threshold > 0.0f) {
-                    for (uint32_t v : accepted) {
-                        if (dist_fn(v, uid) < threshold) {
+                    for (size_t ai = 0; ai < accepted.size(); ++ai) {
+                        float d_vu = dist_fn(accepted[ai], uid);
+                        if (d_vu < threshold) {
                             dominated = true;
                             break;
+                        }
+                        // Angle diversity (NSG-style B3): prune u if it lies within
+                        // arccos(angle_cos_threshold) of an already-accepted neighbor v.
+                        // cos(angle p->u, p->v) via law of cosines:
+                        //   cos = (d_pu² + d_pv² - d_vu²) / (2 * d_pu * d_pv)
+                        if (angle_cos_threshold >= 0.0f) {
+                            float d_pv = accepted_dists[ai];
+                            if (d_pu > 0.0f && d_pv > 0.0f) {
+                                float cos_a = (d_pu * d_pu + d_pv * d_pv - d_vu * d_vu)
+                                              / (2.0f * d_pu * d_pv);
+                                if (cos_a > angle_cos_threshold) {
+                                    dominated = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
-            if (!dominated) accepted.push_back(uid);
+            if (!dominated) {
+                accepted.push_back(uid);
+                if (angle_cos_threshold >= 0.0f) accepted_dists.push_back(d_pu);
+            }
         }
         return accepted;
     }
@@ -88,6 +117,9 @@ public:
     {
         std::vector<uint32_t> accepted;
         accepted.reserve(candidates.size());
+        // d(p, accepted[i]) — only populated when angle_cos_threshold >= 0.
+        std::vector<float> accepted_dists;
+        if (angle_cos_threshold >= 0.0f) accepted_dists.reserve(candidates.size());
         size_t inter_idx = 0;
 
         for (size_t ci = 0; ci < candidates.size(); ++ci) {
@@ -99,13 +131,30 @@ public:
             if (threshold > 0.0f) {
                 for (size_t ai = 0; ai < n_accepted; ++ai) {
                     assert(inter_idx + ai < inter_dists.size() && "inter_dists is too short for the given candidates");
-                    if (inter_dists[inter_idx + ai] < threshold) {
+                    float d_vu = inter_dists[inter_idx + ai];
+                    if (d_vu < threshold) {
                         dominated = true;
                         break;
                     }
+                    // Angle diversity (NSG-style B3): prune u if it lies within
+                    // arccos(angle_cos_threshold) of an already-accepted neighbor v.
+                    if (angle_cos_threshold >= 0.0f) {
+                        float d_pv = accepted_dists[ai];
+                        if (d_pu > 0.0f && d_pv > 0.0f) {
+                            float cos_a = (d_pu * d_pu + d_pv * d_pv - d_vu * d_vu)
+                                          / (2.0f * d_pu * d_pv);
+                            if (cos_a > angle_cos_threshold) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            if (!dominated) accepted.push_back(uid);
+            if (!dominated) {
+                accepted.push_back(uid);
+                if (angle_cos_threshold >= 0.0f) accepted_dists.push_back(d_pu);
+            }
             inter_idx += n_accepted;
         }
         return accepted;

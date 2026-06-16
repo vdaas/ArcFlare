@@ -81,6 +81,52 @@ public:
         offsets_.back() = static_cast<uint32_t>(edge_ids_.size());
     }
 
+    // Add backlinks for a batch of newly-inserted nodes and rebuild CSR in one pass.
+    // Must be called AFTER appendBatchEdges for the same batch.
+    // new_adj[i] = neighbor list for node (base_id + i); only existing nodes (< base_id)
+    // receive backlinks. A node v receives a backlink only if its current degree <
+    // max_degree (simple cap, no re-pruning — caller may run rebuildGraphSelf if needed).
+    // Complexity: O(N * avg_degree) for the full CSR rebuild.
+    void addBacklinksForBatch(
+        uint32_t base_id,
+        const std::vector<std::vector<uint32_t>>& new_adj,
+        int max_degree)
+    {
+        // Collect (v → new_id) pairs sorted by v for sequential access.
+        std::vector<std::pair<uint32_t, uint32_t>> backlinks;
+        backlinks.reserve(new_adj.size() * 8);
+        for (size_t i = 0; i < new_adj.size(); ++i) {
+            uint32_t new_id = base_id + static_cast<uint32_t>(i);
+            for (uint32_t v : new_adj[i])
+                if (v < base_id) backlinks.emplace_back(v, new_id);
+        }
+        if (backlinks.empty()) return;
+        std::sort(backlinks.begin(), backlinks.end());
+
+        // Build full adjacency list (includes newly appended nodes).
+        const size_t N = state_.size();
+        std::vector<std::vector<uint32_t>> full_adj(N);
+        for (uint32_t v = 0; v < static_cast<uint32_t>(N); ++v) {
+            uint32_t b = offsets_[v], e = offsets_[v + 1];
+            full_adj[v].assign(edge_ids_.begin() + b, edge_ids_.begin() + e);
+        }
+
+        // Insert backlinks, capped at max_degree per node.
+        size_t bi = 0;
+        while (bi < backlinks.size()) {
+            uint32_t v = backlinks[bi].first;
+            size_t bj = bi;
+            while (bj < backlinks.size() && backlinks[bj].first == v) ++bj;
+            for (size_t k = bi; k < bj; ++k) {
+                if (static_cast<int>(full_adj[v].size()) < max_degree)
+                    full_adj[v].push_back(backlinks[k].second);
+            }
+            bi = bj;
+        }
+
+        resetEdges(full_adj);
+    }
+
     // Bulk-replace all CSR edges from an adjacency list. Rebuilds offsets_ and edge_ids_.
     // adj.size() must equal state_.size(). Used by applyPermutation() and rebuild().
     void resetEdges(const std::vector<std::vector<uint32_t>>& adj) {

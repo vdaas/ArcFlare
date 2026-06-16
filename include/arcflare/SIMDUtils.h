@@ -125,4 +125,52 @@ inline float l2_sq_f32_fp16(const float* __restrict__ a,
 #endif
 }
 
+// 4-way batch squared L2: float32 query vs four fp16 DB vectors simultaneously.
+// Amortises the query load across 4 DB vectors; AVX-512F processes 16 fp16/iter per vector.
+// out[0..3] receive the four squared distances.
+inline void l2_sq_f32_fp16_4x(const float* __restrict__ q,
+                               const uint16_t* __restrict__ x0,
+                               const uint16_t* __restrict__ x1,
+                               const uint16_t* __restrict__ x2,
+                               const uint16_t* __restrict__ x3,
+                               int D, float* __restrict__ out) {
+#if defined(__AVX512F__)
+    out[0] = out[1] = out[2] = out[3] = 0.f;
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= D; i += 16) {
+        __m512 qv  = _mm512_loadu_ps(q + i);
+        __m512 d0  = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x0 + i))));
+        __m512 d1  = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x1 + i))));
+        __m512 d2  = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x2 + i))));
+        __m512 d3  = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x3 + i))));
+        s0 = _mm512_fmadd_ps(d0, d0, s0);
+        s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2);
+        s3 = _mm512_fmadd_ps(d3, d3, s3);
+    }
+    out[0] = _mm512_reduce_add_ps(s0);
+    out[1] = _mm512_reduce_add_ps(s1);
+    out[2] = _mm512_reduce_add_ps(s2);
+    out[3] = _mm512_reduce_add_ps(s3);
+    for (; i < D; ++i) {
+        float qa = q[i];
+        float e0 = qa - fp16_to_float(x0[i]); out[0] += e0 * e0;
+        float e1 = qa - fp16_to_float(x1[i]); out[1] += e1 * e1;
+        float e2 = qa - fp16_to_float(x2[i]); out[2] += e2 * e2;
+        float e3 = qa - fp16_to_float(x3[i]); out[3] += e3 * e3;
+    }
+#else
+    out[0] = out[1] = out[2] = out[3] = 0.f;
+    for (int i = 0; i < D; ++i) {
+        float qa = q[i];
+        float e0 = qa - fp16_to_float(x0[i]); out[0] += e0 * e0;
+        float e1 = qa - fp16_to_float(x1[i]); out[1] += e1 * e1;
+        float e2 = qa - fp16_to_float(x2[i]); out[2] += e2 * e2;
+        float e3 = qa - fp16_to_float(x3[i]); out[3] += e3 * e3;
+    }
+#endif
+}
+
 } // namespace ArcFlare

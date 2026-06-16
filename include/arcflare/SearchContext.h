@@ -174,6 +174,12 @@ struct SearchContext {
     std::vector<int8_t> adc_int8;                               // int8 query per slot [SLOTS × D]
     std::array<AsymDistSlotMeta, ASYMDIST_SLOTS> adc_meta;      // metadata for each cached slot
 
+    // LVQ per-cluster SQ8 cache: when AF_LVQ=ON, the SQ8-encoded query depends on the active
+    // centroid (encode(q - c_i) differs per cluster). We cache it alongside the ADC state so
+    // sq8Dist stays accurate across cluster switches without re-encoding on every visit.
+    std::vector<int8_t> adc_sq8;                                // SQ8 query per slot [SLOTS × sq8_dim_align_]
+    std::array<float, ASYMDIST_SLOTS> adc_sq8_max = {};         // max_abs per slot (for sq8Dist scale)
+
     // SQ8 routing
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
 

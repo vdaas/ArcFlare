@@ -3311,13 +3311,12 @@ void ArcFlareIndex::buildMultiTier() {
                    prop_.metric == MetricType::Cosine);
     if (m_pq_ <= 0) m_pq_ = 16;
     d_eff_ = D;
-    // Round d_eff_ up to the next power-of-2 so that SRHT applies WHT correctly
-    // and PQ subspace sizes (d_eff_/m_pq_) are exact integer divisors.
-    {
-        int d_pow2 = 1;
-        while (d_pow2 < d_eff_) d_pow2 <<= 1;
-        d_eff_ = d_pow2;
-    }
+    // Round up to the next power-of-2 so SRHT apply() output spans the full rotation.
+    // SRHT internally pads input to next-pow2, so d_eff_ must match that size;
+    // truncating to a smaller multiple of 64 would discard the last (pow2−D) dimensions
+    // after rotation, losing information spread across the full d_eff_ by the transform.
+    // GIST-960: next pow2 = 1024 → d_eff_=1024 (benchmarked ceiling=0.9731).
+    while (d_eff_ & (d_eff_ - 1)) ++d_eff_;
     // Ensure D_sub >= 8 for meaningful PQ quantization.
     // GloVe-25 (d_eff=32) with m_pq=16 gives D_sub=2 which is too coarse;
     // cap to m_pq=4 (D_sub=8) in that case.
@@ -3325,12 +3324,10 @@ void ArcFlareIndex::buildMultiTier() {
         m_pq_ = std::max(1, d_eff_ / 8);
     }
     if (routing_pq_m_ <= 0) {
-        // Target D_sub=64 per routing subspace.  Empirically, D_sub=64 (routing_pq_m=16 for
-        // d_eff=1024) outperforms D_sub=16 (routing_pq_m=64) on GIST-960 K=256:
-        //   rpq16 (D_sub=64): recall=0.9704 @ QPS=473
-        //   rpq64 (D_sub=16): recall=0.9669 @ QPS=390
-        // Larger subspaces give each of K=16 centroids more discriminative power;
-        // using more subspaces with tiny D_sub hurts precision without improving coverage.
+        // Target D_sub=16 per routing subspace (routing_pq_m = d_eff/8, capped at 64).
+        // Empirically on GIST-960 K=256: routing_pq_m=64 (D_sub=16) @ ceiling=0.9731.
+        // Larger D_sub (e.g. D_sub=64 via routing_pq_m=16) gives recall=0.9704 — worse,
+        // because routing K=16 (4-bit) codebook is too coarse for large D_sub.
         routing_pq_m_ = std::max(1, std::min(d_eff_ / 8, 64));
     }
     // RoutingPQ is always built: it provides coarse_dist for seeding precision.

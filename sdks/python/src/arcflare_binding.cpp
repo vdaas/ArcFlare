@@ -116,10 +116,12 @@ public:
         index_->saveMultiTier(dir);
     }
 
-    void rebuild_brute_force(int k_neighbors, int n_threads, float new_alpha, int new_max_edges)
+    void rebuild_brute_force(int k_neighbors, int n_threads, float new_alpha, int new_max_edges,
+                              int k_cross = 0, int n_check = 0)
     {
         if (!index_) throw std::runtime_error("index not built");
-        index_->rebuildGraphBruteForce(k_neighbors, n_threads, new_alpha, new_max_edges);
+        index_->rebuildGraphBruteForce(k_neighbors, n_threads, new_alpha, new_max_edges,
+                                        k_cross, n_check);
     }
 
     void build_multi_tier(int n_threads, int routing_pq_m = 0)
@@ -148,6 +150,12 @@ public:
     {
         if (!index_) throw std::runtime_error("index not built");
         index_->rebuildGraphSelf(k_search, gamma, n_threads, new_alpha, new_max_edges);
+    }
+
+    void rebuild_routing_pq(int routing_pq_m)
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        index_->rebuildRoutingPQ(routing_pq_m);
     }
 
     void compact_tombstones()
@@ -356,7 +364,9 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,
              nb::arg("new_alpha")    = -1.0f,
-             nb::arg("new_max_edges") = -1)
+             nb::arg("new_max_edges") = -1,
+             nb::arg("k_cross")      = 0,
+             nb::arg("n_check")      = 0)
         .def("build_multi_tier", &PyArcFlare::build_multi_tier,
              nb::arg("n_threads") = 0,
              nb::arg("routing_pq_m") = 0)
@@ -370,6 +380,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("n_threads")    = 0,
              nb::arg("new_alpha")    = -1.0f,
              nb::arg("new_max_edges") = -1)
+        .def("rebuild_routing_pq", &PyArcFlare::rebuild_routing_pq,
+             nb::arg("routing_pq_m") = 0)
         .def("reorder_locality", &PyArcFlare::reorder_locality,
              nb::arg("mode") = "gorder")
         .def("compact_tombstones", &PyArcFlare::compact_tombstones,

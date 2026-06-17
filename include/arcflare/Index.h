@@ -311,12 +311,19 @@ public:
     void rebuildGraphBruteForce(int   k_neighbors  = 64,
                                 int   n_threads    = 16,
                                 float new_alpha    = -1.0f,
-                                int   new_max_edges = -1);
+                                int   new_max_edges = -1,
+                                int   k_cross       = 0,
+                                int   n_check       = 0);
 
     // Scan raw_flat_ for zero-norm entries and set tombstones on those nodes.
     // Repairs indices built by older code that failed to call remove() on deleted entries.
     // Returns the number of newly tombstoned nodes (0 if the index is healthy).
     int fixHoleTombstones();
+
+    // Re-train RoutingPQ codebook and re-encode all nodes with a new routing_pq_m.
+    // KMeans, tier-2 PQ, SQ8, and graph edges are unchanged.
+    // Requires has_multi_tier_ == true. Pass 0 to keep current routing_pq_m_.
+    void rebuildRoutingPQ(int new_routing_pq_m = 0);
 
 private:
     // Assemble a SearchParameters from searchConfig() and per-index member values.

@@ -16,35 +16,59 @@
 namespace ArcFlare {
 
 // Squared L2 distance between two float32 vectors of dimension D.
-// ISA dispatch (compile-time): AVX-512F (4-acc, 64 floats/iter) > AVX2+FMA (4-acc, 32 floats/iter) > scalar.
+// ISA dispatch (compile-time): AVX-512F (8-acc, 128 floats/iter) > AVX2+FMA (4-acc, 32 floats/iter) > scalar.
 inline float l2_sq(const float* __restrict__ a, const float* __restrict__ b, int D) {
 #if defined(__AVX512F__)
     __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
     __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    __m512 s4 = _mm512_setzero_ps(), s5 = _mm512_setzero_ps();
+    __m512 s6 = _mm512_setzero_ps(), s7 = _mm512_setzero_ps();
     int i = 0;
+    // 8-acc: 128 floats/iter — 8 chains × 0.5cy/FMA = 4cy/iter = FMA latency → 100% util.
+    // D=960: 7 full iters (896) then 1×64-element fallback (64) = 960 exact. No scalar tail.
+    for (; i + 128 <= D; i += 128) {
+        __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),       _mm512_loadu_ps(b + i));
+        __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16),  _mm512_loadu_ps(b + i + 16));
+        __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 32),  _mm512_loadu_ps(b + i + 32));
+        __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 48),  _mm512_loadu_ps(b + i + 48));
+        __m512 d4 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 64),  _mm512_loadu_ps(b + i + 64));
+        __m512 d5 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 80),  _mm512_loadu_ps(b + i + 80));
+        __m512 d6 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 96),  _mm512_loadu_ps(b + i + 96));
+        __m512 d7 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 112), _mm512_loadu_ps(b + i + 112));
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2); s3 = _mm512_fmadd_ps(d3, d3, s3);
+        s4 = _mm512_fmadd_ps(d4, d4, s4); s5 = _mm512_fmadd_ps(d5, d5, s5);
+        s6 = _mm512_fmadd_ps(d6, d6, s6); s7 = _mm512_fmadd_ps(d7, d7, s7);
+    }
+    // Fold upper 4 accumulators into lower 4 before the smaller-tile fallback loops.
+    s0 = _mm512_add_ps(s0, s4); s1 = _mm512_add_ps(s1, s5);
+    s2 = _mm512_add_ps(s2, s6); s3 = _mm512_add_ps(s3, s7);
     for (; i + 64 <= D; i += 64) {
         __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i));
         __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16));
         __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32));
         __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 48), _mm512_loadu_ps(b + i + 48));
-        s0 = _mm512_fmadd_ps(d0, d0, s0);
-        s1 = _mm512_fmadd_ps(d1, d1, s1);
-        s2 = _mm512_fmadd_ps(d2, d2, s2);
-        s3 = _mm512_fmadd_ps(d3, d3, s3);
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2); s3 = _mm512_fmadd_ps(d3, d3, s3);
     }
     for (; i + 32 <= D; i += 32) {
         __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i));
         __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16));
-        s0 = _mm512_fmadd_ps(d0, d0, s0);
-        s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
     }
     for (; i + 16 <= D; i += 16) {
         __m512 d = _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
         s0 = _mm512_fmadd_ps(d, d, s0);
     }
-    float r = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
-    for (; i < D; ++i) { float d = a[i] - b[i]; r += d * d; }
-    return r;
+    // Masked tail: D % 16 != 0. maskz_loadu_ps zeroes non-loaded lanes →
+    // d=0 for those lanes → fmadd(0,0,s0)=s0, no spurious contribution.
+    if (i < D) {
+        __mmask16 mask = (__mmask16)((1u << (D - i)) - 1);
+        __m512 d = _mm512_sub_ps(_mm512_maskz_loadu_ps(mask, a + i),
+                                 _mm512_maskz_loadu_ps(mask, b + i));
+        s0 = _mm512_fmadd_ps(d, d, s0);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
 #elif defined(__AVX2__)
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
     __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
@@ -81,7 +105,8 @@ inline float l2_sq(const float* __restrict__ a, const float* __restrict__ b, int
 
 // Squared L2 between float32 query `a` and fp16-packed database vector `x` (dimension D).
 // Used for exact reranking against the fp16 raw_flat_ store.
-// AVX-512F: 4-acc 64 fp16/iter (D=960: 15 iters exact). Hides 4-cycle FMA latency with 4 chains.
+// AVX-512F: 8-acc 128 fp16/iter (D=960: 7 full iters + 1×64 fallback = 960 exact). 100% FMA util.
+//           On Zen4: vcvtph2ps 2/cycle + FMA 2/cycle → both pipes saturated with 8 chains.
 // F16C path: 4-acc 32 fp16/iter (D=960: 30 iters exact). Same FMA-chain depth benefit.
 // The ~0.1% precision loss from fp16 is acceptable for ranking (comparison-only; not used as a final score).
 inline float l2_sq_f32_fp16(const float* __restrict__ a,
@@ -89,9 +114,34 @@ inline float l2_sq_f32_fp16(const float* __restrict__ a,
 #if defined(__AVX512F__)
     __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
     __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    __m512 s4 = _mm512_setzero_ps(), s5 = _mm512_setzero_ps();
+    __m512 s6 = _mm512_setzero_ps(), s7 = _mm512_setzero_ps();
     int i = 0;
-    // 4-acc: 64 fp16/iter — 4 independent FMA chains saturate the 4-cycle FMA latency.
-    // D=960 is exactly divisible by 64 (15 iterations, no residual).
+    // 8-acc: 128 fp16/iter — D=960: 7 full iters (896) + 1×64-element fallback = 960 exact.
+    for (; i + 128 <= D; i += 128) {
+        __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
+        __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 16))));
+        __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 32),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 32))));
+        __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 48),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 48))));
+        __m512 d4 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 64),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 64))));
+        __m512 d5 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 80),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 80))));
+        __m512 d6 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 96),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 96))));
+        __m512 d7 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 112),
+                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 112))));
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2); s3 = _mm512_fmadd_ps(d3, d3, s3);
+        s4 = _mm512_fmadd_ps(d4, d4, s4); s5 = _mm512_fmadd_ps(d5, d5, s5);
+        s6 = _mm512_fmadd_ps(d6, d6, s6); s7 = _mm512_fmadd_ps(d7, d7, s7);
+    }
+    s0 = _mm512_add_ps(s0, s4); s1 = _mm512_add_ps(s1, s5);
+    s2 = _mm512_add_ps(s2, s6); s3 = _mm512_add_ps(s3, s7);
     for (; i + 64 <= D; i += 64) {
         __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),
                         _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));

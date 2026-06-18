@@ -303,11 +303,65 @@ inline void build_tier2_lut_fast_m(const float* q_res, int M,
 
 // Evaluate tier-2 ADC: Σ_{sub=0}^{M-1} lut[sub * 256 + tier2[sub]].
 // tier2[sub] is the 8-bit PQ code (0..255) for subspace sub.
+// AVX-512F: _mm512_i32gather_ps processes 16 subspaces per instruction (M=16: one gather).
+// AVX2: _mm256_i32gather_ps processes 8 subspaces per instruction.
+// Index per lane: sub*256 + tier2[sub]; stride=4 bytes (scale=4 in gather).
 inline float tier2_adc_pq_m(const float* lut, const uint8_t* tier2, int M) {
+#if defined(__AVX512F__)
+    __m512 acc512 = _mm512_setzero_ps();
+    int sub = 0;
+    for (; sub + 16 <= M; sub += 16) {
+        __m512i vbase = _mm512_set_epi32(
+            (sub+15)*256, (sub+14)*256, (sub+13)*256, (sub+12)*256,
+            (sub+11)*256, (sub+10)*256, (sub+9)*256,  (sub+8)*256,
+            (sub+7)*256,  (sub+6)*256,  (sub+5)*256,  (sub+4)*256,
+            (sub+3)*256,  (sub+2)*256,  (sub+1)*256,  (sub+0)*256);
+        __m512i vt2 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(tier2 + sub)));
+        __m512i idx = _mm512_add_epi32(vbase, vt2);
+        acc512 = _mm512_add_ps(acc512, _mm512_i32gather_ps(idx, lut, 4));
+    }
+    float r = _mm512_reduce_add_ps(acc512);
+    __m256 acc256 = _mm256_setzero_ps();
+    for (; sub + 8 <= M; sub += 8) {
+        __m256i vbase = _mm256_set_epi32(
+            (sub+7)*256, (sub+6)*256, (sub+5)*256, (sub+4)*256,
+            (sub+3)*256, (sub+2)*256, (sub+1)*256, (sub+0)*256);
+        __m256i vt2 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(tier2 + sub)));
+        __m256i idx = _mm256_add_epi32(vbase, vt2);
+        acc256 = _mm256_add_ps(acc256, _mm256_i32gather_ps(lut, idx, 4));
+    }
+    __m128 lo = _mm256_castps256_ps128(acc256), hi = _mm256_extractf128_ps(acc256, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    r += _mm_cvtss_f32(s);
+    for (; sub < M; ++sub) r += lut[(size_t)sub * 256 + tier2[sub]];
+    return r;
+#elif defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    int sub = 0;
+    for (; sub + 8 <= M; sub += 8) {
+        __m256i vbase = _mm256_set_epi32(
+            (sub+7)*256, (sub+6)*256, (sub+5)*256, (sub+4)*256,
+            (sub+3)*256, (sub+2)*256, (sub+1)*256, (sub+0)*256);
+        __m256i vt2 = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i*)(tier2 + sub)));
+        __m256i idx = _mm256_add_epi32(vbase, vt2);
+        acc = _mm256_add_ps(acc, _mm256_i32gather_ps(lut, idx, 4));
+    }
+    __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float r = _mm_cvtss_f32(s);
+    for (; sub < M; ++sub) r += lut[(size_t)sub * 256 + tier2[sub]];
+    return r;
+#else
     float sum = 0.f;
     for (int sub = 0; sub < M; ++sub)
         sum += lut[(size_t)sub * 256 + tier2[sub]];
     return sum;
+#endif
 }
 
 } // namespace ArcFlare

@@ -1996,9 +1996,27 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 }
             } else if (!raw_flat_.empty()) {
                 const size_t ns = scored.size();
+                // SEED_PFAH=16: D=960 fp16 = 30 cache lines; compute ~240 cycles/batch-of-4;
+                // 4 batches ahead hides ~960 cycles of DRAM latency per vector.
+                constexpr int SEED_PFAH = 16;
+                const int n_cl_s = (Draw * 2 + 63) / 64;
+                auto pf_seed = [&](size_t idx) __attribute__((always_inline)) {
+                    if (idx >= ns) return;
+                    uint32_t pid = scored[idx].id;
+                    if (pid < static_cast<uint32_t>(N) &&
+                        static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
+                        const uint16_t* pp = raw_flat_.data() + static_cast<size_t>(pid) * Draw;
+                        for (int cl = 0; cl < n_cl_s; ++cl)
+                            __builtin_prefetch(pp + 32 * cl, 0, 1);
+                    }
+                };
+                // Prime the prefetch pipeline for the first SEED_PFAH vectors.
+                for (int pf = 0; pf < SEED_PFAH; ++pf) pf_seed(pf);
                 size_t ni = 0;
                 float bd[4];
                 for (; ni + 4 <= ns; ni += 4) {
+                    // Advance prefetch: issue 4 vectors at ni+SEED_PFAH.
+                    for (int k = 0; k < 4; ++k) pf_seed(ni + SEED_PFAH + k);
                     if (scored[ni].id   < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni].id)   * Draw + Draw <= raw_flat_.size() &&
                         scored[ni+1].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+1].id) * Draw + Draw <= raw_flat_.size() &&
                         scored[ni+2].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+2].id) * Draw + Draw <= raw_flat_.size() &&

@@ -19,6 +19,9 @@
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
+#if defined(__AVX512F__) || defined(__AVX2__)
+#  include <immintrin.h>
+#endif
 #include <utility>
 #include "arcflare/AsymDistTable.h"    // ArcFlare::AsymDistQueryState
 #include "arcflare/RoutingPQ.h"   // ArcFlare::RoutingPQLUT
@@ -64,7 +67,23 @@ struct BeamPool {
     inline bool insert(uint32_t u, float dist) {
         if (size_ == capacity_ && dist >= data_[size_ - 1].dist) return false;
         int lo = find_bsearch(dist);
-        std::memmove(&data_[lo + 1], &data_[lo], (size_ - lo) * sizeof(Node));
+        int n  = size_ - lo;
+        // Shift data_[lo..lo+n-1] right by one Node (8 bytes). Process backwards to handle overlap.
+#if defined(__AVX512F__)
+        { int i = lo + n;
+          for (; i - lo >= 8; i -= 8)
+              _mm512_storeu_si512((__m512i*)(&data_[i - 7]),
+                                  _mm512_loadu_si512((__m512i*)(&data_[i - 8])));
+          for (; i > lo; --i) data_[i] = data_[i - 1]; }
+#elif defined(__AVX2__)
+        { int i = lo + n;
+          for (; i - lo >= 4; i -= 4)
+              _mm256_storeu_si256((__m256i*)(&data_[i - 3]),
+                                  _mm256_loadu_si256((__m256i*)(&data_[i - 4])));
+          for (; i > lo; --i) data_[i] = data_[i - 1]; }
+#else
+        std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+#endif
         data_[lo] = {u, dist};
         if (size_ < capacity_) ++size_;
         if (lo < cur_) cur_ = lo;

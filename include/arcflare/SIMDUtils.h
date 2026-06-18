@@ -16,12 +16,22 @@
 namespace ArcFlare {
 
 // Squared L2 distance between two float32 vectors of dimension D.
-// ISA dispatch (compile-time): AVX-512F (2-acc, 32 floats/iter) > AVX2+FMA (4-acc, 32 floats/iter) > scalar.
+// ISA dispatch (compile-time): AVX-512F (4-acc, 64 floats/iter) > AVX2+FMA (4-acc, 32 floats/iter) > scalar.
 inline float l2_sq(const float* __restrict__ a, const float* __restrict__ b, int D) {
 #if defined(__AVX512F__)
-    __m512 s0 = _mm512_setzero_ps();
-    __m512 s1 = _mm512_setzero_ps();
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
     int i = 0;
+    for (; i + 64 <= D; i += 64) {
+        __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i));
+        __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16));
+        __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32));
+        __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 48), _mm512_loadu_ps(b + i + 48));
+        s0 = _mm512_fmadd_ps(d0, d0, s0);
+        s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2);
+        s3 = _mm512_fmadd_ps(d3, d3, s3);
+    }
     for (; i + 32 <= D; i += 32) {
         __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i));
         __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16));
@@ -32,7 +42,7 @@ inline float l2_sq(const float* __restrict__ a, const float* __restrict__ b, int
         __m512 d = _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
         s0 = _mm512_fmadd_ps(d, d, s0);
     }
-    float r = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    float r = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
     for (; i < D; ++i) { float d = a[i] - b[i]; r += d * d; }
     return r;
 #elif defined(__AVX2__)

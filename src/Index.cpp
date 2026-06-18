@@ -346,6 +346,12 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
     if (graph_->size() > 1) {
         graph_->finalizeCSR();
 
+        // Populate entry_points_ on first use so route() has valid seeds.
+        // insert() is called one-by-one; unlike insertBatch(), it never refreshed
+        // entry_points_, leaving it empty and making all route() calls return nothing.
+        if (entry_points_.empty())
+            entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
+
         auto cand_ids = searcher_.route(bq_buf.data(),
             std::min(prop_.max_edges, static_cast<int>(graph_->size()) - 1),
             *graph_, entry_points_);
@@ -365,8 +371,35 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
         };
         auto pruned = pruner_.prune(candidates, bq_.tau(), dist_fn);
         graph_->setNeighbors(new_id, pruned);
+
+        // Backlinks: add new_id to each neighbor's adjacency list so that future
+        // routing from old nodes can reach newly-inserted nodes. Without this,
+        // the directed graph degrades to a star (all nodes → node 0), making
+        // recall nearly zero for sequential insert() builds.
+        // Copy the neighbor list first — setNeighbors() shifts CSR offsets,
+        // which would invalidate a live NeighborView for new_id.
+        // No degree cap here: navigability requires all nodes be reachable; the
+        // caller can run rebuildGraphSelf() later to prune excess backlinks.
+        {
+            auto view = graph_->getNeighbors(new_id);
+            std::vector<uint32_t> nbrs(view.begin(), view.end());
+            for (uint32_t nbr : nbrs) {
+                auto vw = graph_->getNeighbors(nbr);
+                std::vector<uint32_t> updated(vw.begin(), vw.end());
+                updated.push_back(new_id);
+                graph_->setNeighbors(nbr, updated);
+            }
+        }
+
+        // Periodically refresh entry_points_ to keep them representative as the
+        // graph grows — mirrors insertBatch()'s end-of-phase refresh pattern.
+        if (graph_->size() % static_cast<size_t>(std::max(1, prop_.n_entry_points * 4)) == 0)
+            entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     } else {
         graph_->finalizeCSR();
+        // Seed entry_points_ from the very first node so subsequent inserts
+        // and searches have a valid traversal start point.
+        entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     }
     return new_id;
 }

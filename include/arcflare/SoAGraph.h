@@ -453,6 +453,17 @@ public:
         if (static_cast<size_t>(node_id) + 1 < offsets_.size())
             __builtin_prefetch(edge_ids_.data() + offsets_[node_id], 0, 2);
     }
+    // Prefetch all 4 cache lines (256 bytes) covering a full M=64 neighbor list.
+    // HW prefetcher does not help for random DRAM access; issue all lines explicitly.
+    void prefetchNeighborsFull(uint32_t node_id) const {
+        if (static_cast<size_t>(node_id) + 1 < offsets_.size()) {
+            const uint32_t* p = edge_ids_.data() + offsets_[node_id];
+            __builtin_prefetch(p,       0, 2);
+            __builtin_prefetch(p + 16,  0, 2);
+            __builtin_prefetch(p + 32,  0, 2);
+            __builtin_prefetch(p + 48,  0, 2);
+        }
+    }
     void prefetchOffset(uint32_t node_id) const {
         if (static_cast<size_t>(node_id) + 1 < offsets_.size())
             __builtin_prefetch(&offsets_[node_id], 0, 3);

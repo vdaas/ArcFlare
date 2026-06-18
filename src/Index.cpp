@@ -2241,8 +2241,18 @@ seeds_done:
                         }
                     }
                 }
-                if (use_packed) graph_->prefetchPackedNode(nxt);
-                else            graph_->prefetchNeighbors(nxt);
+                if (use_packed)         graph_->prefetchPackedNode(nxt);
+                else if (use_fp16_beam) graph_->prefetchNeighborsFull(nxt);
+                else                    graph_->prefetchNeighbors(nxt);
+                // fp16 beam: also issue second-level neighbor-list lookahead (4 lines each).
+                if (use_fp16_beam) {
+                    for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                        if (!BeamPool::checked(lp.data_[p].id)) {
+                            graph_->prefetchNeighborsFull(BeamPool::rawid(lp.data_[p].id));
+                            break;
+                        }
+                    }
+                }
             }
             results.push_back({dx, x});
             ++n_visits;
@@ -2313,8 +2323,19 @@ seeds_done:
                 // lp.cur_ to a newly inserted node with better distance.
                 if (lp.cur_ < lp.size_) {
                     uint32_t new_front = BeamPool::rawid(lp.data_[lp.cur_].id);
-                    if (new_front != nxt_prefetched)
+                    if (new_front != nxt_prefetched) {
                         prefetch_vec(new_front);
+                        graph_->prefetchNeighborsFull(new_front);
+                        nxt_prefetched = new_front;
+                    }
+                    // Second-level lookahead: prefetch the 2nd-best unchecked node's
+                    // neighbor list (all 4 cache lines) to overlap DRAM latency.
+                    for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                        if (!BeamPool::checked(lp.data_[p].id)) {
+                            graph_->prefetchNeighborsFull(BeamPool::rawid(lp.data_[p].id));
+                            break;
+                        }
+                    }
                 }
                 continue;
             }

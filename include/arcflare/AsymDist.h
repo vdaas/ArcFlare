@@ -224,8 +224,19 @@ inline int32_t dot_s8_s8(const int8_t* __restrict__ x,
     for (; i < D; ++i) dot += (int32_t)x[i] * (int32_t)y[i];
     return dot;
 #elif defined(__AVX2__)
-    __m256i acc = _mm256_setzero_si256();
+    // 2x unrolled: two independent acc chains hide the 3-cycle vpmaddwd latency.
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
     int i = 0;
+    for (; i + 32 <= D; i += 32) {
+        __m256i xa = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(x + i)));
+        __m256i ya = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(y + i)));
+        __m256i xb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(x + i + 16)));
+        __m256i yb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(y + i + 16)));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(xa, ya));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(xb, yb));
+    }
+    __m256i acc = _mm256_add_epi32(acc0, acc1);
     for (; i + 16 <= D; i += 16) {
         __m256i xv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(x + i)));
         __m256i yv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(y + i)));
@@ -257,8 +268,14 @@ inline int32_t dot_s8_s8(const int8_t* __restrict__ x,
 // Both eliminate the per-element std::lround (which manipulates MXCSR, ~15 cycles/call).
 inline float sq8_encode_sym(const float* __restrict__ v, int8_t* __restrict__ out, int D) {
 #if defined(__AVX512F__)
-    __m512 vmax = _mm512_setzero_ps();
+    // Pass 1: max|v|. 2x unrolled: two independent vmax chains hide 4-cycle vpsmaxps latency.
+    __m512 vmax0 = _mm512_setzero_ps(), vmax1 = _mm512_setzero_ps();
     int i = 0;
+    for (; i + 32 <= D; i += 32) {
+        vmax0 = _mm512_max_ps(vmax0, _mm512_abs_ps(_mm512_loadu_ps(v + i)));
+        vmax1 = _mm512_max_ps(vmax1, _mm512_abs_ps(_mm512_loadu_ps(v + i + 16)));
+    }
+    __m512 vmax = _mm512_max_ps(vmax0, vmax1);
     for (; i + 16 <= D; i += 16)
         vmax = _mm512_max_ps(vmax, _mm512_abs_ps(_mm512_loadu_ps(v + i)));
     float mx = _mm512_reduce_max_ps(vmax);
@@ -268,7 +285,16 @@ inline float sq8_encode_sym(const float* __restrict__ v, int8_t* __restrict__ ou
     const __m512  vinv = _mm512_set1_ps(inv);
     const __m512i vhi  = _mm512_set1_epi32(127);
     const __m512i vlo  = _mm512_set1_epi32(-127);
+    // Pass 2: scale + clamp + pack. 2x unrolled for instruction-level parallelism.
     i = 0;
+    for (; i + 32 <= D; i += 32) {
+        __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(v + i),      vinv));
+        __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(v + i + 16), vinv));
+        q0 = _mm512_max_epi32(vlo, _mm512_min_epi32(q0, vhi));
+        q1 = _mm512_max_epi32(vlo, _mm512_min_epi32(q1, vhi));
+        _mm_storeu_si128((__m128i*)(out + i),      _mm512_cvtsepi32_epi8(q0));
+        _mm_storeu_si128((__m128i*)(out + i + 16), _mm512_cvtsepi32_epi8(q1));
+    }
     for (; i + 16 <= D; i += 16) {
         __m512i q = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(v + i), vinv));
         q = _mm512_max_epi32(vlo, _mm512_min_epi32(q, vhi));

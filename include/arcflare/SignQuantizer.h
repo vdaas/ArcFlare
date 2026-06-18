@@ -102,6 +102,21 @@ class SignQuantizer {
 
     const float tau_raw = tau_ * sigma_;
     std::memset(out_bq, 0, static_cast<size_t>(words_) * 2 * sizeof(uint64_t));
+#if defined(__AVX512F__)
+    // dim_ is a multiple of 64 (⇒ multiple of 16).
+    // _mm512_cmp_ps_mask extracts 16 comparison results as a __mmask16 in one instruction.
+    // 4 masks × 16 bits = 64 bits fills each uint64 word pair exactly.
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vtau  = _mm512_set1_ps(tau_raw);
+    for (int i = 0; i < dim_; i += 16) {
+        __m512    v  = _mm512_loadu_ps(rotated.data() + i);
+        __mmask16 sm = _mm512_cmp_ps_mask(v, vzero, _CMP_LT_OS);              // v < 0
+        __mmask16 mm = _mm512_cmp_ps_mask(_mm512_abs_ps(v), vtau, _CMP_GT_OS); // |v| > tau
+        int word = i / 64, bit = i % 64;
+        out_bq[word * 2]     |= (uint64_t)(uint16_t)sm << bit;
+        out_bq[word * 2 + 1] |= (uint64_t)(uint16_t)mm << bit;
+    }
+#else
     for (int i = 0; i < dim_; i++) {
       float x = rotated[i];
       if (x < 0.0f)
@@ -109,6 +124,7 @@ class SignQuantizer {
       if (std::abs(x) > tau_raw)
         out_bq[i / 64 * 2 + 1] |= (uint64_t(1) << (i % 64));  // mag word
     }
+#endif
   }
 
   // Calibrate tau empirically from a sample of vector pairs.

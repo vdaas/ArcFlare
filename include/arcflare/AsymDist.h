@@ -250,7 +250,70 @@ inline int32_t dot_s8_s8(const int8_t* __restrict__ x,
 // Scale = 127 / max(|v[i]|): maps the largest-magnitude component to exactly ±127.
 // Symmetric range [-127, 127] (not [-128, 127]) preserves the dot_s8_s8 symmetry invariant.
 // Returns mx = max(|v[i]|) so the caller can recover true distances from int8 dot products.
+//
+// AVX-512F: 16 floats/iter — pass-1 uses _mm512_abs_ps + reduce_max; pass-2 uses
+//   cvtps_epi32 (round-to-nearest-even) + cvtsepi32_epi8 (saturating pack).
+// AVX2: 8 floats/iter — pass-1 via andnot abs trick; pass-2 via packs_epi32+packs_epi16.
+// Both eliminate the per-element std::lround (which manipulates MXCSR, ~15 cycles/call).
 inline float sq8_encode_sym(const float* __restrict__ v, int8_t* __restrict__ out, int D) {
+#if defined(__AVX512F__)
+    __m512 vmax = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= D; i += 16)
+        vmax = _mm512_max_ps(vmax, _mm512_abs_ps(_mm512_loadu_ps(v + i)));
+    float mx = _mm512_reduce_max_ps(vmax);
+    for (; i < D; ++i) { float a = std::fabs(v[i]); if (a > mx) mx = a; }
+
+    const float inv = (mx > 0.f) ? (127.f / mx) : 0.f;
+    const __m512  vinv = _mm512_set1_ps(inv);
+    const __m512i vhi  = _mm512_set1_epi32(127);
+    const __m512i vlo  = _mm512_set1_epi32(-127);
+    i = 0;
+    for (; i + 16 <= D; i += 16) {
+        __m512i q = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(v + i), vinv));
+        q = _mm512_max_epi32(vlo, _mm512_min_epi32(q, vhi));
+        _mm_storeu_si128((__m128i*)(out + i), _mm512_cvtsepi32_epi8(q));
+    }
+    for (; i < D; ++i) {
+        int q = (int)(v[i] * inv + (v[i] * inv >= 0.f ? 0.5f : -0.5f));
+        out[i] = (int8_t)(q < -127 ? -127 : q > 127 ? 127 : q);
+    }
+    return mx;
+#elif defined(__AVX2__)
+    const __m256 sign_mask = _mm256_set1_ps(-0.f);
+    __m256 vmax = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= D; i += 8)
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(v + i)));
+    {
+        __m128 hi4 = _mm256_extractf128_ps(vmax, 1);
+        __m128 lo4 = _mm256_castps256_ps128(vmax);
+        __m128 m4  = _mm_max_ps(lo4, hi4);
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        float mx = _mm_cvtss_f32(m4);
+        for (int j = i; j < D; ++j) { float a = std::fabs(v[j]); if (a > mx) mx = a; }
+
+        const float inv = (mx > 0.f) ? (127.f / mx) : 0.f;
+        const __m256  vinv = _mm256_set1_ps(inv);
+        const __m256i vhi  = _mm256_set1_epi32(127);
+        const __m256i vlo  = _mm256_set1_epi32(-127);
+        i = 0;
+        for (; i + 8 <= D; i += 8) {
+            __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + i), vinv));
+            q = _mm256_max_epi32(vlo, _mm256_min_epi32(q, vhi));
+            __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(q),
+                                           _mm256_extracti128_si256(q, 1));
+            __m128i p8  = _mm_packs_epi16(p16, _mm_setzero_si128());
+            _mm_storel_epi64((__m128i*)(out + i), p8);
+        }
+        for (; i < D; ++i) {
+            int qi = (int)(v[i] * inv + (v[i] * inv >= 0.f ? 0.5f : -0.5f));
+            out[i] = (int8_t)(qi < -127 ? -127 : qi > 127 ? 127 : qi);
+        }
+        return mx;
+    }
+#else
     float mx = 0.f;
     for (int i = 0; i < D; ++i) { float a = std::fabs(v[i]); if (a > mx) mx = a; }
     const float inv = (mx > 0.f) ? (127.f / mx) : 0.f;
@@ -259,6 +322,7 @@ inline float sq8_encode_sym(const float* __restrict__ v, int8_t* __restrict__ ou
         out[i] = (int8_t)(q < -127 ? -127 : (q > 127 ? 127 : q));
     }
     return mx;
+#endif
 }
 
 } // namespace ArcFlare

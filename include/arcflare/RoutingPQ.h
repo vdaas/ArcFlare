@@ -156,11 +156,43 @@ inline void gpq4_dist_table(const float* q_rot, int M, const float* cb_T /* [M][
 // relative to that range so the uint8 step size is uniform across subspaces, enabling a single
 // scale + total_offset pair to dequantize the summed uint8 accumulator back to float.
 // Interleaved plane layout: subspace 2s and 2s+1 are packed into one 32-byte plane (low/high 16 bytes).
+// gpq4_build_lut: quantize M*K=M*16 inner-products to uint8 LUT for vpshufb scoring.
+// AVX-512F: each subspace is 16 floats = 1 ZMM; reduce_min/max in one load; cvttps→cvtusepi32_epi8 for pack.
+// AVX2: each subspace is 2×8 floats; 2 YMM loads + horizontal min/max reduction.
+// Eliminates 16 scalar comparisons and 16 branch-based clamps per subspace.
 inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& out) {
     out.resize(M);
     float gmax_range = 0.f;
     static thread_local std::vector<float> mins_tl, maxs_tl;
     mins_tl.resize(M); maxs_tl.resize(M);
+#if defined(__AVX512F__)
+    for (int s = 0; s < M; ++s) {
+        __m512 vec = _mm512_loadu_ps(ip + s * 16);
+        mins_tl[s] = _mm512_reduce_min_ps(vec);
+        maxs_tl[s] = _mm512_reduce_max_ps(vec);
+        gmax_range = std::max(gmax_range, maxs_tl[s] - mins_tl[s]);
+    }
+#elif defined(__AVX2__)
+    for (int s = 0; s < M; ++s) {
+        __m256 va = _mm256_loadu_ps(ip + s * 16);
+        __m256 vb = _mm256_loadu_ps(ip + s * 16 + 8);
+        __m256 mn = _mm256_min_ps(va, vb);
+        __m256 mx = _mm256_max_ps(va, vb);
+        auto hreduce = [](const __m256 v, bool use_min) -> float {
+            __m128 lo = _mm256_castps256_ps128(v);
+            __m128 hi = _mm256_extractf128_ps(v, 1);
+            __m128 r  = use_min ? _mm_min_ps(lo, hi) : _mm_max_ps(lo, hi);
+            r = use_min ? _mm_min_ps(r, _mm_movehl_ps(r, r))
+                        : _mm_max_ps(r, _mm_movehl_ps(r, r));
+            r = use_min ? _mm_min_ss(r, _mm_shuffle_ps(r, r, 1))
+                        : _mm_max_ss(r, _mm_shuffle_ps(r, r, 1));
+            return _mm_cvtss_f32(r);
+        };
+        mins_tl[s] = hreduce(mn, true);
+        maxs_tl[s] = hreduce(mx, false);
+        gmax_range = std::max(gmax_range, maxs_tl[s] - mins_tl[s]);
+    }
+#else
     for (int s = 0; s < M; ++s) {
         float lo = ip[s * 16 + 0], hi = lo;
         for (int c = 1; c < ROUTING_PQ_K; ++c) {
@@ -170,10 +202,50 @@ inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& ou
         mins_tl[s] = lo; maxs_tl[s] = hi;
         gmax_range = std::max(gmax_range, hi - lo);
     }
+#endif
     const float scale = (gmax_range > 1e-20f) ? (gmax_range / 255.f) : 1.f;
     const float inv   = 1.f / scale;
     out.scale = scale;
     float toff = 0.f;
+#if defined(__AVX512F__)
+    const __m512i vzero = _mm512_setzero_epi32();
+    const __m512i v255  = _mm512_set1_epi32(255);
+    const __m512  vhalf = _mm512_set1_ps(0.5f);
+    for (int s = 0; s < M; ++s) {
+        const float off = mins_tl[s];
+        toff += off;
+        __m512 q = _mm512_mul_ps(
+            _mm512_sub_ps(_mm512_loadu_ps(ip + s * 16), _mm512_set1_ps(off)),
+            _mm512_set1_ps(inv));
+        __m512i qi = _mm512_cvttps_epi32(_mm512_add_ps(q, vhalf));
+        qi = _mm512_max_epi32(vzero, _mm512_min_epi32(qi, v255));
+        const int plane = s / 2, half = (s & 1) * 16;
+        _mm_storeu_si128((__m128i*)(out.planes.data() + (size_t)plane * 32 + half),
+                         _mm512_cvtusepi32_epi8(qi));
+    }
+#elif defined(__AVX2__)
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i v255  = _mm256_set1_epi32(255);
+    const __m256  vhalf = _mm256_set1_ps(0.5f);
+    for (int s = 0; s < M; ++s) {
+        const float off = mins_tl[s];
+        toff += off;
+        const __m256 vinv = _mm256_set1_ps(inv);
+        const __m256 voff = _mm256_set1_ps(off);
+        __m256 qa = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(ip + s * 16),     voff), vinv);
+        __m256 qb = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(ip + s * 16 + 8), voff), vinv);
+        __m256i ia = _mm256_cvttps_epi32(_mm256_add_ps(qa, vhalf));
+        __m256i ib = _mm256_cvttps_epi32(_mm256_add_ps(qb, vhalf));
+        ia = _mm256_max_epi32(vzero, _mm256_min_epi32(ia, v255));
+        ib = _mm256_max_epi32(vzero, _mm256_min_epi32(ib, v255));
+        // Pack 8+8 int32 → 16 uint8 via int32→int16→int8
+        __m128i pa = _mm_packs_epi32(_mm256_castsi256_si128(ia), _mm256_extracti128_si256(ia, 1));
+        __m128i pb = _mm_packs_epi32(_mm256_castsi256_si128(ib), _mm256_extracti128_si256(ib, 1));
+        __m128i p8 = _mm_packus_epi16(pa, pb);  // unsigned: clamps [0,255]
+        const int plane = s / 2, half = (s & 1) * 16;
+        _mm_storeu_si128((__m128i*)(out.planes.data() + (size_t)plane * 32 + half), p8);
+    }
+#else
     for (int s = 0; s < M; ++s) {
         const int plane = s / 2;
         const int half  = (s & 1) * 16;
@@ -186,6 +258,7 @@ inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& ou
             dst[c] = (uint8_t)(qi < 0 ? 0 : qi > 255 ? 255 : qi);
         }
     }
+#endif
     out.total_offset = toff;
 }
 

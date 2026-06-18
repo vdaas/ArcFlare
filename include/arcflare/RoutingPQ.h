@@ -82,7 +82,13 @@ inline void gpq4_ip_table(const float* q_rot, int M, const float* cb_T /* [M][D_
         const float* q  = q_rot + (size_t)s * D_sub;
         const float* cb = cb_T  + (size_t)s * D_sub * ROUTING_PQ_K;
         float* out = ip + (size_t)s * ROUTING_PQ_K;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__)
+        // K=16 fits exactly in one ZMM; process all centroids in a single 16-wide FMA stream.
+        __m512 a = _mm512_setzero_ps();
+        for (int d = 0; d < D_sub; ++d)
+            a = _mm512_fmadd_ps(_mm512_set1_ps(q[d]), _mm512_loadu_ps(cb + (size_t)d * ROUTING_PQ_K), a);
+        _mm512_storeu_ps(out, a);
+#elif defined(__AVX2__) && defined(__FMA__)
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
         for (int d = 0; d < D_sub; ++d) {
             __m256 qd = _mm256_set1_ps(q[d]);
@@ -111,7 +117,16 @@ inline void gpq4_dist_table(const float* q_rot, int M, const float* cb_T /* [M][
         const float* q  = q_rot + (size_t)s * D_sub;
         const float* cb = cb_T  + (size_t)s * D_sub * ROUTING_PQ_K;
         float* out = dist + (size_t)s * ROUTING_PQ_K;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__)
+        // K=16 fits in one ZMM; all 16 squared-distance values computed in a single 16-wide FMA stream.
+        __m512 a = _mm512_setzero_ps();
+        for (int d = 0; d < D_sub; ++d) {
+            __m512 df = _mm512_sub_ps(_mm512_set1_ps(q[d]),
+                                      _mm512_loadu_ps(cb + (size_t)d * ROUTING_PQ_K));
+            a = _mm512_fmadd_ps(df, df, a);
+        }
+        _mm512_storeu_ps(out, a);
+#elif defined(__AVX2__) && defined(__FMA__)
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
         for (int d = 0; d < D_sub; ++d) {
             __m256 qd = _mm256_set1_ps(q[d]);
@@ -258,9 +273,70 @@ inline void gpq4_batch_ip_avx2(const uint8_t* __restrict block,
 }
 #endif // __AVX2__
 
-// ISA dispatch: AVX2 vpshufb path or scalar fallback.
+#if defined(__AVX512BW__)
+// AVX-512BW kernel: processes 2 subspace-pair planes per iteration using 512-bit vpshufb.
+// Each _mm512_shuffle_epi8 handles 4 independent 128-bit shuffles — one per lane — and each
+// lane covers one subspace's 16-entry LUT. Loading 64 bytes of consecutive LUT planes and
+// 32 bytes of codes per iteration halves the loop count vs the AVX2 kernel (e.g. 32 vs 64
+// iterations for M=128).  No changes to block/LUT layout are required.
+inline void gpq4_batch_ip_avx512(const uint8_t* __restrict block,
+                                  const RoutingPQLUT& lut,
+                                  float* __restrict out_ip /* [16] */) {
+    const int planes = (lut.M + 1) / 2;
+    const __m512i mask0F = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
+    __m256i acc_even = _mm256_setzero_si256();
+    __m256i acc_odd  = _mm256_setzero_si256();
+    const uint8_t* lp = lut.planes.data();
+    int p = 0;
+    for (; p + 1 < planes; p += 2) {
+        // Load 64B LUT: [plane_p(32B) | plane_p+1(32B)] → 4 lanes of 16 entries each.
+        __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
+        // Load 32B codes: [block_p(16B) | block_p+1(16B)], zero-extend u8→u16.
+        __m512i packed = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block + (size_t)p * 16)));
+        __m512i lo  = _mm512_and_si512(packed, mask0F);
+        __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(packed, maskF0), 4);
+        __m512i obj = _mm512_or_si512(lo, hi);
+        __m512i v   = _mm512_shuffle_epi8(lookup, obj);
+        // Lanes 0,2 → even subspaces (sp2p, sp2(p+1)); lanes 1,3 → odd subspaces.
+        __m128i v0 = _mm512_extracti32x4_epi32(v, 0);
+        __m128i v1 = _mm512_extracti32x4_epi32(v, 1);
+        __m128i v2 = _mm512_extracti32x4_epi32(v, 2);
+        __m128i v3 = _mm512_extracti32x4_epi32(v, 3);
+        acc_even = _mm256_adds_epu16(acc_even,
+            _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2)));
+        acc_odd  = _mm256_adds_epu16(acc_odd,
+            _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3)));
+    }
+    // Tail: handle the last plane when planes is odd (M % 4 != 0).
+    if (p < planes) {
+        __m256i lookup256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
+        __m256i packed256 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block + (size_t)p * 16)));
+        __m256i lo256  = _mm256_and_si256(packed256, _mm256_set1_epi16(0x000f));
+        __m256i hi256  = _mm256_slli_epi16(_mm256_and_si256(packed256, _mm256_set1_epi16(0x00f0)), 4);
+        __m256i obj256 = _mm256_or_si256(lo256, hi256);
+        __m256i v256   = _mm256_shuffle_epi8(lookup256, obj256);
+        acc_even = _mm256_adds_epu16(acc_even, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v256, 0)));
+        acc_odd  = _mm256_adds_epu16(acc_odd,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v256, 1)));
+    }
+    __m256i evlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 0));
+    __m256i evhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 1));
+    __m256i odlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 0));
+    __m256i odhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 1));
+    __m256i tlo  = _mm256_add_epi32(evlo, odlo);
+    __m256i thi  = _mm256_add_epi32(evhi, odhi);
+    const __m256 vscale = _mm256_set1_ps(lut.scale);
+    const __m256 voff   = _mm256_set1_ps(lut.total_offset);
+    _mm256_storeu_ps(out_ip,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
+    _mm256_storeu_ps(out_ip + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+}
+#endif // __AVX512BW__
+
+// ISA dispatch: AVX-512BW (2-plane/iter) > AVX2 vpshufb > scalar.
 inline void gpq4_batch_ip(const uint8_t* block, const RoutingPQLUT& lut, float* out_ip) {
-#if defined(__AVX2__)
+#if defined(__AVX512BW__)
+    gpq4_batch_ip_avx512(block, lut, out_ip);
+#elif defined(__AVX2__)
     gpq4_batch_ip_avx2(block, lut, out_ip);
 #else
     gpq4_batch_ip_scalar(block, lut, out_ip);

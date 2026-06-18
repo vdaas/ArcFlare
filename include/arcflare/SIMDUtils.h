@@ -126,7 +126,9 @@ inline float l2_sq_f32_fp16(const float* __restrict__ a,
 }
 
 // 4-way batch squared L2: float32 query vs four fp16 DB vectors simultaneously.
-// Amortises the query load across 4 DB vectors; AVX-512F processes 16 fp16/iter per vector.
+// Amortises the query load across 4 DB vectors.
+// AVX-512F: 16 fp16/iter per vector (2× width vs AVX2).
+// AVX2+F16C: 8 fp16/iter, 4 independent accumulators sharing one query load.
 // out[0..3] receive the four squared distances.
 inline void l2_sq_f32_fp16_4x(const float* __restrict__ q,
                                const uint16_t* __restrict__ x0,
@@ -154,6 +156,35 @@ inline void l2_sq_f32_fp16_4x(const float* __restrict__ q,
     out[1] = _mm512_reduce_add_ps(s1);
     out[2] = _mm512_reduce_add_ps(s2);
     out[3] = _mm512_reduce_add_ps(s3);
+    for (; i < D; ++i) {
+        float qa = q[i];
+        float e0 = qa - fp16_to_float(x0[i]); out[0] += e0 * e0;
+        float e1 = qa - fp16_to_float(x1[i]); out[1] += e1 * e1;
+        float e2 = qa - fp16_to_float(x2[i]); out[2] += e2 * e2;
+        float e3 = qa - fp16_to_float(x3[i]); out[3] += e3 * e3;
+    }
+#elif defined(__AVX2__) && defined(__F16C__)
+    // One query YMM load amortised across 4 fp16 DB vectors per 8-element chunk.
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= D; i += 8) {
+        __m256 qv = _mm256_loadu_ps(q + i);
+        __m256 d;
+        d = _mm256_sub_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x0 + i)))); s0 = _mm256_fmadd_ps(d, d, s0);
+        d = _mm256_sub_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x1 + i)))); s1 = _mm256_fmadd_ps(d, d, s1);
+        d = _mm256_sub_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x2 + i)))); s2 = _mm256_fmadd_ps(d, d, s2);
+        d = _mm256_sub_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x3 + i)))); s3 = _mm256_fmadd_ps(d, d, s3);
+    }
+    auto hsum256 = [](const __m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        return _mm_cvtss_f32(s);
+    };
+    out[0] = hsum256(s0); out[1] = hsum256(s1);
+    out[2] = hsum256(s2); out[3] = hsum256(s3);
     for (; i < D; ++i) {
         float qa = q[i];
         float e0 = qa - fp16_to_float(x0[i]); out[0] += e0 * e0;

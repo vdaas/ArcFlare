@@ -2225,6 +2225,14 @@ seeds_done:
                 };
                 for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
                     prefetch_vec(fp_ids[pf]);
+                // 4-neighbor batch: collect valid+unvisited nodes, call l2_sq_f32_fp16_4x in
+                // groups of 4.  Prefetch pipeline is maintained — each prefetch_vec is still
+                // issued per-node; batching adds only 0–3 iterations of extra latency before
+                // compute, which is well within the PFAH=20 budget.
+                const uint16_t* batch_ptrs[4];
+                uint32_t        batch_ids[4];
+                int             batch_cnt = 0;
+                float           d4[4];
                 for (size_t ni = 0; ni < fp_cnt; ++ni) {
                     if ((size_t)(ni + PFAH) < fp_cnt)
                         prefetch_vec(fp_ids[ni + PFAH]);
@@ -2233,8 +2241,24 @@ seeds_done:
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
                     if (is_visited(u)) continue;
                     mark_visited(u);
-                    lp.insert(u, exact_fp16(u));
+                    if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
+                        lp.insert(u, std::numeric_limits<float>::max());
+                        continue;
+                    }
+                    batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
+                    batch_ids[batch_cnt]  = u;
+                    if (++batch_cnt == 4) {
+                        l2_sq_f32_fp16_4x(q_ptr,
+                            batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
+                            Draw, d4);
+                        lp.insert(batch_ids[0], d4[0]); lp.insert(batch_ids[1], d4[1]);
+                        lp.insert(batch_ids[2], d4[2]); lp.insert(batch_ids[3], d4[3]);
+                        batch_cnt = 0;
+                    }
                 }
+                for (int j = 0; j < batch_cnt; ++j)
+                    lp.insert(batch_ids[j],
+                              l2_sq_f32_fp16(q_ptr, batch_ptrs[j], Draw));
                 // Re-prefetch actual next frontier if insertion reset lp.cur_ to a new node.
                 // The prefetch issued earlier targeted `nxt` but lp.insert() may have moved
                 // lp.cur_ to a newly inserted node with better distance.

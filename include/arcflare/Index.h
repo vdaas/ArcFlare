@@ -546,6 +546,11 @@ private:
     // cluster_neighbors_[c] = nearby cluster IDs for cluster c (precomputed inter-cluster
     // graph). Enables 2-level KMeans probe: check clusters adjacent to the top match.
     mutable std::vector<std::vector<uint32_t>> cluster_neighbors_;
+    // cluster_local_blocks_[c] = routing PQ codes of cluster c's members packed in
+    // gpq4_pack_block format: ceil(|members|/16) contiguous blocks of ((M+1)/2)*16 bytes.
+    // Built alongside cluster_members_ when has_routing_pq_ is true.
+    // Enables 16-at-a-time vpshufb batch scoring in seeding (vs scalar random access).
+    mutable std::vector<std::vector<uint8_t>> cluster_local_blocks_;
 
 public:
     // Direct constructor used by load() and unit tests.

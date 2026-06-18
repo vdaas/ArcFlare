@@ -1040,6 +1040,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     cluster_members_.clear();
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
     cluster_members_once_ = std::make_unique<std::once_flag>();
 
     if (has_routing_pq_)
@@ -1424,6 +1425,35 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         }
 
         kmeans_->buildCoarseQuantizer();
+
+        // Build cluster-local packed blocks for batch vpshufb seeding.
+        // Packs routing_pq_codes_ into gpq4_pack_block layout per cluster so the
+        // seeding loop can score 16 nodes per vpshufb pass instead of one at a time.
+        if (has_routing_pq_ && !routing_pq_codes_.empty()) {
+            const int M_rpq = routingPQM();
+            const int blk_bytes = ((M_rpq + 1) / 2) * 16;
+            cluster_local_blocks_.resize(K);
+            // Stack buffer: 16 nodes × up to 128 subspaces = 2048 bytes
+            uint8_t tmp[16 * 128];
+            for (uint32_t c = 0; c < K; ++c) {
+                const auto& mems = cluster_members_[c];
+                const int n = static_cast<int>(mems.size());
+                const int n_blocks = (n + 15) / 16;
+                cluster_local_blocks_[c].assign(
+                    static_cast<size_t>(n_blocks) * blk_bytes, 0);
+                uint8_t* dst = cluster_local_blocks_[c].data();
+                for (int b = 0; b < n_blocks; ++b, dst += blk_bytes) {
+                    const int cnt = std::min(16, n - b * 16);
+                    for (int i = 0; i < cnt; ++i) {
+                        const uint32_t id = mems[static_cast<size_t>(b * 16 + i)];
+                        std::memcpy(tmp + i * M_rpq,
+                                    routing_pq_codes_.data() + (size_t)id * M_rpq,
+                                    M_rpq);
+                    }
+                    gpq4_pack_block(tmp, M_rpq, cnt, dst);
+                }
+            }
+        }
     });
 
     using Entry = std::pair<float, uint32_t>;
@@ -1856,22 +1886,47 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             auto& clus_buf = ctx.clus_buf;
             if (stage_topk) { clus_buf.clear(); clus_buf.reserve(take); }
             const uint64_t* q_gs = use_bq ? ctx.q_global_sign.data() : nullptr;
-            for (size_t mi = 0; mi < take; ++mi) {
-                uint32_t ep = members[mi];
-                if (ep >= N || graph_->isTombstone(ep)) continue;
-                float d_approx;
-                if (bq_seed) {
-                    d_approx = is_angular_ ? bqDist(ep, q_gs)
-                                           : bqDistL2(ep, q_gs, ctx.q_bq_norm);
-                } else if (use_coarse && !sq8_hybrid_seed) {
-                    d_approx = coarse_dist(ep);
-                } else {
-                    auto rec = graph_->getRecordConstView(ep);
-                    float norm_x = fp16_to_float(rec.norm_fp16());
-                    float t2_ip  = tier2_adc_pq_m(lut_p, rec.tier2(), M_PQ);
-                    d_approx = q_ns + norm_x * norm_x - 2.0f * t2_ip;
+            // Fast path: batch vpshufb seeding using cluster-local packed blocks.
+            // Scores 16 nodes per vpshufb pass instead of one random-access scalar loop.
+            // Requires dist_lut mode (ctx.batch_lut populated) and prebuilt local blocks.
+            const bool use_local_batch = !bq_seed && use_coarse && !sq8_hybrid_seed &&
+                use_dist_lut && cid_p < cluster_local_blocks_.size() &&
+                !cluster_local_blocks_[cid_p].empty();
+            if (use_local_batch) {
+                const int M_rpq = routingPQM();
+                const int blk_bytes_rpq = ((M_rpq + 1) / 2) * 16;
+                const auto& local_blocks = cluster_local_blocks_[cid_p];
+                const int n_blocks = static_cast<int>((take + 15) / 16);
+                float bip[16];
+                for (int b = 0; b < n_blocks; ++b) {
+                    gpq4_batch_ip(local_blocks.data() +
+                                      static_cast<size_t>(b) * blk_bytes_rpq,
+                                  ctx.batch_lut, bip);
+                    const int cnt = std::min(16, static_cast<int>(take) - b * 16);
+                    for (int i = 0; i < cnt; ++i) {
+                        uint32_t ep = members[static_cast<size_t>(b * 16 + i)];
+                        if (ep >= N || graph_->isTombstone(ep)) continue;
+                        (stage_topk ? clus_buf : scored).push_back({bip[i], ep});
+                    }
                 }
-                (stage_topk ? clus_buf : scored).push_back({d_approx, ep});
+            } else {
+                for (size_t mi = 0; mi < take; ++mi) {
+                    uint32_t ep = members[mi];
+                    if (ep >= N || graph_->isTombstone(ep)) continue;
+                    float d_approx;
+                    if (bq_seed) {
+                        d_approx = is_angular_ ? bqDist(ep, q_gs)
+                                               : bqDistL2(ep, q_gs, ctx.q_bq_norm);
+                    } else if (use_coarse && !sq8_hybrid_seed) {
+                        d_approx = coarse_dist(ep);
+                    } else {
+                        auto rec = graph_->getRecordConstView(ep);
+                        float norm_x = fp16_to_float(rec.norm_fp16());
+                        float t2_ip  = tier2_adc_pq_m(lut_p, rec.tier2(), M_PQ);
+                        d_approx = q_ns + norm_x * norm_x - 2.0f * t2_ip;
+                    }
+                    (stage_topk ? clus_buf : scored).push_back({d_approx, ep});
+                }
             }
             if (stage_topk) {
                 const int topk_base = (angular_capped && seed_cap_topk) ? seed_cap
@@ -2860,6 +2915,7 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
         cluster_members_.clear();
         secondary_cluster_members_.clear();
             cluster_neighbors_.clear();
+        cluster_local_blocks_.clear();
         std::vector<float> dummy(D);
         const uint16_t* h = raw_flat_.data();
         for (int d = 0; d < D; ++d) dummy[d] = fp16_to_float(h[d]);
@@ -2946,6 +3002,7 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
     cluster_members_.clear();
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -3289,6 +3346,7 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
     cluster_members_.clear();
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -3587,6 +3645,7 @@ void ArcFlareIndex::buildMultiTier() {
     cluster_members_.clear();
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
     coarse_entry_points_ = entry_points_;
 
     has_multi_tier_ = true;
@@ -3684,6 +3743,14 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m) {
     // Rebuild the contiguous neighbor-code store in the graph.
     graph_->buildRoutingPQ(routing_pq_m_, routing_pq_codes_.data(), routing_pq_norm_sq_.data());
     has_routing_pq_ = graph_->hasRoutingPQ();
+
+    // cluster_local_blocks_ depends on routing_pq_codes_: invalidate so it is
+    // rebuilt on the next search call with the updated codes.
+    cluster_members_once_ = std::make_unique<std::once_flag>();
+    cluster_members_.clear();
+    secondary_cluster_members_.clear();
+    cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
 
     fprintf(stderr, "[rebuildRoutingPQ] Done. routing_pq_m=%d has_routing_pq=%d\n",
             routing_pq_m_, (int)has_routing_pq_);

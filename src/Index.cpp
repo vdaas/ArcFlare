@@ -250,9 +250,7 @@ std::vector<SearchResult> ArcFlareIndex::search(
         if (!is_cosine) {
             exact_dist = std::sqrt(l2_sq_f32_fp16(query.data(), vec, D));
         } else {
-            float dot = 0.0f;
-            for (int j = 0; j < D; ++j) dot += qn[j] * fp16_to_float(vec[j]);
-            exact_dist = 1.0f - dot;
+            exact_dist = 1.0f - ip_f32_fp16(qn.data(), vec, D);
         }
         float bq_dist = signDist(q_bq.data(), graph_->getNodeSign(id), words, D);
         results.push_back({id, exact_dist, bq_dist});

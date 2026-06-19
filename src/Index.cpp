@@ -2876,8 +2876,8 @@ post_dabs:
     final_results.reserve(results.size());
     {
         const int nr = static_cast<int>(results.size());
-        if (use_fp16_beam) {
-            // fp16 beam: distances already exact fp16 L2²; no recomputation needed.
+        if (use_fp16_beam && rerank_factor <= 1) {
+            // fp16 beam without rerank expansion: distances already exact fp16 L2²; no recomputation needed.
             for (int ri = 0; ri < nr; ++ri) {
                 auto& [approx_d, id] = results[ri];
                 if (static_cast<size_t>(id) * Draw + Draw > raw_flat_.size()) continue;
@@ -2885,6 +2885,9 @@ post_dabs:
                 final_results.push_back({id, approx_d, approx_d});
             }
         } else {
+            // FP32 hybrid rerank: used when rerank_factor>1 (fp16 beam explored k*rf candidates)
+            // or when fp16 beam is disabled (pure fp32 beam). Rescore all candidates with fp32
+            // precision using 4-way SIMD batches to recover the true top-k within the pool.
             // 4-way batch rerank: amortise query loads across 4 DB vectors per iteration.
             constexpr int RERANK_PF = 8;
             int ri = 0;

@@ -68,10 +68,11 @@ option(AF_SEED_CAP_TOPK  "Top-k seed selection per cluster via nth_element" OFF)
 option(AF_BQ_BEAM        "BQ global-sign Hamming beam mode" OFF)
 option(AF_FP16_BEAM      "FP16 exact distance for early-termination gate" OFF)
 option(AF_PACKED         "Cache-aligned packed node overlay for beam search" OFF)
+option(AF_SQ4            "4-bit nibble-packed SQ4 quantised beam search" OFF)
 
 foreach(_flag AF_SOAR AF_LVQ AF_BATCH_LOW_DIM AF_BATCH_ROUTING AF_DIST_LUT
               AF_USE_GLOBAL_ROUTING AF_SQ8 AF_GRAPH_ENTRY AF_VERSIONED_VIS
-              AF_SEED_CAP_TOPK AF_BQ_BEAM AF_FP16_BEAM AF_PACKED)
+              AF_SEED_CAP_TOPK AF_BQ_BEAM AF_FP16_BEAM AF_PACKED AF_SQ4)
   if(${_flag})
     target_compile_definitions(arcflare_ext PRIVATE ${_flag})
   endif()

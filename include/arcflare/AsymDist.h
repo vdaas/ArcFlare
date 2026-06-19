@@ -351,4 +351,96 @@ inline float sq8_encode_sym(const float* __restrict__ v, int8_t* __restrict__ ou
 #endif
 }
 
+// Encode float vector v (D elements) → nibble-packed SQ4 (interleaved layout).
+// Layout: out[i] = (code[2i] & 0xF) | ((code[2i+1] & 0xF) << 4)
+// Code c = round(v[d] * 7 / mx) + 8, clamped [1,15] (8 represents 0.0).
+// Returns mx = max|v[d]| for dequantisation.  out must be at least (D+1)/2 bytes.
+inline float sq4_encode_sym(const float* __restrict__ v, uint8_t* __restrict__ out, int D) {
+    float mx = 0.f;
+    for (int i = 0; i < D; ++i) { float a = std::fabs(v[i]); if (a > mx) mx = a; }
+    const float inv = (mx > 0.f) ? (7.f / mx) : 0.f;
+    const int stride = (D + 1) / 2;
+    for (int i = 0; i < stride; ++i) {
+        int d0 = 2 * i;
+        float t0 = v[d0] * inv;
+        int c0 = (int)(t0 + (t0 >= 0.f ? 0.5f : -0.5f)) + 8;
+        c0 = c0 < 1 ? 1 : c0 > 15 ? 15 : c0;
+        int c1 = 8;
+        if (d0 + 1 < D) {
+            float t1 = v[d0 + 1] * inv;
+            c1 = (int)(t1 + (t1 >= 0.f ? 0.5f : -0.5f)) + 8;
+            c1 = c1 < 1 ? 1 : c1 > 15 ? 15 : c1;
+        }
+        out[i] = (uint8_t)((c0 & 0xF) | ((c1 & 0xF) << 4));
+    }
+    return mx;
+}
+
+// Asymmetric dot product: q_i8 (int8, D elems) · decode(sq4 nibbles).
+// decode(c) = c - 8 ∈ [-7, 7].  interleaved layout: byte[i] = lo(dim 2i) | hi(dim 2i+1).
+// AVX2: 16-byte SQ4 block → 32 dims via unpacklo/hi_epi8 + madd_epi16.
+inline int32_t dot_q_sq4(const int8_t* __restrict__ q_i8,
+                          const uint8_t* __restrict__ sq4, int D) {
+    const int stride = (D + 1) / 2;
+#if defined(__AVX2__)
+    __m256i vacc0 = _mm256_setzero_si256();
+    __m256i vacc1 = _mm256_setzero_si256();
+    const __m128i mask0F = _mm_set1_epi8(0x0F);
+    const __m128i eight  = _mm_set1_epi8(8);
+    int bi = 0;
+    for (; bi + 16 <= stride; bi += 16) {
+        __m128i data = _mm_loadu_si128((const __m128i*)(sq4 + bi));
+        // lo nibbles: code[2*bi+0,2,4,...] - 8  (even dims)
+        __m128i lo = _mm_sub_epi8(_mm_and_si128(data, mask0F), eight);
+        // hi nibbles via srli_epi16(4): code[2*bi+1,3,5,...] - 8  (odd dims)
+        __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(data, 4), mask0F), eight);
+        // Interleave → sequential dim order [2*bi .. 2*bi+31]
+        __m128i seq_lo = _mm_unpacklo_epi8(lo, hi);
+        __m128i seq_hi = _mm_unpackhi_epi8(lo, hi);
+        const int db = bi * 2;
+        __m128i ql = _mm_loadu_si128((const __m128i*)(q_i8 + db));
+        __m128i qh = _mm_loadu_si128((const __m128i*)(q_i8 + db + 16));
+        vacc0 = _mm256_add_epi32(vacc0, _mm256_madd_epi16(
+            _mm256_cvtepi8_epi16(seq_lo), _mm256_cvtepi8_epi16(ql)));
+        vacc1 = _mm256_add_epi32(vacc1, _mm256_madd_epi16(
+            _mm256_cvtepi8_epi16(seq_hi), _mm256_cvtepi8_epi16(qh)));
+    }
+    __m256i vacc = _mm256_add_epi32(vacc0, vacc1);
+    __m128i lo128 = _mm256_castsi256_si128(vacc);
+    __m128i hi128 = _mm256_extracti128_si256(vacc, 1);
+    __m128i s = _mm_add_epi32(lo128, hi128);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    int32_t dot = _mm_cvtsi128_si32(s);
+    for (; bi < stride; ++bi) {
+        int db = bi * 2;
+        dot += (int32_t)q_i8[db] * ((int)(sq4[bi] & 0xF) - 8);
+        if (db + 1 < D)
+            dot += (int32_t)q_i8[db + 1] * ((int)(sq4[bi] >> 4) - 8);
+    }
+    return dot;
+#else
+    int32_t dot = 0;
+    for (int bi = 0; bi < stride; ++bi) {
+        int db = bi * 2;
+        dot += (int32_t)q_i8[db] * ((int)(sq4[bi] & 0xF) - 8);
+        if (db + 1 < D)
+            dot += (int32_t)q_i8[db + 1] * ((int)(sq4[bi] >> 4) - 8);
+    }
+    return dot;
+#endif
+}
+
+// Asymmetric L2² between int8-encoded query and a SQ4-quantised DB vector.
+// q_i8[D]: output of sq8_encode_sym; max_q: returned scale.
+// sq4: nibble-packed codes ((D+1)/2 bytes); sq4_max/sq4_norm: per-vector scale and ||x_dec||².
+// Returns ||q||² + ||x_dec||² - 2·dot(q_i8,decode(sq4))·(max_q/127)·(sq4_max/7).
+inline float l2_sq_f32_sq4(const int8_t* __restrict__ q_i8, float max_q,
+                             const uint8_t* __restrict__ sq4,
+                             float sq4_max, float sq4_norm, float q_norm_sq, int D) {
+    int32_t dot = dot_q_sq4(q_i8, sq4, D);
+    float scale = max_q * sq4_max * (1.f / (127.f * 7.f));
+    return q_norm_sq + sq4_norm - 2.f * (float)dot * scale;
+}
+
 } // namespace ArcFlare

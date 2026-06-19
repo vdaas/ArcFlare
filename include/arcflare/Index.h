@@ -441,6 +441,17 @@ private:
     std::vector<float>   sq8_norm_;           // [N] per-node ||x_rot||² for L2 assembly
     bool hasSQ8() const { return has_sq8_ && !sq8_codes_.empty(); }
 
+    // SQ4: 4-bit nibble-packed quantisation (interleaved layout).
+    // byte[i] = (code[2i] & 0xF) | ((code[2i+1] & 0xF) << 4).
+    // sq4_stride_ = ((d_eff_+1)/2 + 15) & ~15  (16-byte aligned).
+    // Built at buildMultiTier when AF_SQ4=1; persisted in sq4.bin.
+    bool                 has_sq4_ = false;
+    int                  sq4_stride_ = 0;
+    std::vector<uint8_t> sq4_codes_;
+    std::vector<float>   sq4_max_;
+    std::vector<float>   sq4_norm_;
+    bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
+
     // SOAR: secondary cluster assignment (Spilled Orthogonality-Amplified Residual).
     // Each vector is assigned to a secondary cluster whose centroid is closest to the
     // orthogonal component of the residual (residual minus its projection onto c1).
@@ -508,6 +519,13 @@ private:
         int32_t dot = dot_s8_s8(q_i8, xc, sq8_dim_align_);
         float scale = max_q * sq8_max_[node_id] * (1.0f / (127.0f * 127.0f));
         return q_nsq + sq8_norm_[node_id] - 2.0f * (float)dot * scale;
+    }
+
+    // Approximate squared-L2 from int8-encoded query to a SQ4-quantised node.
+    float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
+        const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
+        return l2_sq_f32_sq4(q_i8, max_q, xc, sq4_max_[node_id], sq4_norm_[node_id],
+                              q_norm_sq, d_eff_);
     }
 
     // Approximate squared-L2 via single-node K=16 RoutingPQ scoring (IP LUT mode).

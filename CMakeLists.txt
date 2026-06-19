@@ -96,6 +96,10 @@ option(AF_PACKED         "Cache-aligned packed node overlay for beam search"    
 if(AF_PACKED)
   add_compile_definitions(AF_PACKED)
 endif()
+option(AF_SQ4            "4-bit nibble-packed SQ4 quantised beam search"                    OFF)
+if(AF_SQ4)
+  add_compile_definitions(AF_SQ4)
+endif()
 
 # ---------------------------------------------------------------------------
 # OpenMP (optional but recommended for searchBatch / build parallelism)

@@ -121,6 +121,11 @@ static constexpr bool fp16_beam_build = true;
 #else
 static constexpr bool fp16_beam_build = false;
 #endif
+#ifdef AF_SQ4
+static constexpr bool sq4_routing_build = true;
+#else
+static constexpr bool sq4_routing_build = false;
+#endif
 
 namespace {
 
@@ -1064,6 +1069,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     permute_rows(routing_pq_norm_sq_,      1);
     if (has_global_pq_) { permute_rows(global_codes_, (size_t)m_pq_); permute_rows(global_pq_norm_sq_, 1); }
     if (has_sq8_) { permute_rows(sq8_codes_, (size_t)sq8_dim_align_); permute_rows(sq8_max_, 1); permute_rows(sq8_norm_, 1); }
+    if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_);    permute_rows(sq4_max_, 1); permute_rows(sq4_norm_, 1); }
     if (has_soar_ && !secondary_cid_.empty()) permute_rows(secondary_cid_, 1);
 
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
@@ -1673,11 +1679,12 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // diverge more often, requiring larger ef to achieve comparable recall.
     // L2-only: fp16 beam (AF_FP16_BEAM) is preferred when available.
     const bool use_sq8_beam = use_sq8 && !is_angular_;
+    const bool use_sq4_beam = sq4_routing_build && hasSQ4() && use_batch && !is_angular_;
     const bool use_bq  = use_bq_e;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
     // fp16 beam: also encode q_sq8 for seeding re-score (SQ8 ≈ 50% bandwidth vs fp16).
     // Non-LVQ only: LVQ SQ8 is per-cluster and requires full cache setup.
-    const bool need_sq8_q = (use_sq8 || (params.rerank_sq8 > 0 && use_batch) ||
+    const bool need_sq8_q = (use_sq8 || use_sq4_beam || (params.rerank_sq8 > 0 && use_batch) ||
                               (!lvq_build && fp16_beam_build && hasSQ8())) && hasSQ8();
     if (need_sq8_q) {
         ctx.q_sq8.assign((size_t)sq8_dim_align_, 0);
@@ -1704,6 +1711,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     }
     auto sq8_dist1 = [&](uint32_t id) -> float {
         return sq8Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
+    };
+    auto sq4_dist1 = [&](uint32_t id) -> float {
+        return sq4Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
     };
     auto route_dist = [&](uint32_t id) -> float {
         return globalPQDist(id, ctx.global_lut.data(), q_ns_global);
@@ -2435,6 +2445,38 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     lp.insert(u, sq8_dist1(u));
+                }
+                continue;
+            }
+
+            // SQ4 beam: 4-bit nibble codes (~4× less DRAM than fp16), same prefetch pattern as SQ8.
+            if (use_sq4_beam) {
+                SoAGraph::NeighborView sq4_csr = graph_->getNeighbors(x);
+                const uint32_t* sq4_ids = sq4_csr.data;
+                const size_t    sq4_cnt = sq4_csr.size();
+                if (sq4_cnt == 0) continue;
+                constexpr int SQ4_PFAH = 20;
+                const int sq4_cl = (sq4_stride_ + 63) / 64;
+                auto prefetch_sq4 = [&](uint32_t id) __attribute__((always_inline)) {
+                    if (id < N) {
+                        const uint8_t* p = sq4_codes_.data() + (size_t)id * sq4_stride_;
+                        for (int cl = 0; cl < sq4_cl; ++cl)
+                            __builtin_prefetch(p + 64 * cl, 0, 1);
+                        __builtin_prefetch(&sq4_norm_[id], 0, 1);
+                        __builtin_prefetch(&sq4_max_[id],  0, 1);
+                    }
+                };
+                for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
+                    prefetch_sq4(sq4_ids[pf]);
+                for (size_t ni = 0; ni < sq4_cnt; ++ni) {
+                    if ((size_t)(ni + SQ4_PFAH) < sq4_cnt)
+                        prefetch_sq4(sq4_ids[ni + SQ4_PFAH]);
+                    uint32_t u = sq4_ids[ni];
+                    if (u >= N) [[unlikely]] continue;
+                    if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                    if (is_visited(u)) continue;
+                    mark_visited(u);
+                    lp.insert(u, sq4_dist1(u));
                 }
                 continue;
             }
@@ -3657,6 +3699,13 @@ void ArcFlareIndex::buildMultiTier() {
     sq8_codes_.assign((size_t)N * sq8_dim, int8_t(0));
     sq8_max_.assign(N, 0.f);
     sq8_norm_.assign(N, 0.f);
+    if (sq4_routing_build) {
+        const int raw4 = (d_eff_ + 1) / 2;
+        sq4_stride_ = (raw4 + 15) & ~15;
+        sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
+        sq4_max_.assign(N, 0.f);
+        sq4_norm_.assign(N, 0.f);
+    }
 #ifdef AF_SOAR
     static constexpr bool soar_build = true;
 #else
@@ -3763,6 +3812,19 @@ void ArcFlareIndex::buildMultiTier() {
             sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
         }
 
+        if (sq4_routing_build) {
+            sq4_max_[i] = sq4_encode_sym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
+            float sum_sq = 0.f;
+            const uint8_t* sc = sq4_codes_.data() + i * sq4_stride_;
+            const int stride4 = (d_eff_ + 1) / 2;
+            for (int j = 0; j < stride4; ++j) {
+                int c0 = (int)(sc[j] & 0xF) - 8;  sum_sq += (float)(c0 * c0);
+                if (2 * j + 1 < d_eff_) { int c1 = (int)(sc[j] >> 4) - 8;  sum_sq += (float)(c1 * c1); }
+            }
+            const float s7 = sq4_max_[i] / 7.f;
+            sq4_norm_[i] = sum_sq * s7 * s7;
+        }
+
         // Global sign: SRHT-rotated full vector sign bits (no centroid subtraction) + norm_fp16.
         // Layout per node: [sign_bytes (tier1_n)][norm_fp16 (2)][pad to bq_stride_]
         uint8_t* gs = global_sign_codes_.data() + i * bq_stride_;
@@ -3786,6 +3848,7 @@ void ArcFlareIndex::buildMultiTier() {
     }
     has_global_pq_  = false;
     has_sq8_        = !sq8_codes_.empty();
+    has_sq4_        = sq4_routing_build && !sq4_codes_.empty();
     has_soar_       = soar_build && !secondary_cid_.empty();
 
     // Step 10: Reset lazy cluster structures
@@ -4014,6 +4077,16 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(sq8_max_.data()),   sq8_max_.size()   * sizeof(float));
         f.write(reinterpret_cast<const char*>(sq8_norm_.data()),  sq8_norm_.size()  * sizeof(float));
     }
+    if (has_sq4_ && !sq4_codes_.empty()) {
+        std::ofstream f(dir + "/sq4.bin", std::ios::binary);
+        uint64_t n  = (uint64_t)sq4_max_.size();
+        uint32_t st = (uint32_t)sq4_stride_;
+        f.write(reinterpret_cast<const char*>(&n),  sizeof(n));
+        f.write(reinterpret_cast<const char*>(&st), sizeof(st));
+        f.write(reinterpret_cast<const char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
+        f.write(reinterpret_cast<const char*>(sq4_max_.data()),   sq4_max_.size()   * sizeof(float));
+        f.write(reinterpret_cast<const char*>(sq4_norm_.data()),  sq4_norm_.size()  * sizeof(float));
+    }
     if (has_soar_ && !secondary_cid_.empty()) {
         std::ofstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
         uint64_t n = (uint64_t)secondary_cid_.size();
@@ -4183,6 +4256,24 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 f.read(reinterpret_cast<char*>(sq8_max_.data()),   sq8_max_.size()   * sizeof(float));
                 f.read(reinterpret_cast<char*>(sq8_norm_.data()),  sq8_norm_.size()  * sizeof(float));
                 has_sq8_ = (f.good() || f.eof());
+            }
+        }
+    }
+    {
+        std::ifstream f(dir + "/sq4.bin", std::ios::binary);
+        if (f) {
+            uint64_t n = 0; uint32_t st = 0;
+            f.read(reinterpret_cast<char*>(&n),  sizeof(n));
+            f.read(reinterpret_cast<char*>(&st), sizeof(st));
+            if (f && n > 0 && st > 0) {
+                sq4_stride_ = (int)st;
+                sq4_codes_.resize((size_t)n * st);
+                sq4_max_.resize((size_t)n);
+                sq4_norm_.resize((size_t)n);
+                f.read(reinterpret_cast<char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
+                f.read(reinterpret_cast<char*>(sq4_max_.data()),   sq4_max_.size()   * sizeof(float));
+                f.read(reinterpret_cast<char*>(sq4_norm_.data()),  sq4_norm_.size()  * sizeof(float));
+                has_sq4_ = (f.good() || f.eof());
             }
         }
     }

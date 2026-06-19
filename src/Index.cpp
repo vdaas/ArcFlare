@@ -1786,10 +1786,17 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         if (use_coarse_e && n_probe > 1 && kmeans_ &&
             kmeans_->num_clusters() >= static_cast<uint32_t>(n_probe)) {
             probe_clusters.resize(static_cast<size_t>(n_probe));
-            auto& probe_dists = ctx.probe_dists;
-            probe_dists.resize(static_cast<size_t>(n_probe));
+            // Only populate probe_dists when adaptive_probe_ratio or weighted_seed_budget is active.
+            float* pd_out = nullptr;
+            if (params.adaptive_probe_ratio > 0.0f || params.weighted_seed_budget) {
+                auto& probe_dists = ctx.probe_dists;
+                probe_dists.resize(static_cast<size_t>(n_probe));
+                pd_out = probe_dists.data();
+            } else {
+                ctx.probe_dists.clear();
+            }
             kmeans_->nearest_n_fp16(ctx.q_rot.data(), n_probe,
-                                    probe_clusters.data(), probe_dists.data());
+                                    probe_clusters.data(), pd_out);
         } else {
             probe_clusters.push_back(initial_cid);
             if (initial_cid < cluster_neighbors_.size()) {
@@ -1820,12 +1827,12 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             // Same cost as nearest_public_except but finds multiple spill clusters
             // that help recall for queries near cluster boundaries.
             const int N_SEC = (params.n_secondary_probes > 0) ? params.n_secondary_probes : 2;
-            std::vector<uint32_t> sec_buf(static_cast<size_t>(N_SEC + 3));
+            ctx.sec_buf.resize(static_cast<size_t>(N_SEC + 3));
             int n_found = kmeans_->nearest_n_fp16(ctx.q_res.data(), N_SEC + 3,
-                                                   sec_buf.data());
+                                                   ctx.sec_buf.data());
             int added = 0;
             for (int s = 0; s < n_found && added < N_SEC; ++s) {
-                uint32_t q_sec = sec_buf[s];
+                uint32_t q_sec = ctx.sec_buf[s];
                 if (q_sec >= kmeans_->num_clusters()) continue;
                 bool already = false;
                 for (uint32_t cp : probe_clusters) if (cp == q_sec) { already = true; break; }

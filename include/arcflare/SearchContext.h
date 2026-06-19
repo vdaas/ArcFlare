@@ -235,6 +235,7 @@ struct SearchContext {
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
     std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
+    std::vector<uint32_t>   sec_buf;         // secondary probe cluster IDs (reused across queries)
 
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)

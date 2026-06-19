@@ -189,7 +189,9 @@ public:
                     float term_eps = -1.0f, float term_eps_fp16 = -1.0f,
                     int n_cluster_seeds = 0, int pool_extra = 0,
                     float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
-                    int rerank_sq8 = 0, int angular_expand_n = 0)
+                    int rerank_sq8 = 0, int angular_expand_n = 0,
+                    float adaptive_probe_ratio = 0.0f, int n_secondary_probes = 0,
+                    float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -213,6 +215,10 @@ public:
         if (adaptive_ef_extended > 0) params.adaptive_ef_extended = adaptive_ef_extended;
         if (rerank_sq8 > 0) params.rerank_sq8 = rerank_sq8;
         if (angular_expand_n > 0) params.angular_expand_n = angular_expand_n;
+        if (adaptive_probe_ratio > 0.0f) params.adaptive_probe_ratio = adaptive_probe_ratio;
+        if (n_secondary_probes > 0) params.n_secondary_probes = n_secondary_probes;
+        if (secondary_seed_fraction > 0.0f) params.secondary_seed_fraction = secondary_seed_fraction;
+        params.weighted_seed_budget = weighted_seed_budget;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -228,7 +234,9 @@ public:
                            float term_eps = -1.0f, float term_eps_fp16 = -1.0f,
                            int n_cluster_seeds = 0, int pool_extra = 0,
                            float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
-                           int rerank_sq8 = 0, int angular_expand_n = 0)
+                           int rerank_sq8 = 0, int angular_expand_n = 0,
+                           float adaptive_probe_ratio = 0.0f, int n_secondary_probes = 0,
+                           float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -253,6 +261,10 @@ public:
         if (adaptive_ef_extended > 0) params.adaptive_ef_extended = adaptive_ef_extended;
         if (rerank_sq8 > 0) params.rerank_sq8 = rerank_sq8;
         if (angular_expand_n > 0) params.angular_expand_n = angular_expand_n;
+        if (adaptive_probe_ratio > 0.0f) params.adaptive_probe_ratio = adaptive_probe_ratio;
+        if (n_secondary_probes > 0) params.n_secondary_probes = n_secondary_probes;
+        if (secondary_seed_fraction > 0.0f) params.secondary_seed_fraction = secondary_seed_fraction;
+        params.weighted_seed_budget = weighted_seed_budget;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -339,7 +351,11 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("adaptive_ef_threshold")= -1.0f,
              nb::arg("adaptive_ef_extended") = 0,
              nb::arg("rerank_sq8")           = 0,
-             nb::arg("angular_expand_n")     = 0)
+             nb::arg("angular_expand_n")     = 0,
+             nb::arg("adaptive_probe_ratio") = 0.0f,
+             nb::arg("n_secondary_probes")   = 0,
+             nb::arg("secondary_seed_fraction") = 0.0f,
+             nb::arg("weighted_seed_budget") = false)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -359,7 +375,11 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("adaptive_ef_threshold")= -1.0f,
              nb::arg("adaptive_ef_extended") = 0,
              nb::arg("rerank_sq8")           = 0,
-             nb::arg("angular_expand_n")     = 0)
+             nb::arg("angular_expand_n")     = 0,
+             nb::arg("adaptive_probe_ratio") = 0.0f,
+             nb::arg("n_secondary_probes")   = 0,
+             nb::arg("secondary_seed_fraction") = 0.0f,
+             nb::arg("weighted_seed_budget") = false)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

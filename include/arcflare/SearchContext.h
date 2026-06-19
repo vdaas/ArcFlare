@@ -162,6 +162,20 @@ struct SearchParameters {
     // after the beam loop to recover nearby points missed by the beam's approximate routing.
     // 0 = use default (200). Only active for angular metric indices.
     int   angular_expand_n = 0;
+    // Adaptive n_probe: trim probe_clusters where centroid dist > dist[0] * (1 + ratio).
+    // 0.0 = disabled (probe all n_probe clusters). Reduces probe count for easy queries
+    // where the nearest cluster is much closer than the rest.
+    float adaptive_probe_ratio    = 0.0f;
+    // SOAR query-side secondary probes (default 2). Increasing to 3-4 adds more
+    // cross-cluster coverage for queries near cluster boundaries.
+    int   n_secondary_probes      = 2;
+    // Fraction of n_cluster_seeds used as budget for each cluster's secondary seeds.
+    // Default 0.25 = N_CLUSTER_SEEDS/4. Increase to 0.5 for more secondary coverage.
+    float secondary_seed_fraction  = 0.25f;
+    // Weighted seed budget: allocate per-cluster seed budget proportionally to proximity.
+    // false (default): each cluster gets exactly N_CLUSTER_SEEDS seeds.
+    // true: nearer clusters get more seeds; farther get fewer; total unchanged.
+    bool  weighted_seed_budget     = false;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
@@ -219,6 +233,7 @@ struct SearchContext {
     std::vector<NbrCand>    nbr_buf;         // neighbor candidates from coarse seeding
     std::vector<SeedScore>  scored;          // scored candidates before beam start
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
+    std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
 
     // Visited-set

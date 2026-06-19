@@ -207,8 +207,9 @@ public:
 
     // Return the top-n nearest centroids using fp16 cache, sorted ascending by distance.
     // 4-way batch: l2_sq_f32_fp16_4x amortises query loads across 4 centroids per call.
-    // out must hold at least n entries. Returns actual count written (min(n, K_)).
-    int nearest_n_fp16(const float* x, int n, uint32_t* out) const {
+    // out must hold at least n entries. If out_dists != nullptr it receives the corresponding
+    // distances (same length as out). Returns actual count written (min(n, K_)).
+    int nearest_n_fp16(const float* x, int n, uint32_t* out, float* out_dists = nullptr) const {
         std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
         if (n <= 0) return 0;
         const int K = static_cast<int>(K_);
@@ -258,8 +259,10 @@ public:
 
         std::sort_heap(heap.begin(), heap.end());
         const int cnt = static_cast<int>(heap.size());
-        for (int i = 0; i < cnt; ++i)
+        for (int i = 0; i < cnt; ++i) {
             out[i] = heap[i].second;
+            if (out_dists) out_dists[i] = heap[i].first;
+        }
         return cnt;
     }
 

@@ -1786,8 +1786,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         if (use_coarse_e && n_probe > 1 && kmeans_ &&
             kmeans_->num_clusters() >= static_cast<uint32_t>(n_probe)) {
             probe_clusters.resize(static_cast<size_t>(n_probe));
+            auto& probe_dists = ctx.probe_dists;
+            probe_dists.resize(static_cast<size_t>(n_probe));
             kmeans_->nearest_n_fp16(ctx.q_rot.data(), n_probe,
-                                    probe_clusters.data());
+                                    probe_clusters.data(), probe_dists.data());
         } else {
             probe_clusters.push_back(initial_cid);
             if (initial_cid < cluster_neighbors_.size()) {
@@ -1817,8 +1819,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             // to extract up to N_SEC secondary clusters in the residual direction.
             // Same cost as nearest_public_except but finds multiple spill clusters
             // that help recall for queries near cluster boundaries.
-            constexpr int N_SEC = 2;
-            std::array<uint32_t, N_SEC + 3> sec_buf;
+            const int N_SEC = (params.n_secondary_probes > 0) ? params.n_secondary_probes : 2;
+            std::vector<uint32_t> sec_buf(static_cast<size_t>(N_SEC + 3));
             int n_found = kmeans_->nearest_n_fp16(ctx.q_res.data(), N_SEC + 3,
                                                    sec_buf.data());
             int added = 0;
@@ -1829,6 +1831,22 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 for (uint32_t cp : probe_clusters) if (cp == q_sec) { already = true; break; }
                 if (!already) { probe_clusters.push_back(q_sec); ++added; }
             }
+        }
+
+        // Adaptive n_probe: trim tail probe clusters whose centroid distance exceeds
+        // dist[0] * (1 + adaptive_probe_ratio).  Only active when probe_dists was
+        // populated (use_coarse_e && n_probe > 1) and ratio > 0.
+        if (params.adaptive_probe_ratio > 0.0f && !ctx.probe_dists.empty() &&
+            probe_clusters.size() > 1) {
+            const float* pd = ctx.probe_dists.data();
+            const float threshold = pd[0] * (1.0f + params.adaptive_probe_ratio);
+            size_t keep = 1;
+            while (keep < probe_clusters.size() &&
+                   keep < ctx.probe_dists.size() &&
+                   pd[keep] <= threshold)
+                ++keep;
+            if (keep < probe_clusters.size())
+                probe_clusters.resize(keep);
         }
 
         auto& scored = ctx.scored;
@@ -1962,7 +1980,25 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             if (stage_topk) {
                 const int topk_base = (angular_capped && seed_cap_topk) ? seed_cap
                                                                          : N_CLUSTER_SEEDS;
-                const int topk_limit = topk_base;
+                // Weighted seed budget: scale each cluster's budget by dist_min/dist[ci].
+                // Nearest cluster gets topk_base (weight=1.0); farther clusters get fewer.
+                // Requires probe_dists populated (use_coarse_e && n_probe > 1).
+                int topk_limit = topk_base;
+                if (params.weighted_seed_budget && !ctx.probe_dists.empty()) {
+                    const auto& pc = ctx.probe_clusters;
+                    const auto it = std::find(pc.begin(), pc.end(), cid_p);
+                    if (it != pc.end()) {
+                        const size_t ci = static_cast<size_t>(it - pc.begin());
+                        if (ci < ctx.probe_dists.size() && ctx.probe_dists.size() > 1) {
+                            const float dmin = ctx.probe_dists[0];
+                            const float d_ci = ctx.probe_dists[ci];
+                            const float w = (d_ci > 0.0f) ? (dmin / d_ci) : 1.0f;
+                            topk_limit = std::max(1,
+                                std::min(topk_base * 2,
+                                    static_cast<int>(static_cast<float>(topk_base) * 2.0f * w)));
+                        }
+                    }
+                }
                 if (clus_buf.size() > static_cast<size_t>(topk_limit)) {
                     std::nth_element(clus_buf.begin(),
                                      clus_buf.begin() + topk_limit,
@@ -1980,7 +2016,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         // are small (large K) — i.e., the same condition as stage_topk. For large
         // clusters (small K), primary seeding already covers the spill zone.
         if (enable_sec_seed && !secondary_cluster_members_.empty()) {
-            const size_t sec_cap = static_cast<size_t>(std::max(1, N_CLUSTER_SEEDS / 4));
+            const float sec_frac = (params.secondary_seed_fraction > 0.0f)
+                                    ? params.secondary_seed_fraction : 0.25f;
+            const size_t sec_cap = static_cast<size_t>(
+                std::max(1, static_cast<int>(N_CLUSTER_SEEDS * sec_frac)));
             for (uint32_t cid_p : probe_clusters) {
                 if (cid_p >= secondary_cluster_members_.size()) continue;
                 const auto& sec_mbrs = secondary_cluster_members_[cid_p];

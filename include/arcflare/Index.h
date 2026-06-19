@@ -452,6 +452,18 @@ private:
     std::vector<float>   sq4_norm_;
     bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
 
+    // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
+    // byte[i] = code[4i]|(code[4i+1]<<2)|(code[4i+2]<<4)|(code[4i+3]<<6).
+    // decode(k) = (2k-3)*sq2_max/3 ∈ {-mx,-mx/3,+mx/3,+mx}.
+    // sq2_stride_ = ((d_eff_+3)/4 + 15) & ~15  (16-byte aligned).
+    // Built at buildMultiTier when AF_SQ2=1; persisted in sq2.bin.
+    bool                 has_sq2_ = false;
+    int                  sq2_stride_ = 0;
+    std::vector<uint8_t> sq2_codes_;
+    std::vector<float>   sq2_max_;
+    std::vector<float>   sq2_norm_;
+    bool hasSQ2() const { return has_sq2_ && !sq2_codes_.empty(); }
+
     // SOAR: secondary cluster assignment (Spilled Orthogonality-Amplified Residual).
     // Each vector is assigned to a secondary cluster whose centroid is closest to the
     // orthogonal component of the residual (residual minus its projection onto c1).
@@ -477,7 +489,19 @@ private:
         const uint64_t* x = reinterpret_cast<const uint64_t*>(base);
         int ham = 0;
         const int full_words = tier1_n_ / 8;
-        for (int w = 0; w < full_words; ++w)
+        int w = 0;
+#if defined(__AVX512VPOPCNTDQ__)
+        {
+            const int avx_batch = (full_words / 8) * 8;
+            for (; w < avx_batch; w += 8) {
+                __m512i va = _mm512_loadu_si512((const void*)(q_gs + w));
+                __m512i vb = _mm512_loadu_si512((const void*)(x + w));
+                __m512i pc = _mm512_popcnt_epi64(_mm512_xor_si512(va, vb));
+                ham += (int)_mm512_reduce_add_epi64(pc);
+            }
+        }
+#endif
+        for (; w < full_words; ++w)
             ham += __builtin_popcountll(q_gs[w] ^ x[w]);
         // Partial last word (D < 64): mask off bytes beyond tier1_n_.
         // bq_stride_ >= tier1_n_+2 guarantees x[full_words] is in bounds when rem>0.
@@ -498,7 +522,19 @@ private:
             global_sign_codes_.data() + (size_t)node_id * bq_stride_);
         int ham = 0;
         const int full_words = tier1_n_ / 8;
-        for (int w = 0; w < full_words; ++w)
+        int w = 0;
+#if defined(__AVX512VPOPCNTDQ__)
+        {
+            const int avx_batch = (full_words / 8) * 8;
+            for (; w < avx_batch; w += 8) {
+                __m512i va = _mm512_loadu_si512((const void*)(q_gs + w));
+                __m512i vb = _mm512_loadu_si512((const void*)(x + w));
+                __m512i pc = _mm512_popcnt_epi64(_mm512_xor_si512(va, vb));
+                ham += (int)_mm512_reduce_add_epi64(pc);
+            }
+        }
+#endif
+        for (; w < full_words; ++w)
             ham += __builtin_popcountll(q_gs[w] ^ x[w]);
         const int rem = tier1_n_ % 8;
         if (rem > 0) {
@@ -525,6 +561,13 @@ private:
     float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
         return l2_sq_f32_sq4(q_i8, max_q, xc, sq4_max_[node_id], sq4_norm_[node_id],
+                              q_norm_sq, d_eff_);
+    }
+
+    // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node.
+    float sq2Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
+        const uint8_t* xc = sq2_codes_.data() + (size_t)node_id * sq2_stride_;
+        return l2_sq_f32_sq2(q_i8, max_q, xc, sq2_max_[node_id], sq2_norm_[node_id],
                               q_norm_sq, d_eff_);
     }
 

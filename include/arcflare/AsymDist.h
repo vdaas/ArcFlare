@@ -443,4 +443,64 @@ inline float l2_sq_f32_sq4(const int8_t* __restrict__ q_i8, float max_q,
     return q_norm_sq + sq4_norm - 2.f * (float)dot * scale;
 }
 
+// ============================================================
+// SQ2: 2-bit symmetric quantization (4 levels, 4 codes per byte).
+// Stride = (D+3)/4 bytes (2× smaller than SQ4).
+// Levels: decode(k) = (2k-3) * mx/3 ∈ {-mx, -mx/3, +mx/3, +mx}.
+// ============================================================
+
+// Encode float vector → 2-bit packed (4 codes/byte, LSB-first).
+// 4-level symmetric quantization: decode(k)=2k-3 ∈ {-3,-1,+1,+3}.
+// Note: zero has no exact representation — v=0 maps to code=2 (+mx/3 bias).
+// Acceptable for beam search on SRHT-rotated data; avoid for sparse vectors.
+inline float sq2_encode_sym(const float* __restrict__ v, uint8_t* __restrict__ out, int D) {
+    float mx = 0.f;
+    for (int i = 0; i < D; ++i) { float a = std::fabs(v[i]); if (a > mx) mx = a; }
+    const float inv = (mx > 0.f) ? (1.5f / mx) : 0.f;
+    const int stride = (D + 3) / 4;
+    for (int i = 0; i < stride; ++i) {
+        uint8_t packed = 0;
+        for (int k = 0; k < 4; ++k) {
+            int d = 4 * i + k;
+            int c = 1;  // padding default (excluded from dot/norm via D guard)
+            if (d < D) {
+                float t = v[d] * inv + 1.5f;
+                c = (int)(t + 0.5f);
+                c = c < 0 ? 0 : c > 3 ? 3 : c;
+            }
+            packed |= (uint8_t)(c << (2 * k));
+        }
+        out[i] = packed;
+    }
+    return mx;
+}
+
+// Asymmetric dot: q_i8 (int8) · decode(sq2 codes).
+// decode(k) = (2k-3): values in {-3,-1,+1,+3}.
+inline int32_t dot_q_sq2(const int8_t* __restrict__ q_i8,
+                          const uint8_t* __restrict__ sq2, int D) {
+    const int stride = (D + 3) / 4;
+    int32_t dot = 0;
+    for (int bi = 0; bi < stride; ++bi) {
+        const uint8_t b = sq2[bi];
+        const int d = bi * 4;
+        // decode(k) = 2k-3: k=0→-3, k=1→-1, k=2→+1, k=3→+3
+        dot += (int32_t)q_i8[d]   * (int)(2 * (b & 3) - 3);
+        if (d + 1 < D) dot += (int32_t)q_i8[d+1] * (int)(2 * ((b>>2) & 3) - 3);
+        if (d + 2 < D) dot += (int32_t)q_i8[d+2] * (int)(2 * ((b>>4) & 3) - 3);
+        if (d + 3 < D) dot += (int32_t)q_i8[d+3] * (int)(2 * ((b>>6) & 3) - 3);
+    }
+    return dot;
+}
+
+// Asymmetric L2² from int8 query to SQ2-quantised DB vector.
+// scale = max_q * sq2_max / (127 * 3): 3 is the denominator in decode(k)*mx/3.
+inline float l2_sq_f32_sq2(const int8_t* __restrict__ q_i8, float max_q,
+                             const uint8_t* __restrict__ sq2,
+                             float sq2_max, float sq2_norm, float q_norm_sq, int D) {
+    int32_t dot = dot_q_sq2(q_i8, sq2, D);
+    float scale = max_q * sq2_max * (1.f / (127.f * 3.f));
+    return q_norm_sq + sq2_norm - 2.f * (float)dot * scale;
+}
+
 } // namespace ArcFlare

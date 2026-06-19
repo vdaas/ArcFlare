@@ -101,6 +101,11 @@ if(AF_SQ4)
   add_compile_definitions(AF_SQ4)
 endif()
 
+option(AF_SQ2            "2-bit packed SQ2 quantised beam search"                           OFF)
+if(AF_SQ2)
+  add_compile_definitions(AF_SQ2)
+endif()
+
 # ---------------------------------------------------------------------------
 # OpenMP (optional but recommended for searchBatch / build parallelism)
 # ---------------------------------------------------------------------------

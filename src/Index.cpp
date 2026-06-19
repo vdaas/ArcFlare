@@ -1668,8 +1668,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // fp16 beam: disable SQ8 routing — RoutingPQ seeds are fp16-rescored anyway,
     // and skipping SQ8 avoids the O(D) sq8_encode + tier-2 LUT build per query.
     const bool use_sq8 = use_batch && sq8_routing_build && hasSQ8() && !fp16_beam_build;
-    // Angular: use SQ8 for seeding only; beam uses faster RoutingPQ batch + optional SQ8 re-rank.
-    // L2: SQ8 for both seeding and beam (unchanged).
+    // Angular: SQ8 beam is mathematically valid (SRHT(norm_x), sq8Dist≈2(1-cos)) but
+    // empirically slower than fp16 beam because SQ8 precision loss causes the beam to
+    // diverge more often, requiring larger ef to achieve comparable recall.
+    // L2-only: fp16 beam (AF_FP16_BEAM) is preferred when available.
     const bool use_sq8_beam = use_sq8 && !is_angular_;
     const bool use_bq  = use_bq_e;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
@@ -2222,6 +2224,9 @@ seeds_done:
 
     // Exact fp16 L2² distance for a stored vector id vs. the query.
     // Used in beam loop early termination, pool flush, and angular expansion.
+    // Note: for angular (unit-norm) vectors, L2² = 2-2*<q,x>; ip_f32_fp16 is
+    // theoretically cheaper but benchmarks show this path is memory-bound, not
+    // compute-bound, so the simpler unified L2 path is used for all metrics.
     auto exact_fp16 = [&](uint32_t id) -> float {
         if ((size_t)id * Draw + Draw > raw_flat_.size()) return std::numeric_limits<float>::max();
         return l2_sq_f32_fp16(q_ptr, raw_flat_.data() + (size_t)id * Draw, Draw);

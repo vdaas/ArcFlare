@@ -111,6 +111,11 @@ if(AF_BAPQ)
   add_compile_definitions(AF_BAPQ)
 endif()
 
+option(AF_SAQ            "Per-subspace OPQ/PCA rotation for RoutingPQ (SAQ-inspired)"        OFF)
+if(AF_SAQ)
+  add_compile_definitions(AF_SAQ)
+endif()
+
 # ---------------------------------------------------------------------------
 # OpenMP (optional but recommended for searchBatch / build parallelism)
 # ---------------------------------------------------------------------------

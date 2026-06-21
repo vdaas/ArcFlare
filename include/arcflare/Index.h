@@ -431,6 +431,10 @@ private:
     // training and encoding so high-variance dimensions get their own dedicated subspaces.
     // Empty when AF_BAPQ is off or index was loaded from a pre-BAPQ save.
     std::vector<int>     bapq_perm_;
+    // SAQ: per-subspace OPQ rotation matrices stored transposed (R^T).
+    // Size = M_rpq × D_sub_rpq × D_sub_rpq. Apply as y = R_s^T × x per subspace.
+    // Empty when AF_SAQ is off or index loaded from a pre-SAQ save.
+    std::vector<float>   saq_rots_;
 
     // ---- SQ8: symmetric int8 in-loop routing distance ----
     // Each node stores a symmetric int8 encoding of its SRHT-rotated vector (D bytes,

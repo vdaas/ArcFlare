@@ -138,6 +138,12 @@ static constexpr bool bapq_build = true;
 static constexpr bool bapq_build = false;
 #endif
 
+#ifdef AF_SAQ
+static constexpr bool saq_build = true;
+#else
+static constexpr bool saq_build = false;
+#endif
+
 namespace {
 
 inline const char* af_env(const char* k) { return std::getenv(k); }
@@ -906,6 +912,22 @@ float ArcFlareIndex::buildGlobalLUT16(const std::vector<float>& query,
         ctx.q_bapq.resize(static_cast<size_t>(D));
         for (int d = 0; d < D; ++d) ctx.q_bapq[d] = ctx.q_rot_lut[bapq_perm_[d]];
         q_rpq = ctx.q_bapq.data();
+    }
+    // SAQ: apply per-subspace PCA rotation to query segments before LUT build.
+    if (!saq_rots_.empty()) {
+        ctx.q_saq.resize(static_cast<size_t>(D));
+        for (int s = 0; s < M_PQ; ++s) {
+            const float* R_T = saq_rots_.data() + (size_t)s * D_sub * D_sub;
+            const float* in  = q_rpq + s * D_sub;
+            float*       out = ctx.q_saq.data() + s * D_sub;
+            for (int j = 0; j < D_sub; ++j) {
+                float acc = 0.f;
+                for (int k = 0; k < D_sub; ++k)
+                    acc += R_T[j * D_sub + k] * in[k];
+                out[j] = acc;
+            }
+        }
+        q_rpq = ctx.q_saq.data();
     }
     if (dist_lut) {
         gpq4_dist_table(q_rpq, M_PQ, routing_pq_codebook_T_.data(), D_sub, ctx.routing_pq_ip_scratch.data());
@@ -3596,6 +3618,86 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
 }
 
 // ---------------------------------------------------------------------------
+// pca_subspace
+//
+// Compute the PCA rotation for N D-dim samples in `data` (row-major, N×D).
+// Writes the D×D rotation matrix R^T into `rot_out` (row-major), where
+// columns of R are the eigenvectors sorted by descending eigenvalue.
+// Applying y = R^T × x projects x into the decorrelated eigenvector basis.
+// Uses Jacobi iteration — converges fast for D ≤ 32.
+static void pca_subspace(const float* data, int N, int D, float* rot_out) {
+    // Center: subtract per-dim mean
+    std::vector<double> mean(D, 0.0);
+    for (int i = 0; i < N; ++i)
+        for (int d = 0; d < D; ++d)
+            mean[d] += data[i*D+d];
+    for (int d = 0; d < D; ++d) mean[d] /= N;
+
+    // Covariance C (D×D symmetric, double precision for stability)
+    std::vector<double> C(D*D, 0.0);
+    for (int i = 0; i < N; ++i) {
+        for (int a = 0; a < D; ++a) {
+            double xa = data[i*D+a] - mean[a];
+            for (int b = a; b < D; ++b) {
+                C[a*D+b] += xa * (data[i*D+b] - mean[b]);
+            }
+        }
+    }
+    double inv_n = 1.0 / N;
+    for (int a = 0; a < D; ++a)
+        for (int b = a; b < D; ++b) {
+            C[a*D+b] *= inv_n;
+            C[b*D+a]  = C[a*D+b];
+        }
+
+    // Jacobi eigendecomposition: R accumulates the rotation (eigenvectors in columns)
+    std::vector<double> R(D*D, 0.0);
+    for (int i = 0; i < D; ++i) R[i*D+i] = 1.0;
+
+    for (int iter = 0; iter < 200 * D * D; ++iter) {
+        // Find largest off-diagonal element
+        double max_off = 0.0; int p = 0, q_idx = 1;
+        for (int i = 0; i < D; ++i)
+            for (int j = i+1; j < D; ++j)
+                if (std::abs(C[i*D+j]) > max_off) {
+                    max_off = std::abs(C[i*D+j]); p = i; q_idx = j;
+                }
+        if (max_off < 1e-12) break;
+
+        double theta = 0.5 * std::atan2(2.0*C[p*D+q_idx], C[p*D+p] - C[q_idx*D+q_idx]);
+        double cs = std::cos(theta), sn = std::sin(theta);
+
+        // Update C: Givens rotation on rows/cols p and q_idx
+        double Cpp = cs*cs*C[p*D+p] + 2*cs*sn*C[p*D+q_idx] + sn*sn*C[q_idx*D+q_idx];
+        double Cqq = sn*sn*C[p*D+p] - 2*cs*sn*C[p*D+q_idx] + cs*cs*C[q_idx*D+q_idx];
+        C[p*D+p] = Cpp; C[q_idx*D+q_idx] = Cqq; C[p*D+q_idx] = C[q_idx*D+p] = 0.0;
+        for (int i = 0; i < D; ++i) {
+            if (i == p || i == q_idx) continue;
+            double aip = C[i*D+p], aiq = C[i*D+q_idx];
+            C[i*D+p] = C[p*D+i] = cs*aip + sn*aiq;
+            C[i*D+q_idx] = C[q_idx*D+i] = -sn*aip + cs*aiq;
+        }
+        // Accumulate rotation: R = R * G
+        for (int i = 0; i < D; ++i) {
+            double rip = R[i*D+p], riq = R[i*D+q_idx];
+            R[i*D+p]     = cs*rip + sn*riq;
+            R[i*D+q_idx] = -sn*rip + cs*riq;
+        }
+    }
+
+    // Sort columns of R by descending eigenvalue (diagonal of C)
+    std::vector<int> idx(D);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int a, int b){ return C[a*D+a] > C[b*D+b]; });
+
+    // Write R^T into rot_out (row j = j-th eigenvector = column idx[j] of R)
+    for (int j = 0; j < D; ++j)
+        for (int i = 0; i < D; ++i)
+            rot_out[j*D+i] = (float)R[i*D+idx[j]];
+}
+
+// ---------------------------------------------------------------------------
 // buildMultiTier
 //
 // Offline construction of all multi-tier ADC structures from raw_flat_ vectors.
@@ -3761,6 +3863,27 @@ void ArcFlareIndex::buildMultiTier() {
                 }
             }
         }
+        // SAQ: compute per-subspace PCA rotation (R^T) and rotate sub_data in-place
+        if (saq_build) {
+            saq_rots_.resize((size_t)routing_pq_m_ * D_sub_rpq * D_sub_rpq);
+            std::vector<float> tmp(D_sub_rpq);
+            for (int s = 0; s < routing_pq_m_; ++s) {
+                float* R_T = saq_rots_.data() + (size_t)s * D_sub_rpq * D_sub_rpq;
+                pca_subspace(sub_data[s].data(), (int)N, D_sub_rpq, R_T);
+                for (size_t i = 0; i < N; ++i) {
+                    float* v = sub_data[s].data() + i * D_sub_rpq;
+                    for (int j = 0; j < D_sub_rpq; ++j) {
+                        float acc = 0.f;
+                        for (int k = 0; k < D_sub_rpq; ++k)
+                            acc += R_T[j * D_sub_rpq + k] * v[k];
+                        tmp[j] = acc;
+                    }
+                    std::copy(tmp.begin(), tmp.end(), v);
+                }
+            }
+            fprintf(stderr, "[buildMultiTier] SAQ: per-subspace PCA rotation done (M=%d D_sub=%d)\n",
+                    routing_pq_m_, D_sub_rpq);
+        }
         for (int s = 0; s < routing_pq_m_; ++s) {
             KMeansCentering km(ROUTING_PQ_K, D_sub_rpq, (uint64_t)(s + 1000));
             km.train(sub_data[s].data(), N, 262144, 25);
@@ -3841,11 +3964,13 @@ void ArcFlareIndex::buildMultiTier() {
     {
     std::vector<float> res(d_eff_);
     std::vector<float> rpq_sub(bapq_perm_.empty() ? 0 : D_sub_rpq);
+    std::vector<float> saq_sub(saq_rots_.empty() ? 0 : D_sub_rpq);
     #pragma omp for schedule(dynamic, 1024)
 #else
     {
     std::vector<float> res(d_eff_);
     std::vector<float> rpq_sub(bapq_perm_.empty() ? 0 : D_sub_rpq);
+    std::vector<float> saq_sub(saq_rots_.empty() ? 0 : D_sub_rpq);
 #endif
     for (size_t i = 0; i < N; ++i) {
         if (graph_->isTombstone((uint32_t)i)) continue;
@@ -3888,14 +4013,26 @@ void ArcFlareIndex::buildMultiTier() {
             for (int s = 0; s < routing_pq_m_; ++s) {
                 const float* cb = routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq;
                 float recon_nsq = 0.f;
+                // Determine subspace input: BAPQ permutation (if enabled) then SAQ rotation
+                const float* sv;
                 if (bapq_perm_.empty()) {
-                    const float* sv = xrot + s * D_sub_rpq;
-                    routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
+                    sv = xrot + s * D_sub_rpq;
                 } else {
                     for (int k = 0; k < D_sub_rpq; ++k)
                         rpq_sub[k] = xrot[bapq_perm_[s * D_sub_rpq + k]];
-                    routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(rpq_sub.data(), cb, D_sub_rpq, recon_nsq);
+                    sv = rpq_sub.data();
                 }
+                if (!saq_rots_.empty()) {
+                    const float* R_T = saq_rots_.data() + (size_t)s * D_sub_rpq * D_sub_rpq;
+                    for (int j = 0; j < D_sub_rpq; ++j) {
+                        float acc = 0.f;
+                        for (int k = 0; k < D_sub_rpq; ++k)
+                            acc += R_T[j * D_sub_rpq + k] * sv[k];
+                        saq_sub[j] = acc;
+                    }
+                    sv = saq_sub.data();
+                }
+                routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
                 rpq_nsq += recon_nsq;
             }
             routing_pq_norm_sq_[i] = rpq_nsq;
@@ -4223,6 +4360,14 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
         f.write(reinterpret_cast<const char*>(bapq_perm_.data()), n * sizeof(int));
     }
+    if (!saq_rots_.empty()) {
+        std::ofstream f(dir + "/saq_rots.bin", std::ios::binary);
+        uint32_t m    = (uint32_t)routing_pq_m_;
+        uint32_t dsub = (uint32_t)(d_eff_ / routing_pq_m_);
+        f.write(reinterpret_cast<const char*>(&m),    sizeof(uint32_t));
+        f.write(reinterpret_cast<const char*>(&dsub), sizeof(uint32_t));
+        f.write(reinterpret_cast<const char*>(saq_rots_.data()), saq_rots_.size() * sizeof(float));
+    }
     if (has_soar_ && !secondary_cid_.empty()) {
         std::ofstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
         uint64_t n = (uint64_t)secondary_cid_.size();
@@ -4441,6 +4586,21 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 bapq_perm_.resize(n);
                 f.read(reinterpret_cast<char*>(bapq_perm_.data()), n * sizeof(int));
                 if (!f.good() && !f.eof()) bapq_perm_.clear();
+            }
+        }
+    }
+    // SAQ: load per-subspace PCA rotation matrices (optional; absent on pre-SAQ indices)
+    saq_rots_.clear();
+    {
+        std::ifstream f(dir + "/saq_rots.bin", std::ios::binary);
+        if (f) {
+            uint32_t m = 0, dsub = 0;
+            f.read(reinterpret_cast<char*>(&m),    sizeof(uint32_t));
+            f.read(reinterpret_cast<char*>(&dsub), sizeof(uint32_t));
+            if (f && m > 0 && dsub > 0) {
+                saq_rots_.resize((size_t)m * dsub * dsub);
+                f.read(reinterpret_cast<char*>(saq_rots_.data()), saq_rots_.size() * sizeof(float));
+                if (!f.good() && !f.eof()) saq_rots_.clear();
             }
         }
     }

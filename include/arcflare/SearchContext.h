@@ -194,6 +194,7 @@ struct SearchContext {
     std::vector<float>  q_rot_lut;           // rotated query for LUT routing
     std::vector<float>  routing_pq_ip_scratch; // float IP table scratch [M*K] for RoutingPQ
     std::vector<float>  q_bapq;              // BAPQ-permuted query for RoutingPQ LUT (empty = disabled)
+    std::vector<float>  q_saq;               // SAQ per-subspace rotated query for RoutingPQ LUT (empty = disabled)
 
     // Tier-2 PQ lookup tables
     std::vector<float>  t2_lut;              // tier-2 PQ LUT for the probe cluster

@@ -71,10 +71,11 @@ option(AF_PACKED         "Cache-aligned packed node overlay for beam search" OFF
 option(AF_SQ4            "4-bit nibble-packed SQ4 quantised beam search" OFF)
 option(AF_SQ2            "2-bit packed SQ2 quantised beam search" OFF)
 option(AF_BAPQ           "Variance-based dimension permutation for RoutingPQ subspaces" OFF)
+option(AF_SAQ            "Per-subspace OPQ/PCA rotation for RoutingPQ (SAQ-inspired)" OFF)
 
 foreach(_flag AF_SOAR AF_LVQ AF_BATCH_LOW_DIM AF_BATCH_ROUTING AF_DIST_LUT
               AF_USE_GLOBAL_ROUTING AF_SQ8 AF_GRAPH_ENTRY AF_VERSIONED_VIS
-              AF_SEED_CAP_TOPK AF_BQ_BEAM AF_FP16_BEAM AF_PACKED AF_SQ4 AF_SQ2 AF_BAPQ)
+              AF_SEED_CAP_TOPK AF_BQ_BEAM AF_FP16_BEAM AF_PACKED AF_SQ4 AF_SQ2 AF_BAPQ AF_SAQ)
   if(${_flag})
     target_compile_definitions(arcflare_ext PRIVATE ${_flag})
   endif()

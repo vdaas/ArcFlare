@@ -132,6 +132,12 @@ static constexpr bool sq2_routing_build = true;
 static constexpr bool sq2_routing_build = false;
 #endif
 
+#ifdef AF_BAPQ
+static constexpr bool bapq_build = true;
+#else
+static constexpr bool bapq_build = false;
+#endif
+
 namespace {
 
 inline const char* af_env(const char* k) { return std::getenv(k); }
@@ -894,10 +900,17 @@ float ArcFlareIndex::buildGlobalLUT16(const std::vector<float>& query,
     srht_->apply(ctx.q_padded_lut.data(), ctx.q_rot_lut.data());
 
     ctx.routing_pq_ip_scratch.resize((size_t)M_PQ * ROUTING_PQ_K);
+    // BAPQ: permute rotated query before LUT build so subspace assignment matches training.
+    const float* q_rpq = ctx.q_rot_lut.data();
+    if (!bapq_perm_.empty()) {
+        ctx.q_bapq.resize(static_cast<size_t>(D));
+        for (int d = 0; d < D; ++d) ctx.q_bapq[d] = ctx.q_rot_lut[bapq_perm_[d]];
+        q_rpq = ctx.q_bapq.data();
+    }
     if (dist_lut) {
-        gpq4_dist_table(ctx.q_rot_lut.data(), M_PQ, routing_pq_codebook_T_.data(), D_sub, ctx.routing_pq_ip_scratch.data());
+        gpq4_dist_table(q_rpq, M_PQ, routing_pq_codebook_T_.data(), D_sub, ctx.routing_pq_ip_scratch.data());
     } else {
-        gpq4_ip_table(ctx.q_rot_lut.data(), M_PQ, routing_pq_codebook_T_.data(), D_sub, ctx.routing_pq_ip_scratch.data());
+        gpq4_ip_table(q_rpq, M_PQ, routing_pq_codebook_T_.data(), D_sub, ctx.routing_pq_ip_scratch.data());
     }
     gpq4_build_lut(ctx.routing_pq_ip_scratch.data(), M_PQ, lut);
     if (ip_out) std::copy(ctx.routing_pq_ip_scratch.begin(), ctx.routing_pq_ip_scratch.end(), ip_out);
@@ -3704,6 +3717,29 @@ void ArcFlareIndex::buildMultiTier() {
                            tier2_codebook_T_.data());
     fprintf(stderr, "[buildMultiTier] Tier-2 PQ done\n");
 
+    // BAPQ: variance-based dimension permutation for RoutingPQ subspace assignment.
+    // High-variance dims get dedicated subspaces → lower quantization error.
+    // Applied only when AF_BAPQ is on and RoutingPQ will be built.
+    if (bapq_build && build_routing_pq) {
+        std::vector<double> mean(d_eff_, 0.0), var(d_eff_, 0.0);
+        for (size_t i = 0; i < N; ++i) {
+            const float* xr = all_rotated.data() + i * d_eff_;
+            for (int d = 0; d < d_eff_; ++d) mean[d] += xr[d];
+        }
+        for (int d = 0; d < d_eff_; ++d) mean[d] /= (double)N;
+        for (size_t i = 0; i < N; ++i) {
+            const float* xr = all_rotated.data() + i * d_eff_;
+            for (int d = 0; d < d_eff_; ++d) {
+                double v = xr[d] - mean[d]; var[d] += v * v;
+            }
+        }
+        bapq_perm_.resize(d_eff_);
+        std::iota(bapq_perm_.begin(), bapq_perm_.end(), 0);
+        std::stable_sort(bapq_perm_.begin(), bapq_perm_.end(),
+                         [&](int a, int b){ return var[a] > var[b]; });
+        fprintf(stderr, "[buildMultiTier] BAPQ: variance-sorted %d dims for RoutingPQ\n", d_eff_);
+    }
+
     // Step 6: Train RoutingPQ codebook (K=16) — only for d_eff >= 128
     if (build_routing_pq) {
     fprintf(stderr, "[buildMultiTier] Training RoutingPQ (M=%d K=16 D_sub=%d)...\n",
@@ -3714,9 +3750,16 @@ void ArcFlareIndex::buildMultiTier() {
         for (int s = 0; s < routing_pq_m_; ++s) sub_data[s].resize((size_t)N * D_sub_rpq);
         for (size_t i = 0; i < N; ++i) {
             const float* xr = all_rotated.data() + i * d_eff_;
-            for (int s = 0; s < routing_pq_m_; ++s)
-                std::copy(xr + s * D_sub_rpq, xr + (s+1) * D_sub_rpq,
-                          sub_data[s].data() + i * D_sub_rpq);
+            for (int s = 0; s < routing_pq_m_; ++s) {
+                if (bapq_perm_.empty()) {
+                    std::copy(xr + s * D_sub_rpq, xr + (s+1) * D_sub_rpq,
+                              sub_data[s].data() + i * D_sub_rpq);
+                } else {
+                    float* dst = sub_data[s].data() + i * D_sub_rpq;
+                    for (int k = 0; k < D_sub_rpq; ++k)
+                        dst[k] = xr[bapq_perm_[s * D_sub_rpq + k]];
+                }
+            }
         }
         for (int s = 0; s < routing_pq_m_; ++s) {
             KMeansCentering km(ROUTING_PQ_K, D_sub_rpq, (uint64_t)(s + 1000));
@@ -3797,10 +3840,12 @@ void ArcFlareIndex::buildMultiTier() {
     #pragma omp parallel
     {
     std::vector<float> res(d_eff_);
+    std::vector<float> rpq_sub(bapq_perm_.empty() ? 0 : D_sub_rpq);
     #pragma omp for schedule(dynamic, 1024)
 #else
     {
     std::vector<float> res(d_eff_);
+    std::vector<float> rpq_sub(bapq_perm_.empty() ? 0 : D_sub_rpq);
 #endif
     for (size_t i = 0; i < N; ++i) {
         if (graph_->isTombstone((uint32_t)i)) continue;
@@ -3841,10 +3886,16 @@ void ArcFlareIndex::buildMultiTier() {
         if (build_routing_pq) {
             float rpq_nsq = 0.f;
             for (int s = 0; s < routing_pq_m_; ++s) {
-                const float* sv = xrot + s * D_sub_rpq;
                 const float* cb = routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq;
                 float recon_nsq = 0.f;
-                routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
+                if (bapq_perm_.empty()) {
+                    const float* sv = xrot + s * D_sub_rpq;
+                    routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
+                } else {
+                    for (int k = 0; k < D_sub_rpq; ++k)
+                        rpq_sub[k] = xrot[bapq_perm_[s * D_sub_rpq + k]];
+                    routing_pq_codes_[i * routing_pq_m_ + s] = gpq4_encode_sub(rpq_sub.data(), cb, D_sub_rpq, recon_nsq);
+                }
                 rpq_nsq += recon_nsq;
             }
             routing_pq_norm_sq_[i] = rpq_nsq;
@@ -4166,6 +4217,12 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(sq2_max_.data()),   sq2_max_.size()   * sizeof(float));
         f.write(reinterpret_cast<const char*>(sq2_norm_.data()),  sq2_norm_.size()  * sizeof(float));
     }
+    if (!bapq_perm_.empty()) {
+        std::ofstream f(dir + "/bapq_perm.bin", std::ios::binary);
+        uint32_t n = (uint32_t)bapq_perm_.size();
+        f.write(reinterpret_cast<const char*>(&n), sizeof(n));
+        f.write(reinterpret_cast<const char*>(bapq_perm_.data()), n * sizeof(int));
+    }
     if (has_soar_ && !secondary_cid_.empty()) {
         std::ofstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
         uint64_t n = (uint64_t)secondary_cid_.size();
@@ -4371,6 +4428,19 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 f.read(reinterpret_cast<char*>(sq2_max_.data()),   sq2_max_.size()   * sizeof(float));
                 f.read(reinterpret_cast<char*>(sq2_norm_.data()),  sq2_norm_.size()  * sizeof(float));
                 has_sq2_ = (f.good() || f.eof());
+            }
+        }
+    }
+    // BAPQ: load variance-sorted dimension permutation (optional; absent on pre-BAPQ indices)
+    {
+        std::ifstream f(dir + "/bapq_perm.bin", std::ios::binary);
+        if (f) {
+            uint32_t n = 0;
+            f.read(reinterpret_cast<char*>(&n), sizeof(n));
+            if (f && n > 0) {
+                bapq_perm_.resize(n);
+                f.read(reinterpret_cast<char*>(bapq_perm_.data()), n * sizeof(int));
+                if (!f.good() && !f.eof()) bapq_perm_.clear();
             }
         }
     }

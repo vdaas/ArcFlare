@@ -427,6 +427,10 @@ private:
     // [N] ||x_rpq||² per node (reconstructed from K=16 codes). Used with IP LUT mode to
     // assemble L2 = q_norm_sq + node_norm_sq - 2·IP; not needed in dist_lut mode.
     std::vector<float>   routing_pq_norm_sq_;
+    // BAPQ: d_eff_ indices sorted by descending per-dim variance. Applied to RoutingPQ
+    // training and encoding so high-variance dimensions get their own dedicated subspaces.
+    // Empty when AF_BAPQ is off or index was loaded from a pre-BAPQ save.
+    std::vector<int>     bapq_perm_;
 
     // ---- SQ8: symmetric int8 in-loop routing distance ----
     // Each node stores a symmetric int8 encoding of its SRHT-rotated vector (D bytes,

@@ -106,6 +106,11 @@ if(AF_SQ2)
   add_compile_definitions(AF_SQ2)
 endif()
 
+option(AF_BAPQ           "Variance-based dimension permutation for RoutingPQ subspaces"      OFF)
+if(AF_BAPQ)
+  add_compile_definitions(AF_BAPQ)
+endif()
+
 # ---------------------------------------------------------------------------
 # OpenMP (optional but recommended for searchBatch / build parallelism)
 # ---------------------------------------------------------------------------

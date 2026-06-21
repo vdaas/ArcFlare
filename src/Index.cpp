@@ -3626,6 +3626,12 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
 // Applying y = R^T × x projects x into the decorrelated eigenvector basis.
 // Uses Jacobi iteration — converges fast for D ≤ 32.
 static void pca_subspace(const float* data, int N, int D, float* rot_out) {
+    if (N == 0) {
+        // Degenerate: return identity rotation.
+        for (int i = 0; i < D*D; ++i) rot_out[i] = 0.f;
+        for (int i = 0; i < D; ++i)   rot_out[i*D+i] = 1.f;
+        return;
+    }
     // Center: subtract per-dim mean
     std::vector<double> mean(D, 0.0);
     for (int i = 0; i < N; ++i)
@@ -4360,8 +4366,9 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
         f.write(reinterpret_cast<const char*>(bapq_perm_.data()), n * sizeof(int));
     }
-    if (!saq_rots_.empty()) {
+    if (!saq_rots_.empty() && routing_pq_m_ > 0) {
         std::ofstream f(dir + "/saq_rots.bin", std::ios::binary);
+        if (!f) throw std::runtime_error("saveMultiTier: cannot write saq_rots.bin to " + dir);
         uint32_t m    = (uint32_t)routing_pq_m_;
         uint32_t dsub = (uint32_t)(d_eff_ / routing_pq_m_);
         f.write(reinterpret_cast<const char*>(&m),    sizeof(uint32_t));
@@ -4598,9 +4605,19 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             f.read(reinterpret_cast<char*>(&m),    sizeof(uint32_t));
             f.read(reinterpret_cast<char*>(&dsub), sizeof(uint32_t));
             if (f && m > 0 && dsub > 0) {
-                saq_rots_.resize((size_t)m * dsub * dsub);
-                f.read(reinterpret_cast<char*>(saq_rots_.data()), saq_rots_.size() * sizeof(float));
-                if (!f.good() && !f.eof()) saq_rots_.clear();
+                // Validate against index parameters to catch mismatched saves.
+                const uint32_t exp_m    = (uint32_t)routing_pq_m_;
+                const uint32_t exp_dsub = routing_pq_m_ > 0
+                                          ? (uint32_t)(d_eff_ / routing_pq_m_) : 0u;
+                if (m != exp_m || dsub != exp_dsub) {
+                    fprintf(stderr, "[loadMultiTier] SAQ: saq_rots.bin mismatch "
+                            "(file m=%u dsub=%u, index m=%u dsub=%u) — skipping SAQ\n",
+                            m, dsub, exp_m, exp_dsub);
+                } else {
+                    saq_rots_.resize((size_t)m * dsub * dsub);
+                    f.read(reinterpret_cast<char*>(saq_rots_.data()), saq_rots_.size() * sizeof(float));
+                    if (!f.good() && !f.eof()) saq_rots_.clear();
+                }
             }
         }
     }

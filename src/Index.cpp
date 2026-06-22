@@ -2149,7 +2149,38 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 // Prime the prefetch pipeline for the first SEED_PFAH vectors.
                 for (int pf = 0; pf < SEED_PFAH; ++pf) pf_seed(pf);
                 size_t ni = 0;
-                float bd[4];
+                float bd[8];
+                for (; ni + 8 <= ns; ni += 8) {
+                    // Advance prefetch: issue 8 vectors at ni+SEED_PFAH.
+                    for (int k = 0; k < 8; ++k) pf_seed(ni + SEED_PFAH + k);
+                    if (scored[ni].id   < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni].id)   * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+1].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+1].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+2].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+2].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+3].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+3].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+4].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+4].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+5].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+5].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+6].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+6].id) * Draw + Draw <= raw_flat_.size() &&
+                        scored[ni+7].id < static_cast<uint32_t>(N) && static_cast<size_t>(scored[ni+7].id) * Draw + Draw <= raw_flat_.size()) {
+                        l2_sq_f32_fp16_8x(q_ptr,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni].id)   * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+1].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+2].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+3].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+4].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+5].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+6].id) * Draw,
+                            raw_flat_.data() + static_cast<size_t>(scored[ni+7].id) * Draw,
+                            Draw, bd);
+                        for (int k = 0; k < 8; ++k) scored[ni + k].score = bd[k];
+                    } else {
+                        for (int k = 0; k < 8; ++k) {
+                            auto& s = scored[ni + k];
+                            if (s.id < static_cast<uint32_t>(N) &&
+                                static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                                s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                        }
+                    }
+                }
                 for (; ni + 4 <= ns; ni += 4) {
                     // Advance prefetch: issue 4 vectors at ni+SEED_PFAH.
                     for (int k = 0; k < 4; ++k) pf_seed(ni + SEED_PFAH + k);
@@ -2396,10 +2427,10 @@ seeds_done:
                 // groups of 4.  Prefetch pipeline is maintained — each prefetch_vec is still
                 // issued per-node; batching adds only 0–3 iterations of extra latency before
                 // compute, which is well within the PFAH=20 budget.
-                const uint16_t* batch_ptrs[4];
-                uint32_t        batch_ids[4];
+                const uint16_t* batch_ptrs[8];
+                uint32_t        batch_ids[8];
                 int             batch_cnt = 0;
-                float           d4[4];
+                float           d8[8];
                 for (size_t ni = 0; ni < fp_cnt; ++ni) {
                     if ((size_t)(ni + PFAH) < fp_cnt)
                         prefetch_vec(fp_ids[ni + PFAH]);
@@ -2414,18 +2445,27 @@ seeds_done:
                     }
                     batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
                     batch_ids[batch_cnt]  = u;
-                    if (++batch_cnt == 4) {
-                        l2_sq_f32_fp16_4x(q_ptr,
+                    if (++batch_cnt == 8) {
+                        l2_sq_f32_fp16_8x(q_ptr,
                             batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
-                            Draw, d4);
-                        lp.insert(batch_ids[0], d4[0]); lp.insert(batch_ids[1], d4[1]);
-                        lp.insert(batch_ids[2], d4[2]); lp.insert(batch_ids[3], d4[3]);
+                            batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
+                            Draw, d8);
+                        for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
                         batch_cnt = 0;
                     }
                 }
-                for (int j = 0; j < batch_cnt; ++j)
-                    lp.insert(batch_ids[j],
-                              l2_sq_f32_fp16(q_ptr, batch_ptrs[j], Draw));
+                if (batch_cnt >= 4) {
+                    float d4[4];
+                    l2_sq_f32_fp16_4x(q_ptr,
+                        batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
+                        Draw, d4);
+                    for (int j = 0; j < 4; ++j) lp.insert(batch_ids[j], d4[j]);
+                    for (int j = 4; j < batch_cnt; ++j)
+                        lp.insert(batch_ids[j], l2_sq_f32_fp16(q_ptr, batch_ptrs[j], Draw));
+                } else {
+                    for (int j = 0; j < batch_cnt; ++j)
+                        lp.insert(batch_ids[j], l2_sq_f32_fp16(q_ptr, batch_ptrs[j], Draw));
+                }
                 // Re-prefetch actual next frontier if insertion reset lp.cur_ to a new node.
                 // The prefetch issued earlier targeted `nxt` but lp.insert() may have moved
                 // lp.cur_ to a newly inserted node with better distance.
@@ -3013,10 +3053,48 @@ post_dabs:
         } else {
             // FP32 hybrid rerank: used when rerank_factor>1 (fp16 beam explored k*rf candidates)
             // or when fp16 beam is disabled (pure fp32 beam). Rescore all candidates with fp32
-            // precision using 4-way SIMD batches to recover the true top-k within the pool.
-            // 4-way batch rerank: amortise query loads across 4 DB vectors per iteration.
+            // precision using 8-way SIMD batches to recover the true top-k within the pool.
+            // 8-way batch rerank: amortise query loads across 8 DB vectors per iteration.
             constexpr int RERANK_PF = 8;
             int ri = 0;
+            for (; ri + 8 <= nr; ri += 8) {
+                // Prefetch 8 vectors ahead (covers the next batch + lookahead).
+                for (int pf = 0; pf < 8; ++pf) {
+                    int pi = ri + 8 + pf + RERANK_PF;
+                    if (pi < nr) {
+                        uint32_t nxt = static_cast<uint32_t>(results[pi].second);
+                        if (static_cast<size_t>(nxt) * Draw + Draw <= raw_flat_.size())
+                            __builtin_prefetch(raw_flat_.data() + static_cast<size_t>(nxt) * Draw, 0, 1);
+                    }
+                }
+                // Collect 8 valid vectors; fall back to scalar for out-of-bounds/tombstone.
+                bool valid[8];
+                const uint16_t* vecs[8];
+                for (int b = 0; b < 8; ++b) {
+                    uint32_t id_b = static_cast<uint32_t>(results[ri + b].second);
+                    valid[b] = (static_cast<size_t>(id_b) * Draw + Draw <= raw_flat_.size()) &&
+                               !graph_->isTombstone(id_b);
+                    vecs[b] = valid[b] ? raw_flat_.data() + static_cast<size_t>(id_b) * Draw : nullptr;
+                }
+                if (valid[0] && valid[1] && valid[2] && valid[3] &&
+                    valid[4] && valid[5] && valid[6] && valid[7]) {
+                    float batch_out[8];
+                    l2_sq_f32_fp16_8x(q_ptr,
+                        vecs[0], vecs[1], vecs[2], vecs[3],
+                        vecs[4], vecs[5], vecs[6], vecs[7],
+                        Draw, batch_out);
+                    for (int b = 0; b < 8; ++b) {
+                        auto& [approx_d_b, id_b] = results[ri + b];
+                        final_results.push_back({id_b, batch_out[b], approx_d_b});
+                    }
+                } else {
+                    for (int b = 0; b < 8; ++b) {
+                        auto& [approx_d_b, id_b] = results[ri + b];
+                        if (!valid[b]) continue;
+                        final_results.push_back({id_b, l2_sq_f32_fp16(q_ptr, vecs[b], Draw), approx_d_b});
+                    }
+                }
+            }
             for (; ri + 4 <= nr; ri += 4) {
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 4; ++pf) {

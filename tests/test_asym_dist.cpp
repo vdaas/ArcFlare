@@ -43,6 +43,42 @@ static void test_tier1_adc_random_consistency() {
     }
 }
 
+static int32_t dot_q_sq2_scalar_ref(const int8_t* q_i8, const uint8_t* sq2, int D) {
+    const int stride = (D + 3) / 4;
+    int32_t dot = 0;
+    for (int bi = 0; bi < stride; ++bi) {
+        const uint8_t b = sq2[bi];
+        const int d = bi * 4;
+        dot += (int32_t)q_i8[d]   * (int)(2 * (b & 3) - 3);
+        if (d + 1 < D) dot += (int32_t)q_i8[d+1] * (int)(2 * ((b>>2) & 3) - 3);
+        if (d + 2 < D) dot += (int32_t)q_i8[d+2] * (int)(2 * ((b>>4) & 3) - 3);
+        if (d + 3 < D) dot += (int32_t)q_i8[d+3] * (int)(2 * ((b>>6) & 3) - 3);
+    }
+    return dot;
+}
+
+static void test_dot_q_sq2_correctness() {
+    std::mt19937 rng(12345);
+    const int dims[] = {64, 128, 256, 960};
+    for (int D : dims) {
+        const int stride = (D + 3) / 4;
+        std::vector<int8_t>  q(D);
+        std::vector<uint8_t> sq2(stride);
+        for (int trial = 0; trial < 20; ++trial) {
+            for (auto& x : q)   x = (int8_t)((int)(rng() % 255) - 127);
+            for (auto& x : sq2) x = (uint8_t)(rng() & 0xFF);
+
+            int32_t ref  = dot_q_sq2_scalar_ref(q.data(), sq2.data(), D);
+            int32_t got  = ArcFlare::dot_q_sq2(q.data(), sq2.data(), D);
+            if (ref != got) {
+                fprintf(stderr, "FAIL dot_q_sq2 D=%d trial=%d: ref=%d got=%d\n",
+                        D, trial, ref, got);
+                ++failures;
+            }
+        }
+    }
+}
+
 static void test_tier2_nibble_lookup_scalar() {
     int8_t lut[16][16] = {};
     for (int k = 0; k < 16; ++k)
@@ -65,6 +101,7 @@ int main() {
     test_tier1_adc_all_neg();
     test_tier1_adc_random_consistency();
     test_tier2_nibble_lookup_scalar();
-    if (failures == 0) { printf("OK (4 tests)\n"); return 0; }
+    test_dot_q_sq2_correctness();
+    if (failures == 0) { printf("OK (5 tests)\n"); return 0; }
     fprintf(stderr, "%d test(s) FAILED\n", failures); return 1;
 }

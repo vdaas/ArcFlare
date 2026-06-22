@@ -479,6 +479,91 @@ inline float sq2_encode_sym(const float* __restrict__ v, uint8_t* __restrict__ o
 // decode(k) = (2k-3): values in {-3,-1,+1,+3}.
 inline int32_t dot_q_sq2(const int8_t* __restrict__ q_i8,
                           const uint8_t* __restrict__ sq2, int D) {
+#if defined(__AVX2__)
+    // AVX2 path: process 16 sq2 bytes (= 64 dims) per iteration.
+    // decode LUT: index k → 2k-3: {0→-3, 1→-1, 2→+1, 3→+3}
+    // _mm_set_epi8(b15,b14,...,b1,b0) — only indices 0-3 are used by vpshufb
+    const __m128i lut2 = _mm_set_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        (char)3, (char)1, (char)-1, (char)-3
+    );
+    const __m128i mask2 = _mm_set1_epi8(0x03);
+    __m256i vacc = _mm256_setzero_si256();
+
+    const int stride = (D + 3) / 4;
+    const int simd_blocks = stride / 16;  // each block = 16 sq2 bytes = 64 dims
+
+    for (int blk = 0; blk < simd_blocks; ++blk) {
+        const int base_dim = blk * 64;
+        // Load 16 packed sq2 bytes
+        __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sq2 + blk * 16));
+
+        // Extract 2-bit groups (each sq2 byte holds 4 dims, interleaved across 16 bytes)
+        // c0[i] = code for dim (blk*64 + 4*i + 0)
+        // c1[i] = code for dim (blk*64 + 4*i + 1)
+        // c2[i] = code for dim (blk*64 + 4*i + 2)
+        // c3[i] = code for dim (blk*64 + 4*i + 3)
+        __m128i c0 = _mm_and_si128(codes, mask2);
+        __m128i c1 = _mm_and_si128(_mm_srli_epi16(codes, 2), mask2);
+        __m128i c2 = _mm_and_si128(_mm_srli_epi16(codes, 4), mask2);
+        __m128i c3 = _mm_and_si128(_mm_srli_epi16(codes, 6), mask2);  // mask needed: adjacent byte bleeds across 16-bit lane
+
+        // Decode via vpshufb: map index → {-3,-1,+1,+3}
+        __m128i d0 = _mm_shuffle_epi8(lut2, c0);
+        __m128i d1 = _mm_shuffle_epi8(lut2, c1);
+        __m128i d2 = _mm_shuffle_epi8(lut2, c2);
+        __m128i d3 = _mm_shuffle_epi8(lut2, c3);
+
+        // Interleave d0..d3 to sequential dim order:
+        // d0[i] → dim 4i+0, d1[i] → dim 4i+1, d2[i] → dim 4i+2, d3[i] → dim 4i+3
+        // After interleave: seq = [d0[0],d1[0],d2[0],d3[0], d0[1],d1[1],d2[1],d3[1], ...]
+        __m128i AB_lo = _mm_unpacklo_epi8(d0, d1);   // [d0[0],d1[0], d0[1],d1[1], ..., d0[7],d1[7]]
+        __m128i CD_lo = _mm_unpacklo_epi8(d2, d3);
+        __m128i AB_hi = _mm_unpackhi_epi8(d0, d1);   // [d0[8],d1[8], ..., d0[15],d1[15]]
+        __m128i CD_hi = _mm_unpackhi_epi8(d2, d3);
+
+        __m128i seq0 = _mm_unpacklo_epi16(AB_lo, CD_lo);  // dims 0-15
+        __m128i seq1 = _mm_unpackhi_epi16(AB_lo, CD_lo);  // dims 16-31
+        __m128i seq2 = _mm_unpacklo_epi16(AB_hi, CD_hi);  // dims 32-47
+        __m128i seq3 = _mm_unpackhi_epi16(AB_hi, CD_hi);  // dims 48-63
+
+        // Load 64 query int8 values
+        __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_i8 + base_dim +  0));
+        __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_i8 + base_dim + 16));
+        __m128i q2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_i8 + base_dim + 32));
+        __m128i q3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_i8 + base_dim + 48));
+
+        // Widen int8 → int16, then madd int16×int16 → int32 pairs, accumulate
+        vacc = _mm256_add_epi32(vacc,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq0), _mm256_cvtepi8_epi16(q0)));
+        vacc = _mm256_add_epi32(vacc,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq1), _mm256_cvtepi8_epi16(q1)));
+        vacc = _mm256_add_epi32(vacc,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq2), _mm256_cvtepi8_epi16(q2)));
+        vacc = _mm256_add_epi32(vacc,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq3), _mm256_cvtepi8_epi16(q3)));
+    }
+
+    // Horizontal sum of vacc
+    __m128i lo128 = _mm256_castsi256_si128(vacc);
+    __m128i hi128 = _mm256_extracti128_si256(vacc, 1);
+    __m128i s = _mm_add_epi32(lo128, hi128);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));  // swap 64-bit halves
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));  // swap 32-bit pairs
+    int32_t dot = _mm_cvtsi128_si32(s);
+
+    // Scalar tail for remaining stride bytes
+    const int tail_start = simd_blocks * 16;
+    for (int bi = tail_start; bi < stride; ++bi) {
+        const uint8_t b = sq2[bi];
+        const int d = bi * 4;
+        dot += (int32_t)q_i8[d]   * (int)(2 * (b & 3) - 3);
+        if (d + 1 < D) dot += (int32_t)q_i8[d+1] * (int)(2 * ((b>>2) & 3) - 3);
+        if (d + 2 < D) dot += (int32_t)q_i8[d+2] * (int)(2 * ((b>>4) & 3) - 3);
+        if (d + 3 < D) dot += (int32_t)q_i8[d+3] * (int)(2 * ((b>>6) & 3) - 3);
+    }
+    return dot;
+#else
     const int stride = (D + 3) / 4;
     int32_t dot = 0;
     for (int bi = 0; bi < stride; ++bi) {
@@ -491,6 +576,7 @@ inline int32_t dot_q_sq2(const int8_t* __restrict__ q_i8,
         if (d + 3 < D) dot += (int32_t)q_i8[d+3] * (int)(2 * ((b>>6) & 3) - 3);
     }
     return dot;
+#endif
 }
 
 // Asymmetric L2² from int8 query to SQ2-quantised DB vector.

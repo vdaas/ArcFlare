@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <queue>
 #include "arcflare/unordered_dense.h"
 #include <vector>
 
@@ -74,26 +73,63 @@ public:
         const int D       = words * 64;
 
         using Entry = std::pair<float, uint32_t>;
-        // cand_q: min-heap of candidates to expand; always processes the closest first.
-        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> cand_q;
-        // result_q: max-heap capped at k_prime; evicts worst when full.
-        std::priority_queue<Entry> result_q;
-        // dk_tracker: min-heap of top-k distances seen; top() = current d_k.
-        std::priority_queue<float> dk_tracker;
+
+        // cand_heap: min-heap of candidates to expand; always processes the closest first.
+        // Reserved upfront to avoid reallocations.
+        std::vector<Entry> cand_heap;
+        cand_heap.reserve(static_cast<size_t>(k_prime));
+        auto cand_push = [&](Entry e) {
+            cand_heap.push_back(e);
+            std::push_heap(cand_heap.begin(), cand_heap.end(), std::greater<Entry>{});
+        };
+        auto cand_pop = [&]() {
+            std::pop_heap(cand_heap.begin(), cand_heap.end(), std::greater<Entry>{});
+            cand_heap.pop_back();
+        };
+
+        // result_heap: max-heap capped at k_prime; evicts worst when full.
+        // Reserved upfront to avoid reallocations.
+        std::vector<Entry> result_heap;
+        result_heap.reserve(static_cast<size_t>(k_prime));
+        auto result_push = [&](Entry e) {
+            result_heap.push_back(e);
+            std::push_heap(result_heap.begin(), result_heap.end());
+        };
+        auto result_pop = [&]() {
+            std::pop_heap(result_heap.begin(), result_heap.end());
+            result_heap.pop_back();
+        };
+        auto result_top = [&]() -> const Entry& {
+            return result_heap.front();
+        };
+
+        // dk_arr: flat max-heap of top-k distances seen; front() = current d_k.
+        // Fixed capacity reserved upfront — no reallocations for k<=10 typical case.
+        std::vector<float> dk_arr;
+        dk_arr.reserve(static_cast<size_t>(k));
+        auto dk_push = [&](float v) {
+            dk_arr.push_back(v);
+            std::push_heap(dk_arr.begin(), dk_arr.end());
+        };
+        auto dk_pop = [&]() {
+            std::pop_heap(dk_arr.begin(), dk_arr.end());
+            dk_arr.pop_back();
+        };
+
         ankerl::unordered_dense::set<uint32_t> visited;
         visited.reserve(entry_points.size() * 16);
 
         float d_k = std::numeric_limits<float>::infinity();
 
         auto update_dk = [&](float dist) {
-            if (dk_tracker.size() < static_cast<size_t>(k)) {
-                dk_tracker.push(dist);
-                if (dk_tracker.size() == static_cast<size_t>(k))
-                    d_k = dk_tracker.top();
-            } else if (dist < dk_tracker.top()) {
-                dk_tracker.pop();
-                dk_tracker.push(dist);
-                d_k = dk_tracker.top();
+            if (dk_arr.size() < static_cast<size_t>(k)) {
+                dk_push(dist);
+                if (dk_arr.size() == static_cast<size_t>(k))
+                    d_k = dk_arr.front();
+            } else if (dist < dk_arr.front()) {
+                dk_pop();
+                dk_push(dist);
+                d_k = dk_arr.front();
             }
         };
 
@@ -103,17 +139,17 @@ public:
             if (visited.count(ep)) continue;
             float d = signDist(query_bq, graph.getNodeSign(ep), words, D);
             if (stats) ++stats->routing_calls;
-            cand_q.push({d, ep});
+            cand_push({d, ep});
             visited.insert(ep);
         }
 
-        while (!cand_q.empty()) {
-            auto [dist_qx, x] = cand_q.top();
-            cand_q.pop();
+        while (!cand_heap.empty()) {
+            auto [dist_qx, x] = cand_heap.front();
+            cand_pop();
             if (stats) ++stats->hop_count;
 
             // Termination: best remaining candidate is beyond the gamma_term frontier.
-            if (dk_tracker.size() >= static_cast<size_t>(k) &&
+            if (dk_arr.size() >= static_cast<size_t>(k) &&
                 dist_qx > (1.0f + gamma_term) * d_k) {
                 break;
             }
@@ -123,12 +159,12 @@ public:
             if (max_visits > 0 && static_cast<int>(visited.size()) >= max_visits)
                 break;
 
-            if (result_q.size() < static_cast<size_t>(k_prime)) {
-                result_q.push({dist_qx, x});
+            if (result_heap.size() < static_cast<size_t>(k_prime)) {
+                result_push({dist_qx, x});
                 update_dk(dist_qx);
-            } else if (dist_qx < result_q.top().first) {
-                result_q.pop();
-                result_q.push({dist_qx, x});
+            } else if (dist_qx < result_top().first) {
+                result_pop();
+                result_push({dist_qx, x});
                 update_dk(dist_qx);
             }
 
@@ -150,20 +186,20 @@ public:
                 if (stats) ++stats->routing_calls;
 
                 // Skip neighbors too far from the current k-th nearest frontier.
-                if (dk_tracker.size() >= static_cast<size_t>(k) &&
+                if (dk_arr.size() >= static_cast<size_t>(k) &&
                     d_qu > (1.0f + gamma_enq) * d_k) {
                     continue;
                 }
 
-                cand_q.push({d_qu, u});
+                cand_push({d_qu, u});
             }
         }
 
         std::vector<Entry> rv;
-        rv.reserve(result_q.size());
-        while (!result_q.empty()) {
-            rv.push_back(result_q.top());
-            result_q.pop();
+        rv.reserve(result_heap.size());
+        while (!result_heap.empty()) {
+            rv.push_back(result_top());
+            result_pop();
         }
         std::sort(rv.begin(), rv.end());
 
@@ -197,23 +233,60 @@ public:
         const int D     = words * 64;
 
         using Entry = std::pair<float, uint32_t>;
-        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> cand_q;
-        std::priority_queue<Entry> result_q;
-        std::priority_queue<float> dk_tracker;
+
+        // cand_heap: min-heap of candidates to expand; reserved upfront.
+        std::vector<Entry> cand_heap;
+        cand_heap.reserve(static_cast<size_t>(k_prime));
+        auto cand_push = [&](Entry e) {
+            cand_heap.push_back(e);
+            std::push_heap(cand_heap.begin(), cand_heap.end(), std::greater<Entry>{});
+        };
+        auto cand_pop = [&]() {
+            std::pop_heap(cand_heap.begin(), cand_heap.end(), std::greater<Entry>{});
+            cand_heap.pop_back();
+        };
+
+        // result_heap: max-heap capped at k_prime; reserved upfront.
+        std::vector<Entry> result_heap;
+        result_heap.reserve(static_cast<size_t>(k_prime));
+        auto result_push = [&](Entry e) {
+            result_heap.push_back(e);
+            std::push_heap(result_heap.begin(), result_heap.end());
+        };
+        auto result_pop = [&]() {
+            std::pop_heap(result_heap.begin(), result_heap.end());
+            result_heap.pop_back();
+        };
+        auto result_top = [&]() -> const Entry& {
+            return result_heap.front();
+        };
+
+        // dk_arr: flat max-heap of top-k distances; front() = current d_k.
+        std::vector<float> dk_arr;
+        dk_arr.reserve(static_cast<size_t>(k));
+        auto dk_push = [&](float v) {
+            dk_arr.push_back(v);
+            std::push_heap(dk_arr.begin(), dk_arr.end());
+        };
+        auto dk_pop = [&]() {
+            std::pop_heap(dk_arr.begin(), dk_arr.end());
+            dk_arr.pop_back();
+        };
+
         ankerl::unordered_dense::set<uint32_t> visited;
         visited.reserve(entry_points.size() * 16);
 
         float d_k = std::numeric_limits<float>::infinity();
 
         auto update_dk = [&](float dist) {
-            if (dk_tracker.size() < static_cast<size_t>(k)) {
-                dk_tracker.push(dist);
-                if (dk_tracker.size() == static_cast<size_t>(k))
-                    d_k = dk_tracker.top();
-            } else if (dist < dk_tracker.top()) {
-                dk_tracker.pop();
-                dk_tracker.push(dist);
-                d_k = dk_tracker.top();
+            if (dk_arr.size() < static_cast<size_t>(k)) {
+                dk_push(dist);
+                if (dk_arr.size() == static_cast<size_t>(k))
+                    d_k = dk_arr.front();
+            } else if (dist < dk_arr.front()) {
+                dk_pop();
+                dk_push(dist);
+                d_k = dk_arr.front();
             }
         };
 
@@ -222,27 +295,27 @@ public:
             if (visited.count(ep)) continue;
             float d = signDist(query_bq, graph.getNodeSign(ep), words, D);
             if (stats) ++stats->routing_calls;
-            cand_q.push({d, ep});
+            cand_push({d, ep});
             visited.insert(ep);
         }
 
         int no_improvement_count = 0;
         const int no_improvement_limit = k_prime * 2;
 
-        while (!cand_q.empty()) {
-            auto [dist_qx, x] = cand_q.top();
-            cand_q.pop();
+        while (!cand_heap.empty()) {
+            auto [dist_qx, x] = cand_heap.front();
+            cand_pop();
             if (stats) ++stats->hop_count;
 
-            if (dk_tracker.size() >= static_cast<size_t>(k) &&
+            if (dk_arr.size() >= static_cast<size_t>(k) &&
                 dist_qx > (1.0f + gamma_term) * d_k) break;
             if (max_visits > 0 && static_cast<int>(visited.size()) >= max_visits) break;
 
             bool improved = false;
-            if (result_q.size() < static_cast<size_t>(k_prime)) {
-                result_q.push({dist_qx, x}); update_dk(dist_qx); improved = true;
-            } else if (dist_qx < result_q.top().first) {
-                result_q.pop(); result_q.push({dist_qx, x}); update_dk(dist_qx); improved = true;
+            if (result_heap.size() < static_cast<size_t>(k_prime)) {
+                result_push({dist_qx, x}); update_dk(dist_qx); improved = true;
+            } else if (dist_qx < result_top().first) {
+                result_pop(); result_push({dist_qx, x}); update_dk(dist_qx); improved = true;
             }
             no_improvement_count = improved ? 0 : no_improvement_count + 1;
             if (no_improvement_count >= no_improvement_limit) break;
@@ -270,15 +343,15 @@ public:
                 float d_qu = signDist(query_bq, u_code, words, D);
                 if (stats) ++stats->routing_calls;
 
-                if (dk_tracker.size() >= static_cast<size_t>(k) &&
+                if (dk_arr.size() >= static_cast<size_t>(k) &&
                     d_qu > (1.0f + gamma_enq) * d_k) continue;
-                cand_q.push({d_qu, u});
+                cand_push({d_qu, u});
             }
         }
 
         std::vector<Entry> rv;
-        rv.reserve(result_q.size());
-        while (!result_q.empty()) { rv.push_back(result_q.top()); result_q.pop(); }
+        rv.reserve(result_heap.size());
+        while (!result_heap.empty()) { rv.push_back(result_top()); result_pop(); }
         std::sort(rv.begin(), rv.end());
         if (stats) stats->visited_n = static_cast<uint32_t>(visited.size());
         std::vector<uint32_t> ids;

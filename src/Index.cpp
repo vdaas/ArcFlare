@@ -2345,6 +2345,10 @@ seeds_done:
         const bool has_tomb = graph_->hasTombstones();
         const float term_eps = params.term_eps;
         const float term_coeff = 1.0f + term_eps;
+        float       term_coeff_cur = term_coeff;   // adaptive tightening (案B)
+        float       d_k_prev       = std::numeric_limits<float>::max();
+        int         no_improve_cnt = 0;
+        const int   NO_IMPROVE_LIMIT = k_out * 2;  // CRINN-style: matches route_colocated k_prime*2
         const float term_eps_fp16 = params.term_eps_fp16;
         const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
@@ -2352,7 +2356,7 @@ seeds_done:
         while (lp.has_next()) {
             float dx = lp.data_[lp.cur_].dist;
             if (term_eps >= 0.0f && lp.size_ >= k_out &&
-                dx > term_coeff * lp.data_[k_out - 1].dist)
+                dx > term_coeff_cur * lp.data_[k_out - 1].dist)
                 break;
             uint32_t frontier_id = BeamPool::rawid(lp.data_[lp.cur_].id);
             float dxf = 0.f;
@@ -2399,6 +2403,21 @@ seeds_done:
             }
             results.push_back({dx, x});
             ++n_visits;
+            // CRINN-style convergence detection (arXiv:2508.02091) + adaptive tightening (案B)
+            if (lp.size_ >= k_out) {
+                float d_k_cur = lp.data_[k_out - 1].dist;
+                if (d_k_cur < d_k_prev - 1e-8f) {
+                    d_k_prev = d_k_cur;
+                    no_improve_cnt = 0;
+                } else {
+                    ++no_improve_cnt;
+                    // Tighten term_coeff once at k_out stagnation steps (term_eps ON only)
+                    if (no_improve_cnt == k_out && term_eps >= 0.0f)
+                        term_coeff_cur = 1.0f + (term_eps * 0.7f);
+                    if (no_improve_cnt >= NO_IMPROVE_LIMIT)
+                        break;
+                }
+            }
             if (use_fp16_gate) {
                 if ((int)dk_fp16.size() < k_out) dk_fp16.push(dxf);
                 else if (dxf < dk_fp16.top()) { dk_fp16.pop(); dk_fp16.push(dxf); }

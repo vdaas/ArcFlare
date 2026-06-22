@@ -2348,7 +2348,7 @@ seeds_done:
         float       term_coeff_cur = term_coeff;   // adaptive tightening (案B)
         float       d_k_prev       = std::numeric_limits<float>::max();
         int         no_improve_cnt = 0;
-        const int   NO_IMPROVE_LIMIT = k_out * 2;  // CRINN-style: matches route_colocated k_prime*2
+        const int   NO_IMPROVE_LIMIT = lp_ef * 3 / 4;  // CRINN-style: 3/4 of ef
         const float term_eps_fp16 = params.term_eps_fp16;
         const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
@@ -2404,7 +2404,8 @@ seeds_done:
             results.push_back({dx, x});
             ++n_visits;
             // CRINN-style convergence detection (arXiv:2508.02091) + adaptive tightening (案B)
-            if (lp.size_ >= k_out) {
+            // Gated by gamma_term >= 0 for consistency with non-batch path.
+            if (gamma_term >= 0.0f && lp.size_ >= k_out) {
                 float d_k_cur = lp.data_[k_out - 1].dist;
                 if (d_k_cur < d_k_prev - 1e-8f) {
                     d_k_prev = d_k_cur;

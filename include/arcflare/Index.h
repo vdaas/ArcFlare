@@ -435,6 +435,12 @@ private:
     // Size = M_rpq × D_sub_rpq × D_sub_rpq. Apply as y = R_s^T × x per subspace.
     // Empty when AF_SAQ is off or index loaded from a pre-SAQ save.
     std::vector<float>   saq_rots_;
+    // [K_clusters × routing_pq_m_ × 16] precomputed IP(centroid_sub_s[c], rpq_codebook_sub_s[k])
+    // in RoutingPQ input space (after BAPQ+SAQ). Populated by rebuildCentroidRPQSpace().
+    // At seeding time for probe cluster c (dist_lut mode):
+    //   dist_adj[s*16+k] = dist_global[s*16+k] + 2 * centroid_rpq_ip_[c * M * 16 + s * 16 + k]
+    // Approximates ||(q_rot - centroid) - cb||² retaining only the k-dependent cross-term.
+    std::vector<float>   centroid_rpq_ip_;
 
     // ---- SQ8: symmetric int8 in-loop routing distance ----
     // Each node stores a symmetric int8 encoding of its SRHT-rotated vector (D bytes,
@@ -554,6 +560,9 @@ private:
 
     // Compute global sign codes from raw_flat_ + SRHT (called when mt_global_sign.bin missing).
     void computeGlobalSignFromRawFlat();
+    // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
+    // requires a residual-trained codebook. Called after buildMultiTier and loadMultiTier.
+    void rebuildCentroidRPQSpace();
 
     // Approximate squared-L2 from a symmetric int8-encoded query to node_id.
     // Computes: ||q||² + ||x||² - 2 · dot(q_i8, x_i8) · max_q · max_x / 127².

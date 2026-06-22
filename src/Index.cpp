@@ -2013,10 +2013,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 const auto& local_blocks = cluster_local_blocks_[cid_p];
                 const int n_blocks = static_cast<int>((take + 15) / 16);
                 float bip[16];
+                const RoutingPQLUT* seed_lut = &ctx.batch_lut;
                 for (int b = 0; b < n_blocks; ++b) {
                     gpq4_batch_ip(local_blocks.data() +
                                       static_cast<size_t>(b) * blk_bytes_rpq,
-                                  ctx.batch_lut, bip);
+                                  *seed_lut, bip);
                     const int cnt = std::min(16, static_cast<int>(take) - b * 16);
                     for (int i = 0; i < cnt; ++i) {
                         uint32_t ep = members[static_cast<size_t>(b * 16 + i)];
@@ -4010,9 +4011,11 @@ void ArcFlareIndex::buildMultiTier() {
     build_tier2_codebook_T(routing_pq_codebook_.data(), routing_pq_m_, ROUTING_PQ_K, D_sub_rpq,
                            routing_pq_codebook_T_.data());
     fprintf(stderr, "[buildMultiTier] RoutingPQ done\n");
+    rebuildCentroidRPQSpace();
     } else {
         routing_pq_codebook_.clear();
         routing_pq_codebook_T_.clear();
+        centroid_rpq_ip_.clear();
         fprintf(stderr, "[buildMultiTier] RoutingPQ skipped (d_eff=%d < 128)\n", d_eff_);
     }
 
@@ -4336,6 +4339,29 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m) {
 
     fprintf(stderr, "[rebuildRoutingPQ] Done. routing_pq_m=%d has_routing_pq=%d\n",
             routing_pq_m_, (int)has_routing_pq_);
+}
+
+// ---------------------------------------------------------------------------
+// rebuildCentroidRPQSpace
+//
+// Pre-compute centroid_rpq_ip_[K × M × 16]:
+//   centroid_rpq_ip_[c * M * 16 + s * 16 + k] = IP(c_sub_s[c], cb_sub_s[k])
+// where centroids and codebook vectors are in the same RoutingPQ input space
+// (after BAPQ permutation and SAQ per-subspace rotation).
+//
+// Used at seeding time:
+//   dist_adj[i] = routing_pq_ip_scratch[i] + 2 * centroid_rpq_ip_[cid_p * M * 16 + i]
+// This retains only the k-dependent cross-term of ||(q - c) - cb||².
+// ---------------------------------------------------------------------------
+void ArcFlareIndex::rebuildCentroidRPQSpace() {
+    // NOTE: centroid_rpq_ip_ is intentionally disabled.
+    //
+    // Residual seeding (adjusting the LUT by +2*IP(c, cb[k])) only improves recall
+    // when the RoutingPQ codebook is trained on per-cluster residuals (x - centroid),
+    // as in IVF-PQ. ArcFlare's RoutingPQ uses a global codebook (cb[code] ≈ x), so
+    // the adjustment distorts the scoring: it approximates ||(q-c) - x||² instead of
+    // ||q - x||², hurting recall. Clear and return without computation.
+    centroid_rpq_ip_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -4782,6 +4808,7 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             computeGlobalSignFromRawFlat();
         }
     }
+    rebuildCentroidRPQSpace();
     has_multi_tier_ = true;
 }
 

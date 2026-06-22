@@ -2348,7 +2348,7 @@ seeds_done:
         float       term_coeff_cur = term_coeff;   // adaptive tightening (案B)
         float       d_k_prev       = std::numeric_limits<float>::max();
         int         no_improve_cnt = 0;
-        const int   NO_IMPROVE_LIMIT = lp_ef * 3 / 4;  // CRINN-style: 3/4 of ef
+        const int   NO_IMPROVE_LIMIT = std::max(1, lp_ef * 3 / 4);  // CRINN-style: 3/4 of ef (min 1)
         const float term_eps_fp16 = params.term_eps_fp16;
         const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
@@ -2409,6 +2409,7 @@ seeds_done:
             if (lp.size_ >= k_out) {
                 float d_k_cur = lp.data_[k_out - 1].dist;
                 if (d_k_cur < d_k_prev - 1e-8f) {
+                    term_coeff_cur = term_coeff;  // relax gate if k-th improved
                     d_k_prev = d_k_cur;
                     no_improve_cnt = 0;
                 } else {
@@ -2416,6 +2417,9 @@ seeds_done:
                     // Tighten term_coeff once at k_out stagnation steps (term_eps ON only)
                     if (no_improve_cnt == k_out && term_eps >= 0.0f)
                         term_coeff_cur = 1.0f + (term_eps * 0.7f);
+                    // x is already recorded in results; skipping its neighbors is safe
+                    // because NO_IMPROVE_LIMIT iterations of stagnation indicate the
+                    // k-th frontier is no longer improving (CRINN arXiv:2508.02091).
                     if (no_improve_cnt >= NO_IMPROVE_LIMIT)
                         break;
                 }

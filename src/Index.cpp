@@ -1724,11 +1724,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_sq2_beam = sq2_routing_build && hasSQ2() && use_batch && !is_angular_ && !use_sq4_beam;
     const bool use_bq  = use_bq_e;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
-    // fp16 beam: also encode q_sq8 for seeding re-score (SQ8 ≈ 50% bandwidth vs fp16).
-    // Non-LVQ only: LVQ SQ8 is per-cluster and requires full cache setup.
     const bool need_sq8_q = (use_sq8 || use_sq4_beam || use_sq2_beam ||
-                              (params.rerank_sq8 > 0 && use_batch) ||
-                              (!lvq_build && fp16_beam_build && hasSQ8())) && hasSQ8();
+                              (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();
     if (need_sq8_q) {
         ctx.q_sq8.assign((size_t)sq8_dim_align_, 0);
         if (lvq_build && !ctx.q_res_init.empty()) {
@@ -2123,7 +2120,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         // SQ8 path (preferred): ~50% bandwidth vs fp16 (960B vs 1920B per vector).
         // fp16 fallback: exact L2, 4-way batch to amortise query vector load.
         if (use_fp16_beam) {
-            const bool sq8_rescore = hasSQ8() && need_sq8_q && !ctx.q_sq8.empty();
+            // fp16 beam inserts seeds with d = s.score; mixing SQ8 distances (which
+            // underestimate true L2) with fp16 L2 from beam expansion corrupts pool
+            // ordering and suppresses good neighbors.  SQ8 rescore is only valid when
+            // the beam itself uses SQ8 distances (use_sq8_beam=true, i.e. !fp16_beam_build).
+            const bool sq8_rescore = hasSQ8() && need_sq8_q && !ctx.q_sq8.empty() && !use_fp16_beam;
             if (sq8_rescore) {
                 for (auto& s : scored) {
                     if (s.id < static_cast<uint32_t>(N))

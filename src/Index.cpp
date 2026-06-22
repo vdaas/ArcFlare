@@ -2404,8 +2404,9 @@ seeds_done:
             results.push_back({dx, x});
             ++n_visits;
             // CRINN-style convergence detection (arXiv:2508.02091) + adaptive tightening (案B)
-            // Gated by gamma_term >= 0 for consistency with non-batch path.
-            if (gamma_term >= 0.0f && lp.size_ >= k_out) {
+            // Active regardless of gamma_term: unlike gamma_term gate (distance-based),
+            // CRINN detects frontier stagnation and is useful even when gamma_term=-1 (no distance gate).
+            if (lp.size_ >= k_out) {
                 float d_k_cur = lp.data_[k_out - 1].dist;
                 if (d_k_cur < d_k_prev - 1e-8f) {
                     d_k_prev = d_k_cur;

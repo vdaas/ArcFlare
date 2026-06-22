@@ -150,6 +150,69 @@ inline float tier1_adc_avx2(const int8_t* __restrict__ q_int8,
 
     return (float)(2 * sum_pos - q_sum);
 }
+
+// AVX2 tier-1 ADC for arbitrary D (must be a multiple of 32 for full SIMD coverage).
+// Identical to tier1_adc_avx2 but loops D/32 times instead of 4.
+// Overflow: max per int16 lane = (D/32)*127 ≤ (2048/32)*127 = 8128 < 32767. Safe.
+inline float tier1_adc_avx2_d(const int8_t* __restrict__ q_int8,
+                                const uint8_t* __restrict__ tier1,
+                                int32_t q_sum, int D) {
+    static const __m256i BIT_MASK = _mm256_set_epi8(
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01,
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01,
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01,
+        (int8_t)0x80,(int8_t)0x40,(int8_t)0x20,(int8_t)0x10,
+        (int8_t)0x08,(int8_t)0x04,(int8_t)0x02,(int8_t)0x01
+    );
+    static const __m256i BYTE_SHUF = _mm256_set_epi8(
+        3,3,3,3,3,3,3,3, 2,2,2,2,2,2,2,2,
+        1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0
+    );
+    const __m256i ALLFF = _mm256_set1_epi8((int8_t)0xFF);
+    const __m256i ZERO  = _mm256_setzero_si256();
+
+    __m256i acc_lo = ZERO, acc_hi = ZERO;
+
+    const int full_blocks = D / 32;
+    for (int blk = 0; blk < full_blocks; ++blk) {
+        __m256i q = _mm256_loadu_si256((const __m256i*)(q_int8 + blk * 32));
+
+        uint32_t bits32;
+        memcpy(&bits32, tier1 + blk * 4, 4);
+        __m256i b = _mm256_set1_epi32((int)bits32);
+        b = _mm256_shuffle_epi8(b, BYTE_SHUF);
+        b = _mm256_and_si256(b, BIT_MASK);
+        b = _mm256_xor_si256(_mm256_cmpeq_epi8(b, ZERO), ALLFF);
+
+        __m256i q_masked = _mm256_and_si256(q, b);
+
+        acc_lo = _mm256_add_epi16(acc_lo,
+            _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q_masked, 0)));
+        acc_hi = _mm256_add_epi16(acc_hi,
+            _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q_masked, 1)));
+    }
+
+    __m256i acc16 = _mm256_add_epi16(acc_lo, acc_hi);
+    __m256i acc32 = _mm256_add_epi32(
+        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc16, 0)),
+        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc16, 1)));
+    __m128i s = _mm_add_epi32(
+        _mm256_extracti128_si256(acc32, 0),
+        _mm256_extracti128_si256(acc32, 1));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    int32_t sum_pos = _mm_cvtsi128_si32(s);
+
+    // scalar tail for D % 32 != 0 (D=128/256/512/960 are all multiples of 32, never hit)
+    for (int i = full_blocks * 32; i < D; ++i) {
+        if ((tier1[i >> 3] >> (i & 7)) & 1) sum_pos += (int32_t)q_int8[i];
+    }
+
+    return (float)(2 * sum_pos - q_sum);
+}
 #endif // __AVX2__
 
 inline float tier1_adc_fast(const int8_t* q_int8, const uint8_t* tier1, int32_t q_sum = 0) {
@@ -168,8 +231,12 @@ inline float tier1_adc_fast_d(const int8_t* q_int8, const uint8_t* tier1,
     if (D == 128) {
         return tier1_adc_fast(q_int8, tier1, q_sum);
     }
+#if defined(__AVX2__)
+    return tier1_adc_avx2_d(q_int8, tier1, q_sum, D);
+#else
     (void)q_sum;
     return tier1_adc_scalar(q_int8, tier1, D);
+#endif
 }
 
 // ============================================================
@@ -488,7 +555,11 @@ inline int32_t dot_q_sq2(const int8_t* __restrict__ q_i8,
         (char)3, (char)1, (char)-1, (char)-3
     );
     const __m128i mask2 = _mm_set1_epi8(0x03);
-    __m256i vacc = _mm256_setzero_si256();
+    // Two independent accumulator chains to hide the 3-cycle madd_epi16 + add_epi32
+    // latency (same pattern as dot_q_sq4).  seq0/seq2 → vacc0, seq1/seq3 → vacc1.
+    // D=960: simd_blocks=15, 15×4 = 60 adds → critical path 30×8 = 240 cycles (vs 480).
+    __m256i vacc0 = _mm256_setzero_si256();
+    __m256i vacc1 = _mm256_setzero_si256();
 
     const int stride = (D + 3) / 4;
     const int simd_blocks = stride / 16;  // each block = 16 sq2 bytes = 64 dims
@@ -533,18 +604,20 @@ inline int32_t dot_q_sq2(const int8_t* __restrict__ q_i8,
         __m128i q2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_i8 + base_dim + 32));
         __m128i q3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_i8 + base_dim + 48));
 
-        // Widen int8 → int16, then madd int16×int16 → int32 pairs, accumulate
-        vacc = _mm256_add_epi32(vacc,
+        // Widen int8 → int16, then madd int16×int16 → int32 pairs, accumulate.
+        // seq0/seq2 → vacc0, seq1/seq3 → vacc1 (two independent chains hide madd latency).
+        vacc0 = _mm256_add_epi32(vacc0,
             _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq0), _mm256_cvtepi8_epi16(q0)));
-        vacc = _mm256_add_epi32(vacc,
+        vacc1 = _mm256_add_epi32(vacc1,
             _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq1), _mm256_cvtepi8_epi16(q1)));
-        vacc = _mm256_add_epi32(vacc,
+        vacc0 = _mm256_add_epi32(vacc0,
             _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq2), _mm256_cvtepi8_epi16(q2)));
-        vacc = _mm256_add_epi32(vacc,
+        vacc1 = _mm256_add_epi32(vacc1,
             _mm256_madd_epi16(_mm256_cvtepi8_epi16(seq3), _mm256_cvtepi8_epi16(q3)));
     }
 
-    // Horizontal sum of vacc
+    // Merge dual accumulators then horizontal sum
+    __m256i vacc = _mm256_add_epi32(vacc0, vacc1);
     __m128i lo128 = _mm256_castsi256_si128(vacc);
     __m128i hi128 = _mm256_extracti128_si256(vacc, 1);
     __m128i s = _mm_add_epi32(lo128, hi128);

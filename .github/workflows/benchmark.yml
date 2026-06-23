@@ -1,0 +1,284 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: write
+
+jobs:
+  benchmark:
+    name: ANN Benchmark
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------ #
+      # Build                                                                #
+      # ------------------------------------------------------------------ #
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build \
+            libhdf5-dev libhdf5-serial-dev \
+            libomp-dev
+
+      - name: CMake configure
+        run: |
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAF_FP16_BEAM=ON \
+            -DAF_BAPQ=ON \
+            -DAF_SAQ=ON \
+            -DARCFLARE_BUILD_TESTS=ON
+
+      - name: Build ann_bench + build_index
+        run: cmake --build build-ci --target ann_bench build_index -- -j$(nproc)
+
+      # ------------------------------------------------------------------ #
+      # Datasets (from pre-built Docker image)                               #
+      # ------------------------------------------------------------------ #
+      - name: Log in to GHCR (read)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache extracted datasets
+        id: ds-cache
+        uses: actions/cache@v4
+        with:
+          path: datasets
+          key: arcflare-datasets-v1
+
+      - name: Extract datasets from Docker image
+        if: steps.ds-cache.outputs.cache-hit != 'true'
+        run: |
+          docker create --name ds \
+            ghcr.io/${{ github.repository_owner }}/arcflare-datasets:latest
+          docker cp ds:/datasets ./datasets
+          docker rm ds
+
+      # ------------------------------------------------------------------ #
+      # Indices (cached per source-code hash)                                #
+      # ------------------------------------------------------------------ #
+      - name: Cache indices
+        id: idx-cache
+        uses: actions/cache@v4
+        with:
+          path: index-cache
+          key: arcflare-indices-${{ hashFiles('src/Index.cpp', 'include/**/*.h') }}
+
+      - name: Build indices
+        if: steps.idx-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p index-cache
+
+          build() {
+            local name=$1 hdf=$2 metric=$3
+            local out="index-cache/$name"
+            echo "=== Building index: $name ==="
+            build-ci/tests/build_index \
+              "datasets/$hdf" "$out" \
+              32 256 1.4 "$metric" gorder 128 $(nproc) 50000
+          }
+
+          build sift-128          sift-128-euclidean.hdf5          l2
+          build fashion-mnist-784 fashion-mnist-784-euclidean.hdf5 l2
+          build glove-50          glove-50-angular.hdf5            angular
+          build glove-100         glove-100-angular.hdf5           angular
+          build glove-200         glove-200-angular.hdf5           angular
+          build gist-960          gist-960-euclidean.hdf5          l2
+          build nytimes-256       nytimes-256-angular.hdf5         angular
+
+      # ------------------------------------------------------------------ #
+      # Benchmark                                                            #
+      # ------------------------------------------------------------------ #
+      - name: Run benchmarks
+        run: |
+          python3 - <<'EOF'
+          import subprocess, json, re, sys
+
+          BENCH = "build-ci/tests/ann_bench"
+          IDX   = "index-cache"
+          DS    = "datasets"
+
+          # (dataset_name, hdf5_file, metric, configs)
+          # config: [label, n_probe, ef, ncs, psm, crinn, rpqgm, eps]
+          DATASETS = [
+            ("sift-128",          "sift-128-euclidean.hdf5",          "l2", [
+              ["np=16 ef=60",           16,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=24 ef=60 ncs=96",    24,  60,  96, 24, -1, -1.0, -1.0],
+              ["np=24 ef=80",           24,  80, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80 rpqgm=0.2", 32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+            ("fashion-mnist-784",  "fashion-mnist-784-euclidean.hdf5", "l2", [
+              ["np=16 ef=60",           16,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=24 ef=80",           24,  80, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80 rpqgm=0.2", 32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+            ("glove-50",           "glove-50-angular.hdf5",            "angular", [
+              ["np=20 ef=60",           20,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+            ("glove-100",          "glove-100-angular.hdf5",           "angular", [
+              ["np=20 ef=60",           20,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+            ("glove-200",          "glove-200-angular.hdf5",           "angular", [
+              ["np=24 ef=60",           24,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+            ("gist-960",           "gist-960-euclidean.hdf5",          "l2", [
+              ["np=24 ef=60",           24,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80 rpqgm=0.2", 32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+            ("nytimes-256",        "nytimes-256-angular.hdf5",         "angular", [
+              ["np=20 ef=60",           20,  60, 128, 24, -1, -1.0, -1.0],
+              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
+              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
+            ]),
+          ]
+
+          def grab(pat, s):
+              m = re.search(pat, s)
+              return float(m.group(1)) if m else 0.0
+
+          all_results = {}
+          for ds_name, hdf, _metric, configs in DATASETS:
+              idx = f"{IDX}/{ds_name}"
+              hdf_path = f"{DS}/{hdf}"
+              rows = []
+              for cfg in configs:
+                  label, np_, ef, ncs, psm, crinn, rpqgm, eps = cfg
+                  cmd = [BENCH, idx, hdf_path,
+                         "10",          # k
+                         str(np_),      # n_probe
+                         str(ef),       # ef
+                         str(ncs),      # n_cluster_seeds
+                         str(psm),      # presort_seed_mult
+                         str(crinn),    # crinn_no_improve_limit
+                         str(rpqgm),    # beam_rpq_gate_margin
+                         str(eps),      # term_eps_fp16
+                         "4",           # n_threads
+                  ]
+                  r = subprocess.run(cmd, capture_output=True, text=True)
+                  out = r.stdout + r.stderr
+                  rows.append({
+                      "label":  label,
+                      "recall": grab(r"recall@\d+\s*=\s*([\d.]+)", out),
+                      "qps":    grab(r"agg_QPS\s*=\s*([\d.]+)", out),
+                      "p50":    grab(r"P50\(us\)\s*=\s*([\d.]+)", out),
+                      "p99":    grab(r"P99\(us\)\s*=\s*([\d.]+)", out),
+                  })
+                  print(f"  {ds_name}/{label}: recall={rows[-1]['recall']:.4f} QPS={rows[-1]['qps']:.0f}")
+
+              all_results[ds_name] = rows
+
+          with open("bench-results.json", "w") as f:
+              json.dump(all_results, f, indent=2)
+          print("Saved bench-results.json")
+          EOF
+
+      # ------------------------------------------------------------------ #
+      # Format & post PR comment                                             #
+      # ------------------------------------------------------------------ #
+      - name: Format comment
+        run: |
+          python3 - <<'EOF'
+          import json
+
+          with open("bench-results.json") as f:
+              all_results = json.load(f)
+
+          DATASET_LABELS = {
+              "sift-128":          "SIFT-128 (euclidean)",
+              "fashion-mnist-784": "Fashion-MNIST-784 (euclidean)",
+              "glove-50":          "GloVe-50 (angular)",
+              "glove-100":         "GloVe-100 (angular)",
+              "glove-200":         "GloVe-200 (angular)",
+              "gist-960":          "GIST-960 (euclidean)",
+              "nytimes-256":       "NYTimes-256 (angular)",
+          }
+
+          sections = ["## ArcFlare Benchmark Results\n",
+                      "_Built with `AF_FP16_BEAM=ON AF_BAPQ=ON AF_SAQ=ON` · k=10 · 4 threads_\n"]
+
+          for ds_name, rows in all_results.items():
+              label = DATASET_LABELS.get(ds_name, ds_name)
+              sections.append(f"\n### {label}\n")
+              sections.append("| Config | recall@10 | QPS | P50 (μs) | P99 (μs) |")
+              sections.append("|--------|-----------|-----|----------|----------|")
+              for r in rows:
+                  sections.append(
+                      f"| `{r['label']}` | {r['recall']:.4f} | {r['qps']:.0f} | {r['p50']:.1f} | {r['p99']:.1f} |"
+                  )
+
+          body = "\n".join(sections) + "\n"
+          with open("bench-comment.md", "w") as f:
+              f.write(body)
+          print(body)
+          EOF
+
+      - name: Post / update PR comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('bench-comment.md', 'utf8');
+            const MARKER = '## ArcFlare Benchmark Results';
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(
+              c => c.user.type === 'Bot' && c.body.includes(MARKER)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+              console.log(`Updated comment ${existing.id}`);
+            } else {
+              const { data: created } = await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+              console.log(`Created comment ${created.id}`);
+            }
+
+      # ------------------------------------------------------------------ #
+      # Artifacts                                                            #
+      # ------------------------------------------------------------------ #
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ github.sha }}
+          path: |
+            bench-results.json
+            bench-comment.md

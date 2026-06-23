@@ -59,6 +59,9 @@ namespace ArcFlare {
 //   AF_FP16_BEAM      FP16 exact distance for early-termination gate (default ON).
 //   AF_BAPQ           Variance-based dimension permutation for RoutingPQ subspaces (default ON).
 //   AF_SAQ            Per-subspace OPQ/PCA rotation for RoutingPQ (default ON).
+//   AF_SQ8            SQ8 int8 routing (alternative to fp16 beam; default OFF).
+//   AF_SQ4            4-bit SQ4 beam (L2 only; ~4× less DRAM vs fp16; default OFF).
+//   AF_SQ2            2-bit SQ2 beam (L2 only; ~8× less DRAM; requires M>=32; default OFF).
 //
 // Runtime numeric tuning (environment variables, read once at startup):
 //   AF_EF, AF_CQ_PROBE, AF_SEEDS, AF_TERM_EPS, AF_TERM_EPS_FP16,
@@ -76,10 +79,25 @@ static constexpr bool dist_lut_build = true;
 #else
 static constexpr bool dist_lut_build = false;
 #endif
+#ifdef AF_SQ8
+static constexpr bool sq8_routing_build = true;
+#else
+static constexpr bool sq8_routing_build = false;
+#endif
 #ifdef AF_FP16_BEAM
 static constexpr bool fp16_beam_build = true;
 #else
 static constexpr bool fp16_beam_build = false;
+#endif
+#ifdef AF_SQ4
+static constexpr bool sq4_routing_build = true;
+#else
+static constexpr bool sq4_routing_build = false;
+#endif
+#ifdef AF_SQ2
+static constexpr bool sq2_routing_build = true;
+#else
+static constexpr bool sq2_routing_build = false;
 #endif
 
 #ifdef AF_BAPQ
@@ -93,6 +111,11 @@ static constexpr bool saq_build = true;
 #else
 static constexpr bool saq_build = false;
 #endif
+
+// Removed features (CMake options dropped; unconditional false for dead-code elimination).
+static constexpr bool global_routing_build = false;  // AF_USE_GLOBAL_ROUTING removed
+static constexpr bool lvq_build            = false;  // AF_LVQ removed
+static constexpr bool bq_beam_build        = false;  // AF_BQ_BEAM removed
 
 namespace {
 
@@ -2016,10 +2039,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-        // Record primary seed count before SOAR appends secondary seeds.
-        // seed_rpq_gate uses this to distinguish primary (RPQ-comparable) vs secondary
-        // (high RPQ by design, always rescored regardless of RPQ score) seeds.
-        const size_t n_primary_seeds = scored.size();
 
         // SOAR data-side secondary seeding: scan secondary members of probed clusters
         // (nearest-first, capped to avoid QPS regression). Only enabled when clusters
@@ -2416,7 +2435,7 @@ seeds_done:
                                            rpqgm >= 0.0f &&
                                            need_routing_lut &&
                                            graph_->hasRoutingPQ() &&
-                                           lp.size_ >= (size_t)k_out);
+                                           lp.size_ >= k_out);
                 const uint16_t* batch_ptrs[8];
                 uint32_t        batch_ids[8];
                 int             batch_cnt = 0;

@@ -7,6 +7,11 @@ on:
         required: true
         type: string
         description: "Logical image name (e.g. datasets)"
+      image_repo:
+        required: false
+        type: string
+        default: ""
+        description: "GHCR repo name under the owner. Defaults to arcflare-{image_name}."
       dockerfile:
         required: false
         type: string
@@ -56,6 +61,7 @@ jobs:
         with:
           operation: build
           image_name: ${{ inputs.image_name }}
+          image_repo: ${{ inputs.image_repo }}
           dockerfile: ${{ inputs.dockerfile }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           docker_push: "true"
@@ -82,5 +88,6 @@ jobs:
         with:
           operation: merge
           image_name: ${{ inputs.image_name }}
+          image_repo: ${{ inputs.image_repo }}
           dockerfile: ${{ inputs.dockerfile }}
           github_token: ${{ secrets.GITHUB_TOKEN }}

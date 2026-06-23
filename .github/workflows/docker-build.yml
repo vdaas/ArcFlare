@@ -33,6 +33,7 @@ jobs:
     uses: ./.github/workflows/docker-reusable.yml
     with:
       image_name: arcflare
+      image_repo: arcflare
       dockerfile: Dockerfile
 
   datasets:
@@ -43,4 +44,5 @@ jobs:
     uses: ./.github/workflows/docker-reusable.yml
     with:
       image_name: datasets
+      image_repo: arcflare-datasets
       dockerfile: Dockerfile.datasets

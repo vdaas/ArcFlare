@@ -8,6 +8,10 @@ inputs:
   image_name:
     description: "Logical image name (e.g. datasets)"
     required: true
+  image_repo:
+    description: "GHCR repo name under the owner (e.g. arcflare, arcflare-datasets). Defaults to arcflare-{image_name}."
+    required: false
+    default: ""
   dockerfile:
     description: "Path to Dockerfile relative to repo root"
     required: false
@@ -50,6 +54,7 @@ runs:
       shell: bash
       env:
         IMAGE_NAME:   ${{ inputs.image_name }}
+        IMAGE_REPO:   ${{ inputs.image_repo }}
         SUFFIX:       ${{ inputs.suffix }}
         OPERATION:    ${{ inputs.operation }}
         EVENT_NAME:   ${{ github.event_name }}
@@ -65,7 +70,8 @@ runs:
           VERSION="${GITHUB_REF_VAR#refs/tags/}"
         fi
 
-        IMAGE="ghcr.io/${REPO_OWNER}/arcflare-${IMAGE_NAME}"
+        REPO="${IMAGE_REPO:-arcflare-${IMAGE_NAME}}"
+        IMAGE="ghcr.io/${REPO_OWNER}/${REPO}"
 
         if [[ "$OPERATION" == "build" ]]; then
           if [[ -n "$SUFFIX" ]]; then
@@ -90,7 +96,7 @@ runs:
         platforms: ${{ inputs.platform }}
         tags: ${{ steps.meta.outputs.tag }}
         cache-from: |
-          type=registry,ref=ghcr.io/${{ github.repository_owner }}/arcflare-${{ inputs.image_name }}:latest
+          type=registry,ref=${{ steps.meta.outputs.image }}:latest
         cache-to: type=inline
 
     - name: Create and push multi-arch manifest

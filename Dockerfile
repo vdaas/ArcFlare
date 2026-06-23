@@ -1,6 +1,6 @@
 # Dockerfile
 # ArcFlare standalone image: C++ CLI tools + Python nanobind SDK.
-# Default build flags: AF_FP16_BEAM=ON AF_BAPQ=ON AF_SAQ=ON
+# Default build flags: AF_FP16_BEAM AF_BAPQ AF_SAQ (ON by default)
 #
 # CLI usage:
 #   docker run --rm -v /data:/data arcflare:latest build_index \
@@ -30,9 +30,6 @@ COPY tests/   tests/
 
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DAF_FP16_BEAM=ON \
-        -DAF_BAPQ=ON \
-        -DAF_SAQ=ON \
         -DARCFLARE_BUILD_TESTS=ON \
     && cmake --build build -- -j$(nproc) \
     && cmake --install build --prefix /install
@@ -58,10 +55,7 @@ RUN pip3 install --break-system-packages --no-cache-dir \
         "scikit-build-core>=0.3" "nanobind>=2.0"
 
 WORKDIR /arcflare/sdks/python
-RUN pip3 wheel --no-cache-dir --wheel-dir /wheels . \
-        -C cmake.define.AF_FP16_BEAM=ON \
-        -C cmake.define.AF_BAPQ=ON \
-        -C cmake.define.AF_SAQ=ON
+RUN pip3 wheel --no-cache-dir --wheel-dir /wheels .
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────────
 FROM ubuntu:${UBUNTU_VERSION}
@@ -85,6 +79,6 @@ RUN pip3 install --break-system-packages --no-cache-dir numpy /tmp/wheels/*.whl 
     && rm -rf /tmp/wheels
 
 WORKDIR /data
-LABEL org.opencontainers.image.description="ArcFlare ANN index: CLI + Python SDK (AF_FP16_BEAM AF_BAPQ AF_SAQ)"
+LABEL org.opencontainers.image.description="ArcFlare ANN index: CLI + Python SDK"
 
 CMD ["/bin/bash"]

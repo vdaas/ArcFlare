@@ -270,8 +270,6 @@ struct SearchContext {
 
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
-    std::vector<uint16_t>   vis_ver;         // versioned visited array (node→epoch, avoids clear)
-    uint16_t                vis_cur = 0;     // current epoch tag for versioned visited set
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch
 };
 

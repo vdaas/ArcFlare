@@ -35,9 +35,6 @@ jobs:
         run: |
           cmake -S . -B build-ci -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DAF_FP16_BEAM=ON \
-            -DAF_BAPQ=ON \
-            -DAF_SAQ=ON \
             -DARCFLARE_BUILD_TESTS=ON
 
       - name: Build ann_bench + build_index
@@ -217,7 +214,7 @@ jobs:
           }
 
           sections = ["## ArcFlare Benchmark Results\n",
-                      "_Built with `AF_FP16_BEAM=ON AF_BAPQ=ON AF_SAQ=ON` · k=10 · 4 threads_\n"]
+                      "_k=10 · 4 threads_\n"]
 
           for ds_name, rows in all_results.items():
               label = DATASET_LABELS.get(ds_name, ds_name)

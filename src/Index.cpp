@@ -54,16 +54,11 @@ namespace ArcFlare {
 // SearchConfig: process-wide search tuning resolved once from AF_* env vars.
 //
 // Compile-time code-path flags (preprocessor macros, set via CMake -DAF_XXX=ON):
-//   AF_USE_GLOBAL_ROUTING  Use Stage-A K=256 global PQ instead of K=16 RoutingPQ (default OFF).
-//   AF_BATCH_ROUTING       Use K=16 RoutingPQ vpshufb batch scoring (default ON).
-//   AF_DIST_LUT            Accumulate L2² directly into the LUT (default ON).
-//   AF_SQ8                 SQ8 symmetric int8 routing in beam loop (default OFF).
-//   AF_GRAPH_ENTRY         Skip cluster seeding; use entry_points_ directly (default OFF).
-//   AF_VERSIONED_VIS       Versioned uint16 visited array instead of bitset (default OFF).
-//   AF_SEED_CAP_TOPK       Top-k seed selection per cluster via nth_element (default OFF).
-//   AF_BQ_BEAM             BQ global-sign Hamming beam mode (default OFF).
-//   AF_FP16_BEAM           FP16 exact distance for early-termination gate (default OFF).
-//   AF_PACKED              Cache-aligned packed node overlay for beam search (default OFF).
+//   AF_BATCH_ROUTING  K=16 RoutingPQ vpshufb batch scoring (default ON).
+//   AF_DIST_LUT       Accumulate L2² directly into the LUT (default ON).
+//   AF_FP16_BEAM      FP16 exact distance for early-termination gate (default ON).
+//   AF_BAPQ           Variance-based dimension permutation for RoutingPQ subspaces (default ON).
+//   AF_SAQ            Per-subspace OPQ/PCA rotation for RoutingPQ (default ON).
 //
 // Runtime numeric tuning (environment variables, read once at startup):
 //   AF_EF, AF_CQ_PROBE, AF_SEEDS, AF_TERM_EPS, AF_TERM_EPS_FP16,
@@ -71,11 +66,6 @@ namespace ArcFlare {
 // ---------------------------------------------------------------------------
 
 // Compile-time routing path flags.
-#ifdef AF_USE_GLOBAL_ROUTING
-static constexpr bool global_routing_build = true;
-#else
-static constexpr bool global_routing_build = false;
-#endif
 #ifdef AF_BATCH_ROUTING
 static constexpr bool batch_routing_build = true;
 #else
@@ -86,50 +76,10 @@ static constexpr bool dist_lut_build = true;
 #else
 static constexpr bool dist_lut_build = false;
 #endif
-#ifdef AF_SQ8
-static constexpr bool sq8_routing_build = true;
-#else
-static constexpr bool sq8_routing_build = false;
-#endif
-#ifdef AF_LVQ
-static constexpr bool lvq_build = true;
-#else
-static constexpr bool lvq_build = false;
-#endif
-#ifdef AF_GRAPH_ENTRY
-static constexpr bool graph_entry_build = true;
-#else
-static constexpr bool graph_entry_build = false;
-#endif
-#ifdef AF_VERSIONED_VIS
-static constexpr bool versioned_vis_build = true;
-#else
-static constexpr bool versioned_vis_build = false;
-#endif
-#ifdef AF_SEED_CAP_TOPK
-static constexpr bool seed_cap_topk_build = true;
-#else
-static constexpr bool seed_cap_topk_build = false;
-#endif
-#ifdef AF_BQ_BEAM
-static constexpr bool bq_beam_build = true;
-#else
-static constexpr bool bq_beam_build = false;
-#endif
 #ifdef AF_FP16_BEAM
 static constexpr bool fp16_beam_build = true;
 #else
 static constexpr bool fp16_beam_build = false;
-#endif
-#ifdef AF_SQ4
-static constexpr bool sq4_routing_build = true;
-#else
-static constexpr bool sq4_routing_build = false;
-#endif
-#ifdef AF_SQ2
-static constexpr bool sq2_routing_build = true;
-#else
-static constexpr bool sq2_routing_build = false;
 #endif
 
 #ifdef AF_BAPQ
@@ -1125,15 +1075,6 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         graph_->buildRoutingPQ(routingPQM(), routing_pq_codes_.data(), routing_pq_norm_sq_.data());
 
     // Rebuild packed_nodes_ if it was populated before reordering.
-    // applyPermutation() clears packed_nodes_ to avoid stale pointers; if the
-    // AF_PACKED path was active, restore the cache-aligned overlay so beam search
-    // continues to benefit from it after the GORDER/BFS/RCM reorder.
-    if (graph_->hasVrecords() && !graph_->hasPackedNodes()) {
-#ifdef AF_PACKED
-        graph_->buildPackedNodes();
-#endif
-    }
-
     // Permute global sign codes to match the new node ordering.
     // global_sign_codes_ is indexed by internal node ID; after applyPermutation
     // all other per-node arrays have been reordered above, so this store must
@@ -1232,7 +1173,7 @@ SearchParameters ArcFlareIndex::buildLegacyParams(int k, float gamma_enq, float 
     const auto& c = searchConfig();
     p.ef = c.ef; p.rerank_n = c.rerank_n; p.refine_mult = c.refine_mult;
     p.rerank_sq8 = c.rerank_sq8; p.n_cluster_probe = c.n_cluster_probe; p.seeds = c.seeds;
-    p.seed_cap_topk = seed_cap_topk_build; p.term_eps = c.term_eps; p.term_eps_fp16 = c.term_eps_fp16;
+    p.seed_cap_topk = false; p.term_eps = c.term_eps; p.term_eps_fp16 = c.term_eps_fp16;
     p.k_prime_factor    = searcher_.k_prime_factor;
     p.n_cluster_seeds   = prop_.n_cluster_seeds;
     p.seeds_per_cluster = prop_.seeds_per_cluster;
@@ -1544,28 +1485,12 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     auto& results = ctx.results;
 
     // --- Phase 4: Visited set initialisation ---
-    // versioned_vis: increment vis_cur; a node is visited iff vis_ver[id]==vis_cur.
-    //   Avoids zeroing the full array each query; wrap-around zeroes and resets.
-    // bitset: zero N/64 uint64 words; simple and cache-friendly for small N.
-    const bool use_versioned_vis = versioned_vis_build;
-    if (use_versioned_vis) {
-        if (ctx.vis_ver.size() < N) ctx.vis_ver.assign(N, 0);
-        if (++ctx.vis_cur == 0) {
-            std::fill(ctx.vis_ver.begin(), ctx.vis_ver.end(), uint16_t(0));
-            ctx.vis_cur = 1;
-        }
-    } else {
-        ctx.vis.assign((N + 63) / 64, 0ULL);
-    }
-    const uint16_t vis_cur = ctx.vis_cur;
-    uint16_t* __restrict vis_ver = ctx.vis_ver.data();
+    ctx.vis.assign((N + 63) / 64, 0ULL);
     auto is_visited = [&](uint32_t id) -> bool {
-        return use_versioned_vis ? (vis_ver[id] == vis_cur)
-                                 : ((ctx.vis[id >> 6] >> (id & 63)) & 1ULL);
+        return (ctx.vis[id >> 6] >> (id & 63)) & 1ULL;
     };
     auto mark_visited = [&](uint32_t id) {
-        if (use_versioned_vis) vis_ver[id] = vis_cur;
-        else                   ctx.vis[id >> 6] |= 1ULL << (id & 63);
+        ctx.vis[id >> 6] |= 1ULL << (id & 63);
     };
     float d_k = std::numeric_limits<float>::infinity();
 
@@ -1677,13 +1602,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // BeamPool (use_batch) only for d_eff >= 128: at small d_eff the pool explores
     // far fewer nodes at equal ef than cand_q HNSW-like expansion.
     // RoutingPQ is still built and used for coarse_dist seeding regardless.
-    // AF_BATCH_LOW_DIM bypasses the d_eff threshold for experimental testing.
-#ifdef AF_BATCH_LOW_DIM
-    static constexpr bool batch_low_dim = true;
-#else
-    static constexpr bool batch_low_dim = false;
-#endif
-    const bool use_batch = hasRoutingPQ() && batch_routing_build && (d_eff_ >= 128 || batch_low_dim);
+    const bool use_batch = hasRoutingPQ() && batch_routing_build && d_eff_ >= 128;
     const bool use_global_pq = (has_global_pq_ && global_routing_build) && !use_batch;
 
     // --- Phase 5: Build routing LUT ---
@@ -1817,7 +1736,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // graph-only entry from 32 distributed entry_points_ cannot route to true NNs
     // across cluster boundaries (recall stalls at ~0.015 even at ef=5000).
     // The d_eff<=48 auto-bypass was removed: IVF centroid routing is required for recall.
-    const bool graph_entry = graph_entry_build || (params.n_probe < 0);
+    const bool graph_entry = (params.n_probe < 0);
     if (graph_entry) {
         auto& scored = ctx.scored;
         scored.clear();
@@ -4977,9 +4896,6 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             }
         }
     }
-#ifdef AF_PACKED
-    graph_->buildPackedNodes();
-#endif
     // Global sign codes + norm: load from file or compute on-the-fly from raw_flat_ + SRHT.
     has_global_sign_ = false;
     tier1_n_ = d_eff_ / 8;

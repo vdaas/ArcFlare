@@ -2561,9 +2561,10 @@ seeds_done:
                 } else if (do_rpq_gate) {
                     // Dynamic RPQ gate path: per-neighbor RPQ estimate vs d_k threshold.
                     // Gated neighbors are skipped (not marked visited); they can be re-scored via
-                    // other paths if they are truly close. Gate threshold tightens as d_k improves.
-                    const float d_k_now = lp.data_[k_out - 1].dist;
-                    const float gate_thresh = (1.0f + gamma_enq + rpqgm) * d_k_now;
+                    // other paths if they are truly close. Gate threshold tightens intra-expansion
+                    // as batch flushes improve d_k, allowing later blocks to gate more aggressively.
+                    float d_k_now = lp.data_[k_out - 1].dist;
+                    float gate_thresh = (1.0f + gamma_enq + rpqgm) * d_k_now;
                     const uint8_t* xrpq = graph_->rpqBlocks(x);
                     if (xrpq) {
                         const size_t   rpq_blk_bytes = graph_->rpqBlockBytes();
@@ -2607,6 +2608,13 @@ seeds_done:
                                         Draw, d8);
                                     for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
                                     batch_cnt = 0;
+                                    // Intra-expansion gate tightening: if batch improved d_k,
+                                    // tighten gate_thresh for remaining neighbors in this expansion.
+                                    const float new_dk = lp.data_[k_out - 1].dist;
+                                    if (new_dk < d_k_now) {
+                                        d_k_now    = new_dk;
+                                        gate_thresh = (1.0f + gamma_enq + rpqgm) * new_dk;
+                                    }
                                 }
                             }
                         }

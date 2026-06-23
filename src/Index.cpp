@@ -112,11 +112,6 @@ static constexpr bool saq_build = true;
 static constexpr bool saq_build = false;
 #endif
 
-// Removed features (CMake options dropped; unconditional false for dead-code elimination).
-static constexpr bool global_routing_build = false;  // AF_USE_GLOBAL_ROUTING removed
-static constexpr bool lvq_build            = false;  // AF_LVQ removed
-static constexpr bool bq_beam_build        = false;  // AF_BQ_BEAM removed
-
 namespace {
 
 inline const char* af_env(const char* k) { return std::getenv(k); }
@@ -1238,17 +1233,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // use_batch_e governs seeding-phase LUT build — always true when RoutingPQ present
     // so that coarse_dist can use routingPQDist even when d_eff < 128.
     const bool use_batch_e  = hasRoutingPQ() && batch_routing_build;
-    const bool use_global_e = (has_global_pq_ && global_routing_build) && !use_batch_e;
-    const bool use_coarse_e = use_batch_e || use_global_e;
-    // SQ8 hybrid: use tier-2 ADC seeding (accurate) + SQ8 beam (fast) for L2 metric.
-    // fp16 beam overrides SQ8: seeding uses RoutingPQ then fp16 L2 re-scores all candidates,
-    // so the expensive tier-2 ADC init and SQ8 query encoding are unnecessary.
+    const bool use_coarse_e = use_batch_e;
+    // SQ8 hybrid: tier-2 ADC seeding when sq8_routing_build=true and fp16 beam is off.
     const bool use_sq8_e    = use_batch_e && sq8_routing_build && hasSQ8() && !fp16_beam_build;
-    // BQ beam: global sign Hamming for seeding and beam expansion — ultra-fast popcount.
-    // Seeding uses BQ distance; beam loop replaces SQ8 with 2×popcountll per neighbor.
-    // Angular mode: uses pure Hamming (bqDist) instead of norm-compensated bqDistL2,
-    // since angular distance is approximated by sign-bit Hamming (LSH theory).
-    const bool use_bq_e       = bq_beam_build  && hasGlobalSign();
     const bool use_fp16_beam  = fp16_beam_build && !raw_flat_.empty();
 
     // --- Phase 1: Query setup ---
@@ -1276,27 +1263,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     srht_->apply(q_ptr, ctx.q_rot.data());
     AF_SUB(srht);
 
-    // BQ beam: compute packed global sign bits from SRHT-rotated query.
-    // q_global_sign[w] bit b = 1 iff q_rot[w*64+b] > 0.
-    // Angular: skip norm — bqDist uses pure Hamming without norm correction.
-    if (use_bq_e) {
-        const int words64 = (D + 63) / 64;
-        ctx.q_global_sign.assign(static_cast<size_t>(words64), uint64_t(0));
-        if (!is_angular_) {
-            float bq_nsq = 0.f;
-            for (int b = 0; b < D; ++b) {
-                if (ctx.q_rot[b] > 0.f)
-                    ctx.q_global_sign[b >> 6] |= (uint64_t(1) << (b & 63));
-                bq_nsq += ctx.q_rot[b] * ctx.q_rot[b];
-            }
-            ctx.q_bq_norm = std::sqrt(bq_nsq);
-        } else {
-            for (int b = 0; b < D; ++b)
-                if (ctx.q_rot[b] > 0.f)
-                    ctx.q_global_sign[b >> 6] |= (uint64_t(1) << (b & 63));
-            ctx.q_bq_norm = 0.f;
-        }
-    }
     // SymphonyQG: build sign+mag interleaved query encoding for co-located neighbor scoring.
     // Used in the non-batch beam loop when neighbor codes are available.
     // Encodes ctx.q_rot (already SRHT-rotated) directly — bq_.encode() would double-rotate.
@@ -1577,17 +1543,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 std::memcpy(adc.q_int8.data(),
                             ctx.adc_int8.data() + static_cast<size_t>(s) * static_cast<size_t>(D),
                             static_cast<size_t>(D));
-                // LVQ: restore per-cluster SQ8 encoding from cache so sq8Dist uses
-                // encode(q - c_current) instead of the initial cluster's residual.
-                if constexpr (lvq_build) {
-                    if (!ctx.adc_sq8.empty() && !ctx.q_sq8.empty()) {
-                        std::memcpy(ctx.q_sq8.data(),
-                                    ctx.adc_sq8.data() + static_cast<size_t>(s) * sq8_dim_align_,
-                                    sq8_dim_align_);
-                        q_max_sq8 = ctx.adc_sq8_max[s];
-                        q_nsq_sq8 = ctx.adc_meta[s].q_norm_sq;
-                    }
-                }
                 return;
             }
         }
@@ -1602,17 +1557,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         ctx.adc_meta[slot] = {cid, adc.q_norm_sq, adc.q_norm, adc.q_sum};
         std::memcpy(ctx.adc_int8.data() + static_cast<size_t>(slot) * static_cast<size_t>(D),
                     adc.q_int8.data(), static_cast<size_t>(D));
-        // LVQ: re-encode query for new cluster and cache result alongside ADC state.
-        // sq8Dist now approximates ||(q-c_new)-(x-c_new)||² instead of ||(q-c_0)-(x-c_new)||².
-        if constexpr (lvq_build) {
-            if (!ctx.q_sq8.empty() && !ctx.adc_sq8.empty()) {
-                q_max_sq8 = sq8_encode_sym(ctx.q_res.data(), ctx.q_sq8.data(), D);
-                q_nsq_sq8 = adc.q_norm_sq;
-                std::memcpy(ctx.adc_sq8.data() + static_cast<size_t>(slot) * sq8_dim_align_,
-                            ctx.q_sq8.data(), sq8_dim_align_);
-                ctx.adc_sq8_max[slot] = q_max_sq8;
-            }
-        }
     };
 
     if (!use_coarse_e || use_sq8_e) {
@@ -1626,15 +1570,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // far fewer nodes at equal ef than cand_q HNSW-like expansion.
     // RoutingPQ is still built and used for coarse_dist seeding regardless.
     const bool use_batch = hasRoutingPQ() && batch_routing_build && d_eff_ >= 128;
-    const bool use_global_pq = (has_global_pq_ && global_routing_build) && !use_batch;
 
     // --- Phase 5: Build routing LUT ---
-    // Global PQ (K=256): M×256 float LUT for Stage-A scoring.
-    float q_ns_global = 0.f;
-    if (use_global_pq) {
-        ctx.global_lut.resize(static_cast<size_t>(M_PQ) * 256);
-        q_ns_global = buildGlobalLUT(query, ctx.global_lut.data(), ctx);
-    }
     // RoutingPQ (K=16): packed uint8 LUT for vpshufb batch scoring.
     // dist_lut mode encodes L2² directly; IP mode needs per-node norm_sq.
     float q_ns_batch = 0.f;
@@ -1642,7 +1579,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // Build RoutingPQ LUT when BeamPool is active OR when RoutingPQ drives coarse seeding
     // (use_batch=false but hasRoutingPQ=true).  Without this, ctx.batch_ip is empty and
     // batch_dist1/routingPQDist would access a zero-size buffer → segfault.
-    const bool need_routing_lut = use_batch || (hasRoutingPQ() && !use_global_pq);
+    const bool need_routing_lut = use_batch || hasRoutingPQ();
     if (need_routing_lut) {
         ctx.batch_ip.resize((size_t)routingPQM() * ROUTING_PQ_K);
         AF_MARK();
@@ -1651,9 +1588,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     }
     // --- Phase 6: SQ8 query encoding ---
     // sq8_encode_sym: per-vector max-abs scale → int8 ∈ [-127, 127].
-    // LVQ (AF_LVQ=1): encodes q_res_init (= q_rot - centroid[initial_cid]) so that
-    // sq8Dist approximates ||(q-c)-(x-c)||² ≈ ||q-x||².
-    // Standard: encodes q_rot; q_nsq_sq8 = ||q_rot||².
+    // Encodes q_rot; q_nsq_sq8 = ||q_rot||².
     // fp16 beam: disable SQ8 routing — RoutingPQ seeds are fp16-rescored anyway,
     // and skipping SQ8 avoids the O(D) sq8_encode + tier-2 LUT build per query.
     const bool use_sq8 = use_batch && sq8_routing_build && hasSQ8() && !fp16_beam_build;
@@ -1668,32 +1603,13 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // regresses ~4%.  routing_pq_m=128 (GIST-960) yields 256 bits — +69% QPS.  Threshold at 32.
     const bool use_sq2_beam = sq2_routing_build && hasSQ2() && use_batch && !is_angular_
                               && !use_sq4_beam && routing_pq_m_ >= 32;
-    const bool use_bq  = use_bq_e;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
     const bool need_sq8_q = (use_sq8 || use_sq4_beam || use_sq2_beam ||
                               (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();
     if (need_sq8_q) {
         ctx.q_sq8.assign((size_t)sq8_dim_align_, 0);
-        if (lvq_build && !ctx.q_res_init.empty()) {
-            // LVQ: DB stores encode(x_rot - centroid[cid]), so the query must be encoded as
-            // (q_rot - centroid[initial_cid]) to approximate ||(q-c)-(x-c)||² ≈ ||q-x||².
-            // Using full q_rot would compute ||(q+c)-x||², introducing cluster-dependent bias.
-            q_max_sq8 = sq8_encode_sym(ctx.q_res_init.data(), ctx.q_sq8.data(), D);
-            q_nsq_sq8 = adc.q_norm_sq;  // ||q_rot - centroid[initial_cid]||², already computed
-        } else {
-            q_max_sq8 = sq8_encode_sym(ctx.q_rot.data(), ctx.q_sq8.data(), D);
-            for (int d = 0; d < D; ++d) q_nsq_sq8 += ctx.q_rot[d] * ctx.q_rot[d];
-        }
-        // LVQ per-cluster SQ8 cache: slot 0 holds the initial cluster's encoding.
-        // maybe_rebuild_adc will fill remaining slots as the beam traverses clusters.
-        if constexpr (lvq_build) {
-            ctx.adc_sq8.resize(static_cast<size_t>(ASYMDIST_SLOTS) * sq8_dim_align_, 0);
-            ctx.adc_sq8_max.fill(0.f);
-            std::memcpy(ctx.adc_sq8.data(), ctx.q_sq8.data(), sq8_dim_align_);
-            ctx.adc_sq8_max[0] = q_max_sq8;
-        }
-    } else if constexpr (lvq_build) {
-        ctx.adc_sq8.clear();  // no SQ8 this query — ensure stale data isn't used
+        q_max_sq8 = sq8_encode_sym(ctx.q_rot.data(), ctx.q_sq8.data(), D);
+        for (int d = 0; d < D; ++d) q_nsq_sq8 += ctx.q_rot[d] * ctx.q_rot[d];
     }
     auto sq8_dist1 = [&](uint32_t id) -> float {
         return sq8Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
@@ -1704,24 +1620,14 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     auto sq2_dist1 = [&](uint32_t id) -> float {
         return sq2Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
     };
-    auto route_dist = [&](uint32_t id) -> float {
-        return globalPQDist(id, ctx.global_lut.data(), q_ns_global);
-    };
     auto batch_dist1 = [&](uint32_t id) -> float {
-        // fp16 beam re-scores all seeding candidates with exact fp16 L2 anyway,
-        // so skip the expensive SQ8 dot-product (O(D)) in favour of cheap RoutingPQ (O(M_PQ)).
         if (use_sq8 && !use_fp16_beam) return sq8_dist1(id);
         if (use_dist_lut) return routingPQDistL2(id, ctx.batch_ip.data());
         return routingPQDist(id, ctx.batch_ip.data(), q_ns_batch);
     };
-    auto coarse_dist = [&](uint32_t id) -> float {
-        // When RoutingPQ is present but BeamPool is disabled (d_eff < 128),
-        // still use batch_dist1 (routingPQDist) for seeding precision.
-        if (use_batch || (hasRoutingPQ() && !use_global_pq)) return batch_dist1(id);
-        return route_dist(id);
-    };
-    // use_coarse: true when any coarse quantizer drives seeding.
-    const bool use_coarse = use_batch || use_global_pq || hasRoutingPQ();
+    auto coarse_dist = [&](uint32_t id) -> float { return batch_dist1(id); };
+    // use_coarse: true when RoutingPQ drives seeding.
+    const bool use_coarse = use_batch || hasRoutingPQ();
 
     AF_ADD(setup);
 
@@ -1925,14 +1831,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                                        (use_batch || (use_coarse && topk_cluster_safe));
             // SQ8 hybrid: use tier-2 ADC for seed scoring instead of coarse RoutingPQ.
             // Only for L2 (non-angular); angular uses RoutingPQ seeding + SQ8 beam.
-            const bool sq8_hybrid_seed = use_sq8 && !is_angular_ && !use_bq;
-            // BQ beam: score seeds with global-sign Hamming distance (ultra-fast, consistent with beam).
-            const bool bq_seed = use_bq;
-            if (bq_seed) {
-                for (size_t mi = 0; mi < take; ++mi)
-                    if (members[mi] < N) __builtin_prefetch(
-                        global_sign_codes_.data() + (size_t)members[mi] * bq_stride_, 0, 1);
-            } else if (!use_coarse || sq8_hybrid_seed) {
+            const bool sq8_hybrid_seed = use_sq8 && !is_angular_;
+            if (!use_coarse || sq8_hybrid_seed) {
                 for (size_t mi = 0; mi < take; ++mi)
                     if (members[mi] < N) graph_->prefetchRecord(members[mi]);
             } else if (use_batch || need_routing_lut) {
@@ -1942,11 +1842,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             const bool stage_topk = (angular_capped && seed_cap_topk) || l2_batch_topk;
             auto& clus_buf = ctx.clus_buf;
             if (stage_topk) { clus_buf.clear(); clus_buf.reserve(take); }
-            const uint64_t* q_gs = use_bq ? ctx.q_global_sign.data() : nullptr;
             // Fast path: batch vpshufb seeding using cluster-local packed blocks.
             // Scores 16 nodes per vpshufb pass instead of one random-access scalar loop.
             // Requires dist_lut mode (ctx.batch_lut populated) and prebuilt local blocks.
-            const bool use_local_batch = !bq_seed && use_coarse && !sq8_hybrid_seed &&
+            const bool use_local_batch = use_coarse && !sq8_hybrid_seed &&
                 use_dist_lut && cid_p < cluster_local_blocks_.size() &&
                 !cluster_local_blocks_[cid_p].empty();
             if (use_local_batch) {
@@ -1972,10 +1871,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     uint32_t ep = members[mi];
                     if (ep >= N || graph_->isTombstone(ep)) continue;
                     float d_approx;
-                    if (bq_seed) {
-                        d_approx = is_angular_ ? bqDist(ep, q_gs)
-                                               : bqDistL2(ep, q_gs, ctx.q_bq_norm);
-                    } else if (use_coarse && !sq8_hybrid_seed) {
+                    if (use_coarse && !sq8_hybrid_seed) {
                         d_approx = coarse_dist(ep);
                     } else {
                         auto rec = graph_->getRecordConstView(ep);
@@ -2201,23 +2097,14 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         }
 
         {
-            // BQ beam: seeds ranked by BQ Hamming, insert with BQ distance for consistency.
             // SQ8 hybrid: seeds ranked by tier-2 ADC, insert with SQ8 distance.
-            const bool sq8_hybrid_insert = use_sq8_beam && !use_bq;
-            const bool bq_insert = use_bq;
-            const uint64_t* q_gs_ins = use_bq ? ctx.q_global_sign.data() : nullptr;
+            const bool sq8_hybrid_insert = use_sq8_beam;
             for (const auto& s : scored) {
                 if (is_visited(s.id)) continue;
                 float d;
                 if (use_fp16_beam && !raw_flat_.empty()) {
                     d = s.score;  // already exact fp16 L2 from re-scoring above
-                } else if (bq_insert) {
-                    d = is_angular_ ? bqDist(s.id, q_gs_ins)
-                                    : bqDistL2(s.id, q_gs_ins, ctx.q_bq_norm);
                 } else if (sq8_hybrid_insert) {
-                    if constexpr (lvq_build) {
-                        maybe_rebuild_adc(graph_->getRecordConstView(s.id).centroid_id());
-                    }
                     d = sq8_dist1(s.id);
                 } else if (use_coarse) {
                     d = s.score;
@@ -2230,11 +2117,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     // scored is sorted by s.score.  When d == s.score (fp16-beam and coarse
                     // paths), a rejected insert means all subsequent entries are also worse →
                     // break early to avoid O(N) mark_visited calls that starve the beam loop.
-                    // For bq/sq8 paths d is recomputed independently and may not follow the
-                    // same order as s.score, so fall through to the next entry on rejection.
-                    const bool d_is_score_ordered = !bq_insert && !sq8_hybrid_insert;
                     if (!lp.insert(s.id, d)) {
-                        if (d_is_score_ordered) break;
+                        if (!sq8_hybrid_insert) break;
                         continue;
                     }
                     mark_visited(s.id);
@@ -2250,12 +2134,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                                        tier2_codebook_T_.data(),
                                        ctx.t2_lut.data());
                 maybe_rebuild_adc(initial_cid);
-            }
-            // LVQ: sq8_hybrid_insert may have changed active_cid to the last seeded cluster.
-            // Reset to initial_cid so the beam loop's first maybe_rebuild_adc isn't a no-op
-            // when the first expanded node happens to share that cluster.
-            if constexpr (lvq_build) {
-                if (sq8_hybrid_insert) maybe_rebuild_adc(initial_cid);
             }
         }
     }
@@ -2654,10 +2532,6 @@ seeds_done:
             // SQ8 fast path: use getNeighbors() directly, skipping RoutingPQ block overhead.
             // fp16 beam: 1 DRAM access (raw_flat_); SQ8 should be 1 (sq8_codes_), not 2 (rpqBlocks + sq8_codes_).
             if (use_sq8_beam) {
-                // LVQ: re-encode q_sq8 relative to x's cluster so sq8Dist uses encode(q - c_x).
-                if constexpr (lvq_build) {
-                    maybe_rebuild_adc(graph_->getRecordConstView(x).centroid_id());
-                }
                 const SoAGraph::PackedGraphNode* sq8_pn = use_packed ? graph_->getPackedNode(x) : nullptr;
                 const uint32_t sq8_deg = graph_->neighborCount(x);
                 const uint32_t* sq8_ids;
@@ -2780,33 +2654,6 @@ seeds_done:
                 csr_nbrs = graph_->getNeighbors(x);
                 nbr_ids  = csr_nbrs.data;
                 n_nbrs   = csr_nbrs.size();
-            }
-            if (use_bq) {
-                // A2: rolling-ahead prefetch (SQ8-style) — single pass with lookahead.
-                // BQ stride = tier1_n_ + 2 bytes (sign codes + fp16 norm), typically 1-2 cache lines.
-                // PF_BQ=8 gives ~8 iterations of latency hide at typical neighbor counts (16-32).
-                constexpr int PF_BQ = 8;
-                const uint8_t* bq_base = global_sign_codes_.data();
-                const uint64_t* q_gs_beam = ctx.q_global_sign.data();
-                // Prime the prefetch pipeline for the first PF_BQ entries.
-                for (int pf = 0; pf < PF_BQ && (size_t)pf < n_nbrs; ++pf) {
-                    uint32_t pf_u = nbr_ids[pf];
-                    if (pf_u < N) __builtin_prefetch(bq_base + (size_t)pf_u * bq_stride_, 0, 1);
-                }
-                for (size_t ni = 0; ni < n_nbrs; ++ni) {
-                    // Issue next prefetch ahead while computing current node.
-                    if (ni + PF_BQ < n_nbrs) {
-                        uint32_t pf_u = nbr_ids[ni + PF_BQ];
-                        if (pf_u < N) __builtin_prefetch(bq_base + (size_t)pf_u * bq_stride_, 0, 1);
-                    }
-                    uint32_t u = nbr_ids[ni];
-                    if (u >= N || graph_->isTombstone(u)) continue;
-                    if (is_visited(u)) continue;
-                    mark_visited(u);
-                    lp.insert(u, is_angular_ ? bqDist(u, q_gs_beam)
-                                             : bqDistL2(u, q_gs_beam, ctx.q_bq_norm));
-                }
-                continue;
             }
             // Fused block scoring: score one block at a time into a 16-float stack buffer,
             // immediately insert neighbors. Eliminates the two-phase write-then-read through
@@ -2963,9 +2810,9 @@ seeds_done:
         const size_t n_nbrs = neighbors.size();
 
         // B4: RoutingPQ 4-bit batch scoring in non-batch loop.
-        // When hasRoutingPQ=true and !use_bq, rpq_blocks_ + ctx.batch_lut are already built
+        // When hasRoutingPQ=true, rpq_blocks_ + ctx.batch_lut are already built
         // (need_routing_lut=true). 4-bit codes give better distance estimates than 2-bit signDist.
-        const uint8_t* rpq_x = (need_routing_lut && !use_bq && graph_->hasRoutingPQ()) ?
+        const uint8_t* rpq_x = (need_routing_lut && graph_->hasRoutingPQ()) ?
                                  graph_->rpqBlocks(x) : nullptr;
         const uint32_t rpq_nblk = rpq_x ? graph_->rpqNumBlocks(x) : 0u;
         if (rpq_x && rpq_nblk > 0) {
@@ -3096,7 +2943,7 @@ post_dabs:
         ? static_cast<size_t>(refine_mult_env)
         : (is_angular_ ? (size_t)100 : (size_t)15);
     const size_t refine_floor = use_batch ? (size_t)64
-                                          : (use_global_pq ? (size_t)1000 : (size_t)0);
+                                          : (size_t)0;
     size_t refine_n;
     if (use_batch && refine_mult_env == 0) {
         // Exact rerank all beam results: RoutingPQ (K=16) is too coarse to reliably
@@ -4173,12 +4020,6 @@ void ArcFlareIndex::buildMultiTier() {
         sq2_max_.assign(N, 0.f);
         sq2_norm_.assign(N, 0.f);
     }
-#ifdef AF_SOAR
-    static constexpr bool soar_build = true;
-#else
-    static constexpr bool soar_build = false;
-#endif
-    if (soar_build) secondary_cid_.assign(N, UINT32_MAX);
     if (build_routing_pq) {
         routing_pq_codes_.assign((size_t)N * routing_pq_m_, uint8_t(0));
         routing_pq_norm_sq_.assign(N, 0.f);
@@ -4232,14 +4073,6 @@ void ArcFlareIndex::buildMultiTier() {
         uint32_t cid = kmeans_->nearest_public(xrot);
         kmeans_->get_residual(xrot, cid, res.data());
 
-        // SOAR: secondary = nearest centroid to the primary residual (excluding primary).
-        // The residual res = xrot - c1 points away from c1 toward the "spill" direction;
-        // the centroid nearest to res (in original centroid space) is the cluster that
-        // best captures the orthogonal component — no need for an explicit projection.
-        if (soar_build) {
-            secondary_cid_[i] = kmeans_->nearest_public_except(res.data(), cid);
-        }
-
         float res_nsq = 0.f;
         for (int d = 0; d < d_eff_; ++d) res_nsq += res[d] * res[d];
 
@@ -4289,17 +4122,11 @@ void ArcFlareIndex::buildMultiTier() {
             routing_pq_norm_sq_[i] = rpq_nsq;
         }
 
-        // SQ8 encoding: LVQ-8 (AF_LVQ=1) encodes centroid residual for finer int8 resolution;
-        // fallback encodes full SRHT-rotated vector. nsq always computed for global_sign norm.
+        // SQ8 encoding: encodes full SRHT-rotated vector; nsq used for global_sign norm.
         float nsq = 0.f;
         for (int d = 0; d < d_eff_; ++d) nsq += xrot[d] * xrot[d];
-        if (lvq_build) {
-            sq8_norm_[i] = res_nsq;
-            sq8_max_[i]  = sq8_encode_sym(res.data(), sq8_codes_.data() + i * sq8_dim, d_eff_);
-        } else {
-            sq8_norm_[i] = nsq;
-            sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
-        }
+        sq8_norm_[i] = nsq;
+        sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
 
         if (sq4_routing_build) {
             sq4_max_[i] = sq4_encode_sym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
@@ -4357,7 +4184,7 @@ void ArcFlareIndex::buildMultiTier() {
     has_sq8_        = !sq8_codes_.empty();
     has_sq4_        = sq4_routing_build && !sq4_codes_.empty();
     has_sq2_        = sq2_routing_build && !sq2_codes_.empty();
-    has_soar_       = soar_build && !secondary_cid_.empty();
+    has_soar_       = false;
 
     // Step 10: Reset lazy cluster structures
     cluster_members_once_ = std::make_unique<std::once_flag>();

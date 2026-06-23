@@ -2368,7 +2368,9 @@ seeds_done:
         float       term_coeff_cur = term_coeff;   // adaptive tightening (案B)
         float       d_k_prev       = std::numeric_limits<float>::max();
         int         no_improve_cnt = 0;
-        const int   NO_IMPROVE_LIMIT = std::max(1, lp_ef * 3 / 4);  // CRINN-style: 3/4 of ef (min 1)
+        const int   NO_IMPROVE_LIMIT = (params.crinn_no_improve_limit > 0)
+            ? params.crinn_no_improve_limit
+            : std::max(1, lp_ef * 2 / 3);  // CRINN-style: 2/3 of ef (min 1)
         const float term_eps_fp16 = params.term_eps_fp16;
         const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;

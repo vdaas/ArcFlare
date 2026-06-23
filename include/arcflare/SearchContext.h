@@ -181,6 +181,11 @@ struct SearchParameters {
     // the expensive fp16 L2² rescore pass, reducing rescore bandwidth.
     // 0 = disabled (rescore all seeds). Typical: 8–16 for large np*ncs sets.
     int   presort_seed_mult        = 0;
+    // CRINN convergence limit: maximum non-improving beam iterations before early exit.
+    // -1 = use default formula max(1, ef * 2/3) (CRINN arXiv:2508.02091, tuned default).
+    // >0 = use this value directly. Smaller values trade recall for QPS.
+    // Typical sweep: ef/4 (aggressive, -1% recall), ef/3 (moderate), ef/2 (mild, -0.2% recall).
+    int   crinn_no_improve_limit   = -1;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

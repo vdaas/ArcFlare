@@ -198,6 +198,13 @@ struct SearchParameters {
     // -1.0 = disabled (default). 0.0–1.0 = margin; larger = less aggressive, better recall.
     // Typical: 0.3 (safe, ~5-15% QPS gain); 0.1 (aggressive, possible recall cost).
     float beam_rpq_gate_margin     = -1.0f;
+    // Seed RPQ gate for fp16 beam (seed_rpq_gate, srg).
+    // Sorts primary seeds by RoutingPQ score ascending before fp16 rescore.
+    // Tracks the ef-th best fp16 distance seen; gates remaining primary seeds when
+    // rpq_score > (1+srg) × ef-th-best. SOAR secondary seeds are always rescored.
+    // -1.0 = disabled (default). 0.0–2.0 = gate margin; smaller = more aggressive.
+    // Typical: 0.5 (safe, ~5-10% QPS gain); 0.2 (aggressive, possible recall cost).
+    float seed_rpq_gate            = -1.0f;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

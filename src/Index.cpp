@@ -2097,6 +2097,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
+        // Record primary seed count before SOAR appends secondary seeds.
+        // seed_rpq_gate uses this to distinguish primary (RPQ-comparable) vs secondary
+        // (high RPQ by design, always rescored regardless of RPQ score) seeds.
+        const size_t n_primary_seeds = scored.size();
+
         // SOAR data-side secondary seeding: scan secondary members of probed clusters
         // (nearest-first, capped to avoid QPS regression). Only enabled when clusters
         // are small (large K) — i.e., the same condition as stage_topk. For large
@@ -2920,12 +2925,13 @@ seeds_done:
         // Flush unexpanded pool candidates into results before reranking.
         // After early termination (quality gate or ef_ expansion cap), nodes that were
         // inserted into the pool but never expanded are still valid nearest-neighbor
-        // candidates. Recompute fp16 distances for accurate ranking alongside expanded nodes.
+        // candidates. lp.data_[i].dist already holds the correct distance: fp16 L2² in
+        // the fp16 beam path (seeds and beam neighbors both inserted with exact fp16 L2²),
+        // or RPQ estimate in the non-fp16 path.
         for (int i = lp.cur_; i < lp.size_; ++i) {
             if (!BeamPool::checked(lp.data_[i].id)) {
                 uint32_t uid = BeamPool::rawid(lp.data_[i].id);
-                float d = use_fp16_beam ? exact_fp16(uid) : lp.data_[i].dist;
-                results.push_back({d, uid});
+                results.push_back({lp.data_[i].dist, uid});
             }
         }
         AF_ADD(dabs);

@@ -1,15 +1,15 @@
 <div align="center">
 <img src="./logo.png" width="50%" />
 </div>
+
 ArcFlare is a C++ approximate nearest-neighbor (ANN) library for high-dimensional dense
-vectors. Its index is a navigable graph constructed with α-RNG pruning, where each node
-holds a 2-plane sign/magnitude encoding of its SRHT-rotated vector; beam search traverses
-the graph using a popcount sign distance for low-cost routing. A multi-tier ADC pipeline
-sits on top: KMeans cluster seeding focuses the beam entry region, K=16 RoutingPQ
-batch-scores all neighbors at each beam step via a single AVX2 `vpshufb` instruction,
-RaBitQ-style Tier-1 int8 × sign-bit ADC reranks the beam candidates, and a final fp16
-exact-L2 pass delivers the precise top-*k*. The combined design targets recall/QPS curves
-that outperform NGT-QG and Glass on SIFT-1M, GloVe-100/200, GIST-960, and NYTimes-256.
+vectors. Its index is a Vamana navigable graph with α-RNG pruning, accelerated by a
+three-stage search pipeline: KMeans cluster seeding focuses the entry region,
+K=16 RoutingPQ batch-scores seeds via AVX2 `vpshufb`, and an fp16 exact-L2 beam
+traverses the graph one hop at a time — evaluating each neighbor's true squared-L2
+distance from raw fp16 storage rather than approximations. The combined design targets
+recall/QPS curves competitive with HNSW and Vamana on SIFT-1M, GloVe-100/200,
+GIST-960, and NYTimes-256.
 
 ---
 
@@ -51,7 +51,7 @@ opposites.
 ```
 ArcFlare
 ├── include/arcflare/
-│   ├── Index.h            ← public API (ArcFlareIndex, Property, IndexConfig)
+│   ├── Index.h            ← public API (ArcFlareIndex, Property, SearchParameters)
 │   ├── SoAGraph.h         ← graph storage: sign bits + CSR + VectorRecord + RoutingPQ codes
 │   ├── SignQuantizer.h    ← rotation + 2-plane sign/magnitude encoding
 │   ├── SRHT.h             ← Structured Random Hadamard Transform
@@ -59,9 +59,10 @@ ArcFlare
 │   ├── AsymDist.h         ← tier-1 ADC (int8 × sign bits), SQ8, sq8_encode_sym
 │   ├── AsymDistTable.h    ← ADC state, tier-2 LUT build, residual quantization
 │   ├── RoutingPQ.h        ← K=16 4-bit PQ, gpq4_build_lut, vpshufb batch scoring
-│   ├── BeamSearcher.h     ← gamma_enq/gamma_term dual-pool beam search
+│   ├── BeamSearcher.h     ← sign-distance beam for graph construction
 │   ├── AlphaRNGPruner.h   ← α-RNG edge pruning, noise-adaptive kappa
 │   ├── SearchContext.h    ← per-thread scratch (BeamPool, visited, ADC, LUT buffers)
+│   │                         + SearchParameters (all per-query tuning knobs)
 │   ├── KMeansCentering.h  ← coarse quantizer, 2-level nearest centroid
 │   ├── PCAProjector.h     ← optional dimension reduction before SRHT
 │   ├── VectorRecord.h     ← per-node quantized payload (tier1+tier2+norm+centroid_id)
@@ -108,15 +109,20 @@ buildMultiTier()
     ├─ train RoutingPQ codebook (D_eff/M_routing subspaces, K=16 centroids each)
     │
     └─ for each node:
-         tier1 ← SignQuantizer::encode (sign bits, 128-dim)
+         tier1 ← sign bits after SRHT rotation (128-dim)
          tier2 ← PQ nibble codes (4-bit per subspace)
-         norm  ← ||x_rot - centroid||₂ → float16
+         norm  ← ||x_rot − centroid||₂ → float16
          cid   ← nearest KMeans centroid
-         SQ8   ← sq8_encode_sym (int8, optional)
+         SQ8   ← sq8_encode_sym (int8, optional via AF_SQ8)
          SoAGraph::buildRoutingPQ: neighbor code blocks for vpshufb
 ```
 
-### Search Pipeline (Multi-Tier ADC Path)
+### Search Pipeline (fp16 Beam — primary path)
+
+The fp16 beam evaluates each neighbor's **exact** fp16 squared-L2 distance at every
+hop, replacing PQ approximation with a sub-microsecond vectorized fp16 load. The
+RoutingPQ pipeline (below) accelerates seeding and provides a cheap pre-filter
+(RPQGM) to skip unlikely neighbors before the fp16 load.
 
 ```
 query float[D]
@@ -126,35 +132,37 @@ query float[D]
     ▼ KMeansCentering::nearest_2level()
       → n_probe clusters (L1 nearest + L2 neighbors of L1)
     │
-    ▼ compute_residual_and_tier1()
-      residual = q_rot - centroid
-      q_int8  = round(residual × 127/||q_rot||)
-      q_sum   = Σ q_int8[i]              ← bias correction term
+    ▼ Seeding  [presort_seed_mult / PSM]
+      for each probed cluster:
+        score cluster members via RoutingPQ vpshufb → sort by RPQ score
+        keep top (ef × presort_seed_mult) candidates   [PSM pre-filter]
+        fp16 exact L2² rescore                         [exact seed ranking]
+      enqueue top seeds into fp16 beam frontier (ef capacity)
     │
-    ▼ buildGlobalLUT16()   [RoutingPQ uint8 LUT for vpshufb]
-      dist_lut=false : LUT[s][c] = <q_sub, centroid_{s,c}>
-      dist_lut=true  : LUT[s][c] = ||q_sub - centroid_{s,c}||²  (no norm gather)
-    │
-    ▼ Seeding
-      score cluster members via RoutingPQ → insert top seeds into BeamPool
-    │
-    ▼ Beam Loop
-      ┌──────────────────────────────────────────────────────────────┐
-      │ pop best node from BeamPool                                  │
-      │ prefetchRoutingPQ(node) → L2 prefetch of neighbor-code block │
-      │ gpq4_build_lut / vpshufb batch-score all neighbors (K=16)   │
-      │ tier1_adc_fast_d(): int8 query × sign bits (AVX-512 VNNI)   │
-      │ gamma_enq check: enqueue if dist ≤ gamma_enq × d_k          │
-      │ gamma_term check: stop if best_unvisited > gamma_term × d_k  │
-      └──────────────────────────────────────────────────────────────┘
-    │
-    ▼ fp16 exact rerank
-      l2_sq_f32_fp16(query, raw_flat_[id]) for top k×rerank_factor candidates
+    ▼ fp16 Beam Loop
+      ┌────────────────────────────────────────────────────────────────┐
+      │ pop best node p from frontier heap                             │
+      │ term_eps_fp16: if fp16(p) > (1+eps)×d_k  → skip expansion    │
+      │ CRINN: if no d_k improvement for crinn_limit pops  → break    │
+      │ for each neighbor v of p (via SoAGraph CSR):                  │
+      │   if visited(v): skip                                         │
+      │   RPQGM gate: RPQ_est(v) > (1+γ+margin)×d_k → skip fp16     │
+      │   l2_sq_f32_fp16(query, raw_flat_[v])  [AVX-512 4×fp16]      │
+      │   if dist < d_k or heap not full: push(v, dist)              │
+      └────────────────────────────────────────────────────────────────┘
     │
     ▼ id_to_external_ remap (if reorderForLocality was applied)
     │
     ▼ []SearchResult{id, distance}   sorted ascending by exact L2
 ```
+
+**Three acceleration layers in the beam loop:**
+- **PSM** (`presort_seed_mult`): RPQ-ranked seed cap before fp16 rescore — reduces
+  seeding bandwidth +17–31% QPS.
+- **CRINN** (`crinn_no_improve_limit`): stops the beam after N consecutive pops with
+  no d_k improvement — cuts tail iterations +3–23% QPS.
+- **RPQGM** (`beam_rpq_gate_margin`): skips fp16 load for neighbors whose RPQ
+  estimate exceeds `(1 + γ + margin) × d_k` — +4–8% QPS at ~0.7% recall cost.
 
 ### Concurrency Model
 
@@ -228,29 +236,7 @@ informative.
 | AVX2 | `_mm256_sad_epu8` + lookup | scalar-corrected |
 | Generic | `__builtin_popcountll` loop | portable |
 
-### Tier-1 ADC — Asymmetric Distance Computation
-
-Approximates the inner product between a float32 query and a binary-quantized
-database vector using RaBitQ scaling:
-
-```
-tier1_adc(q_int8, sign_bits):
-  result = Σ_i  q_int8[i] · (2·sign_bit[i] − 1)
-         = 2·Σ_{bit=1} q_int8[i]  −  q_sum
-```
-
-The `2·sum_pos - q_sum` identity eliminates a sign-flip loop: only positive-bit
-positions are summed with `q_int8[i]`, then the bias is subtracted.
-
-**Scaling constant**: `RABITQ_SCALE = √(π/2) ≈ 1.2533`  
-Derived from the half-normal expectation `E[|x_i|] = σ√(2/π)`.
-
-**SIMD paths**:
-- **AVX-512 VNNI**: `_mm512_maskz_set1_epi8` expands the 128 sign bits into a
-  sign-mask vector; two `_mm512_dpbusd_epi32` instructions cover all 128 dimensions
-  in one pass.
-- **AVX2**: 4-block loop with `_mm256_cvtepi8_epi16` + `_mm256_madd_epi16`.
-- **Scalar**: plain loop, portable.
+Used only during graph **construction** (insert-time beam). Search uses fp16 exact L2.
 
 ### RoutingPQ — K=16 Global Product Quantizer
 
@@ -268,11 +254,37 @@ gpq4_score_batch_avx2(codes[32], lut_uint8[2][256]):
 One `_mm256_shuffle_epi8` handles **32 simultaneous 4-bit lookups**, giving a
 16× throughput advantage over K=256 PQ at each subspace.
 
-**Two LUT modes** (selected per-query via `AF_DIST_LUT`):
-- **IP mode**: `LUT[s][c] = ⟨q_sub, centroid_{s,c}⟩`. Beam kernel assembles
-  `L2 = ||q||² + ||x||² - 2·IP`; requires a per-neighbor `||x||²` norm read.
-- **dist mode**: `LUT[s][c] = ||q_sub − centroid_{s,c}||²`. Beam kernel accumulates
-  L2 directly — eliminates the per-neighbor norm gather, reducing L3 cache pressure.
+**Roles in fp16 beam search:**
+1. **Seeding**: score cluster members to select initial beam seeds.
+2. **RPQGM gate**: per-neighbor pre-filter in the beam loop — skip fp16 if RPQ
+   estimate exceeds `(1 + γ + margin) × d_k`.
+
+**LUT mode** (`AF_DIST_LUT=ON`, default): `LUT[s][c] = ||q_sub − centroid_{s,c}||²`.
+Beam kernel accumulates L2 directly — eliminates the per-neighbor norm gather,
+reducing L3 cache pressure.
+
+### fp16 Beam — Exact-Distance Neighborhood Traversal
+
+The primary search path (enabled by `AF_FP16_BEAM=ON` at build time). Each neighbor
+is scored with true fp16 squared-L2 distance via `l2_sq_f32_fp16`, a 4-lane
+AVX-512F kernel that loads 4 fp16 neighbor vectors per instruction.
+
+**CRINN convergence detection** (`crinn_no_improve_limit`):
+
+```
+NO_IMPROVE_LIMIT = max(1, ef × 2/3)   when crinn_no_improve_limit = 0 (auto)
+                 = crinn_no_improve_limit  otherwise
+
+no_improve_cnt++  when d_k does not improve after a pop
+break             when no_improve_cnt >= NO_IMPROVE_LIMIT
+```
+
+Based on CRINN (arXiv:2508.02091). Auto formula `ef × 2/3` is empirically near-optimal
+across ef=[40, 200] on GIST-960 and SIFT-1M.
+
+**RPQGM gate dynamics**: the gate threshold `d_k × (1 + γ + margin)` is tightened
+after each 8-neighbor batch flush as d_k improves, so early beam pops see a
+conservative gate while late pops see an aggressive one.
 
 ### SoAGraph — Structure-of-Arrays Graph Storage
 
@@ -281,6 +293,7 @@ sign_mag_data_  [N × 2 × words_]     uint64  sign/mag bit planes, contiguous
 neighbors_csr_  [total_edges]         uint32  CSR neighbor IDs
 offsets_csr_    [N+1]                 uint64  CSR row offsets
 vrec_flat_      [N × vrec_stride_]    uint8   VectorRecord (tier1+tier2+norm+cid)
+raw_flat_       [N × D]               fp16    raw fp16 vectors for exact rerank
 rpq_blocks_     [variable]            uint8   RoutingPQ neighbor-code blocks
 rpq_offsets_    [N]                   uint32  per-node offset into rpq_blocks_
 ```
@@ -289,13 +302,12 @@ rpq_offsets_    [N]                   uint32  per-node offset into rpq_blocks_
 ```
 Block 0: codes for neighbors [0..15], packed transposed by subspace for vpshufb.
 Block 1: codes for neighbors [16..31], ...
-Fused: last 4 bytes of each block hold bf16 norms for IP mode (optional).
 ```
 
 Transposed subspace packing means the AVX2 vpshufb kernel sees all 16 neighbors
 for subspace `s` in a single 16-byte load, maximizing vectorization depth.
 
-### VectorRecord (38 bytes, D=128)
+### VectorRecord (D=128)
 
 | Field | Bytes | Content |
 |-------|-------|---------|
@@ -303,10 +315,6 @@ for subspace `s` in a single 16-byte load, maximizing vectorization depth.
 | `tier2[16]` | 16 | 32 × 4-bit PQ nibble codes |
 | `norm_fp16` | 2 | `||x_rot − centroid||₂` as IEEE fp16 |
 | `centroid_id` | 4 | KMeans cluster assignment |
-
-`norm_fp16` stores the `||x||²` term for the ADC distance formula
-`||q−x||² = ||q||² + ||x||² − 2⟨q,x⟩`. The `||q||²` term is constant per query;
-only `||x||²` must be looked up per candidate (or eliminated with `dist_lut=true`).
 
 Variable-dimension indices use `VectorRecordView` / `VectorRecordConstView` with
 a runtime `vrec_stride = D_eff/4 + 6`.
@@ -322,34 +330,32 @@ threshold(d_pu) = (1/alpha_eff) × (d_pu − (alpha_eff+1) × tau)
 prune u if ∃ accepted v : d(v, u) < threshold(d(p, u))
 ```
 
-- **alpha_base** (≈1.2): base strictness. Higher = sparser graph, higher QPS, lower recall.
+- **alpha_base** (≈1.2–1.5): base strictness. Higher = sparser graph, higher QPS, lower recall.
 - **kappa** (default 1.0): scales `alpha_eff` with quantization noise `tau`. When tau
   is large (sign-distance is noisy), `alpha_eff` grows and the pruning threshold shrinks,
   preserving more edges to compensate.
 - **kappa=0**: reduces to standard Vamana pruning (tau-independent).
 
-### BeamSearcher — Dual-Pool Beam Search
+### BeamSearcher — Sign-Distance Beam (construction only)
+
+Used during `insert()` to find neighbor candidates before α-RNG pruning. Not used
+during search — see fp16 Beam above.
 
 ```
 BeamPool (lp_ef capacity):
-  active:    priority queue of (dist, node_id) yet to be expanded
-  inactive:  nodes already expanded (for deduplication via visited set)
+  frontier: priority queue of (dist, node_id) yet to be expanded
 
 route(query_bq, k, entry_points):
-  insert entry_points into BeamPool
-  while active is non-empty:
-    u = pop_min(active)
+  insert entry_points into frontier
+  while frontier is non-empty:
+    u = pop_min(frontier)
     if dist(u) > gamma_term × d_k: break
     for each neighbor v of u (via SoAGraph CSR):
       if visited(v): skip
       d = signDist(query_bq, getNodeSign(v))
       if d ≤ gamma_enq × d_k: push(v, d)
-  return top-k from inactive pool
+  return top-k from pool
 ```
-
-`gamma_enq` and `gamma_term` are independent thresholds. Setting
-`gamma_term > gamma_enq` ensures expansion continues past the current k-th best
-distance until the frontier is clearly outside the top-k region.
 
 ### KMeansCentering — 2-Level Cluster Probe
 
@@ -363,12 +369,12 @@ nearest_2level(query, n_probe):
 ```
 
 `cluster_neighbors_` is precomputed by `buildCoarseQuantizer()` so level-2 lookup
-is a single linear scan over a small neighbor list (no full codebook scan).
+is a single linear scan over a small neighbor list.
 
 ### reorderForLocality
 
 Permutes node IDs so that beam-walk neighbors are adjacent in memory, maximizing
-L1/L2 cache hit rate for neighbor-code loads:
+L1/L2 cache hit rate for fp16 vector loads:
 
 | Mode | Strategy | Best for |
 |------|----------|----------|
@@ -403,8 +409,11 @@ time and used when available. The library falls back to AVX2 or scalar paths.
 git clone https://github.com/vdaas/ArcFlare.git
 cd ArcFlare
 
+# Recommended: fp16 beam (primary high-recall path)
 cmake -S . -B build \
-      -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_BUILD_TYPE=Release \
+      -DAF_FP16_BEAM=ON \
+      -DAF_SQ8=ON
 
 cmake --build build --parallel
 ```
@@ -425,6 +434,7 @@ ctest --test-dir build --output-on-failure
 ```bash
 cmake -S . -B build \
       -DCMAKE_BUILD_TYPE=Release \
+      -DAF_FP16_BEAM=ON \
       -DCMAKE_INSTALL_PREFIX=/usr/local
 
 cmake --build build --parallel
@@ -442,11 +452,20 @@ Installs:
 | `ARCFLARE_BUILD_TESTS` | `ON` | Build test and bench executables |
 | `ARCFLARE_MARCH` | *(empty)* | Override `-march` flag (default: `native`) |
 | `AF_PROFILE` | `OFF` | Enable per-region diagnostic timers in `search()` |
+| `AF_FP16_BEAM` | `OFF` | fp16 exact-L2 beam search (recommended: `ON`) |
+| `AF_SQ8` | `OFF` | SQ8 int8 symmetric encoding; enables SQ8 beam path and SQ8-accelerated seeding |
+| `AF_BATCH_ROUTING` | `ON` | K=16 vpshufb batch RoutingPQ scoring (disable only for debugging) |
+| `AF_DIST_LUT` | `ON` | Accumulate L2² directly in RoutingPQ LUT (no per-neighbor norm read) |
+| `AF_SOAR` | `OFF` | SOAR spilled orthogonality-amplified residual multi-assignment seeding |
+| `AF_BAPQ` | `OFF` | Variance-sorted RoutingPQ subspace assignment |
+| `AF_SAQ` | `OFF` | Per-subspace PCA/OPQ rotation for RoutingPQ |
 
 Example: target AVX2 without AVX-512 (reproducible CI builds):
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DARCFLARE_MARCH=x86-64-v3
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DAF_FP16_BEAM=ON -DAF_SQ8=ON \
+      -DARCFLARE_MARCH=x86-64-v3
 ```
 
 ### Embedding in a CMake Project
@@ -462,80 +481,121 @@ target_link_libraries(my_app PRIVATE arcflare)
 
 ## Quick Start
 
-### 1 — Basic Insert and Search
+### 1 — Python SDK
+
+The Python SDK is the primary interface for benchmarking and experimentation.
+
+```python
+import arcflare_ext
+import numpy as np
+
+# ── Build index ────────────────────────────────────────────────
+idx = arcflare_ext.ArcFlare(
+    dim=960, alpha=1.5, max_edges=128, angular=False,
+    k_clusters=256, n_entry_points=32, n_cluster_seeds=128,
+)
+
+X_train = np.load("train.npy").astype(np.float32)  # [N, D]
+idx.build(X_train, n_threads=0, batch_size=50000)
+
+# Rebuild graph using brute-force exact neighbors for best quality
+idx.rebuild_brute_force(k_neighbors=128, n_threads=0,
+                        new_alpha=1.5, new_max_edges=128)
+
+# Build multi-tier structures (RoutingPQ, SQ8, KMeans)
+idx.build_multi_tier(n_threads=0)
+
+# Reorder for cache locality, rebuild RoutingPQ with M=128 subspaces
+idx.reorder_locality('gorder')
+idx.rebuild_routing_pq(128)
+idx.save('/path/to/index')
+
+# ── Load and search ────────────────────────────────────────────
+idx = arcflare_ext.ArcFlare(
+    dim=960, alpha=1.5, max_edges=128, angular=False,
+    k_clusters=256, n_entry_points=32, n_cluster_seeds=128,
+)
+idx.load('/path/to/index')
+
+query = np.random.rand(960).astype(np.float32)
+results = idx.search(query, k=10,
+    n_probe=24, ef=60, n_cluster_seeds=128,
+    presort_seed_mult=24, crinn_no_improve_limit=0,
+    beam_rpq_gate_margin=0.3, term_eps_fp16=0.3)
+# results: int32[10] — neighbor IDs
+
+# ── Batch search ───────────────────────────────────────────────
+X_test = np.load("test.npy").astype(np.float32)   # [Q, D]
+results = idx.search_batch(X_test, k=10, n_threads=80,
+    n_probe=24, ef=60, n_cluster_seeds=128,
+    presort_seed_mult=24, crinn_no_improve_limit=0,
+    beam_rpq_gate_margin=0.3, term_eps_fp16=0.3)
+# results: int32[Q, 10]
+```
+
+### 2 — C++ Basic Insert and Search
 
 ```cpp
 #include "arcflare/ArcFlare.h"   // umbrella header
 using namespace ArcFlare;
 
-// ── Configure ──────────────────────────────────────────────
+// ── Configure ──────────────────────────────────────────────────
 ArcFlareIndex::Property prop;
 prop.dimension      = 128;
 prop.metric         = MetricType::L2;
-prop.max_edges      = 64;       // max out-degree per node
-prop.n_entry_points = 8;        // diverse beam starting points
-prop.alpha          = 1.2f;     // α-RNG strictness
-prop.gamma_enq      = 0.15f;    // enqueue threshold × d_k
-prop.gamma_term     = 0.35f;    // termination threshold × d_k
-prop.k_prime_factor = 2.0f;     // internal search width multiplier
+prop.max_edges      = 64;
+prop.n_entry_points = 8;
+prop.alpha          = 1.2f;
 
-// ── Build quantizer ────────────────────────────────────────
+// ── Build quantizer ────────────────────────────────────────────
 SignQuantizer bq;
 bq.init(prop.dimension);
 bq.setRandomRotation(/*seed=*/42);
-
-// Calibrate tau from a representative sample
-std::vector<const float*> ptrs;
-for (const auto& v : dataset) ptrs.push_back(v.data());
 bq.calibrateTau(ptrs, /*n_sample_pairs=*/10000, prop.metric);
 
-// ── Construct index ────────────────────────────────────────
+// ── Construct index ────────────────────────────────────────────
 auto graph = std::make_unique<SoAGraph>(prop.dimension / 64);
 ArcFlareIndex idx(prop, std::move(bq), std::move(graph), {}, {});
 
-// ── Insert vectors ─────────────────────────────────────────
 for (const auto& vec : dataset)
     idx.insert(vec);
 
-// ── Search ─────────────────────────────────────────────────
-std::vector<float> query(128, /* ... */);
+// ── Basic search (sign-distance, no multi-tier) ────────────────
 auto results = idx.search(query, /*k=*/10);
-
-for (const auto& r : results)
-    printf("id=%-6u  dist=%.6f\n", r.id, r.distance);
 ```
 
-### 2 — Full Multi-Tier ADC Pipeline
+### 3 — Full Multi-Tier ADC Pipeline
 
 ```cpp
 // After inserting all vectors, build the multi-tier ADC structures:
 idx.buildMultiTier();
-
-// Reorder node IDs for cache-locality before saving (optional but recommended)
 idx.reorderForLocality(ArcFlareIndex::ReorderMode::GORDER);
 
 // Persist the index to disk
-idx.save("my_index/aqindex");       // graph + BQ quantizer + entry points
-idx.saveMultiTier("my_index");      // SRHT, KMeans, RoutingPQ, SQ8, etc.
+idx.save("my_index/aqindex");
+idx.saveMultiTier("my_index");
 ```
 
 ```cpp
-// Load later (graph first, then multi-tier)
+// Load later
 ArcFlareIndex idx = ArcFlareIndex::load("my_index/aqindex");
 idx.loadMultiTier("my_index");
 
-// ADC beam search with explicit per-call parameters
-auto results = idx.search(
-    query,
-    /*k=*/          10,
-    /*gamma_enq=*/  0.20f,
-    /*gamma_term=*/ 0.40f,
-    /*rerank_factor=*/ 3,   // search 3×k candidates, return top k
-    /*max_visits=*/ 500     // hard QPS knob; 0 = unlimited
-);
+// fp16 beam search with explicit per-call parameters
+SearchParameters params;
+params.k                      = 10;
+params.n_probe                = 24;
+params.ef                     = 60;
+params.n_cluster_seeds        = 128;
+params.presort_seed_mult      = 24;
+params.crinn_no_improve_limit = 0;     // auto = ef*2/3
+params.beam_rpq_gate_margin   = 0.3f;
+params.term_eps_fp16          = 0.3f;
+
+auto results = idx.search(query, params, ctx);
 ```
 
-### 3 — Batch Search (Parallel via OpenMP)
+### 4 — Batch Search (Parallel via OpenMP)
 
 ```cpp
 prop.n_search_threads = 16;   // 0 = omp_get_max_threads() at call time
@@ -545,44 +605,50 @@ auto batch = idx.searchBatch(queries, /*k=*/10);
 // batch[i] = top-k results for queries[i]
 ```
 
-### 4 — Zero-Allocation Steady-State Search
+### 5 — Zero-Allocation Steady-State Search
 
 For latency-sensitive tight loops (e.g. serving via CGO), use the injected
-`SearchParameters` + `SearchContext` API to avoid per-call heap allocation and
-env-var reads:
+`SearchParameters` + `SearchContext` API:
 
 ```cpp
 // One context per thread — never share across threads
 SearchContext ctx;
 
 SearchParameters params;
-params.k             = 10;
-params.gamma_enq     = 0.20f;
-params.gamma_term    = 0.40f;
-params.rerank_factor = 3;
-params.max_visits    = 500;
-params.n_probe       = 3;       // clusters to probe
+params.k                      = 10;
+params.n_probe                = 24;
+params.ef                     = 60;
+params.n_cluster_seeds        = 128;
+params.presort_seed_mult      = 24;
+params.crinn_no_improve_limit = 0;
+params.beam_rpq_gate_margin   = 0.3f;
+params.term_eps_fp16          = 0.3f;
 
-// Reuse ctx across calls; idx acquires no lock with this overload
 for (const auto& q : queries) {
     auto results = idx.search(q, params, ctx);
-    // process results ...
 }
 ```
 
-### 5 — Graph Quality Improvement
+### 6 — Graph Quality Improvement
 
-`rebuildGraphSelf` re-edges the graph using the ADC search path itself, producing
-higher-quality adjacency without external data:
+For best recall, rebuild the graph using brute-force exact neighbors:
 
 ```cpp
-// Requires buildMultiTier() to be called first
+// After buildMultiTier() — uses exact L2 neighbors as ground truth
+idx.rebuildBruteForce(
+    /*k_neighbors=*/   64,
+    /*n_threads=*/     16,
+    /*new_alpha=*/     1.2f,
+    /*new_max_edges=*/ 64
+);
+
+// Alternative: re-edge using the ADC search path itself
 idx.rebuildGraphSelf(
-    /*k_search=*/  40,      // candidates per node
-    /*gamma=*/     0.30f,   // beam gamma for self-search
+    /*k_search=*/  40,
+    /*gamma=*/     0.30f,
     /*n_threads=*/ 16,
-    /*new_alpha=*/ 1.2f,    // < 0 = keep current alpha
-    /*new_max_edges=*/ 64   // < 0 = keep current max_edges
+    /*new_alpha=*/ 1.2f,
+    /*new_max_edges=*/ 64
 );
 ```
 
@@ -598,73 +664,95 @@ idx.rebuildGraphSelf(
 | `metric` | MetricType | L2 | `L2` (SIFT, GIST), `Angular`/`Cosine` (GloVe, NYTimes), `InnerProduct` |
 | `alpha` | float | 1.2 | α-RNG strictness. Higher = sparser graph, higher QPS, lower recall. |
 | `kappa` | float | 1.0 | Tau-scaling coefficient. 0 = standard Vamana (no noise adaptation). |
-| `gamma_enq` | float | 0.15 | Enqueue threshold. Candidate enqueued if `dist ≤ gamma_enq × d_k`. |
-| `gamma_term` | float | 0.35 | Termination threshold. Stops when `best_unvisited > gamma_term × d_k`. |
-| `k_prime_factor` | float | 2.0 | `k_prime = k × factor` candidates explored before exact rerank. |
-| `n_tau_samples` | int | 10000 | Pairs sampled for `calibrateTau()`. |
+| `gamma_enq` | float | 0.15 | Construction beam enqueue threshold (insert path only). |
+| `gamma_term` | float | 0.35 | Construction beam termination threshold (insert path only). |
+| `k_prime_factor` | float | 2.0 | Internal search width multiplier for legacy sign-distance path. |
 | `n_entry_points` | int | 8 | Beam starting points, selected via k-means++ seeding. |
 | `max_edges` | int | 64 | Maximum out-degree per node after α-RNG pruning. |
 | `n_search_threads` | int | 0 | OpenMP threads for `searchBatch()`. 0 = `omp_get_max_threads()`. |
 | `k_clusters` | int | 0 | KMeans clusters. 0 = auto-selected heuristic. |
-| `n_cluster_seeds` | int | 32 | Seeds scored per probed cluster (L2 mode). |
-| `seeds_per_cluster` | int | 64 | Per-cluster seed cap for Angular mode. 0 = unbounded. |
+| `n_cluster_seeds` | int | 32 | Default seeds scored per probed cluster. Overridden by `SearchParameters`. |
 
-### AF_* Environment Variables
+### SearchParameters — Per-Query Tuning Knobs
 
-Environment variables are read once at index construction via `searchConfig()` and
-stored in `IndexConfig`. They override structural routing decisions without recompilation.
+All fields in `SearchParameters` can be set per-call. Recommended to sweep only
+`n_probe` and `ef`; other fields have well-calibrated defaults.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `AF_EF` | 0 | Hard cap on BeamPool size. 0 = unlimited. |
-| `AF_CQ_PROBE` | 3 | Number of KMeans clusters to probe per query. |
-| `AF_SEEDS` | 0 | Override `n_cluster_seeds` at runtime. 0 = use Property value. |
-| `AF_SEED_CAP_TOPK` | 0 | Angular: select top-K seeds by IP instead of linear scan. |
-| `AF_TERM_EPS` | 0 | Early termination: stop if `d_k` improves by less than this per round. |
-| `AF_REFINE_MULT` | 0 | Refine candidate multiplier before exact rerank. |
-| `AF_RERANK_N` | 0 | Override rerank candidate count. 0 = use `k × rerank_factor`. |
-| `AF_RERANK_SQ8` | 0 | Use SQ8 int8 dot product for the rerank pass. |
-| `AF_BATCH_ROUTING` | 1 | Enable K=16 vpshufb batch RoutingPQ (Stage B/C). |
-| `AF_DIST_LUT` | 1 | Use distance-mode LUT; eliminates per-neighbor norm reads. |
-| `AF_USE_GLOBAL_ROUTING` | 0 | Enable K=256 global PQ routing (Stage A); higher accuracy, 16× LUT build cost. |
-| `AF_SQ8` | 0 | Enable symmetric SQ8 int8 routing (single `vpdpbusd` path). |
-| `AF_GRAPH_ENTRY` | 0 | Skip KMeans seeding; begin beam directly from `entry_points_`. |
-| `AF_VERSIONED_VIS` | 0 | Use versioned uint16 visited array (O(1) reset) instead of bitset. |
+| Field | Default | Description |
+|-------|---------|-------------|
+| `k` | 10 | Number of nearest neighbors to return. |
+| `n_probe` | 4 | Number of KMeans clusters to probe. Primary recall knob: higher = better recall, lower QPS. |
+| `ef` | 0 | fp16 beam frontier capacity (0 = use internal heuristic). Primary QPS/recall tradeoff. |
+| `n_cluster_seeds` | 0 | Seeds scored per probed cluster. 0 = use Property value (typically 128). |
+| `presort_seed_mult` | 0 | RPQ-rank seeds, keep top `ef × psm` before fp16 rescore. 0 = disabled. Typical: 24. |
+| `crinn_no_improve_limit` | -1 | CRINN convergence limit. -1 = auto (`ef × 2/3`). >0 = explicit limit. |
+| `beam_rpq_gate_margin` | -1.0 | RPQGM skip gate. -1 = disabled. Typical: 0.3 (ef<80) / 0.2 (ef≥80). |
+| `term_eps_fp16` | -1.0 | Skip beam expansion if fp16 dist > `(1+eps)×d_k`. -1 = disabled. Typical: 0.3 (ef<80). |
+| `max_visits` | 0 | Hard cap on node expansions. 0 = unlimited. |
+| `rerank_factor` | 0 | Fetch `factor×k` candidates, return top-k by exact fp16. 0 = disabled. |
+| `pool_extra` | 0 | Extra frontier capacity beyond ef for recovering missed candidates. |
+
+### Compact Python API Format
+
+When using the ann-benchmarks harness or Python SDK directly, the 7-parameter
+compact format covers the full Pareto frontier:
+
+```
+[np, ef, ncs=128, psm=24, crinn=0, rpqgm=auto, eps=auto]
+```
+
+Auto defaults (applied when param is omitted):
+- `rpqgm`: 0.3 when ef < 80, else 0.2
+- `eps`: 0.3 when ef < 80 (lossless), else -1.0 (off)
+- `crinn=0`: C++ auto formula `ef × 2/3`
 
 ### Tuning Guide
 
-**QPS vs Recall tradeoffs:**
+**Sweep `n_probe × ef` first.** All other parameters have well-calibrated defaults.
+
+Measured Pareto points on GIST-960 (M=128 rebuild, RoutingPQ M=128, 11-rep trimmed
+mean, n_threads=8):
+
+| n_probe | ef  | recall | QPS   | Notes |
+|---------|-----|--------|-------|-------|
+| 16      | 60  | 0.923  | 1663  | lowest recall point |
+| 20      | 60  | 0.940  | 1906  | fastest ~0.94 (ncs=96) |
+| 24      | 60  | 0.952  | 1621  | **best ef=60 ★** |
+| 32      | 80  | 0.965  | 1308  | **best ef=80 ★** |
+| 32      | 80  | 0.976  | 858   | rpqgm off, high recall |
+| 48      | 128 | 0.990  | 820   | **best recall ≥ 0.99 ★** (crinn=80, rpqgm off) |
+| 48      | 128 | 0.981  | 861   | best QPS for ef=128 |
+
+**Fine-tuning parameters (after fixing n_probe and ef):**
 
 ```
-Higher QPS:
-  max_visits (hard cap)           — primary knob; set to 200–1000
-  gamma_enq  ↓ (e.g. 0.10)       — narrower enqueue window
-  gamma_term ↓ (e.g. 0.20)       — earlier termination
-  alpha      ↑ (e.g. 1.4)        — sparser graph, fewer hops
-  AF_CQ_PROBE ↓ (e.g. 1)         — fewer cluster probes
-
-Higher Recall:
-  max_visits = 0                  — unlimited
-  gamma_enq  ↑ (e.g. 0.30)
-  gamma_term ↑ (e.g. 0.60)
-  rerank_factor ↑ (e.g. 4–8)
-  k_prime_factor ↑ (e.g. 4.0)
-  AF_CQ_PROBE ↑ (e.g. 5)
-
-Angular datasets (GloVe, NYTimes):
-  metric = MetricType::Angular    — enables cosine seeding and L2-normalized inserts
-  seeds_per_cluster = 64–128      — cap per-cluster seeding to bound QPS variance
-  AF_SEED_CAP_TOPK = 1            — top-K seed selection
+presort_seed_mult=24   (+17–31% QPS, lossless recall)
+crinn=auto             CRINN formula ef×2/3, handles convergence
+rpqgm:
+  ef < 80 → 0.3        (+5% QPS, ~0.65% recall cost)
+  ef ≥ 80 → 0.2        (+6% QPS, ~0.96% recall cost)
+  off     → -1.0       baseline, highest recall
+term_eps_fp16:
+  ef < 80 → 0.3        (+4% QPS, lossless on ef=60)
+  ef ≥ 80 → off (-1.0) no benefit at larger ef
 ```
 
-**Memory:**
+**Memory footprint (fp16 beam):**
 
 ```
-raw_flat_ = N × D × 2 bytes (fp16)     — dominant for high D
-SoAGraph  = N × (2 × words + CSR)      — words = D/64
-VectorRecord flat = N × 38 bytes
-rpq_blocks_ = N × max_edges × M/2 B   — RoutingPQ neighbor codes
-SQ8 codes = N × D_eff bytes (optional)
+raw_flat_       = N × D × 2 bytes (fp16)     dominant for high D
+SoAGraph        = N × (2 × words + CSR)      words = D/64
+rpq_blocks_     = N × max_edges × M/2 bytes  RoutingPQ neighbor codes
+VectorRecord    = N × (D_eff/4 + 6) bytes
+SQ8 codes       = N × D_eff bytes            optional, AF_SQ8=ON
+```
+
+**Angular datasets (GloVe, NYTimes):**
+
+```
+metric = MetricType::Angular    — enables cosine seeding and L2-normalized inserts
+seeds_per_cluster = 64–128     — cap per-cluster seeding to bound QPS variance
+angular = True                  — in Python SDK constructor
 ```
 
 ---

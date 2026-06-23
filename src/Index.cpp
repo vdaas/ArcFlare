@@ -2325,7 +2325,10 @@ seeds_done:
     // finish at the base ef with no extra cost.
     if (use_fp16_beam && params.adaptive_ef_threshold >= 0.0f &&
         params.adaptive_ef_extended > lp_ef && lp.size_ > 0) {
-        float best_seed = lp.data_[0].dist;
+        uint32_t best_id  = BeamPool::rawid(lp.data_[0].id);
+        float    best_seed = ((size_t)best_id * Draw + Draw <= raw_flat_.size())
+            ? l2_sq_f32_fp16(q_ptr, raw_flat_.data() + (size_t)best_id * Draw, Draw)
+            : std::numeric_limits<float>::max();
         if (best_seed > params.adaptive_ef_threshold) {
             int new_ef = params.adaptive_ef_extended;
             if ((int)lp.data_.size() < new_ef + 1) lp.data_.resize(new_ef + 1);
@@ -2370,7 +2373,7 @@ seeds_done:
         int         no_improve_cnt = 0;
         const int   NO_IMPROVE_LIMIT = (params.crinn_no_improve_limit > 0)
             ? params.crinn_no_improve_limit
-            : std::max(1, lp_ef * 2 / 3);  // CRINN-style: 2/3 of ef (min 1)
+            : std::max(1, lp.ef_ * 2 / 3);  // CRINN-style: 2/3 of ef; uses lp.ef_ to respect adaptive_ef extension
         const float term_eps_fp16 = params.term_eps_fp16;
         const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
@@ -2472,37 +2475,195 @@ seeds_done:
                             __builtin_prefetch(p + CL * cl, 0, 1);
                     }
                 };
-                for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
-                    prefetch_vec(fp_ids[pf]);
-                // 4-neighbor batch: collect valid+unvisited nodes, call l2_sq_f32_fp16_4x in
-                // groups of 4.  Prefetch pipeline is maintained — each prefetch_vec is still
-                // issued per-node; batching adds only 0–3 iterations of extra latency before
-                // compute, which is well within the PFAH=20 budget.
+                // beam_rpq_filter_k (brpqk): RPQ pre-filter — score all M neighbors with RPQ ADC,
+                // keep only top-K for exact fp16 L2² scoring. Reduces random fp16 bandwidth by ~(M-K)/M.
+                // 0 = disabled (score all M neighbors with fp16, original path).
+                const int  brpqk = params.beam_rpq_filter_k;
+                const bool do_rpq_filter = (brpqk > 0 &&
+                                             need_routing_lut &&
+                                             graph_->hasRoutingPQ() &&
+                                             (int)fp_cnt > brpqk);
+                // beam_rpq_gate_margin (rpqgm): dynamic RPQ gate — skip fp16 for neighbors whose
+                // RPQ estimate exceeds (1+gamma_enq+margin)*d_k. Unlike brpqk, gated neighbors are
+                // NOT marked visited (can be re-scored via other paths). Gate only active after k_out
+                // candidates found (d_k meaningful). margin=-1 = disabled.
+                const float rpqgm = params.beam_rpq_gate_margin;
+                const bool do_rpq_gate = (!do_rpq_filter &&
+                                           rpqgm >= 0.0f &&
+                                           need_routing_lut &&
+                                           graph_->hasRoutingPQ() &&
+                                           lp.size_ >= (size_t)k_out);
                 const uint16_t* batch_ptrs[8];
                 uint32_t        batch_ids[8];
                 int             batch_cnt = 0;
                 float           d8[8];
-                for (size_t ni = 0; ni < fp_cnt; ++ni) {
-                    if ((size_t)(ni + PFAH) < fp_cnt)
-                        prefetch_vec(fp_ids[ni + PFAH]);
-                    uint32_t u = fp_ids[ni];
-                    if (u >= N) [[unlikely]] continue;
-                    if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
-                    if (is_visited(u)) continue;
-                    mark_visited(u);
-                    if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
-                        lp.insert(u, std::numeric_limits<float>::max());
-                        continue;
+                if (do_rpq_filter) {
+                    // RPQ pre-filter path: sequential RPQ reads → nth_element → fp16 for top-K.
+                    // All unvisited neighbors are marked visited (prevents future revisits).
+                    const uint8_t* xrpq = graph_->rpqBlocks(x);
+                    if (xrpq) {
+                        const size_t   rpq_blk_bytes = graph_->rpqBlockBytes();
+                        const uint32_t rpq_nblk      = graph_->rpqNumBlocks(x);
+                        const bool     rpq_fused      = graph_->rpqFusedNorm();
+                        // Cap to actual fp_cnt blocks: nodes with fewer than max_edges neighbors
+                        // would cause fp_cnt - b*16 to underflow (unsigned) if b*16 >= fp_cnt.
+                        const uint32_t fp_nblk = (uint32_t)((fp_cnt + 15) / 16);
+                        const uint32_t nblk    = std::min(rpq_nblk, fp_nblk);
+                        std::pair<float, uint32_t> rpq_cands[256];
+                        int rpq_cnt = 0;
+                        for (uint32_t b = 1; b < nblk; ++b)
+                            __builtin_prefetch(xrpq + (size_t)b * rpq_blk_bytes, 0, 1);
+                        alignas(64) float bip[16];
+                        for (uint32_t b = 0; b < nblk; ++b) {
+                            gpq4_batch_ip(xrpq + (size_t)b * rpq_blk_bytes, ctx.batch_lut, bip);
+                            const uint32_t cnt = (uint32_t)std::min<size_t>(16, fp_cnt - (size_t)b * 16);
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                uint32_t u = fp_ids[b * 16 + i];
+                                if (u >= N) [[unlikely]] continue;
+                                if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                                if (is_visited(u)) continue;
+                                mark_visited(u);
+                                if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
+                                    lp.insert(u, std::numeric_limits<float>::max());
+                                    continue;
+                                }
+                                // dist_lut: bip[i] IS the L2² estimate; IP mode needs q²+x²-2*IP.
+                                const float rpq_est = use_dist_lut ? bip[i]
+                                    : (q_ns_batch + (rpq_fused
+                                        ? graph_->rpqBlockNorm(xrpq + (size_t)b * rpq_blk_bytes, (int)i)
+                                        : routing_pq_norm_sq_[u]) - 2.0f * bip[i]);
+                                rpq_cands[rpq_cnt++] = {rpq_est, u};
+                            }
+                        }
+                        const int filter_k = std::min(brpqk, rpq_cnt);
+                        if (rpq_cnt > filter_k)
+                            std::nth_element(rpq_cands, rpq_cands + filter_k, rpq_cands + rpq_cnt,
+                                             [](const auto& a, const auto& b){ return a.first < b.first; });
+                        constexpr int RPQ_PFAH = 4;
+                        for (int pf = 0; pf < std::min(RPQ_PFAH, filter_k); ++pf)
+                            prefetch_vec(rpq_cands[pf].second);
+                        for (int ni = 0; ni < filter_k; ++ni) {
+                            if (ni + RPQ_PFAH < filter_k)
+                                prefetch_vec(rpq_cands[ni + RPQ_PFAH].second);
+                            uint32_t u = rpq_cands[ni].second;
+                            batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
+                            batch_ids[batch_cnt]  = u;
+                            if (++batch_cnt == 8) {
+                                l2_sq_f32_fp16_8x(q_ptr,
+                                    batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
+                                    batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
+                                    Draw, d8);
+                                for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                                batch_cnt = 0;
+                            }
+                        }
                     }
-                    batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
-                    batch_ids[batch_cnt]  = u;
-                    if (++batch_cnt == 8) {
-                        l2_sq_f32_fp16_8x(q_ptr,
-                            batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
-                            batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
-                            Draw, d8);
-                        for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
-                        batch_cnt = 0;
+                } else if (do_rpq_gate) {
+                    // Dynamic RPQ gate path: per-neighbor RPQ estimate vs d_k threshold.
+                    // Gated neighbors are skipped (not marked visited); they can be re-scored via
+                    // other paths if they are truly close. Gate threshold tightens as d_k improves.
+                    const float d_k_now = lp.data_[k_out - 1].dist;
+                    const float gate_thresh = (1.0f + gamma_enq + rpqgm) * d_k_now;
+                    const uint8_t* xrpq = graph_->rpqBlocks(x);
+                    if (xrpq) {
+                        const size_t   rpq_blk_bytes = graph_->rpqBlockBytes();
+                        const uint32_t rpq_nblk      = graph_->rpqNumBlocks(x);
+                        const bool     rpq_fused      = graph_->rpqFusedNorm();
+                        const uint32_t fp_nblk = (uint32_t)((fp_cnt + 15) / 16);
+                        const uint32_t nblk    = std::min(rpq_nblk, fp_nblk);
+                        for (uint32_t b = 1; b < nblk; ++b)
+                            __builtin_prefetch(xrpq + (size_t)b * rpq_blk_bytes, 0, 1);
+                        alignas(64) float bip[16];
+                        for (uint32_t b = 0; b < nblk; ++b) {
+                            gpq4_batch_ip(xrpq + (size_t)b * rpq_blk_bytes, ctx.batch_lut, bip);
+                            const uint32_t cnt = (uint32_t)std::min<size_t>(16, fp_cnt - (size_t)b * 16);
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                uint32_t u = fp_ids[b * 16 + i];
+                                if (u >= N) [[unlikely]] continue;
+                                if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                                // RPQ gate: skip fp16 scoring for clearly-far neighbors.
+                                // NOT marking visited: gated nodes can be re-encountered via other paths.
+                                // dist_lut: bip[i] IS the L2² estimate directly.
+                                // IP mode: L2² = q²+x²-2*IP.
+                                const float rpq_est = use_dist_lut ? bip[i]
+                                    : (q_ns_batch + (rpq_fused
+                                        ? graph_->rpqBlockNorm(xrpq + (size_t)b * rpq_blk_bytes, (int)i)
+                                        : routing_pq_norm_sq_[u]) - 2.0f * bip[i]);
+                                if (rpq_est > gate_thresh) continue;
+                                if (is_visited(u)) continue;
+                                mark_visited(u);
+                                if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
+                                    lp.insert(u, std::numeric_limits<float>::max());
+                                    continue;
+                                }
+                                if (b + 1 < nblk || i + 1 < cnt)
+                                    prefetch_vec(fp_ids[std::min((size_t)(b * 16 + i + 1), fp_cnt - 1)]);
+                                batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
+                                batch_ids[batch_cnt]  = u;
+                                if (++batch_cnt == 8) {
+                                    l2_sq_f32_fp16_8x(q_ptr,
+                                        batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
+                                        batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
+                                        Draw, d8);
+                                    for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                                    batch_cnt = 0;
+                                }
+                            }
+                        }
+                    } else {
+                        // Fallback: no RPQ blocks available, use standard path.
+                        for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
+                            prefetch_vec(fp_ids[pf]);
+                        for (size_t ni = 0; ni < fp_cnt; ++ni) {
+                            if ((size_t)(ni + PFAH) < fp_cnt)
+                                prefetch_vec(fp_ids[ni + PFAH]);
+                            uint32_t u = fp_ids[ni];
+                            if (u >= N) [[unlikely]] continue;
+                            if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                            if (is_visited(u)) continue;
+                            mark_visited(u);
+                            if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
+                                lp.insert(u, std::numeric_limits<float>::max());
+                                continue;
+                            }
+                            batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
+                            batch_ids[batch_cnt]  = u;
+                            if (++batch_cnt == 8) {
+                                l2_sq_f32_fp16_8x(q_ptr,
+                                    batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
+                                    batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
+                                    Draw, d8);
+                                for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                                batch_cnt = 0;
+                            }
+                        }
+                    }
+                } else {
+                    // Standard fp16 path: prefetch pipeline + score ALL M neighbors with fp16.
+                    for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
+                        prefetch_vec(fp_ids[pf]);
+                    for (size_t ni = 0; ni < fp_cnt; ++ni) {
+                        if ((size_t)(ni + PFAH) < fp_cnt)
+                            prefetch_vec(fp_ids[ni + PFAH]);
+                        uint32_t u = fp_ids[ni];
+                        if (u >= N) [[unlikely]] continue;
+                        if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                        if (is_visited(u)) continue;
+                        mark_visited(u);
+                        if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
+                            lp.insert(u, std::numeric_limits<float>::max());
+                            continue;
+                        }
+                        batch_ptrs[batch_cnt] = raw_flat_.data() + (size_t)u * Draw;
+                        batch_ids[batch_cnt]  = u;
+                        if (++batch_cnt == 8) {
+                            l2_sq_f32_fp16_8x(q_ptr,
+                                batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
+                                batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
+                                Draw, d8);
+                            for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                            batch_cnt = 0;
+                        }
                     }
                 }
                 if (batch_cnt >= 4) {
@@ -2870,10 +3031,10 @@ seeds_done:
                     if (u >= N || graph_->isTombstone(u)) continue;
                     if (is_visited(u)) continue;
                     mark_visited(u);
-                    float nsq = rpq_fused
-                        ? graph_->rpqBlockNorm(rpq_x + (size_t)b * rpq_blk_bytes, (int)pos)
-                        : routing_pq_norm_sq_[u];
-                    float d_u = q_ns_batch + nsq - 2.0f * bip[pos];
+                    float d_u = use_dist_lut ? bip[pos]
+                        : (q_ns_batch + (rpq_fused
+                            ? graph_->rpqBlockNorm(rpq_x + (size_t)b * rpq_blk_bytes, (int)pos)
+                            : routing_pq_norm_sq_[u]) - 2.0f * bip[pos]);
                     if (static_cast<int>(dk_tracker.size()) >= k_beam &&
                         d_u > (1.f + gamma_enq) * d_k)
                         continue;

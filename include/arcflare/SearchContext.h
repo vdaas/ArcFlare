@@ -186,6 +186,18 @@ struct SearchParameters {
     // >0 = use this value directly. Smaller values trade recall for QPS.
     // Typical sweep: ef/4 (aggressive, -1% recall), ef/3 (moderate), ef/2 (mild, -0.2% recall).
     int   crinn_no_improve_limit   = -1;
+    // Within-beam RoutingPQ pre-filter for fp16 beam (beam_rpq_filter_k, brpqk).
+    // Pre-scores all M neighbors with RoutingPQ ADC, keeps only top-K for exact fp16 L2² scoring.
+    // 0 = disabled (score all M neighbors, default). K < M reduces fp16 bandwidth by (M-K)/M.
+    // Note: all M neighbors are marked visited (prevents revisit). High recall cost at M=128.
+    int   beam_rpq_filter_k        = 0;
+    // Dynamic RPQ gate for fp16 beam (beam_rpq_gate_margin, rpqgm).
+    // Per-neighbor: compute RPQ estimate, skip fp16 if rpq_est > (1+gamma_enq+margin)*d_k.
+    // Unlike brpqk, gated neighbors are NOT marked visited (can be re-scored via other paths).
+    // Gate activates only after k_out candidates are found (d_k is meaningful).
+    // -1.0 = disabled (default). 0.0–1.0 = margin; larger = less aggressive, better recall.
+    // Typical: 0.3 (safe, ~5-15% QPS gain); 0.1 (aggressive, possible recall cost).
+    float beam_rpq_gate_margin     = -1.0f;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

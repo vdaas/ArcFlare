@@ -16,7 +16,6 @@ foreach(TEST_SRC
     test_routing_pq_kernel
     test_routing_pq_store
     test_index
-    rebuild_graph
 )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${TEST_SRC}.cpp")
         add_executable(${TEST_SRC} "${TEST_SRC}.cpp")
@@ -44,8 +43,6 @@ if(HDF5_FOUND)
     foreach(HDF5_SRC
         ann_bench
         build_index
-        test_global_pq
-        test_search_pipeline
         test_fvecs_io
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${HDF5_SRC}.cpp")

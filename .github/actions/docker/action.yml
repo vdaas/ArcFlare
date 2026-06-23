@@ -1,0 +1,113 @@
+name: "Docker Action"
+description: "Build or merge Docker images for ArcFlare and push to ghcr.io."
+
+inputs:
+  operation:
+    description: "Operation to perform: build or merge"
+    required: true
+  image_name:
+    description: "Logical image name (e.g. datasets)"
+    required: true
+  dockerfile:
+    description: "Path to Dockerfile relative to repo root"
+    required: false
+    default: "Dockerfile"
+  github_token:
+    description: "GitHub token for GHCR authentication"
+    required: true
+  docker_push:
+    description: "Push image after build"
+    required: false
+    default: "false"
+  platform:
+    description: "Target platform (e.g. linux/amd64)"
+    required: false
+    default: "linux/amd64"
+  suffix:
+    description: "Arch suffix appended to the image tag (e.g. amd64, arm64)"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Login to GitHub Container Registry
+      if: inputs.operation == 'merge' || inputs.docker_push == 'true'
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.github_token }}
+
+    - name: Set up Docker Buildx
+      if: inputs.operation == 'build'
+      uses: docker/setup-buildx-action@v3
+      with:
+        platforms: ${{ inputs.platform }}
+
+    - name: Resolve version and tags
+      id: meta
+      shell: bash
+      env:
+        IMAGE_NAME:   ${{ inputs.image_name }}
+        SUFFIX:       ${{ inputs.suffix }}
+        OPERATION:    ${{ inputs.operation }}
+        EVENT_NAME:   ${{ github.event_name }}
+        EVENT_PATH:   ${{ github.event_path }}
+        GITHUB_REF_VAR: ${{ github.ref }}
+        REPO_OWNER:   ${{ github.repository_owner }}
+      run: |
+        VERSION="nightly"
+        if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          PR_NUM=$(jq -r ".number" "$EVENT_PATH")
+          VERSION="pr-${PR_NUM}"
+        elif [[ "$GITHUB_REF_VAR" == refs/tags/* ]]; then
+          VERSION="${GITHUB_REF_VAR#refs/tags/}"
+        fi
+
+        IMAGE="ghcr.io/${REPO_OWNER}/arcflare-${IMAGE_NAME}"
+
+        if [[ "$OPERATION" == "build" ]]; then
+          if [[ -n "$SUFFIX" ]]; then
+            echo "tag=${IMAGE}:${VERSION}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        else
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Build and push (per-arch)
+      if: inputs.operation == 'build'
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: ${{ inputs.dockerfile }}
+        push: ${{ inputs.docker_push }}
+        platforms: ${{ inputs.platform }}
+        tags: ${{ steps.meta.outputs.tag }}
+        cache-from: |
+          type=registry,ref=ghcr.io/${{ github.repository_owner }}/arcflare-${{ inputs.image_name }}:latest
+        cache-to: type=inline
+
+    - name: Create and push multi-arch manifest
+      if: inputs.operation == 'merge'
+      shell: bash
+      env:
+        IMAGE:   ${{ steps.meta.outputs.image }}
+        VERSION: ${{ steps.meta.outputs.version }}
+      run: |
+        docker buildx imagetools create \
+          -t "${IMAGE}:${VERSION}" \
+          "${IMAGE}:${VERSION}-amd64" \
+          "${IMAGE}:${VERSION}-arm64"
+
+        if [[ "$VERSION" == "nightly" ]]; then
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            "${IMAGE}:${VERSION}-amd64" \
+            "${IMAGE}:${VERSION}-arm64"
+        fi

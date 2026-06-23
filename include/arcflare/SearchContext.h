@@ -176,6 +176,11 @@ struct SearchParameters {
     // false (default): each cluster gets exactly N_CLUSTER_SEEDS seeds.
     // true: nearer clusters get more seeds; farther get fewer; total unchanged.
     bool  weighted_seed_budget     = false;
+    // Pre-filter seed count before fp16 rescoring (fp16 beam only).
+    // Keeps the top (ef * presort_seed_mult) seeds by RoutingPQ score before
+    // the expensive fp16 L2² rescore pass, reducing rescore bandwidth.
+    // 0 = disabled (rescore all seeds). Typical: 8–16 for large np*ncs sets.
+    int   presort_seed_mult        = 0;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

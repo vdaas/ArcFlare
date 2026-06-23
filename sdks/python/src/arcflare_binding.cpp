@@ -191,7 +191,8 @@ public:
                     float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
                     int rerank_sq8 = 0, int angular_expand_n = 0,
                     float adaptive_probe_ratio = 0.0f, int n_secondary_probes = 0,
-                    float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false)
+                    float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false,
+                    int presort_seed_mult = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -219,6 +220,7 @@ public:
         if (n_secondary_probes > 0) params.n_secondary_probes = n_secondary_probes;
         if (secondary_seed_fraction > 0.0f) params.secondary_seed_fraction = secondary_seed_fraction;
         params.weighted_seed_budget = weighted_seed_budget;
+        if (presort_seed_mult > 0) params.presort_seed_mult = presort_seed_mult;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -236,7 +238,8 @@ public:
                            float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
                            int rerank_sq8 = 0, int angular_expand_n = 0,
                            float adaptive_probe_ratio = 0.0f, int n_secondary_probes = 0,
-                           float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false)
+                           float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false,
+                           int presort_seed_mult = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -265,6 +268,7 @@ public:
         if (n_secondary_probes > 0) params.n_secondary_probes = n_secondary_probes;
         if (secondary_seed_fraction > 0.0f) params.secondary_seed_fraction = secondary_seed_fraction;
         params.weighted_seed_budget = weighted_seed_budget;
+        if (presort_seed_mult > 0) params.presort_seed_mult = presort_seed_mult;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -355,7 +359,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("adaptive_probe_ratio") = 0.0f,
              nb::arg("n_secondary_probes")   = 0,
              nb::arg("secondary_seed_fraction") = 0.0f,
-             nb::arg("weighted_seed_budget") = false)
+             nb::arg("weighted_seed_budget") = false,
+             nb::arg("presort_seed_mult")    = 0)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -379,7 +384,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("adaptive_probe_ratio") = 0.0f,
              nb::arg("n_secondary_probes")   = 0,
              nb::arg("secondary_seed_fraction") = 0.0f,
-             nb::arg("weighted_seed_budget") = false)
+             nb::arg("weighted_seed_budget") = false,
+             nb::arg("presort_seed_mult")    = 0)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

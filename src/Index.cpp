@@ -2078,6 +2078,25 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
+        // Seed pre-filter (primary only): cull primary seeds to top (lp_ef × presort_seed_mult)
+        // by RoutingPQ score BEFORE SOAR secondary seeds are added. SOAR secondary seeds are
+        // boundary nodes whose RoutingPQ score is intentionally high (they live in a different
+        // primary cluster) but which are true near-neighbors — culling them by RoutingPQ score
+        // destroys their recall contribution. Primary seeds within each probed cluster are
+        // RoutingPQ-comparable (same global LUT), so global nth_element is valid here.
+        if (use_fp16_beam && params.presort_seed_mult > 0 && !scored.empty()) {
+            const size_t presort_cap =
+                static_cast<size_t>(lp_ef) * static_cast<size_t>(params.presort_seed_mult);
+            if (scored.size() > presort_cap) {
+                std::nth_element(scored.begin(),
+                                 scored.begin() + static_cast<ptrdiff_t>(presort_cap),
+                                 scored.end(),
+                                 [](const SeedScore& a, const SeedScore& b){
+                                     return a.score < b.score; });
+                scored.resize(presort_cap);
+            }
+        }
+
         // SOAR data-side secondary seeding: scan secondary members of probed clusters
         // (nearest-first, capped to avoid QPS regression). Only enabled when clusters
         // are small (large K) — i.e., the same condition as stage_topk. For large

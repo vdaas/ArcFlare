@@ -25,6 +25,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  arcflare:
+    name: arcflare
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-reusable.yml
+    with:
+      image_name: arcflare
+      dockerfile: Dockerfile
+
   datasets:
     name: datasets
     permissions:

@@ -193,7 +193,8 @@ public:
                     float adaptive_probe_ratio = 0.0f, int n_secondary_probes = 0,
                     float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false,
                     int presort_seed_mult = 0, int crinn_no_improve_limit = 0,
-                    int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f)
+                    int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f,
+                    const std::string& beam_mode = "auto")
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -225,6 +226,10 @@ public:
         if (crinn_no_improve_limit > 0) params.crinn_no_improve_limit = crinn_no_improve_limit;
         if (beam_rpq_filter_k > 0) params.beam_rpq_filter_k = beam_rpq_filter_k;
         if (beam_rpq_gate_margin >= 0.0f) params.beam_rpq_gate_margin = beam_rpq_gate_margin;
+        if (beam_mode == "fp16")     params.beam_mode = ArcFlare::BeamMode::FP16;
+        else if (beam_mode == "sq8") params.beam_mode = ArcFlare::BeamMode::SQ8;
+        else if (beam_mode == "sq4") params.beam_mode = ArcFlare::BeamMode::SQ4;
+        else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -244,7 +249,8 @@ public:
                            float adaptive_probe_ratio = 0.0f, int n_secondary_probes = 0,
                            float secondary_seed_fraction = 0.0f, bool weighted_seed_budget = false,
                            int presort_seed_mult = 0, int crinn_no_improve_limit = 0,
-                           int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f)
+                           int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f,
+                           const std::string& beam_mode = "auto")
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -277,6 +283,10 @@ public:
         if (crinn_no_improve_limit > 0) params.crinn_no_improve_limit = crinn_no_improve_limit;
         if (beam_rpq_filter_k > 0) params.beam_rpq_filter_k = beam_rpq_filter_k;
         if (beam_rpq_gate_margin >= 0.0f) params.beam_rpq_gate_margin = beam_rpq_gate_margin;
+        if (beam_mode == "fp16")     params.beam_mode = ArcFlare::BeamMode::FP16;
+        else if (beam_mode == "sq8") params.beam_mode = ArcFlare::BeamMode::SQ8;
+        else if (beam_mode == "sq4") params.beam_mode = ArcFlare::BeamMode::SQ4;
+        else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -371,7 +381,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("presort_seed_mult")    = 0,
              nb::arg("crinn_no_improve_limit") = 0,
              nb::arg("beam_rpq_filter_k")    = 0,
-             nb::arg("beam_rpq_gate_margin") = -1.0f)
+             nb::arg("beam_rpq_gate_margin") = -1.0f,
+             nb::arg("beam_mode")            = "auto")
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -399,7 +410,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("presort_seed_mult")    = 0,
              nb::arg("crinn_no_improve_limit") = 0,
              nb::arg("beam_rpq_filter_k")    = 0,
-             nb::arg("beam_rpq_gate_margin") = -1.0f)
+             nb::arg("beam_rpq_gate_margin") = -1.0f,
+             nb::arg("beam_mode")            = "auto")
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

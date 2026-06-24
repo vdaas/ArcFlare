@@ -691,6 +691,50 @@ All fields in `SearchParameters` can be set per-call. Recommended to sweep only
 | `max_visits` | 0 | Hard cap on node expansions. 0 = unlimited. |
 | `rerank_factor` | 0 | Fetch `factor×k` candidates, return top-k by exact fp16. 0 = disabled. |
 | `pool_extra` | 0 | Extra frontier capacity beyond ef for recovering missed candidates. |
+| `beam_mode` | `"auto"` | Beam quantization mode: `"auto"` / `"fp16"` / `"sq8"` / `"sq4"` / `"sq2"`. See below. |
+
+### Beam Mode Selection
+
+ArcFlare supports four beam quantization modes. **Auto** (default) selects the best available
+mode based on what is encoded in the index at `buildMultiTier()` time.
+
+| Mode | `beam_mode` | bytes/dim | Metric | Requires | Notes |
+|------|-------------|-----------|--------|----------|-------|
+| fp16 exact-L2 | `"auto"` / `"fp16"` | 2.0 | L2 + Angular | `AF_FP16_BEAM=ON` (default) | Highest accuracy; optimal up to ~1M vectors at D≤960 |
+| SQ8 asymmetric | `"sq8"` | 1.0 | L2 + Angular | `AF_SQ8=ON` at index build | 2× less DRAM vs fp16; needs larger `ef` to match recall |
+| SQ4 4-bit | `"sq4"` | 0.5 | L2 + Angular | `AF_SQ4=ON` at index build | 4× less DRAM; useful when bandwidth is the bottleneck |
+| SQ2 2-bit | `"sq2"` | 0.25 | L2 + Angular | `AF_SQ2=ON` + `routing_pq_m ≥ 32` | 8× less DRAM; requires high-dim datasets (e.g. GIST-960 M=128) |
+
+**Auto priority:** fp16 > sq8 > sq4 > sq2 (first available wins).
+Explicit modes override this — `"sq4"` forces SQ4 even when fp16 data is present.
+
+**When to switch away from fp16:**
+
+```
+N ≤ 1M, D ≤ 960   → "auto" (fp16)         best QPS@recall on all tested ANN-benchmark datasets
+N > 5M or D > 1000 → benchmark SQ8 first   ~2× less DRAM may improve cache hit rate
+tight memory budget → "sq4" or "sq2"        further bandwidth reduction at some recall cost
+```
+
+**Build flags that enable each mode** (compile-time; controls what gets encoded into the index):
+
+```cmake
+# Default: only fp16 is available
+cmake -DCMAKE_BUILD_TYPE=Release ..
+
+# Build with all beam modes encoded (larger index files)
+cmake -DAF_SQ8=ON -DAF_SQ4=ON -DAF_SQ2=ON ..
+```
+
+**Python example:**
+
+```python
+# Use SQ4 beam for a bandwidth-constrained deployment
+ids = index.search(query, k=10, beam_mode="sq4")
+
+# Auto: picks fp16 if available, otherwise best encoded alternative
+ids = index.search(query, k=10)  # beam_mode="auto" is the default
+```
 
 ### Compact Python API Format
 

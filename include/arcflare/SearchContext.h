@@ -123,6 +123,18 @@ static_assert(offsetof(AsymDistSlotMeta, q_norm)    == 8,  "AsymDistSlotMeta fie
 static_assert(offsetof(AsymDistSlotMeta, q_sum)     == 12, "AsymDistSlotMeta field order changed");
 static_assert(sizeof(AsymDistSlotMeta) == 16, "AsymDistSlotMeta size changed");
 
+// Runtime beam quantization mode for ANN search.
+// Selects which per-node distance quantization is used during beam traversal.
+// The chosen mode must be encoded in the index at buildMultiTier() time.
+// Auto picks the best available: fp16 > sq8 > sq4 > sq2.
+enum class BeamMode : uint8_t {
+    Auto = 0,  // pick best available (default)
+    FP16 = 1,  // fp16 L2² exact beam   — highest accuracy, 2 bytes/dim
+    SQ8  = 2,  // SQ8 asymmetric beam   — 2× less bandwidth, L2 + Angular
+    SQ4  = 3,  // SQ4 4-bit nibble beam — 4× less bandwidth, L2 + Angular
+    SQ2  = 4,  // SQ2 2-bit beam        — 8× less bandwidth, routing_pq_m ≥ 32
+};
+
 struct SearchParameters {
     int   k                = 10;    // number of nearest neighbors to return
     int   ef               = 0;     // beam width (candidates retained in frontier); 0 = auto
@@ -198,6 +210,9 @@ struct SearchParameters {
     // -1.0 = disabled (default). 0.0–2.0 = gate margin; smaller = more aggressive.
     // Typical: 0.5 (safe, ~5-10% QPS gain); 0.2 (aggressive, possible recall cost).
     float seed_rpq_gate            = -1.0f;
+    // Runtime beam quantization mode (see BeamMode enum above).
+    // Default Auto picks fp16 if available, then sq8/sq4/sq2 in order.
+    BeamMode beam_mode = BeamMode::Auto;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

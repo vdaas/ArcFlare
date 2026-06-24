@@ -1215,9 +1215,14 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // so that coarse_dist can use routingPQDist even when d_eff < 128.
     const bool use_batch_e  = hasRoutingPQ() && batch_routing_build;
     const bool use_coarse_e = use_batch_e;
-    // SQ8 hybrid: tier-2 ADC seeding when sq8_routing_build=true and fp16 beam is off.
-    const bool use_sq8_e    = use_batch_e && sq8_routing_build && hasSQ8() && !fp16_beam_build;
-    const bool use_fp16_beam  = fp16_beam_build && !raw_flat_.empty();
+    // Runtime beam mode: capability flags determined here, selection logic below.
+    const bool can_fp16      = fp16_beam_build && !raw_flat_.empty();
+    const bool can_sq8       = sq8_routing_build && hasSQ8();
+    const bool use_fp16_beam = can_fp16 &&
+                               (params.beam_mode == BeamMode::FP16 ||
+                                params.beam_mode == BeamMode::Auto);
+    // SQ8 hybrid: tier-2 ADC seeding when SQ8 is the active beam mode.
+    const bool use_sq8_e     = use_batch_e && can_sq8 && !use_fp16_beam;
 
     // --- Phase 1: Query setup ---
     // Angular: L2-normalize so inner products equal cosines.
@@ -1532,23 +1537,29 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // --- Phase 6: SQ8 query encoding ---
     // sq8_encode_sym: per-vector max-abs scale → int8 ∈ [-127, 127].
     // Encodes q_rot; q_nsq_sq8 = ||q_rot||².
-    // fp16 beam: disable SQ8 routing — RoutingPQ seeds are fp16-rescored anyway,
-    // and skipping SQ8 avoids the O(D) sq8_encode + tier-2 LUT build per query.
-    const bool use_sq8 = use_batch && sq8_routing_build && hasSQ8() && !fp16_beam_build;
-    // Angular: SQ8 beam is mathematically valid (SRHT(norm_x), sq8Dist≈2(1-cos)) but
-    // empirically slower than fp16 beam because SQ8 precision loss causes the beam to
-    // diverge more often, requiring larger ef to achieve comparable recall.
-    // L2-only: fp16 beam (AF_FP16_BEAM) is preferred when available.
-    const bool use_sq8_beam = use_sq8 && !is_angular_;
-    // SQ4/SQ2 on Angular: L2²(q,x)=2(1-cos) for unit vectors, so L2² minimization is
-    // equivalent to cosine maximization.  SRHT is orthogonal so ||x_rot||=1 is preserved.
-    // SQ2 zero-representation bias is acceptable on SRHT-rotated data (see AsymDist.h).
-    const bool use_sq4_beam = sq4_routing_build && hasSQ4() && use_batch;
-    // SQ2 beam requires enough subspaces to encode useful proximity signal.
-    // routing_pq_m=16 (SIFT-128) yields only 32 bits total — too coarse, recall-matched QPS
-    // regresses ~4%.  routing_pq_m=128 (GIST-960) yields 256 bits — +69% QPS.  Threshold at 32.
-    const bool use_sq2_beam = sq2_routing_build && hasSQ2() && use_batch
-                              && !use_sq4_beam && routing_pq_m_ >= 32;
+    // Runtime beam mode selection: Auto picks fp16 > sq8 > sq4 > sq2 by availability.
+    // Explicit BeamMode forces the requested quantization regardless of fp16 availability.
+    // can_fp16 / can_sq8 were computed above alongside use_fp16_beam.
+    const bool can_sq4      = sq4_routing_build && hasSQ4();
+    // SQ2 beam requires enough subspaces for meaningful proximity signal.
+    // routing_pq_m=16 (SIFT-128) → 32-bit codes, too coarse (-4% QPS vs SQ4).
+    // routing_pq_m=128 (GIST-960) → 256-bit codes, +69% QPS vs fp16 at same recall.
+    const bool can_sq2      = sq2_routing_build && hasSQ2() && routing_pq_m_ >= 32;
+
+    // fp16 beam disables SQ8 encoding: seeds are fp16-rescored anyway and
+    // sq8_encode + tier-2 LUT build per query is redundant overhead.
+    const bool use_sq8      = use_batch && can_sq8 &&
+                              (params.beam_mode == BeamMode::SQ8 ||
+                               (params.beam_mode == BeamMode::Auto && !use_fp16_beam));
+    // SQ8 beam: L2²(norm_x) = 2(1-cos), valid for Angular. sq8Dist≈ADC asymmetric.
+    const bool use_sq8_beam = use_sq8;
+    // SQ4/SQ2: same angular validity as SQ8 (L2² on SRHT-rotated unit vectors).
+    const bool use_sq4_beam = use_batch && can_sq4 &&
+                              (params.beam_mode == BeamMode::SQ4 ||
+                               (params.beam_mode == BeamMode::Auto && !use_fp16_beam && !use_sq8));
+    const bool use_sq2_beam = use_batch && can_sq2 &&
+                              (params.beam_mode == BeamMode::SQ2 ||
+                               (params.beam_mode == BeamMode::Auto && !use_fp16_beam && !use_sq8 && !use_sq4_beam));
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
     const bool need_sq8_q = (use_sq8 || use_sq4_beam || use_sq2_beam ||
                               (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();

@@ -165,12 +165,6 @@ struct SearchParameters {
     // 0.0 = disabled (probe all n_probe clusters). Reduces probe count for easy queries
     // where the nearest cluster is much closer than the rest.
     float adaptive_probe_ratio    = 0.0f;
-    // SOAR query-side secondary probes (default 2). Increasing to 3-4 adds more
-    // cross-cluster coverage for queries near cluster boundaries.
-    int   n_secondary_probes      = 2;
-    // Fraction of n_cluster_seeds used as budget for each cluster's secondary seeds.
-    // Default 0.25 = N_CLUSTER_SEEDS/4. Increase to 0.5 for more secondary coverage.
-    float secondary_seed_fraction  = 0.25f;
     // Weighted seed budget: allocate per-cluster seed budget proportionally to proximity.
     // false (default): each cluster gets exactly N_CLUSTER_SEEDS seeds.
     // true: nearer clusters get more seeds; farther get fewer; total unchanged.
@@ -259,8 +253,6 @@ struct SearchContext {
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
     std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
-    std::vector<uint32_t>   sec_buf;         // secondary probe cluster IDs (reused across queries)
-
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch

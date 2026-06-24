@@ -1079,34 +1079,15 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     if (has_sq8_) { permute_rows(sq8_codes_, (size_t)sq8_dim_align_); permute_rows(sq8_max_, 1); permute_rows(sq8_norm_, 1); }
     if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_);    permute_rows(sq4_max_, 1); permute_rows(sq4_norm_, 1); }
     if (has_sq2_) { permute_rows(sq2_codes_, (size_t)sq2_stride_);    permute_rows(sq2_max_, 1); permute_rows(sq2_norm_, 1); }
-    if (has_soar_ && !secondary_cid_.empty()) permute_rows(secondary_cid_, 1);
-
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
     coarse_entry_points_ = entry_points_;
     cluster_members_.clear();
-    secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
     cluster_members_once_ = std::make_unique<std::once_flag>();
 
     if (has_routing_pq_)
         graph_->buildRoutingPQ(routingPQM(), routing_pq_codes_.data(), routing_pq_norm_sq_.data());
-
-    // Rebuild packed_nodes_ if it was populated before reordering.
-    // Permute global sign codes to match the new node ordering.
-    // global_sign_codes_ is indexed by internal node ID; after applyPermutation
-    // all other per-node arrays have been reordered above, so this store must
-    // be reordered with the same permutation or bqDistL2 / BQ beam will read
-    // sign bits for the wrong nodes and silently corrupt recall.
-    if (has_global_sign_ && !global_sign_codes_.empty()) {
-        const size_t stride = static_cast<size_t>(bq_stride_);
-        std::vector<uint8_t> new_gs(global_sign_codes_.size());
-        for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i)
-            std::memcpy(&new_gs[static_cast<size_t>(o2n[i]) * stride],
-                        &global_sign_codes_[static_cast<size_t>(i) * stride],
-                        stride);
-        global_sign_codes_.swap(new_gs);
-    }
 
     std::vector<uint32_t> prev_ext = id_to_external_;
     id_to_external_.assign(N, 0);
@@ -1354,44 +1335,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 if (mbrs.size() <= 1) continue;
                 const float* cc = kmeans_->centroid(c);
                 // Pre-compute distances to avoid repeated fp16→float conversion in sort.
-                std::vector<std::pair<float, uint32_t>> dv;
-                dv.reserve(mbrs.size());
-                for (uint32_t id : mbrs) {
-                    const uint16_t* h = raw_flat_.data() + static_cast<size_t>(id) * Dsz;
-                    float dist = 0.f;
-                    for (size_t d = 0; d < Dsz; ++d) {
-                        float v = fp16_to_float(h[d]) - cc[d];
-                        dist += v * v;
-                    }
-                    dv.push_back({dist, id});
-                }
-                std::sort(dv.begin(), dv.end());
-                for (size_t j = 0; j < mbrs.size(); ++j)
-                    mbrs[j] = dv[j].second;
-            }
-        }
-
-        // SOAR build-time integration: build secondary_cluster_members_[c] = nodes whose
-        // SOAR secondary cluster is c, sorted by L2 distance to centroid[c] (nearest first).
-        // Seeding probes secondary members with a smaller cap (N_CLUSTER_SEEDS/4) so
-        // that spill-toward-c nodes are discovered when cluster c is probed.
-        if (has_soar_ && secondary_cid_.size() == N && !raw_flat_.empty()) {
-            const size_t Dsz = static_cast<size_t>(Dim);
-            secondary_cluster_members_.resize(K);
-            // Collect secondary members
-            for (size_t i = 0; i < N; ++i) {
-                if (graph_->isTombstone(static_cast<uint32_t>(i))) continue;
-                uint32_t cid2 = secondary_cid_[i];
-                uint32_t cid1 = graph_->getRecordConstView(static_cast<uint32_t>(i)).centroid_id();
-                if (cid2 < K && cid2 != cid1)
-                    secondary_cluster_members_[cid2].push_back(static_cast<uint32_t>(i));
-            }
-            // Sort each secondary list by L2 distance to the secondary cluster centroid
-            // (nearest first) — these are the nodes most strongly spilling into cluster c.
-            for (uint32_t c = 0; c < K; ++c) {
-                auto& mbrs = secondary_cluster_members_[c];
-                if (mbrs.size() <= 1) continue;
-                const float* cc = kmeans_->centroid(c);
                 std::vector<std::pair<float, uint32_t>> dv;
                 dv.reserve(mbrs.size());
                 for (uint32_t id : mbrs) {
@@ -1714,39 +1657,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-        // SOAR query-side secondary probe: compute query's own secondary cluster and
-        // append it to probe_clusters before the seeding loop.  The query residual
-        // (q_rot - centroid(c1)) points in the "spill" direction; the centroid nearest
-        // to that residual (excluding c1) is the cluster where spilled true neighbors live.
-        // This is O(K*D) ≈ O(32K) FLOPs per query — negligible vs. the seeding loop.
-        // Query-side secondary probe: residual direction (q_rot - c1) points toward the
-        // spill cluster where boundary-region true neighbors live.  Previously guarded by
-        // has_soar_, but the residual probe is effective for any IVF-graph index and costs
-        // only one centroid scan (O(K*D)).  Non-SOAR indices lack secondary_cluster_members_
-        // but the extra probe_cluster entry is handled by the normal seeding loop below.
-        if (has_soar_ && !probe_clusters.empty() && kmeans_) {
-            const uint32_t c1 = probe_clusters[0]; // nearest cluster = primary
-            const float* c1_ptr = kmeans_->centroid(c1);
-            // Compute q_rot - c1 inline into ctx.q_res (will be recomputed by maybe_rebuild_adc)
-            for (int j = 0; j < d_eff_; ++j) ctx.q_res[j] = ctx.q_rot[j] - c1_ptr[j];
-            // Multi-secondary probe: use nearest_n_fp16 for a single O(K*D) scan
-            // to extract up to N_SEC secondary clusters in the residual direction.
-            // Same cost as nearest_public_except but finds multiple spill clusters
-            // that help recall for queries near cluster boundaries.
-            const int N_SEC = (params.n_secondary_probes > 0) ? params.n_secondary_probes : 2;
-            ctx.sec_buf.resize(static_cast<size_t>(N_SEC + 3));
-            int n_found = kmeans_->nearest_n_fp16(ctx.q_res.data(), N_SEC + 3,
-                                                   ctx.sec_buf.data());
-            int added = 0;
-            for (int s = 0; s < n_found && added < N_SEC; ++s) {
-                uint32_t q_sec = ctx.sec_buf[s];
-                if (q_sec >= kmeans_->num_clusters()) continue;
-                bool already = false;
-                for (uint32_t cp : probe_clusters) if (cp == q_sec) { already = true; break; }
-                if (!already) { probe_clusters.push_back(q_sec); ++added; }
-            }
-        }
-
         // Adaptive n_probe: trim tail probe clusters whose centroid distance exceeds
         // dist[0] * (1 + adaptive_probe_ratio).  Only active when probe_dists was
         // populated (use_coarse_e && n_probe > 1) and ratio > 0.
@@ -1767,17 +1677,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         scored.clear();
         if (scored.capacity() < static_cast<size_t>(n_probe) * 200)
             scored.reserve(static_cast<size_t>(n_probe) * 200);
-
-        // Pre-compute avg_cluster_size for the secondary seeding gate below.
-        // Secondary seeding is only effective when clusters are small (K is large).
-        // For large K (small clusters), spill is significant; for small K (large
-        // clusters), primary seeding already covers the relevant nodes.
-        const size_t K_clust_pre  = cluster_members_.size();
-        const size_t avg_csize_pre = (N > 0 && K_clust_pre > 0) ? N / K_clust_pre : 0;
-        // Secondary seeding is effective when avg cluster size is within reason.
-        // Factor of 100 ensures K=256 (avg_csize≈3906) and K=1024 (avg_csize≈976) both qualify.
-        const bool   enable_sec_seed = (avg_csize_pre > 0 &&
-                                        avg_csize_pre <= static_cast<size_t>(N_CLUSTER_SEEDS) * 100);
 
         if (is_angular_ && !use_coarse)
             ctx.t2_lut_probe.resize(static_cast<size_t>(M_PQ) * 256);
@@ -1935,28 +1834,6 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-
-        // SOAR data-side secondary seeding: scan secondary members of probed clusters
-        // (nearest-first, capped to avoid QPS regression). Only enabled when clusters
-        // are small (large K) — i.e., the same condition as stage_topk. For large
-        // clusters (small K), primary seeding already covers the spill zone.
-        if (enable_sec_seed && !secondary_cluster_members_.empty()) {
-            const float sec_frac = (params.secondary_seed_fraction > 0.0f)
-                                    ? params.secondary_seed_fraction : 0.25f;
-            const size_t sec_cap = static_cast<size_t>(
-                std::max(1, static_cast<int>(N_CLUSTER_SEEDS * sec_frac)));
-            for (uint32_t cid_p : probe_clusters) {
-                if (cid_p >= secondary_cluster_members_.size()) continue;
-                const auto& sec_mbrs = secondary_cluster_members_[cid_p];
-                if (sec_mbrs.empty()) continue;
-                const size_t sec_take = std::min(sec_mbrs.size(), sec_cap);
-                for (size_t mi = 0; mi < sec_take; ++mi) {
-                    uint32_t ep = sec_mbrs[mi];
-                    if (ep >= N || graph_->isTombstone(ep)) continue;
-                    scored.push_back({coarse_dist(ep), ep});
-                }
-            }
-        }
 
         if (scored.empty()) {
             for (uint32_t ep : entry_points_) {
@@ -3271,7 +3148,6 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
         // Force cluster_members_once_ to fire with rebuild_params (full n_probe).
         cluster_members_once_ = std::make_unique<std::once_flag>();
         cluster_members_.clear();
-        secondary_cluster_members_.clear();
             cluster_neighbors_.clear();
         cluster_local_blocks_.clear();
         std::vector<float> dummy(D);
@@ -3358,7 +3234,6 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
 
     cluster_members_once_ = std::make_unique<std::once_flag>();
     cluster_members_.clear();
-    secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
 }
@@ -3702,7 +3577,6 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
 
     cluster_members_once_ = std::make_unique<std::once_flag>();
     cluster_members_.clear();
-    secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
 }
@@ -4027,10 +3901,6 @@ void ArcFlareIndex::buildMultiTier() {
         routing_pq_codes_.clear();
         routing_pq_norm_sq_.clear();
     }
-    tier1_n_   = tier1_n;
-    bq_stride_ = ((tier1_n_ + 2) + 3) & ~3;   // 4-byte align; holds sign bytes + norm_fp16 (2 bytes)
-    global_sign_codes_.assign((size_t)N * bq_stride_, uint8_t(0));
-
     // Step 8: Encode all live nodes
     fprintf(stderr, "[buildMultiTier] Encoding %zu vectors...\n", N);
 
@@ -4159,18 +4029,8 @@ void ArcFlareIndex::buildMultiTier() {
             sq2_norm_[i] = sum_sq * s3 * s3;
         }
 
-        // Global sign: SRHT-rotated full vector sign bits (no centroid subtraction) + norm_fp16.
-        // Layout per node: [sign_bytes (tier1_n)][norm_fp16 (2)][pad to bq_stride_]
-        uint8_t* gs = global_sign_codes_.data() + i * bq_stride_;
-        for (int b = 0; b < d_eff_; ++b)
-            if (xrot[b] > 0.f) gs[b >> 3] |= (uint8_t)(1u << (b & 7));
-        {
-            uint16_t nfp16 = float_to_fp16(std::sqrt(nsq));
-            std::memcpy(gs + tier1_n_, &nfp16, 2);
-        }
     }
     }
-    has_global_sign_ = true;
     fprintf(stderr, "[buildMultiTier] Encoding done\n");
 
     // Step 9: Build contiguous routing PQ neighbor-code store in graph
@@ -4184,12 +4044,9 @@ void ArcFlareIndex::buildMultiTier() {
     has_sq8_        = !sq8_codes_.empty();
     has_sq4_        = sq4_routing_build && !sq4_codes_.empty();
     has_sq2_        = sq2_routing_build && !sq2_codes_.empty();
-    has_soar_       = false;
-
     // Step 10: Reset lazy cluster structures
     cluster_members_once_ = std::make_unique<std::once_flag>();
     cluster_members_.clear();
-    secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
     coarse_entry_points_ = entry_points_;
@@ -4294,7 +4151,6 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m) {
     // rebuilt on the next search call with the updated codes.
     cluster_members_once_ = std::make_unique<std::once_flag>();
     cluster_members_.clear();
-    secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
 
@@ -4469,20 +4325,6 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(&m),    sizeof(uint32_t));
         f.write(reinterpret_cast<const char*>(&dsub), sizeof(uint32_t));
         f.write(reinterpret_cast<const char*>(saq_rots_.data()), saq_rots_.size() * sizeof(float));
-    }
-    if (has_soar_ && !secondary_cid_.empty()) {
-        std::ofstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
-        uint64_t n = (uint64_t)secondary_cid_.size();
-        f.write(reinterpret_cast<const char*>(&n), sizeof(n));
-        f.write(reinterpret_cast<const char*>(secondary_cid_.data()), n * sizeof(uint32_t));
-    }
-    if (has_global_sign_ && !global_sign_codes_.empty()) {
-        // Save as mt_bq_data.bin (stride-aware: sign bits + norm_fp16, padded to bq_stride_).
-        std::ofstream f(dir + "/mt_bq_data.bin", std::ios::binary);
-        uint32_t hdr[2] = {(uint32_t)tier1_n_, (uint32_t)bq_stride_};
-        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-        f.write(reinterpret_cast<const char*>(global_sign_codes_.data()),
-                global_sign_codes_.size());
     }
     if (!id_to_external_.empty()) {
         std::ofstream f(dir + "/mt_idmap.bin", std::ios::binary);
@@ -4716,20 +4558,6 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             }
         }
     }
-    // SOAR: load secondary cluster assignments (optional; absent on legacy indices)
-    has_soar_ = false;
-    {
-        std::ifstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
-        if (f) {
-            uint64_t n = 0;
-            f.read(reinterpret_cast<char*>(&n), sizeof(n));
-            if (f && n > 0) {
-                secondary_cid_.resize((size_t)n);
-                f.read(reinterpret_cast<char*>(secondary_cid_.data()), n * sizeof(uint32_t));
-                has_soar_ = (f.good() || f.eof());
-            }
-        }
-    }
     {
         std::ifstream f(dir + "/mt_idmap.bin", std::ios::binary);
         if (f) {
@@ -4742,67 +4570,8 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             }
         }
     }
-    // Global sign codes + norm: load from file or compute on-the-fly from raw_flat_ + SRHT.
-    has_global_sign_ = false;
-    tier1_n_ = d_eff_ / 8;
-    bq_stride_ = ((tier1_n_ + 2) + 3) & ~3;
-    {
-        // Prefer new stride-aware format (mt_bq_data.bin), fall back to legacy (mt_global_sign.bin).
-        std::string bq_path = dir + "/mt_bq_data.bin";
-        std::ifstream bf(bq_path, std::ios::binary | std::ios::ate);
-        if (bf.is_open()) {
-            auto sz = static_cast<size_t>(bf.tellg());
-            bf.seekg(0);
-            uint32_t hdr[2] = {0, 0};
-            bf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-            tier1_n_   = static_cast<int>(hdr[0]);
-            bq_stride_ = static_cast<int>(hdr[1]);
-            auto data_sz = sz - sizeof(hdr);
-            global_sign_codes_.resize(data_sz);
-            bf.read(reinterpret_cast<char*>(global_sign_codes_.data()), (std::streamsize)data_sz);
-            has_global_sign_ = (bf.good() || bf.eof()) && !global_sign_codes_.empty();
-        } else if (!raw_flat_.empty() && srht_) {
-            // Compute from stored raw (fp16) vectors using existing SRHT.
-            computeGlobalSignFromRawFlat();
-        }
-    }
     rebuildCentroidRPQSpace();
     has_multi_tier_ = true;
-}
-
-void ArcFlareIndex::computeGlobalSignFromRawFlat() {
-    const size_t N = graph_->size();
-    const int D = d_eff_;
-    tier1_n_   = D / 8;
-    bq_stride_ = ((tier1_n_ + 2) + 3) & ~3;
-    global_sign_codes_.assign(N * static_cast<size_t>(bq_stride_), uint8_t(0));
-
-#ifdef _OPENMP
-    #pragma omp parallel
-    {
-    std::vector<float> q(D), qr(D);
-    #pragma omp for schedule(dynamic, 1024)
-#else
-    {
-    std::vector<float> q(D), qr(D);
-#endif
-    for (size_t i = 0; i < N; ++i) {
-        if (graph_->isTombstone((uint32_t)i)) continue;
-        const uint16_t* h = raw_flat_.data() + i * static_cast<size_t>(D);
-        for (int d = 0; d < D; ++d) q[d] = fp16_to_float(h[d]);
-        srht_->apply(q.data(), qr.data());
-        uint8_t* gs = global_sign_codes_.data() + i * static_cast<size_t>(bq_stride_);
-        for (int b = 0; b < D; ++b)
-            if (qr[b] > 0.f) gs[b >> 3] |= (uint8_t)(1u << (b & 7));
-        float nsq = 0.f;
-        for (int d = 0; d < D; ++d) nsq += qr[d] * qr[d];
-        uint16_t nfp16 = float_to_fp16(std::sqrt(nsq));
-        std::memcpy(gs + tier1_n_, &nfp16, 2);
-    }
-    }
-    has_global_sign_ = true;
-    fprintf(stderr, "[computeGlobalSign] computed %zu sign+norm codes (D=%d, stride=%d)\n",
-            N, D, bq_stride_);
 }
 
 } // namespace ArcFlare

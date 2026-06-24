@@ -478,88 +478,6 @@ private:
     std::vector<float>   sq2_norm_;
     bool hasSQ2() const { return has_sq2_ && !sq2_codes_.empty(); }
 
-    // SOAR: secondary cluster assignment (Spilled Orthogonality-Amplified Residual).
-    // Each vector is assigned to a secondary cluster whose centroid is closest to the
-    // orthogonal component of the residual (residual minus its projection onto c1).
-    // Enabled at buildMultiTier time when AF_SOAR=1; persisted in mt_soar_cids.bin.
-    bool                   has_soar_      = false;
-    std::vector<uint32_t>  secondary_cid_; // [N] secondary cluster ID per vector
-
-    // Global SRHT sign bits + norm_fp16, interleaved per node for cache locality.
-    // Layout: [sign_bytes (tier1_n_)] [norm_fp16 (2 bytes)] [pad to bq_stride_]
-    // bq_stride_ = ((tier1_n_ + 2) + 3) & ~3  (4-byte aligned)
-    // Computed from SRHT-rotated full vectors (no centroid subtraction).
-    // Used by BQ beam mode (AF_BQ_BEAM=1) for norm-compensated popcount distance.
-    bool                 has_global_sign_ = false;
-    int                  tier1_n_ = 0;              // D/8 bytes per sign code
-    int                  bq_stride_ = 0;            // stride in bytes = ((tier1_n_+2)+3)&~3
-    std::vector<uint8_t> global_sign_codes_;         // [N × bq_stride_] sign bits + norm_fp16
-    bool hasGlobalSign() const { return has_global_sign_ && !global_sign_codes_.empty(); }
-
-    // Norm-compensated BQ distance: (norm_q - norm_x)^2 + 4*norm_q*norm_x*hamming/D.
-    // Approximates squared L2 using SRHT sign-bit Hamming + per-node norm (fp16, co-located).
-    float bqDistL2(uint32_t node_id, const uint64_t* q_gs, float norm_q) const {
-        const uint8_t* base = global_sign_codes_.data() + (size_t)node_id * bq_stride_;
-        const uint64_t* x = reinterpret_cast<const uint64_t*>(base);
-        int ham = 0;
-        const int full_words = tier1_n_ / 8;
-        int w = 0;
-#if defined(__AVX512VPOPCNTDQ__)
-        {
-            const int avx_batch = (full_words / 8) * 8;
-            for (; w < avx_batch; w += 8) {
-                __m512i va = _mm512_loadu_si512((const void*)(q_gs + w));
-                __m512i vb = _mm512_loadu_si512((const void*)(x + w));
-                __m512i pc = _mm512_popcnt_epi64(_mm512_xor_si512(va, vb));
-                ham += (int)_mm512_reduce_add_epi64(pc);
-            }
-        }
-#endif
-        for (; w < full_words; ++w)
-            ham += __builtin_popcountll(q_gs[w] ^ x[w]);
-        // Partial last word (D < 64): mask off bytes beyond tier1_n_.
-        // bq_stride_ >= tier1_n_+2 guarantees x[full_words] is in bounds when rem>0.
-        const int rem = tier1_n_ % 8;
-        if (rem > 0) {
-            uint64_t mask = (uint64_t(1) << (rem * 8)) - 1;
-            ham += __builtin_popcountll((q_gs[full_words] ^ x[full_words]) & mask);
-        }
-        uint16_t nfp16;
-        std::memcpy(&nfp16, base + tier1_n_, 2);
-        float norm_x = fp16_to_float(nfp16);
-        float dn = norm_q - norm_x;
-        return dn * dn + (4.0f * norm_q * norm_x / static_cast<float>(d_eff_)) * static_cast<float>(ham);
-    }
-    // Pure-Hamming BQ distance for angular mode (LSH approximation of cosine distance).
-    float bqDist(uint32_t node_id, const uint64_t* q_gs) const {
-        const uint64_t* x = reinterpret_cast<const uint64_t*>(
-            global_sign_codes_.data() + (size_t)node_id * bq_stride_);
-        int ham = 0;
-        const int full_words = tier1_n_ / 8;
-        int w = 0;
-#if defined(__AVX512VPOPCNTDQ__)
-        {
-            const int avx_batch = (full_words / 8) * 8;
-            for (; w < avx_batch; w += 8) {
-                __m512i va = _mm512_loadu_si512((const void*)(q_gs + w));
-                __m512i vb = _mm512_loadu_si512((const void*)(x + w));
-                __m512i pc = _mm512_popcnt_epi64(_mm512_xor_si512(va, vb));
-                ham += (int)_mm512_reduce_add_epi64(pc);
-            }
-        }
-#endif
-        for (; w < full_words; ++w)
-            ham += __builtin_popcountll(q_gs[w] ^ x[w]);
-        const int rem = tier1_n_ % 8;
-        if (rem > 0) {
-            uint64_t mask = (uint64_t(1) << (rem * 8)) - 1;
-            ham += __builtin_popcountll((q_gs[full_words] ^ x[full_words]) & mask);
-        }
-        return static_cast<float>(ham);
-    }
-
-    // Compute global sign codes from raw_flat_ + SRHT (called when mt_global_sign.bin missing).
-    void computeGlobalSignFromRawFlat();
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
     // requires a residual-trained codebook. Called after buildMultiTier and loadMultiTier.
     void rebuildCentroidRPQSpace();
@@ -617,10 +535,6 @@ private:
     // cluster_members_[c] = sorted list of node IDs assigned to cluster c. Used by the
     // cluster seeding step to enumerate candidate beam seeds for each probed cluster.
     mutable std::vector<std::vector<uint32_t>> cluster_members_;
-    // secondary_cluster_members_[c] = node IDs whose SOAR secondary cluster is c,
-    // sorted by L2 distance to centroid[c] (nearest first).
-    // Populated when has_soar_ is true; enables probed-cluster SOAR seeding.
-    mutable std::vector<std::vector<uint32_t>> secondary_cluster_members_;
     // cluster_neighbors_[c] = nearby cluster IDs for cluster c (precomputed inter-cluster
     // graph). Enables 2-level KMeans probe: check clusters adjacent to the top match.
     mutable std::vector<std::vector<uint32_t>> cluster_neighbors_;

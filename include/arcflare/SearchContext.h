@@ -89,6 +89,60 @@ struct BeamPool {
         return true;
     }
 
+    // Batch-insert 8 candidates. Sorts them first (optimal 19-comparator network), then inserts
+    // sequentially with a lower-bound hint so each binary search starts where the previous ended.
+    // Fast-rejects all 8 with a single worst-check before sorting.
+    // data_ is allocated with capacity_+1 slots (see reset()), giving safe shift headroom.
+    inline void insert8(const uint32_t* __restrict__ ids, const float* __restrict__ dists) {
+        // Fast reject: all 8 worse than current pool worst
+        if (size_ == capacity_) {
+            const float worst = data_[size_ - 1].dist;
+            int any = 0;
+            for (int i = 0; i < 8; ++i) any |= (dists[i] < worst);
+            if (!any) return;
+        }
+        // Build local array and sort with Batcher's odd-even merge network (19 comparators)
+        Node c[8];
+        for (int i = 0; i < 8; ++i) c[i] = {ids[i], dists[i]};
+#define INS8_CMP(a, b) do { if (c[a].dist > c[b].dist) { Node _t = c[a]; c[a] = c[b]; c[b] = _t; } } while(0)
+        INS8_CMP(0,1); INS8_CMP(2,3); INS8_CMP(4,5); INS8_CMP(6,7);
+        INS8_CMP(0,2); INS8_CMP(1,3); INS8_CMP(4,6); INS8_CMP(5,7);
+        INS8_CMP(1,2); INS8_CMP(5,6);
+        INS8_CMP(0,4); INS8_CMP(1,5); INS8_CMP(2,6); INS8_CMP(3,7);
+        INS8_CMP(2,4); INS8_CMP(3,5);
+        INS8_CMP(1,2); INS8_CMP(3,4); INS8_CMP(5,6);
+#undef INS8_CMP
+        // Insert sorted candidates with lower-bound hint: each subsequent search
+        // starts at the previous insertion point (dist[i+1] >= dist[i] → lo[i+1] >= lo[i]).
+        int hint = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (size_ == capacity_ && c[i].dist >= data_[size_ - 1].dist) break;
+            int lo = hint, hi = size_;
+            while (lo < hi) { int mid = (lo + hi) >> 1;
+                if (data_[mid].dist > c[i].dist) hi = mid; else lo = mid + 1; }
+            int n = size_ - lo;
+#if defined(__AVX512F__)
+            { int k = lo + n;
+              for (; k - lo >= 8; k -= 8)
+                  _mm512_storeu_si512((__m512i*)(&data_[k - 7]),
+                                      _mm512_loadu_si512((__m512i*)(&data_[k - 8])));
+              for (; k > lo; --k) data_[k] = data_[k - 1]; }
+#elif defined(__AVX2__)
+            { int k = lo + n;
+              for (; k - lo >= 4; k -= 4)
+                  _mm256_storeu_si256((__m256i*)(&data_[k - 3]),
+                                      _mm256_loadu_si256((__m256i*)(&data_[k - 4])));
+              for (; k > lo; --k) data_[k] = data_[k - 1]; }
+#else
+            std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+#endif
+            data_[lo] = c[i];
+            if (size_ < capacity_) ++size_;
+            if (lo < cur_) cur_ = lo;
+            hint = lo;
+        }
+    }
+
     // Mark the current-best candidate as expanded (set MSB), advance cur_ past checked nodes,
     // and return the raw node ID for neighbor expansion.
     inline uint32_t pop() {

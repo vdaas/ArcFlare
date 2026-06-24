@@ -1892,7 +1892,46 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                         s.score = sq8_dist1(s.id);
                 }
             } else if (!raw_flat_.empty()) {
-                const size_t ns = scored.size();
+                // seed_rpq_gate (SRG): sort seeds by RPQ ascending before fp16 rescore,
+                // track ef-th best fp16 dist in a max-heap, and gate remaining seeds when
+                // rpq_score > efth_best * (1+srg). Saves bandwidth proportional to how
+                // many seeds are skipped (up to ~20× for large n_probe on GIST-960).
+                const size_t ns_orig = scored.size();
+                const bool do_srg = (params.seed_rpq_gate >= 0.0f) &&
+                                    ns_orig > static_cast<size_t>(lp_ef);
+                std::vector<float> srg_rpq; // RPQ scores before fp16 overwrites them
+                if (do_srg) {
+                    std::sort(scored.begin(), scored.end(),
+                              [](const SeedScore& a, const SeedScore& b){
+                                  return a.score < b.score; });
+                    srg_rpq.resize(ns_orig);
+                    for (size_t i = 0; i < ns_orig; ++i) srg_rpq[i] = scored[i].score;
+                }
+                size_t ns = ns_orig; // mutable: SRG may shrink this
+                // SRG ef-th-best tracking via max-heap of size lp_ef.
+                float srg_efth = std::numeric_limits<float>::infinity();
+                std::vector<float> srg_heap;
+                if (do_srg) srg_heap.reserve(static_cast<size_t>(lp_ef) + 1);
+                // Push one fp16 distance into the ef-best heap.
+                auto srg_push = [&](float d) __attribute__((always_inline)) {
+                    if ((int)srg_heap.size() < lp_ef) {
+                        srg_heap.push_back(d);
+                        std::push_heap(srg_heap.begin(), srg_heap.end());
+                        if ((int)srg_heap.size() == lp_ef) srg_efth = srg_heap[0];
+                    } else if (d < srg_efth) {
+                        std::pop_heap(srg_heap.begin(), srg_heap.end());
+                        srg_heap.back() = d;
+                        std::push_heap(srg_heap.begin(), srg_heap.end());
+                        srg_efth = srg_heap[0];
+                    }
+                };
+                // After each batch: check if remaining seeds fail the RPQ gate.
+                auto srg_check = [&](size_t next_i) __attribute__((always_inline)) {
+                    if (!do_srg || srg_efth == std::numeric_limits<float>::infinity()) return;
+                    if (next_i < ns && srg_rpq[next_i] > srg_efth * (1.0f + params.seed_rpq_gate))
+                        ns = next_i; // truncate: remaining seeds all have RPQ ≥ this
+                };
+
                 // SEED_PFAH=16: D=960 fp16 = 30 cache lines; compute ~240 cycles/batch-of-4;
                 // 4 batches ahead hides ~960 cycles of DRAM latency per vector.
                 constexpr int SEED_PFAH = 16;
@@ -1932,15 +1971,21 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                             raw_flat_.data() + static_cast<size_t>(scored[ni+6].id) * Draw,
                             raw_flat_.data() + static_cast<size_t>(scored[ni+7].id) * Draw,
                             Draw, bd);
-                        for (int k = 0; k < 8; ++k) scored[ni + k].score = bd[k];
+                        for (int k = 0; k < 8; ++k) {
+                            scored[ni + k].score = bd[k];
+                            if (do_srg) srg_push(bd[k]);
+                        }
                     } else {
                         for (int k = 0; k < 8; ++k) {
                             auto& s = scored[ni + k];
                             if (s.id < static_cast<uint32_t>(N) &&
-                                static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                                static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size()) {
                                 s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                                if (do_srg) srg_push(s.score);
+                            }
                         }
                     }
+                    srg_check(ni + 8); // may shrink ns → loop exits
                 }
                 for (; ni + 4 <= ns; ni += 4) {
                     // Advance prefetch: issue 4 vectors at ni+SEED_PFAH.
@@ -1959,21 +2004,29 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                         scored[ni+1].score = bd[1];
                         scored[ni+2].score = bd[2];
                         scored[ni+3].score = bd[3];
+                        if (do_srg) { srg_push(bd[0]); srg_push(bd[1]); srg_push(bd[2]); srg_push(bd[3]); }
                     } else {
                         for (int k = 0; k < 4; ++k) {
                             auto& s = scored[ni + k];
                             if (s.id < static_cast<uint32_t>(N) &&
-                                static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                                static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size()) {
                                 s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                                if (do_srg) srg_push(s.score);
+                            }
                         }
                     }
+                    srg_check(ni + 4);
                 }
                 for (; ni < ns; ++ni) {
                     auto& s = scored[ni];
                     if (s.id < static_cast<uint32_t>(N) &&
-                        static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
+                        static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size()) {
                         s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
+                        if (do_srg) srg_push(s.score);
+                    }
+                    srg_check(ni + 1);
                 }
+                if (do_srg && ns < ns_orig) scored.resize(ns);
             }
             if (sq8_rescore || !raw_flat_.empty()) {
                 // partial_sort: only the top (lp_ef×4) entries need precise order.
@@ -2272,7 +2325,7 @@ seeds_done:
                                     batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
                                     batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
                                     Draw, d8);
-                                for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                                lp.insert8(batch_ids, d8);
                                 batch_cnt = 0;
                             }
                         }
@@ -2325,7 +2378,7 @@ seeds_done:
                                         batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
                                         batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
                                         Draw, d8);
-                                    for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                                    lp.insert8(batch_ids, d8);
                                     batch_cnt = 0;
                                     // Intra-expansion gate tightening: if batch improved d_k,
                                     // tighten gate_thresh for remaining neighbors in this expansion.
@@ -2360,7 +2413,7 @@ seeds_done:
                                     batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
                                     batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
                                     Draw, d8);
-                                for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                                lp.insert8(batch_ids, d8);
                                 batch_cnt = 0;
                             }
                         }
@@ -2407,7 +2460,7 @@ seeds_done:
                                 batch_ptrs[0], batch_ptrs[1], batch_ptrs[2], batch_ptrs[3],
                                 batch_ptrs[4], batch_ptrs[5], batch_ptrs[6], batch_ptrs[7],
                                 Draw, d8);
-                            for (int j = 0; j < 8; ++j) lp.insert(batch_ids[j], d8[j]);
+                            lp.insert8(batch_ids, d8);
                             batch_cnt = 0;
                         }
                     }

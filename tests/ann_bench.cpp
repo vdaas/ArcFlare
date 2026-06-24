@@ -3,7 +3,9 @@
 // Usage: ann_bench <idx_dir> <hdf5_path> [k=10] [n_probe=16] [ef=60]
 //                  [n_cluster_seeds=128] [presort_seed_mult=0]
 //                  [crinn_no_improve_limit=-1] [beam_rpq_gate_margin=-1.0]
-//                  [term_eps_fp16=-1.0] [n_threads=4]
+//                  [term_eps_fp16=-1.0] [n_threads=4] [beam_mode=auto]
+//                  [adaptive_probe_ratio=0.0] [seed_rpq_gate=-1.0]
+//                  [fp16_early_exit_factor=-1.0] [finger_gate_factor=-1.0]
 //
 // Outputs recall@k, agg_QPS, P50(us), P99(us).
 // Exit 0 if recall >= 0.99, else 1.
@@ -30,7 +32,9 @@ int main(int argc, char **argv) {
             " [k=10] [n_probe=16] [ef=60] [n_cluster_seeds=128]"
             " [presort_seed_mult=0] [crinn_no_improve_limit=-1]"
             " [beam_rpq_gate_margin=-1.0] [term_eps_fp16=-1.0]"
-            " [n_threads=4] [beam_mode=auto]\n",
+            " [n_threads=4] [beam_mode=auto]"
+            " [adaptive_probe_ratio=0.0] [seed_rpq_gate=-1.0]"
+            " [fp16_early_exit_factor=-1.0] [finger_gate_factor=-1.0]\n",
             argv[0]);
     return 1;
   }
@@ -47,6 +51,10 @@ int main(int argc, char **argv) {
   float term_eps_fp16        = (argc > 10) ? std::stof(argv[10]) : -1.0f;
   int   n_threads            = (argc > 11) ? std::stoi(argv[11]) : 4;
   std::string beam_mode_str  = (argc > 12) ? argv[12] : "auto";
+  float adaptive_probe_ratio    = (argc > 13) ? std::stof(argv[13]) : 0.0f;
+  float seed_rpq_gate           = (argc > 14) ? std::stof(argv[14]) : -1.0f;
+  float fp16_early_exit_factor  = (argc > 15) ? std::stof(argv[15]) : -1.0f;
+  float finger_gate_factor      = (argc > 16) ? std::stof(argv[16]) : -1.0f;
 
   fprintf(stderr, "[Load] ArcFlareIndex from: %s\n", idx_dir);
   ArcFlare::ArcFlareIndex idx =
@@ -67,6 +75,10 @@ int main(int argc, char **argv) {
   else if (beam_mode_str == "sq4")  params.beam_mode = ArcFlare::BeamMode::SQ4;
   else if (beam_mode_str == "sq2")  params.beam_mode = ArcFlare::BeamMode::SQ2;
   // else: Auto (default)
+  if (adaptive_probe_ratio > 0.0f)   params.adaptive_probe_ratio   = adaptive_probe_ratio;
+  if (seed_rpq_gate >= 0.0f)         params.seed_rpq_gate          = seed_rpq_gate;
+  if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
+  if (finger_gate_factor >= 0.0f)    params.finger_gate_factor     = finger_gate_factor;
 
   const int D_eff = idx.dEff();
 
@@ -77,9 +89,12 @@ int main(int argc, char **argv) {
   const int D  = test_ds.n_cols;
   fprintf(stderr,
           "  nq=%d  D=%d  D_eff=%d  k=%d  n_probe=%d  ef=%d"
-          "  ncs=%d  psm=%d  crinn=%d  rpqgm=%.2f  eps=%.2f  beam=%s  threads=%d\n",
+          "  ncs=%d  psm=%d  crinn=%d  rpqgm=%.2f  eps=%.2f  beam=%s"
+          "  apr=%.2f  srg=%.2f  feef=%.2f  fgf=%.2f  threads=%d\n",
           nq, D, D_eff, k, n_probe, ef, n_cluster_seeds, presort_seed_mult,
-          crinn, beam_rpq_gate_margin, term_eps_fp16, beam_mode_str.c_str(), n_threads);
+          crinn, beam_rpq_gate_margin, term_eps_fp16, beam_mode_str.c_str(),
+          adaptive_probe_ratio, seed_rpq_gate,
+          fp16_early_exit_factor, finger_gate_factor, n_threads);
 
   std::vector<std::vector<float>> queries(nq, std::vector<float>(D_eff, 0.f));
   for (int qi = 0; qi < nq; ++qi) {

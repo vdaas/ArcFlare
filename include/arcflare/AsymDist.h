@@ -752,4 +752,21 @@ inline float l2_sq_f32_sq2(const int8_t* __restrict__ q_i8, float max_q,
     return q_norm_sq + sq2_norm - 2.f * (float)dot * scale;
 }
 
+// 8-way batch dot products for SQ4 and SQ2 (scalar; SIMD upgrade is future work).
+// These feed sq4Dist8x / sq2Dist8x in Index.h and the seeding re-score / beam loop
+// batch paths in Index.cpp, mirroring dot_s8_s8_8x for SQ8.
+inline void dot_q_sq4_8x(const int8_t* __restrict__ q_i8,
+                           const uint8_t* const* __restrict__ xcs,
+                           int D, int32_t dots[8]) {
+    for (int k = 0; k < 8; ++k)
+        dots[k] = dot_q_sq4(q_i8, xcs[k], D);
+}
+
+inline void dot_q_sq2_8x(const int8_t* __restrict__ q_i8,
+                           const uint8_t* const* __restrict__ xcs,
+                           int D, int32_t dots[8]) {
+    for (int k = 0; k < 8; ++k)
+        dots[k] = dot_q_sq2(q_i8, xcs[k], D);
+}
+
 } // namespace ArcFlare

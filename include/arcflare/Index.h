@@ -520,6 +520,34 @@ private:
                               q_norm_sq, d_eff_);
     }
 
+    // 8-way batch SQ4 distance (mirrors sq8Dist8x). Uses dot_q_sq4_8x (scalar fallback).
+    void sq4Dist8x(const uint32_t ids[8], const int8_t* q_i8,
+                   float max_q, float q_norm_sq, float dists[8]) const {
+        const uint8_t* xcs[8];
+        for (int k = 0; k < 8; ++k)
+            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+        int32_t dots[8] = {};
+        dot_q_sq4_8x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 8-way batch SQ2 distance (mirrors sq8Dist8x). Uses dot_q_sq2_8x (scalar fallback).
+    void sq2Dist8x(const uint32_t ids[8], const int8_t* q_i8,
+                   float max_q, float q_norm_sq, float dists[8]) const {
+        const uint8_t* xcs[8];
+        for (int k = 0; k < 8; ++k)
+            xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
+        int32_t dots[8] = {};
+        dot_q_sq2_8x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
+            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
     // Approximate squared-L2 via single-node K=16 RoutingPQ scoring (IP LUT mode).
     // ip_table[M × 16] is the dequantized float IP table from gpq4_ip_table() (not the
     // uint8 vpshufb LUT). Assembles L2 = q_norm_sq + ||x_rpq||² - 2·ΣIP_subspace.

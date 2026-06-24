@@ -1839,7 +1839,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         // primary cluster) but which are true near-neighbors — culling them by RoutingPQ score
         // destroys their recall contribution. Primary seeds within each probed cluster are
         // RoutingPQ-comparable (same global LUT), so global nth_element is valid here.
-        if ((use_fp16_beam || use_sq8_beam) && params.presort_seed_mult > 0 && !scored.empty()) {
+        if ((use_fp16_beam || use_sq8_beam || use_sq4_beam || use_sq2_beam) && params.presort_seed_mult > 0 && !scored.empty()) {
             const size_t presort_cap =
                 static_cast<size_t>(lp_ef) * static_cast<size_t>(params.presort_seed_mult);
             if (scored.size() > presort_cap) {
@@ -1861,11 +1861,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-        // fp16/sq8 beam always rescores all seeds then partial_sorts, so the
+        // fp16/sq8/sq4/sq2 beam always rescores all seeds then partial_sorts, so the
         // RoutingPQ-order pre-sort adds cost without changing the result.
         // Only sort when trimming is needed (rebuild_max_seeds_ > 0) or when the beam
         // will consume scored directly without rescoring.
-        if (rebuild_max_seeds_ > 0 || (!use_fp16_beam && !use_sq8_beam)) {
+        if (rebuild_max_seeds_ > 0 || (!use_fp16_beam && !use_sq8_beam && !use_sq4_beam && !use_sq2_beam)) {
             std::sort(scored.begin(), scored.end(),
                       [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
             if (rebuild_max_seeds_ > 0 &&
@@ -2050,37 +2050,148 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-        // SQ8 beam: re-score RoutingPQ-ordered seeds with sq8Dist8x (8x batch),
+        // Helper macro: shared SRG state setup used by SQ8/SQ4/SQ2 re-score blocks.
+        // Declares: do_srg_XX, srg_XX_rpq, ns_XX, srg_XX_efth, srg_XX_heap,
+        //           srg_XX_warmup, srg_XX_push, srg_XX_check.
+        // Requires: NS_ORIG already computed from scored.size(), LPE = lp_ef.
+#define DECL_SRG(XX, NS_ORIG, LPE) \
+        const bool do_srg_##XX = (params.seed_rpq_gate >= 0.0f) && \
+                                   (NS_ORIG) > static_cast<size_t>(LPE); \
+        std::vector<float> srg_##XX##_rpq; \
+        if (do_srg_##XX) { \
+            std::sort(scored.begin(), scored.end(), \
+                      [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; }); \
+            srg_##XX##_rpq.resize(NS_ORIG); \
+            for (size_t i = 0; i < (NS_ORIG); ++i) srg_##XX##_rpq[i] = scored[i].score; \
+        } \
+        size_t ns_##XX = (NS_ORIG); \
+        float srg_##XX##_efth = std::numeric_limits<float>::infinity(); \
+        std::vector<float> srg_##XX##_heap; \
+        if (do_srg_##XX) srg_##XX##_heap.reserve(static_cast<size_t>(LPE) + 1); \
+        const int srg_##XX##_warmup = (LPE) / 4; \
+        auto srg_##XX##_push = [&](float d_) __attribute__((always_inline)) { \
+            if ((int)srg_##XX##_heap.size() < (LPE)) { \
+                srg_##XX##_heap.push_back(d_); \
+                std::push_heap(srg_##XX##_heap.begin(), srg_##XX##_heap.end()); \
+                const int hsz_ = (int)srg_##XX##_heap.size(); \
+                if (hsz_ == (LPE))              srg_##XX##_efth = srg_##XX##_heap[0]; \
+                else if (hsz_ == srg_##XX##_warmup) srg_##XX##_efth = srg_##XX##_heap[0] * 1.5f; \
+            } else if (d_ < srg_##XX##_efth) { \
+                std::pop_heap(srg_##XX##_heap.begin(), srg_##XX##_heap.end()); \
+                srg_##XX##_heap.back() = d_; \
+                std::push_heap(srg_##XX##_heap.begin(), srg_##XX##_heap.end()); \
+                srg_##XX##_efth = srg_##XX##_heap[0]; \
+            } \
+        }; \
+        auto srg_##XX##_check = [&](size_t ni_) __attribute__((always_inline)) { \
+            if (!do_srg_##XX || srg_##XX##_efth == std::numeric_limits<float>::infinity()) return; \
+            if (ni_ < ns_##XX && srg_##XX##_rpq[ni_] > srg_##XX##_efth * (1.0f + params.seed_rpq_gate)) \
+                ns_##XX = ni_; \
+        };
+
+        // Helper macro: partial_sort after re-score (shared by SQ8/SQ4/SQ2).
+#define RESCORE_FINAL_SORT(XX) \
+        if (do_srg_##XX && ns_##XX < scored.size()) scored.resize(ns_##XX); \
+        { \
+            const size_t top_k_ = static_cast<size_t>(lp_ef) * 4; \
+            const size_t cur_   = scored.size(); \
+            if (cur_ > top_k_) \
+                std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(top_k_), \
+                                  scored.end(), \
+                                  [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; }); \
+            else \
+                std::sort(scored.begin(), scored.end(), \
+                          [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; }); \
+        }
+
+        // SQ8 beam: re-score RoutingPQ-ordered seeds with sq8Dist8x (8x batch) + SRG gate,
         // then partial_sort for early-break insertion (d == s.score, break on first reject).
-        // Invariant: scored contains only ids < N (seeding guards ep >= N at 1785/1792);
-        // sq8Dist8x does unchecked sq8_codes_ access, safe under this invariant.
+        // Invariant: scored contains only ids < N; sq8Dist8x unchecked access is safe.
         if (use_sq8_beam && !ctx.q_sq8.empty()) {
-            const size_t ns_sq8 = scored.size();
+            const size_t ns_sq8_orig = scored.size();
+            DECL_SRG(sq8, ns_sq8_orig, lp_ef)
             size_t ni = 0;
             for (; ni + 8 <= ns_sq8; ni += 8) {
                 uint32_t ids[8];
                 for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
                 float d8[8];
                 sq8Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d8);
-                for (int k = 0; k < 8; ++k) scored[ni+k].score = d8[k];
+                for (int k = 0; k < 8; ++k) {
+                    scored[ni+k].score = d8[k];
+                    if (do_srg_sq8) srg_sq8_push(d8[k]);
+                }
+                srg_sq8_check(ni + 8);
             }
             for (; ni < ns_sq8; ++ni) {
                 uint32_t u = scored[ni].id;
-                if (u < static_cast<uint32_t>(N))
-                    scored[ni].score = sq8_dist1(u);
+                if (u < static_cast<uint32_t>(N)) {
+                    float d = sq8_dist1(u);
+                    scored[ni].score = d;
+                    if (do_srg_sq8) srg_sq8_push(d);
+                }
+                srg_sq8_check(ni + 1);
             }
-            // lp_ef*4: sufficient lookahead for beam diversity; entries beyond are
-            // never reached due to early-break once beam is full (same as fp16 path).
-            const size_t top_k_sq8 = static_cast<size_t>(lp_ef) * 4;
-            if (ns_sq8 > top_k_sq8)
-                std::partial_sort(scored.begin(),
-                                  scored.begin() + static_cast<ptrdiff_t>(top_k_sq8),
-                                  scored.end(),
-                                  [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
-            else
-                std::sort(scored.begin(), scored.end(),
-                          [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+            RESCORE_FINAL_SORT(sq8)
         }
+
+        // SQ4 beam: same structure as SQ8 block above, using sq4Dist8x + sq4_dist1.
+        if (use_sq4_beam && !ctx.q_sq8.empty()) {
+            const size_t ns_sq4_orig = scored.size();
+            DECL_SRG(sq4, ns_sq4_orig, lp_ef)
+            size_t ni = 0;
+            for (; ni + 8 <= ns_sq4; ni += 8) {
+                uint32_t ids[8];
+                for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
+                float d8[8];
+                sq4Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d8);
+                for (int k = 0; k < 8; ++k) {
+                    scored[ni+k].score = d8[k];
+                    if (do_srg_sq4) srg_sq4_push(d8[k]);
+                }
+                srg_sq4_check(ni + 8);
+            }
+            for (; ni < ns_sq4; ++ni) {
+                uint32_t u = scored[ni].id;
+                if (u < static_cast<uint32_t>(N)) {
+                    float d = sq4_dist1(u);
+                    scored[ni].score = d;
+                    if (do_srg_sq4) srg_sq4_push(d);
+                }
+                srg_sq4_check(ni + 1);
+            }
+            RESCORE_FINAL_SORT(sq4)
+        }
+
+        // SQ2 beam: same structure as SQ8 block above, using sq2Dist8x + sq2_dist1.
+        if (use_sq2_beam && !ctx.q_sq8.empty()) {
+            const size_t ns_sq2_orig = scored.size();
+            DECL_SRG(sq2, ns_sq2_orig, lp_ef)
+            size_t ni = 0;
+            for (; ni + 8 <= ns_sq2; ni += 8) {
+                uint32_t ids[8];
+                for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
+                float d8[8];
+                sq2Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d8);
+                for (int k = 0; k < 8; ++k) {
+                    scored[ni+k].score = d8[k];
+                    if (do_srg_sq2) srg_sq2_push(d8[k]);
+                }
+                srg_sq2_check(ni + 8);
+            }
+            for (; ni < ns_sq2; ++ni) {
+                uint32_t u = scored[ni].id;
+                if (u < static_cast<uint32_t>(N)) {
+                    float d = sq2_dist1(u);
+                    scored[ni].score = d;
+                    if (do_srg_sq2) srg_sq2_push(d);
+                }
+                srg_sq2_check(ni + 1);
+            }
+            RESCORE_FINAL_SORT(sq2)
+        }
+
+#undef DECL_SRG
+#undef RESCORE_FINAL_SORT
 
         {
             // sq8_hybrid_insert=false: sq8 scores already set in re-score phase above.
@@ -2610,6 +2721,13 @@ seeds_done:
                 };
                 for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
                     prefetch_sq4(sq4_ids[pf]);
+                uint32_t sq4_batch[8]; int sq4_bcnt = 0;
+                float sq4_d8[8];
+                auto flush_sq4 = [&]() __attribute__((always_inline)) {
+                    sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
+                    lp.insert8(sq4_batch, sq4_d8);
+                    sq4_bcnt = 0;
+                };
                 for (size_t ni = 0; ni < sq4_cnt; ++ni) {
                     if ((size_t)(ni + SQ4_PFAH) < sq4_cnt)
                         prefetch_sq4(sq4_ids[ni + SQ4_PFAH]);
@@ -2618,7 +2736,12 @@ seeds_done:
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
                     if (is_visited(u)) continue;
                     mark_visited(u);
-                    lp.insert(u, sq4_dist1(u));
+                    sq4_batch[sq4_bcnt++] = u;
+                    if (sq4_bcnt == 8) flush_sq4();
+                }
+                if (sq4_bcnt > 0) {
+                    for (int k = 0; k < sq4_bcnt; ++k)
+                        lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
                 }
                 continue;
             }
@@ -2642,6 +2765,13 @@ seeds_done:
                 };
                 for (int pf = 0; pf < SQ2_PFAH && (size_t)pf < sq2_cnt; ++pf)
                     prefetch_sq2(sq2_ids[pf]);
+                uint32_t sq2_batch[8]; int sq2_bcnt = 0;
+                float sq2_d8[8];
+                auto flush_sq2 = [&]() __attribute__((always_inline)) {
+                    sq2Dist8x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
+                    lp.insert8(sq2_batch, sq2_d8);
+                    sq2_bcnt = 0;
+                };
                 for (size_t ni = 0; ni < sq2_cnt; ++ni) {
                     if ((size_t)(ni + SQ2_PFAH) < sq2_cnt)
                         prefetch_sq2(sq2_ids[ni + SQ2_PFAH]);
@@ -2650,7 +2780,12 @@ seeds_done:
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
                     if (is_visited(u)) continue;
                     mark_visited(u);
-                    lp.insert(u, sq2_dist1(u));
+                    sq2_batch[sq2_bcnt++] = u;
+                    if (sq2_bcnt == 8) flush_sq2();
+                }
+                if (sq2_bcnt > 0) {
+                    for (int k = 0; k < sq2_bcnt; ++k)
+                        lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
                 }
                 continue;
             }

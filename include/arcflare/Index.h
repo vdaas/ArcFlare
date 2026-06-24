@@ -492,6 +492,20 @@ private:
         return q_nsq + sq8_norm_[node_id] - 2.0f * (float)dot * scale;
     }
 
+    // Approximate squared-L2 from int8-encoded query to 8 nodes simultaneously.
+    void sq8Dist8x(const uint32_t ids[8], const int8_t* q_i8,
+                   float max_q, float q_nsq, float dists[8]) const {
+        const int8_t* xc[8];
+        for (int k = 0; k < 8; ++k)
+            xc[k] = sq8_codes_.data() + (size_t)ids[k] * sq8_dim_align_;
+        int32_t dots[8] = {};
+        dot_s8_s8_8x(q_i8, xc, sq8_dim_align_, dots);
+        for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq8_max_[ids[k]] * (1.0f / (127.0f * 127.0f));
+            dists[k] = q_nsq + sq8_norm_[ids[k]] - 2.0f * (float)dots[k] * scale;
+        }
+    }
+
     // Approximate squared-L2 from int8-encoded query to a SQ4-quantised node.
     float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;

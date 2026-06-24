@@ -1749,10 +1749,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             const bool l2_batch_topk = !use_sq8_beam &&
                                        take > static_cast<size_t>(N_CLUSTER_SEEDS) &&
                                        (use_batch || (use_coarse && topk_cluster_safe));
-            // SQ8 hybrid: use tier-2 ADC for seed scoring instead of coarse RoutingPQ.
-            // Only for L2 (non-angular); angular uses RoutingPQ seeding + SQ8 beam.
-            const bool sq8_hybrid_seed = use_sq8 && !is_angular_;
-            if (!use_coarse || sq8_hybrid_seed) {
+            if (!use_coarse) {
                 for (size_t mi = 0; mi < take; ++mi)
                     if (members[mi] < N) graph_->prefetchRecord(members[mi]);
             } else if (use_batch || need_routing_lut) {
@@ -1765,7 +1762,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             // Fast path: batch vpshufb seeding using cluster-local packed blocks.
             // Scores 16 nodes per vpshufb pass instead of one random-access scalar loop.
             // Requires dist_lut mode (ctx.batch_lut populated) and prebuilt local blocks.
-            const bool use_local_batch = use_coarse && !sq8_hybrid_seed &&
+            const bool use_local_batch = use_coarse &&
                 use_dist_lut && cid_p < cluster_local_blocks_.size() &&
                 !cluster_local_blocks_[cid_p].empty();
             if (use_local_batch) {
@@ -1791,7 +1788,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     uint32_t ep = members[mi];
                     if (ep >= N || graph_->isTombstone(ep)) continue;
                     float d_approx;
-                    if (use_coarse && !sq8_hybrid_seed) {
+                    if (use_coarse) {
                         d_approx = coarse_dist(ep);
                     } else {
                         auto rec = graph_->getRecordConstView(ep);
@@ -1842,7 +1839,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         // primary cluster) but which are true near-neighbors — culling them by RoutingPQ score
         // destroys their recall contribution. Primary seeds within each probed cluster are
         // RoutingPQ-comparable (same global LUT), so global nth_element is valid here.
-        if (use_fp16_beam && params.presort_seed_mult > 0 && !scored.empty()) {
+        if ((use_fp16_beam || use_sq8_beam) && params.presort_seed_mult > 0 && !scored.empty()) {
             const size_t presort_cap =
                 static_cast<size_t>(lp_ef) * static_cast<size_t>(params.presort_seed_mult);
             if (scored.size() > presort_cap) {
@@ -1864,11 +1861,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
-        // fp16_beam always rescores all seeds (SQ8 or raw fp16) then partial_sorts,
-        // so the RoutingPQ-order pre-sort here adds cost without changing the result.
+        // fp16/sq8 beam always rescores all seeds then partial_sorts, so the
+        // RoutingPQ-order pre-sort adds cost without changing the result.
         // Only sort when trimming is needed (rebuild_max_seeds_ > 0) or when the beam
-        // will consume scored directly without rescoring (!use_fp16_beam).
-        if (rebuild_max_seeds_ > 0 || !use_fp16_beam) {
+        // will consume scored directly without rescoring.
+        if (rebuild_max_seeds_ > 0 || (!use_fp16_beam && !use_sq8_beam)) {
             std::sort(scored.begin(), scored.end(),
                       [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
             if (rebuild_max_seeds_ > 0 &&
@@ -2053,9 +2050,43 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
+        // SQ8 beam: re-score RoutingPQ-ordered seeds with sq8Dist8x (8x batch),
+        // then partial_sort for early-break insertion (d == s.score, break on first reject).
+        // Invariant: scored contains only ids < N (seeding guards ep >= N at 1785/1792);
+        // sq8Dist8x does unchecked sq8_codes_ access, safe under this invariant.
+        if (use_sq8_beam && !ctx.q_sq8.empty()) {
+            const size_t ns_sq8 = scored.size();
+            size_t ni = 0;
+            for (; ni + 8 <= ns_sq8; ni += 8) {
+                uint32_t ids[8];
+                for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
+                float d8[8];
+                sq8Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d8);
+                for (int k = 0; k < 8; ++k) scored[ni+k].score = d8[k];
+            }
+            for (; ni < ns_sq8; ++ni) {
+                uint32_t u = scored[ni].id;
+                if (u < static_cast<uint32_t>(N))
+                    scored[ni].score = sq8_dist1(u);
+            }
+            // lp_ef*4: sufficient lookahead for beam diversity; entries beyond are
+            // never reached due to early-break once beam is full (same as fp16 path).
+            const size_t top_k_sq8 = static_cast<size_t>(lp_ef) * 4;
+            if (ns_sq8 > top_k_sq8)
+                std::partial_sort(scored.begin(),
+                                  scored.begin() + static_cast<ptrdiff_t>(top_k_sq8),
+                                  scored.end(),
+                                  [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+            else
+                std::sort(scored.begin(), scored.end(),
+                          [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; });
+        }
+
         {
-            // SQ8 hybrid: seeds ranked by tier-2 ADC, insert with SQ8 distance.
-            const bool sq8_hybrid_insert = use_sq8_beam;
+            // sq8_hybrid_insert=false: sq8 scores already set in re-score phase above.
+            // d == s.score and sorted order enable early-break on first rejected insert.
+            // use_sq8_beam implies use_batch (BeamPool), so early-break fires on lp.insert.
+            const bool sq8_hybrid_insert = false;
             for (const auto& s : scored) {
                 if (is_visited(s.id)) continue;
                 float d;
@@ -2536,16 +2567,27 @@ seeds_done:
                 };
                 for (int pf = 0; pf < SQ8_PFAH && (size_t)pf < sq8_cnt; ++pf)
                     prefetch_sq8(sq8_ids[pf]);
+                // Batch pool: accumulate unvisited nodes; flush every 8 with sq8Dist8x.
+                uint32_t sq8_batch[8]; int sq8_bcnt = 0;
+                float sq8_d8[8];
+                auto flush_sq8 = [&]() __attribute__((always_inline)) {
+                    sq8Dist8x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d8);
+                    lp.insert8(sq8_batch, sq8_d8);
+                    sq8_bcnt = 0;
+                };
                 for (size_t ni = 0; ni < sq8_cnt; ++ni) {
-                    if ((size_t)(ni + SQ8_PFAH) < sq8_cnt)
+                    if (ni + SQ8_PFAH < sq8_cnt)
                         prefetch_sq8(sq8_ids[ni + SQ8_PFAH]);
                     uint32_t u = sq8_ids[ni];
                     if (u >= N) [[unlikely]] continue;
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
                     if (is_visited(u)) continue;
                     mark_visited(u);
-                    lp.insert(u, sq8_dist1(u));
+                    sq8_batch[sq8_bcnt++] = u;
+                    if (sq8_bcnt == 8) flush_sq8();
                 }
+                for (int k = 0; k < sq8_bcnt; ++k)
+                    lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
                 continue;
             }
 

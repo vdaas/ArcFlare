@@ -324,6 +324,96 @@ inline int32_t dot_s8_s8(const int8_t* __restrict__ x,
 #endif
 }
 
+// Compute dot_s8_s8 for 8 nodes simultaneously using the same unsigned×signed VNNI trick.
+// x: query int8 [D]; ys[8]: node int8 vectors each [D]; dots[8]: output.
+inline void dot_s8_s8_8x(const int8_t* __restrict__ x,
+                          const int8_t* const* __restrict__ ys,
+                          int D, int32_t dots[8]) {
+#if defined(__AVX512VNNI__)
+    __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
+    __m512i acc2 = _mm512_setzero_si512(), acc3 = _mm512_setzero_si512();
+    __m512i acc4 = _mm512_setzero_si512(), acc5 = _mm512_setzero_si512();
+    __m512i acc6 = _mm512_setzero_si512(), acc7 = _mm512_setzero_si512();
+    __m512i ssy0 = _mm512_setzero_si512(), ssy1 = _mm512_setzero_si512();
+    __m512i ssy2 = _mm512_setzero_si512(), ssy3 = _mm512_setzero_si512();
+    __m512i ssy4 = _mm512_setzero_si512(), ssy5 = _mm512_setzero_si512();
+    __m512i ssy6 = _mm512_setzero_si512(), ssy7 = _mm512_setzero_si512();
+    const __m512i bias = _mm512_set1_epi8((char)(uint8_t)128);
+    const __m512i ones = _mm512_set1_epi8(1);
+    int i = 0;
+    for (; i + 64 <= D; i += 64) {
+        __m512i xv = _mm512_loadu_si512(x + i);
+        __m512i xu = _mm512_add_epi8(xv, bias);
+        __m512i yv;
+#define SQ8_8X_STEP(K) \
+        yv = _mm512_loadu_si512(ys[K] + i); \
+        acc##K = _mm512_dpbusd_epi32(acc##K, xu, yv); \
+        ssy##K = _mm512_dpbusd_epi32(ssy##K, _mm512_add_epi8(yv, bias), ones);
+        SQ8_8X_STEP(0) SQ8_8X_STEP(1) SQ8_8X_STEP(2) SQ8_8X_STEP(3)
+        SQ8_8X_STEP(4) SQ8_8X_STEP(5) SQ8_8X_STEP(6) SQ8_8X_STEP(7)
+#undef SQ8_8X_STEP
+    }
+    const int processed = i;
+#define SQ8_8X_REDUCE(K) do { \
+        int32_t db = _mm512_reduce_add_epi32(acc##K); \
+        int32_t sb = _mm512_reduce_add_epi32(ssy##K); \
+        dots[K] = db - 128 * (sb - 128 * processed); \
+    } while(0)
+    SQ8_8X_REDUCE(0); SQ8_8X_REDUCE(1); SQ8_8X_REDUCE(2); SQ8_8X_REDUCE(3);
+    SQ8_8X_REDUCE(4); SQ8_8X_REDUCE(5); SQ8_8X_REDUCE(6); SQ8_8X_REDUCE(7);
+#undef SQ8_8X_REDUCE
+    for (; i < D; ++i)
+        for (int k = 0; k < 8; ++k)
+            dots[k] += (int32_t)x[i] * (int32_t)ys[k][i];
+#elif defined(__AVX2__)
+    __m256i a0a = _mm256_setzero_si256(), a0b = _mm256_setzero_si256();
+    __m256i a1a = _mm256_setzero_si256(), a1b = _mm256_setzero_si256();
+    __m256i a2a = _mm256_setzero_si256(), a2b = _mm256_setzero_si256();
+    __m256i a3a = _mm256_setzero_si256(), a3b = _mm256_setzero_si256();
+    __m256i a4a = _mm256_setzero_si256(), a4b = _mm256_setzero_si256();
+    __m256i a5a = _mm256_setzero_si256(), a5b = _mm256_setzero_si256();
+    __m256i a6a = _mm256_setzero_si256(), a6b = _mm256_setzero_si256();
+    __m256i a7a = _mm256_setzero_si256(), a7b = _mm256_setzero_si256();
+    int i = 0;
+    for (; i + 32 <= D; i += 32) {
+        __m256i xa = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(x + i)));
+        __m256i xb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(x + i + 16)));
+#define AVX2_8X_STEP(Aa, Ab, YS) do { \
+        __m256i ya = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)((YS) + i))); \
+        __m256i yb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)((YS) + i + 16))); \
+        Aa = _mm256_add_epi32(Aa, _mm256_madd_epi16(xa, ya)); \
+        Ab = _mm256_add_epi32(Ab, _mm256_madd_epi16(xb, yb)); \
+    } while(0)
+        AVX2_8X_STEP(a0a,a0b,ys[0]); AVX2_8X_STEP(a1a,a1b,ys[1]);
+        AVX2_8X_STEP(a2a,a2b,ys[2]); AVX2_8X_STEP(a3a,a3b,ys[3]);
+        AVX2_8X_STEP(a4a,a4b,ys[4]); AVX2_8X_STEP(a5a,a5b,ys[5]);
+        AVX2_8X_STEP(a6a,a6b,ys[6]); AVX2_8X_STEP(a7a,a7b,ys[7]);
+#undef AVX2_8X_STEP
+    }
+    auto avx2_reduce = [](const __m256i& a, const __m256i& b) -> int32_t {
+        __m256i v = _mm256_add_epi32(a, b);
+        __m128i lo = _mm256_castsi256_si128(v), hi = _mm256_extracti128_si256(v, 1);
+        __m128i s = _mm_add_epi32(lo, hi);
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+        return _mm_cvtsi128_si32(s);
+    };
+    dots[0]=avx2_reduce(a0a,a0b); dots[1]=avx2_reduce(a1a,a1b);
+    dots[2]=avx2_reduce(a2a,a2b); dots[3]=avx2_reduce(a3a,a3b);
+    dots[4]=avx2_reduce(a4a,a4b); dots[5]=avx2_reduce(a5a,a5b);
+    dots[6]=avx2_reduce(a6a,a6b); dots[7]=avx2_reduce(a7a,a7b);
+    for (; i < D; ++i)
+        for (int k = 0; k < 8; ++k)
+            dots[k] += (int32_t)x[i] * (int32_t)ys[k][i];
+#else
+    for (int k = 0; k < 8; ++k) {
+        int32_t d = 0;
+        for (int j = 0; j < D; ++j) d += (int32_t)x[j] * (int32_t)ys[k][j];
+        dots[k] = d;
+    }
+#endif
+}
+
 // Encode float vector → symmetric int8 with per-vector max-absolute-value scale.
 // Scale = 127 / max(|v[i]|): maps the largest-magnitude component to exactly ±127.
 // Symmetric range [-127, 127] (not [-128, 127]) preserves the dot_s8_s8 symmetry invariant.

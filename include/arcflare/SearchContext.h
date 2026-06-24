@@ -94,12 +94,17 @@ struct BeamPool {
     // Fast-rejects all 8 with a single worst-check before sorting.
     // data_ is allocated with capacity_+1 slots (see reset()), giving safe shift headroom.
     inline void insert8(const uint32_t* __restrict__ ids, const float* __restrict__ dists) {
-        // Fast reject: all 8 worse than current pool worst
+        // Fast reject: all 8 worse than current pool worst (SIMD comparison)
         if (size_ == capacity_) {
             const float worst = data_[size_ - 1].dist;
+#if defined(__AVX2__)
+            if (!_mm256_movemask_ps(_mm256_cmp_ps(
+                    _mm256_loadu_ps(dists), _mm256_set1_ps(worst), _CMP_LT_OQ))) return;
+#else
             int any = 0;
             for (int i = 0; i < 8; ++i) any |= (dists[i] < worst);
             if (!any) return;
+#endif
         }
         // Build local array and sort with Batcher's odd-even merge network (19 comparators)
         Node c[8];

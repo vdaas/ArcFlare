@@ -752,21 +752,380 @@ inline float l2_sq_f32_sq2(const int8_t* __restrict__ q_i8, float max_q,
     return q_norm_sq + sq2_norm - 2.f * (float)dot * scale;
 }
 
-// 8-way batch dot products for SQ4 and SQ2 (scalar; SIMD upgrade is future work).
-// These feed sq4Dist8x / sq2Dist8x in Index.h and the seeding re-score / beam loop
-// batch paths in Index.cpp, mirroring dot_s8_s8_8x for SQ8.
+// ============================================================
+// Batch dot products: SQ4 (8-way, 16-way) and SQ2 (8-way, 32-way).
+//
+// AVX2 path: loads the query block once per outer iteration, shares it across
+//   all N vectors — eliminates N-1 redundant cvtepi8_epi16 + load per block.
+//   Dual accumulator chains (a/b) hide the 3-cycle madd_epi16 latency.
+//
+// AVX-512VNNI path: _mm512_dpbusd_epi32 (unsigned×signed, 1-cycle throughput).
+//   SQ4: dot(q, decode) = dot(q, nibble_u8) − 8·Σq  (nibble ∈ [0,15])
+//   SQ2: dot(q, decode) = 2·dot(q, code_u8) − 3·Σq  (code ∈ [0,3])
+//   Correction applied after the main loop; scalar tail uses raw values.
+//
+// SQ4-16x and SQ2-32x: native VNNI (16 acc zmm each); AVX2 falls back to
+//   two/four 8-way calls to avoid ymm register spill.
+// ============================================================
+
+// Hsum helpers (used across all batch kernels).
+#if defined(__AVX512F__) || defined(__AVX512VNNI__)
+static inline int32_t _af_hsum_si512(const __m512i v) {
+    return _mm512_reduce_add_epi32(v);
+}
+#endif
+static inline int32_t _af_hsum_si256p(const __m256i a, const __m256i b) {
+    __m256i v = _mm256_add_epi32(a, b);
+    __m128i lo = _mm256_castsi256_si128(v), hi = _mm256_extracti128_si256(v, 1);
+    __m128i s  = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+
+// Unpack 32 sq4 bytes at ptr → __m512i with 64 uint8 nibbles, sequential dims.
+// byte[i] encodes dim 2i (lo nibble) and dim 2i+1 (hi nibble);
+// unpacklo_epi8(lo, hi) → lo[0],hi[0],lo[1],hi[1],... = sequential dim order.
+#if defined(__AVX512F__) || defined(__AVX512VNNI__)
+static inline __m512i _af_sq4_nib512(const uint8_t* __restrict__ p) {
+    const __m128i m = _mm_set1_epi8(0x0F);
+    __m128i d0 = _mm_loadu_si128((const __m128i*)p);
+    __m128i d1 = _mm_loadu_si128((const __m128i*)(p + 16));
+    __m128i l0 = _mm_and_si128(d0, m), h0 = _mm_and_si128(_mm_srli_epi16(d0, 4), m);
+    __m128i l1 = _mm_and_si128(d1, m), h1 = _mm_and_si128(_mm_srli_epi16(d1, 4), m);
+    return _mm512_set_m128i(_mm_unpackhi_epi8(l1, h1), _mm_unpacklo_epi8(l1, h1),
+                             _mm_unpackhi_epi8(l0, h0), _mm_unpacklo_epi8(l0, h0));
+}
+
+// Unpack 16 sq2 bytes at ptr → __m512i with 64 uint8 2-bit codes, sequential dims.
+// byte[i] packs dims [4i+0..4i+3] in bits [1:0],[3:2],[5:4],[7:6];
+// decode order: c0=dim 4i+0, c1=dim 4i+1, c2=dim 4i+2, c3=dim 4i+3.
+static inline __m512i _af_sq2_code512(const uint8_t* __restrict__ p) {
+    const __m128i m2 = _mm_set1_epi8(0x03);
+    __m128i c = _mm_loadu_si128((const __m128i*)p);
+    __m128i c0 = _mm_and_si128(c, m2);
+    __m128i c1 = _mm_and_si128(_mm_srli_epi16(c, 2), m2);
+    __m128i c2 = _mm_and_si128(_mm_srli_epi16(c, 4), m2);
+    __m128i c3 = _mm_and_si128(_mm_srli_epi16(c, 6), m2);
+    __m128i ab_lo = _mm_unpacklo_epi8(c0, c1), cd_lo = _mm_unpacklo_epi8(c2, c3);
+    __m128i ab_hi = _mm_unpackhi_epi8(c0, c1), cd_hi = _mm_unpackhi_epi8(c2, c3);
+    return _mm512_set_m128i(_mm_unpackhi_epi16(ab_hi, cd_hi),
+                             _mm_unpacklo_epi16(ab_hi, cd_hi),
+                             _mm_unpackhi_epi16(ab_lo, cd_lo),
+                             _mm_unpacklo_epi16(ab_lo, cd_lo));
+}
+#endif
+
+// ── SQ4 8-way ────────────────────────────────────────────────────────────────
+// Feeds sq4Dist8x (Index.h) and the SQ4 seeding / beam-loop batch paths.
+
 inline void dot_q_sq4_8x(const int8_t* __restrict__ q_i8,
                            const uint8_t* const* __restrict__ xcs,
                            int D, int32_t dots[8]) {
-    for (int k = 0; k < 8; ++k)
-        dots[k] = dot_q_sq4(q_i8, xcs[k], D);
+    const int stride = (D + 1) / 2;
+#if defined(__AVX512VNNI__)
+    // VNNI: dot(q, nibble) - 8*q_sum.  nibble ∈ [0,15] is unsigned.
+    int32_t q_sum = 0;
+    for (int d = 0; d < D; ++d) q_sum += (int32_t)q_i8[d];
+    __m512i a0=_mm512_setzero_si512(), a1=_mm512_setzero_si512();
+    __m512i a2=_mm512_setzero_si512(), a3=_mm512_setzero_si512();
+    __m512i a4=_mm512_setzero_si512(), a5=_mm512_setzero_si512();
+    __m512i a6=_mm512_setzero_si512(), a7=_mm512_setzero_si512();
+    int bi = 0;
+    for (; bi + 32 <= stride; bi += 32) {
+        __m512i qv = _mm512_loadu_si512((const __m512i*)(q_i8 + bi * 2));
+#define _SQ4V8(A,V) A = _mm512_dpbusd_epi32(A, _af_sq4_nib512(xcs[V] + bi), qv)
+        _SQ4V8(a0,0); _SQ4V8(a1,1); _SQ4V8(a2,2); _SQ4V8(a3,3);
+        _SQ4V8(a4,4); _SQ4V8(a5,5); _SQ4V8(a6,6); _SQ4V8(a7,7);
+#undef _SQ4V8
+    }
+    dots[0]=_af_hsum_si512(a0); dots[1]=_af_hsum_si512(a1);
+    dots[2]=_af_hsum_si512(a2); dots[3]=_af_hsum_si512(a3);
+    dots[4]=_af_hsum_si512(a4); dots[5]=_af_hsum_si512(a5);
+    dots[6]=_af_hsum_si512(a6); dots[7]=_af_hsum_si512(a7);
+    // Scalar tail: raw nibble * q (correction via q_sum below)
+    for (; bi < stride; ++bi) {
+        const int db = bi * 2;
+        for (int v = 0; v < 8; ++v) {
+            dots[v] += (int)(xcs[v][bi] & 0x0F) * (int32_t)q_i8[db];
+            if (db + 1 < D) dots[v] += (int)(xcs[v][bi] >> 4) * (int32_t)q_i8[db + 1];
+        }
+    }
+    const int32_t corr = 8 * q_sum;
+    for (int v = 0; v < 8; ++v) dots[v] -= corr;
+
+#elif defined(__AVX2__)
+    // AVX2: load query block once per 32-dim iteration, share across 8 vectors.
+    // Dual acc per vector (a/b chains) hides 3-cycle madd latency.
+    __m256i a0a=_mm256_setzero_si256(), a0b=_mm256_setzero_si256();
+    __m256i a1a=_mm256_setzero_si256(), a1b=_mm256_setzero_si256();
+    __m256i a2a=_mm256_setzero_si256(), a2b=_mm256_setzero_si256();
+    __m256i a3a=_mm256_setzero_si256(), a3b=_mm256_setzero_si256();
+    __m256i a4a=_mm256_setzero_si256(), a4b=_mm256_setzero_si256();
+    __m256i a5a=_mm256_setzero_si256(), a5b=_mm256_setzero_si256();
+    __m256i a6a=_mm256_setzero_si256(), a6b=_mm256_setzero_si256();
+    __m256i a7a=_mm256_setzero_si256(), a7b=_mm256_setzero_si256();
+    const __m128i mF = _mm_set1_epi8(0x0F);
+    const __m128i m8 = _mm_set1_epi8(8);
+    int bi = 0;
+    for (; bi + 16 <= stride; bi += 16) {
+        // Query: loaded once, widened to int16, reused for all 8 vectors.
+        __m256i xa = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(q_i8 + bi*2)));
+        __m256i xb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(q_i8 + bi*2 + 16)));
+#define _SQ4A8(Aa,Ab,XC) do { \
+        __m128i _d = _mm_loadu_si128((const __m128i*)((XC) + bi)); \
+        __m128i _l = _mm_sub_epi8(_mm_and_si128(_d, mF), m8); \
+        __m128i _h = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(_d,4), mF), m8); \
+        Aa = _mm256_add_epi32(Aa, _mm256_madd_epi16( \
+            _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(_l, _h)), xa)); \
+        Ab = _mm256_add_epi32(Ab, _mm256_madd_epi16( \
+            _mm256_cvtepi8_epi16(_mm_unpackhi_epi8(_l, _h)), xb)); \
+    } while(0)
+        _SQ4A8(a0a,a0b,xcs[0]); _SQ4A8(a1a,a1b,xcs[1]);
+        _SQ4A8(a2a,a2b,xcs[2]); _SQ4A8(a3a,a3b,xcs[3]);
+        _SQ4A8(a4a,a4b,xcs[4]); _SQ4A8(a5a,a5b,xcs[5]);
+        _SQ4A8(a6a,a6b,xcs[6]); _SQ4A8(a7a,a7b,xcs[7]);
+#undef _SQ4A8
+    }
+    dots[0]=_af_hsum_si256p(a0a,a0b); dots[1]=_af_hsum_si256p(a1a,a1b);
+    dots[2]=_af_hsum_si256p(a2a,a2b); dots[3]=_af_hsum_si256p(a3a,a3b);
+    dots[4]=_af_hsum_si256p(a4a,a4b); dots[5]=_af_hsum_si256p(a5a,a5b);
+    dots[6]=_af_hsum_si256p(a6a,a6b); dots[7]=_af_hsum_si256p(a7a,a7b);
+    for (; bi < stride; ++bi) {
+        const int db = bi * 2;
+        for (int v = 0; v < 8; ++v) {
+            dots[v] += (int32_t)q_i8[db]   * ((int)(xcs[v][bi] & 0x0F) - 8);
+            if (db + 1 < D) dots[v] += (int32_t)q_i8[db+1] * ((int)(xcs[v][bi] >> 4) - 8);
+        }
+    }
+#else
+    for (int k = 0; k < 8; ++k) dots[k] = dot_q_sq4(q_i8, xcs[k], D);
+#endif
 }
+
+// ── SQ4 16-way ───────────────────────────────────────────────────────────────
+// VNNI: native 16 acc zmm.  AVX2: 2×8-way (avoids ymm register spill).
+
+inline void dot_q_sq4_16x(const int8_t* __restrict__ q_i8,
+                            const uint8_t* const* __restrict__ xcs,
+                            int D, int32_t dots[16]) {
+#if defined(__AVX512VNNI__)
+    const int stride = (D + 1) / 2;
+    int32_t q_sum = 0;
+    for (int d = 0; d < D; ++d) q_sum += (int32_t)q_i8[d];
+    __m512i a0 =_mm512_setzero_si512(), a1 =_mm512_setzero_si512();
+    __m512i a2 =_mm512_setzero_si512(), a3 =_mm512_setzero_si512();
+    __m512i a4 =_mm512_setzero_si512(), a5 =_mm512_setzero_si512();
+    __m512i a6 =_mm512_setzero_si512(), a7 =_mm512_setzero_si512();
+    __m512i a8 =_mm512_setzero_si512(), a9 =_mm512_setzero_si512();
+    __m512i a10=_mm512_setzero_si512(), a11=_mm512_setzero_si512();
+    __m512i a12=_mm512_setzero_si512(), a13=_mm512_setzero_si512();
+    __m512i a14=_mm512_setzero_si512(), a15=_mm512_setzero_si512();
+    int bi = 0;
+    for (; bi + 32 <= stride; bi += 32) {
+        __m512i qv = _mm512_loadu_si512((const __m512i*)(q_i8 + bi * 2));
+#define _SQ4V16(A,V) A = _mm512_dpbusd_epi32(A, _af_sq4_nib512(xcs[V] + bi), qv)
+        _SQ4V16(a0, 0); _SQ4V16(a1, 1); _SQ4V16(a2, 2); _SQ4V16(a3, 3);
+        _SQ4V16(a4, 4); _SQ4V16(a5, 5); _SQ4V16(a6, 6); _SQ4V16(a7, 7);
+        _SQ4V16(a8, 8); _SQ4V16(a9, 9); _SQ4V16(a10,10); _SQ4V16(a11,11);
+        _SQ4V16(a12,12); _SQ4V16(a13,13); _SQ4V16(a14,14); _SQ4V16(a15,15);
+#undef _SQ4V16
+    }
+    dots[0] =_af_hsum_si512(a0);  dots[1] =_af_hsum_si512(a1);
+    dots[2] =_af_hsum_si512(a2);  dots[3] =_af_hsum_si512(a3);
+    dots[4] =_af_hsum_si512(a4);  dots[5] =_af_hsum_si512(a5);
+    dots[6] =_af_hsum_si512(a6);  dots[7] =_af_hsum_si512(a7);
+    dots[8] =_af_hsum_si512(a8);  dots[9] =_af_hsum_si512(a9);
+    dots[10]=_af_hsum_si512(a10); dots[11]=_af_hsum_si512(a11);
+    dots[12]=_af_hsum_si512(a12); dots[13]=_af_hsum_si512(a13);
+    dots[14]=_af_hsum_si512(a14); dots[15]=_af_hsum_si512(a15);
+    for (; bi < stride; ++bi) {
+        const int db = bi * 2;
+        for (int v = 0; v < 16; ++v) {
+            dots[v] += (int)(xcs[v][bi] & 0x0F) * (int32_t)q_i8[db];
+            if (db + 1 < D) dots[v] += (int)(xcs[v][bi] >> 4) * (int32_t)q_i8[db + 1];
+        }
+    }
+    const int32_t corr = 8 * q_sum;
+    for (int v = 0; v < 16; ++v) dots[v] -= corr;
+#else
+    dot_q_sq4_8x(q_i8, xcs,     D, dots);
+    dot_q_sq4_8x(q_i8, xcs + 8, D, dots + 8);
+#endif
+}
+
+// ── SQ2 8-way ────────────────────────────────────────────────────────────────
+// VNNI: dot(q, code_u8) * 2 - 3*q_sum. code ∈ [0,3] unsigned.
+// AVX2: loads 4 query blocks (xa..xd) once per 64-dim iteration, shared across 8 vectors.
 
 inline void dot_q_sq2_8x(const int8_t* __restrict__ q_i8,
                            const uint8_t* const* __restrict__ xcs,
                            int D, int32_t dots[8]) {
-    for (int k = 0; k < 8; ++k)
-        dots[k] = dot_q_sq2(q_i8, xcs[k], D);
+    const int stride = (D + 3) / 4;
+    const int simd_blks = stride / 16;  // 16 sq2 bytes = 64 dims per SIMD block
+#if defined(__AVX512VNNI__)
+    int32_t q_sum = 0;
+    for (int d = 0; d < D; ++d) q_sum += (int32_t)q_i8[d];
+    __m512i a0=_mm512_setzero_si512(), a1=_mm512_setzero_si512();
+    __m512i a2=_mm512_setzero_si512(), a3=_mm512_setzero_si512();
+    __m512i a4=_mm512_setzero_si512(), a5=_mm512_setzero_si512();
+    __m512i a6=_mm512_setzero_si512(), a7=_mm512_setzero_si512();
+    for (int blk = 0; blk < simd_blks; ++blk) {
+        __m512i qv = _mm512_loadu_si512((const __m512i*)(q_i8 + blk * 64));
+#define _SQ2V8(A,V) A = _mm512_dpbusd_epi32(A, _af_sq2_code512(xcs[V] + blk*16), qv)
+        _SQ2V8(a0,0); _SQ2V8(a1,1); _SQ2V8(a2,2); _SQ2V8(a3,3);
+        _SQ2V8(a4,4); _SQ2V8(a5,5); _SQ2V8(a6,6); _SQ2V8(a7,7);
+#undef _SQ2V8
+    }
+    dots[0]=_af_hsum_si512(a0)*2; dots[1]=_af_hsum_si512(a1)*2;
+    dots[2]=_af_hsum_si512(a2)*2; dots[3]=_af_hsum_si512(a3)*2;
+    dots[4]=_af_hsum_si512(a4)*2; dots[5]=_af_hsum_si512(a5)*2;
+    dots[6]=_af_hsum_si512(a6)*2; dots[7]=_af_hsum_si512(a7)*2;
+    // Scalar tail
+    for (int bi = simd_blks * 16; bi < stride; ++bi) {
+        const int d = bi * 4;
+        for (int v = 0; v < 8; ++v) {
+            const uint8_t b = xcs[v][bi];
+            dots[v] += 2*((int)(b & 3)     * (int32_t)q_i8[d]  );
+            if (d+1 < D) dots[v] += 2*((int)((b>>2)&3) * (int32_t)q_i8[d+1]);
+            if (d+2 < D) dots[v] += 2*((int)((b>>4)&3) * (int32_t)q_i8[d+2]);
+            if (d+3 < D) dots[v] += 2*((int)((b>>6)&3) * (int32_t)q_i8[d+3]);
+        }
+    }
+    const int32_t corr = 3 * q_sum;
+    for (int v = 0; v < 8; ++v) dots[v] -= corr;
+
+#elif defined(__AVX2__)
+    // AVX2: load 4 query blocks per 64-dim iteration, share across 8 vectors.
+    __m256i a0a=_mm256_setzero_si256(), a0b=_mm256_setzero_si256();
+    __m256i a1a=_mm256_setzero_si256(), a1b=_mm256_setzero_si256();
+    __m256i a2a=_mm256_setzero_si256(), a2b=_mm256_setzero_si256();
+    __m256i a3a=_mm256_setzero_si256(), a3b=_mm256_setzero_si256();
+    __m256i a4a=_mm256_setzero_si256(), a4b=_mm256_setzero_si256();
+    __m256i a5a=_mm256_setzero_si256(), a5b=_mm256_setzero_si256();
+    __m256i a6a=_mm256_setzero_si256(), a6b=_mm256_setzero_si256();
+    __m256i a7a=_mm256_setzero_si256(), a7b=_mm256_setzero_si256();
+    const __m128i lut2 = _mm_set_epi8(0,0,0,0,0,0,0,0,0,0,0,0,
+                                        (char)3,(char)1,(char)-1,(char)-3);
+    const __m128i m2 = _mm_set1_epi8(0x03);
+    for (int blk = 0; blk < simd_blks; ++blk) {
+        const int bd = blk * 64;
+        // 4 query blocks (qa..qd), each 16 int8 → widened to 16 int16.
+        __m256i qa = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(q_i8+bd)));
+        __m256i qb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(q_i8+bd+16)));
+        __m256i qc = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(q_i8+bd+32)));
+        __m256i qd = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(q_i8+bd+48)));
+#define _SQ2A8(Aa,Ab,XC) do { \
+        __m128i _c = _mm_loadu_si128((const __m128i*)((XC) + blk*16)); \
+        __m128i _c0=_mm_shuffle_epi8(lut2,_mm_and_si128(_c,m2)); \
+        __m128i _c1=_mm_shuffle_epi8(lut2,_mm_and_si128(_mm_srli_epi16(_c,2),m2)); \
+        __m128i _c2=_mm_shuffle_epi8(lut2,_mm_and_si128(_mm_srli_epi16(_c,4),m2)); \
+        __m128i _c3=_mm_shuffle_epi8(lut2,_mm_and_si128(_mm_srli_epi16(_c,6),m2)); \
+        __m128i _abl=_mm_unpacklo_epi8(_c0,_c1), _cdl=_mm_unpacklo_epi8(_c2,_c3); \
+        __m128i _abh=_mm_unpackhi_epi8(_c0,_c1), _cdh=_mm_unpackhi_epi8(_c2,_c3); \
+        Aa=_mm256_add_epi32(Aa,_mm256_madd_epi16( \
+            _mm256_cvtepi8_epi16(_mm_unpacklo_epi16(_abl,_cdl)),qa)); \
+        Aa=_mm256_add_epi32(Aa,_mm256_madd_epi16( \
+            _mm256_cvtepi8_epi16(_mm_unpackhi_epi16(_abl,_cdl)),qb)); \
+        Ab=_mm256_add_epi32(Ab,_mm256_madd_epi16( \
+            _mm256_cvtepi8_epi16(_mm_unpacklo_epi16(_abh,_cdh)),qc)); \
+        Ab=_mm256_add_epi32(Ab,_mm256_madd_epi16( \
+            _mm256_cvtepi8_epi16(_mm_unpackhi_epi16(_abh,_cdh)),qd)); \
+    } while(0)
+        _SQ2A8(a0a,a0b,xcs[0]); _SQ2A8(a1a,a1b,xcs[1]);
+        _SQ2A8(a2a,a2b,xcs[2]); _SQ2A8(a3a,a3b,xcs[3]);
+        _SQ2A8(a4a,a4b,xcs[4]); _SQ2A8(a5a,a5b,xcs[5]);
+        _SQ2A8(a6a,a6b,xcs[6]); _SQ2A8(a7a,a7b,xcs[7]);
+#undef _SQ2A8
+    }
+    dots[0]=_af_hsum_si256p(a0a,a0b); dots[1]=_af_hsum_si256p(a1a,a1b);
+    dots[2]=_af_hsum_si256p(a2a,a2b); dots[3]=_af_hsum_si256p(a3a,a3b);
+    dots[4]=_af_hsum_si256p(a4a,a4b); dots[5]=_af_hsum_si256p(a5a,a5b);
+    dots[6]=_af_hsum_si256p(a6a,a6b); dots[7]=_af_hsum_si256p(a7a,a7b);
+    for (int bi = simd_blks*16; bi < stride; ++bi) {
+        const int d = bi * 4;
+        for (int v = 0; v < 8; ++v) {
+            const uint8_t b = xcs[v][bi];
+            dots[v] += (int32_t)q_i8[d]   * (int)(2*(b&3)-3);
+            if (d+1<D) dots[v] += (int32_t)q_i8[d+1] * (int)(2*((b>>2)&3)-3);
+            if (d+2<D) dots[v] += (int32_t)q_i8[d+2] * (int)(2*((b>>4)&3)-3);
+            if (d+3<D) dots[v] += (int32_t)q_i8[d+3] * (int)(2*((b>>6)&3)-3);
+        }
+    }
+#else
+    for (int k = 0; k < 8; ++k) dots[k] = dot_q_sq2(q_i8, xcs[k], D);
+#endif
+}
+
+// ── SQ2 16-way ───────────────────────────────────────────────────────────────
+// VNNI only: native 16 acc zmm.  Other paths: 2×8-way.
+
+inline void dot_q_sq2_16x(const int8_t* __restrict__ q_i8,
+                            const uint8_t* const* __restrict__ xcs,
+                            int D, int32_t dots[16]) {
+#if defined(__AVX512VNNI__)
+    const int stride = (D + 3) / 4;
+    const int simd_blks = stride / 16;
+    int32_t q_sum = 0;
+    for (int d = 0; d < D; ++d) q_sum += (int32_t)q_i8[d];
+    __m512i a0 =_mm512_setzero_si512(), a1 =_mm512_setzero_si512();
+    __m512i a2 =_mm512_setzero_si512(), a3 =_mm512_setzero_si512();
+    __m512i a4 =_mm512_setzero_si512(), a5 =_mm512_setzero_si512();
+    __m512i a6 =_mm512_setzero_si512(), a7 =_mm512_setzero_si512();
+    __m512i a8 =_mm512_setzero_si512(), a9 =_mm512_setzero_si512();
+    __m512i a10=_mm512_setzero_si512(), a11=_mm512_setzero_si512();
+    __m512i a12=_mm512_setzero_si512(), a13=_mm512_setzero_si512();
+    __m512i a14=_mm512_setzero_si512(), a15=_mm512_setzero_si512();
+    for (int blk = 0; blk < simd_blks; ++blk) {
+        __m512i qv = _mm512_loadu_si512((const __m512i*)(q_i8 + blk * 64));
+#define _SQ2V16(A,V) A = _mm512_dpbusd_epi32(A, _af_sq2_code512(xcs[V] + blk*16), qv)
+        _SQ2V16(a0, 0); _SQ2V16(a1, 1); _SQ2V16(a2, 2); _SQ2V16(a3, 3);
+        _SQ2V16(a4, 4); _SQ2V16(a5, 5); _SQ2V16(a6, 6); _SQ2V16(a7, 7);
+        _SQ2V16(a8, 8); _SQ2V16(a9, 9); _SQ2V16(a10,10); _SQ2V16(a11,11);
+        _SQ2V16(a12,12); _SQ2V16(a13,13); _SQ2V16(a14,14); _SQ2V16(a15,15);
+#undef _SQ2V16
+    }
+    dots[0] =_af_hsum_si512(a0) *2; dots[1] =_af_hsum_si512(a1) *2;
+    dots[2] =_af_hsum_si512(a2) *2; dots[3] =_af_hsum_si512(a3) *2;
+    dots[4] =_af_hsum_si512(a4) *2; dots[5] =_af_hsum_si512(a5) *2;
+    dots[6] =_af_hsum_si512(a6) *2; dots[7] =_af_hsum_si512(a7) *2;
+    dots[8] =_af_hsum_si512(a8) *2; dots[9] =_af_hsum_si512(a9) *2;
+    dots[10]=_af_hsum_si512(a10)*2; dots[11]=_af_hsum_si512(a11)*2;
+    dots[12]=_af_hsum_si512(a12)*2; dots[13]=_af_hsum_si512(a13)*2;
+    dots[14]=_af_hsum_si512(a14)*2; dots[15]=_af_hsum_si512(a15)*2;
+    for (int bi = simd_blks*16; bi < stride; ++bi) {
+        const int d = bi * 4;
+        for (int v = 0; v < 16; ++v) {
+            const uint8_t b = xcs[v][bi];
+            dots[v] += 2*((int)(b&3)     *(int32_t)q_i8[d]  );
+            if (d+1<D) dots[v] += 2*((int)((b>>2)&3)*(int32_t)q_i8[d+1]);
+            if (d+2<D) dots[v] += 2*((int)((b>>4)&3)*(int32_t)q_i8[d+2]);
+            if (d+3<D) dots[v] += 2*((int)((b>>6)&3)*(int32_t)q_i8[d+3]);
+        }
+    }
+    const int32_t corr = 3 * q_sum;
+    for (int v = 0; v < 16; ++v) dots[v] -= corr;
+#else
+    dot_q_sq2_8x(q_i8, xcs,     D, dots);
+    dot_q_sq2_8x(q_i8, xcs + 8, D, dots + 8);
+#endif
+}
+
+// ── SQ2 32-way ───────────────────────────────────────────────────────────────
+// 32 zmm acc would exhaust the register file; use 2×16-way (VNNI) or 4×8-way.
+
+inline void dot_q_sq2_32x(const int8_t* __restrict__ q_i8,
+                            const uint8_t* const* __restrict__ xcs,
+                            int D, int32_t dots[32]) {
+#if defined(__AVX512VNNI__)
+    dot_q_sq2_16x(q_i8, xcs,      D, dots);
+    dot_q_sq2_16x(q_i8, xcs + 16, D, dots + 16);
+#else
+    dot_q_sq2_8x(q_i8, xcs,      D, dots);
+    dot_q_sq2_8x(q_i8, xcs + 8,  D, dots + 8);
+    dot_q_sq2_8x(q_i8, xcs + 16, D, dots + 16);
+    dot_q_sq2_8x(q_i8, xcs + 24, D, dots + 24);
+#endif
 }
 
 } // namespace ArcFlare

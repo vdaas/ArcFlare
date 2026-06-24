@@ -2134,11 +2134,22 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             RESCORE_FINAL_SORT(sq8)
         }
 
-        // SQ4 beam: same structure as SQ8 block above, using sq4Dist8x + sq4_dist1.
+        // SQ4 beam: 16-way batch rescoring (2×sq4Dist8x per flush), then 8-way tail, then scalar.
         if (use_sq4_beam && !ctx.q_sq8.empty()) {
             const size_t ns_sq4_orig = scored.size();
             DECL_SRG(sq4, ns_sq4_orig, lp_ef)
             size_t ni = 0;
+            for (; ni + 16 <= ns_sq4; ni += 16) {
+                uint32_t ids[16];
+                for (int k = 0; k < 16; ++k) ids[k] = scored[ni+k].id;
+                float d16[16];
+                sq4Dist16x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d16);
+                for (int k = 0; k < 16; ++k) {
+                    scored[ni+k].score = d16[k];
+                    if (do_srg_sq4) srg_sq4_push(d16[k]);
+                }
+                srg_sq4_check(ni + 16);
+            }
             for (; ni + 8 <= ns_sq4; ni += 8) {
                 uint32_t ids[8];
                 for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
@@ -2162,11 +2173,22 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             RESCORE_FINAL_SORT(sq4)
         }
 
-        // SQ2 beam: same structure as SQ8 block above, using sq2Dist8x + sq2_dist1.
+        // SQ2 beam: 32-way batch rescoring (4×sq2Dist8x per flush), then 8-way tail, then scalar.
         if (use_sq2_beam && !ctx.q_sq8.empty()) {
             const size_t ns_sq2_orig = scored.size();
             DECL_SRG(sq2, ns_sq2_orig, lp_ef)
             size_t ni = 0;
+            for (; ni + 32 <= ns_sq2; ni += 32) {
+                uint32_t ids[32];
+                for (int k = 0; k < 32; ++k) ids[k] = scored[ni+k].id;
+                float d32[32];
+                sq2Dist32x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d32);
+                for (int k = 0; k < 32; ++k) {
+                    scored[ni+k].score = d32[k];
+                    if (do_srg_sq2) srg_sq2_push(d32[k]);
+                }
+                srg_sq2_check(ni + 32);
+            }
             for (; ni + 8 <= ns_sq2; ni += 8) {
                 uint32_t ids[8];
                 for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
@@ -2708,7 +2730,7 @@ seeds_done:
                 const uint32_t* sq4_ids = sq4_csr.data;
                 const size_t    sq4_cnt = sq4_csr.size();
                 if (sq4_cnt == 0) continue;
-                constexpr int SQ4_PFAH = 20;
+                constexpr int SQ4_PFAH = 32;
                 const int sq4_cl = (sq4_stride_ + 63) / 64;
                 auto prefetch_sq4 = [&](uint32_t id) __attribute__((always_inline)) {
                     if (id < N) {
@@ -2721,11 +2743,12 @@ seeds_done:
                 };
                 for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
                     prefetch_sq4(sq4_ids[pf]);
-                uint32_t sq4_batch[8]; int sq4_bcnt = 0;
-                float sq4_d8[8];
+                uint32_t sq4_batch[16]; int sq4_bcnt = 0;
+                float sq4_d16[16];
                 auto flush_sq4 = [&]() __attribute__((always_inline)) {
-                    sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
-                    lp.insert8(sq4_batch, sq4_d8);
+                    sq4Dist16x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d16);
+                    lp.insert8(sq4_batch,     sq4_d16);
+                    lp.insert8(sq4_batch + 8, sq4_d16 + 8);
                     sq4_bcnt = 0;
                 };
                 for (size_t ni = 0; ni < sq4_cnt; ++ni) {
@@ -2737,7 +2760,7 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq4_batch[sq4_bcnt++] = u;
-                    if (sq4_bcnt == 8) flush_sq4();
+                    if (sq4_bcnt == 16) flush_sq4();
                 }
                 if (sq4_bcnt > 0) {
                     for (int k = 0; k < sq4_bcnt; ++k)
@@ -2752,7 +2775,7 @@ seeds_done:
                 const uint32_t* sq2_ids = sq2_csr.data;
                 const size_t    sq2_cnt = sq2_csr.size();
                 if (sq2_cnt == 0) continue;
-                constexpr int SQ2_PFAH = 24;
+                constexpr int SQ2_PFAH = 48;
                 const int sq2_cl = (sq2_stride_ + 63) / 64;
                 auto prefetch_sq2 = [&](uint32_t id) __attribute__((always_inline)) {
                     if (id < N) {
@@ -2765,11 +2788,14 @@ seeds_done:
                 };
                 for (int pf = 0; pf < SQ2_PFAH && (size_t)pf < sq2_cnt; ++pf)
                     prefetch_sq2(sq2_ids[pf]);
-                uint32_t sq2_batch[8]; int sq2_bcnt = 0;
-                float sq2_d8[8];
+                uint32_t sq2_batch[32]; int sq2_bcnt = 0;
+                float sq2_d32[32];
                 auto flush_sq2 = [&]() __attribute__((always_inline)) {
-                    sq2Dist8x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
-                    lp.insert8(sq2_batch, sq2_d8);
+                    sq2Dist32x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d32);
+                    lp.insert8(sq2_batch,      sq2_d32);
+                    lp.insert8(sq2_batch +  8, sq2_d32 +  8);
+                    lp.insert8(sq2_batch + 16, sq2_d32 + 16);
+                    lp.insert8(sq2_batch + 24, sq2_d32 + 24);
                     sq2_bcnt = 0;
                 };
                 for (size_t ni = 0; ni < sq2_cnt; ++ni) {
@@ -2781,7 +2807,7 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq2_batch[sq2_bcnt++] = u;
-                    if (sq2_bcnt == 8) flush_sq2();
+                    if (sq2_bcnt == 32) flush_sq2();
                 }
                 if (sq2_bcnt > 0) {
                     for (int k = 0; k < sq2_bcnt; ++k)

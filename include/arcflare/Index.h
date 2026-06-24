@@ -553,6 +553,36 @@ private:
         }
     }
 
+    // 16-way batch SQ4: native dot_q_sq4_16x kernel (VNNI: 16 acc zmm;
+    // AVX2: 2×8-way internally to avoid ymm register spill).
+    void sq4Dist16x(const uint32_t ids[16], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[16]) const {
+        const uint8_t* xcs[16];
+        for (int k = 0; k < 16; ++k)
+            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+        int32_t dots[16] = {};
+        dot_q_sq4_16x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 16; ++k) {
+            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 32-way batch SQ2: native dot_q_sq2_32x kernel (VNNI: 2×16-way;
+    // AVX2: 4×8-way internally).
+    void sq2Dist32x(const uint32_t ids[32], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[32]) const {
+        const uint8_t* xcs[32];
+        for (int k = 0; k < 32; ++k)
+            xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
+        int32_t dots[32] = {};
+        dot_q_sq2_32x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 32; ++k) {
+            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
+            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
     // Approximate squared-L2 via single-node K=16 RoutingPQ scoring (IP LUT mode).
     // ip_table[M × 16] is the dequantized float IP table from gpq4_ip_table() (not the
     // uint8 vpshufb LUT). Assembles L2 = q_norm_sq + ||x_rpq||² - 2·ΣIP_subspace.

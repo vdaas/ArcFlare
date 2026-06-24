@@ -1909,15 +1909,21 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 }
                 size_t ns = ns_orig; // mutable: SRG may shrink this
                 // SRG ef-th-best tracking via max-heap of size lp_ef.
+                // Early provisional threshold: after lp_ef/4 seeds, set efth = heap_max * 1.5
+                // so gate can fire ~150 seeds earlier (saves ~3 batch-of-8 rescore rounds).
                 float srg_efth = std::numeric_limits<float>::infinity();
                 std::vector<float> srg_heap;
                 if (do_srg) srg_heap.reserve(static_cast<size_t>(lp_ef) + 1);
-                // Push one fp16 distance into the ef-best heap.
+                const int srg_warmup = lp_ef / 4;
                 auto srg_push = [&](float d) __attribute__((always_inline)) {
                     if ((int)srg_heap.size() < lp_ef) {
                         srg_heap.push_back(d);
                         std::push_heap(srg_heap.begin(), srg_heap.end());
-                        if ((int)srg_heap.size() == lp_ef) srg_efth = srg_heap[0];
+                        const int hsz = (int)srg_heap.size();
+                        if (hsz == lp_ef)
+                            srg_efth = srg_heap[0]; // final threshold
+                        else if (hsz == srg_warmup)
+                            srg_efth = srg_heap[0] * 1.5f; // provisional: relax by 50%
                     } else if (d < srg_efth) {
                         std::pop_heap(srg_heap.begin(), srg_heap.end());
                         srg_heap.back() = d;

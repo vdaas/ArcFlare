@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
   float seed_rpq_gate           = (argc > 14) ? std::stof(argv[14]) : -1.0f;
   float fp16_early_exit_factor  = (argc > 15) ? std::stof(argv[15]) : -1.0f;
   float finger_gate_factor      = (argc > 16) ? std::stof(argv[16]) : -1.0f;
+  bool  wsb                     = (argc > 17) && std::string(argv[17]) == "1";
 
   fprintf(stderr, "[Load] ArcFlareIndex from: %s\n", idx_dir);
   ArcFlare::ArcFlareIndex idx =
@@ -79,6 +80,7 @@ int main(int argc, char **argv) {
   if (seed_rpq_gate >= 0.0f)         params.seed_rpq_gate          = seed_rpq_gate;
   if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
   if (finger_gate_factor >= 0.0f)    params.finger_gate_factor     = finger_gate_factor;
+  if (wsb)                           params.weighted_seed_budget   = true;
 
   const int D_eff = idx.dEff();
 

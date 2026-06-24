@@ -14,6 +14,7 @@
 #include <random>
 #include <shared_mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 // ---------------------------------------------------------------------------
 // AF_PROFILE: compile-time-gated per-region timers for search (diagnostic).
@@ -126,17 +127,21 @@ struct SearchConfig {
     float term_eps_fp16;      // AF_TERM_EPS_FP16  (early-term via fp16 exact dist)
     int   refine_mult;        // AF_REFINE_MULT    (rerank pool = k * mult)
     int   rerank_n;           // AF_RERANK_N       (hard rerank pool size override)
-    int   rerank_sq8;         // AF_RERANK_SQ8     (SQ8 pre-filter pool size)
+    int   rerank_sq8;              // AF_RERANK_SQ8           (SQ8 pre-filter pool size)
+    float fp16_early_exit_factor;  // AF_FP16_EARLY_EXIT_FACTOR (angular expansion midpoint gate)
+    float finger_gate_factor;      // AF_FINGER_GATE_FACTOR    (triangle-inequality gate; <0 = off)
 
     SearchConfig()
-        : ef                (env_int  ("AF_EF",                 0)),
-          n_cluster_probe   ([]{ int v = env_int("AF_CQ_PROBE", 4); return v > 0 ? v : 4; }()),
-          seeds             (env_int  ("AF_SEEDS",              0)),
-          term_eps          (env_float("AF_TERM_EPS",           -1.0f)),
-          term_eps_fp16     (env_float("AF_TERM_EPS_FP16",      -1.0f)),
-          refine_mult       (env_int  ("AF_REFINE_MULT",        0)),
-          rerank_n          (env_int  ("AF_RERANK_N",           0)),
-          rerank_sq8        (env_int  ("AF_RERANK_SQ8",         0)) {}
+        : ef                      (env_int  ("AF_EF",                     0)),
+          n_cluster_probe         ([]{ int v = env_int("AF_CQ_PROBE", 4); return v > 0 ? v : 4; }()),
+          seeds                   (env_int  ("AF_SEEDS",                  0)),
+          term_eps                (env_float("AF_TERM_EPS",               -1.0f)),
+          term_eps_fp16           (env_float("AF_TERM_EPS_FP16",          -1.0f)),
+          refine_mult             (env_int  ("AF_REFINE_MULT",            0)),
+          rerank_n                (env_int  ("AF_RERANK_N",               0)),
+          rerank_sq8              (env_int  ("AF_RERANK_SQ8",             0)),
+          fp16_early_exit_factor  (env_float("AF_FP16_EARLY_EXIT_FACTOR", -1.0f)),
+          finger_gate_factor      (env_float("AF_FINGER_GATE_FACTOR",     -1.0f)) {}
 };
 
 inline const SearchConfig& searchConfig() { static const SearchConfig c; return c; }
@@ -1173,6 +1178,8 @@ SearchParameters ArcFlareIndex::buildLegacyParams(int k, float gamma_enq, float 
     p.ef = c.ef; p.rerank_n = c.rerank_n; p.refine_mult = c.refine_mult;
     p.rerank_sq8 = c.rerank_sq8; p.n_cluster_probe = c.n_cluster_probe; p.seeds = c.seeds;
     p.seed_cap_topk = false; p.term_eps = c.term_eps; p.term_eps_fp16 = c.term_eps_fp16;
+    p.fp16_early_exit_factor = c.fp16_early_exit_factor;
+    p.finger_gate_factor = c.finger_gate_factor;
     p.k_prime_factor    = searcher_.k_prime_factor;
     p.n_cluster_seeds   = prop_.n_cluster_seeds;
     p.seeds_per_cluster = prop_.seeds_per_cluster;
@@ -2360,6 +2367,18 @@ seeds_done:
                     }
                 } else {
                     // Standard fp16 path: prefetch pipeline + score ALL M neighbors with fp16.
+                    // FINGER triangle-inequality gate: skip neighbor u when
+                    //   lb = (sqrt(d_qx) - sqrt(d_xu))²  >  fgf * d_k
+                    // Sound: lb ≤ d(q,u)² by triangle inequality → no false pruning.
+                    const float fgf = params.finger_gate_factor;
+                    const uint16_t* finger_elens = nullptr;
+                    float finger_thresh = std::numeric_limits<float>::max();
+                    float sqrt_dx = 0.f;
+                    if (fgf >= 0.f && graph_->hasEdgeLens() && lp.size_ >= k_out && k_out > 0) {
+                        finger_elens = graph_->getEdgeLens(x);
+                        finger_thresh = fgf * lp.data_[k_out - 1].dist;
+                        sqrt_dx = std::sqrt(dx);
+                    }
                     for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
                         prefetch_vec(fp_ids[pf]);
                     for (size_t ni = 0; ni < fp_cnt; ++ni) {
@@ -2369,6 +2388,13 @@ seeds_done:
                         if (u >= N) [[unlikely]] continue;
                         if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
                         if (is_visited(u)) continue;
+                        // FINGER gate: triangle inequality lower bound on d(q,u).
+                        // Not marked visited when gated so the node can enter via another path.
+                        if (finger_elens) {
+                            float d_xu = fp16_to_float(finger_elens[ni]);
+                            float diff = sqrt_dx - std::sqrt(d_xu);
+                            if (diff * diff > finger_thresh) continue;
+                        }
                         mark_visited(u);
                         if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
                             lp.insert(u, std::numeric_limits<float>::max());
@@ -2879,6 +2905,16 @@ post_dabs:
             std::partial_sort(results.begin(), results.begin() + sort_n, results.end());
         }
         const size_t expand_from = std::min(EXPAND_N, results.size());
+        // fp16 early-exit gate for angular expansion.
+        // Threshold: (1+feef) × current k-th best from the beam pool.
+        // If the beam pool has ≥ k_out candidates, lp.data_[k_out-1].dist is a reliable
+        // upper bound on the k-th true nearest-neighbor distance.
+        const float feef = params.fp16_early_exit_factor;
+        const bool use_feef = (feef >= 0.0f) && use_fp16_beam && !raw_flat_.empty()
+                              && (int)lp.size_ >= k_out;
+        const float feef_thresh = use_feef
+            ? (1.0f + feef) * lp.data_[k_out - 1].dist
+            : std::numeric_limits<float>::max();
         for (size_t ei = 0; ei < expand_from; ++ei) {
             uint32_t node = results[ei].second;
             for (uint32_t u : graph_->getNeighbors(node)) {
@@ -2889,7 +2925,12 @@ post_dabs:
                 // Use fp16 distance when use_fp16_beam is active so that
                 // expansion candidates have distances on the same scale as beam results.
                 if (use_fp16_beam && !raw_flat_.empty()) {
-                    d_u = exact_fp16(u);
+                    const uint16_t* vec = raw_flat_.data() + static_cast<size_t>(u) * Draw;
+                    d_u = use_feef
+                        ? l2_sq_f32_fp16_thresh(q_ptr, vec, Draw, feef_thresh)
+                        : l2_sq_f32_fp16(q_ptr, vec, Draw);
+                    // Skip pruned candidates (FLT_MAX from l2_sq_f32_fp16_thresh).
+                    if (d_u == std::numeric_limits<float>::max()) continue;
                 } else if (use_coarse) {
                     d_u = coarse_dist(u);
                 } else {
@@ -3171,7 +3212,11 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
         search(dummy, rebuild_params, wctx);
     }
 
+    // FINGER: per-edge exact distances (fp32) for buildEdgeLens().
+    // Only populated when AF_FINGER_GATE_FACTOR >= 0 and raw_flat_ is available.
+    const bool build_edge_lens = (searchConfig().finger_gate_factor >= 0.f) && !raw_flat_.empty();
     std::vector<std::vector<uint32_t>> adj(N);
+    std::vector<std::vector<float>> adj_dists(build_edge_lens ? N : 0);
 
 #ifdef _OPENMP
     #pragma omp parallel num_threads(n_threads)
@@ -3199,6 +3244,13 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
             [](const auto& a, const auto& b) { return a.second < b.second; });
         if (static_cast<int>(candidates.size()) > prop_.max_edges)
             candidates.resize(static_cast<size_t>(prop_.max_edges));
+
+        // Build dist_map for FINGER edge length capture (exact fp32 L2² from beam search).
+        std::unordered_map<uint32_t, float> dist_map;
+        if (build_edge_lens) {
+            dist_map.reserve(candidates.size());
+            for (auto& c : candidates) dist_map[c.first] = c.second;
+        }
 
         const uint32_t cid_i = graph_->getRecordConstView(static_cast<uint32_t>(i)).centroid_id();
 
@@ -3230,12 +3282,25 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
             if (static_cast<int>(adj[i].size()) >= max_adj) break;
             adj[i].push_back(ccid);
         }
+
+        // Populate per-edge distances for FINGER.
+        if (build_edge_lens) {
+            adj_dists[i].reserve(adj[i].size());
+            for (uint32_t nbr : adj[i]) {
+                auto it = dist_map.find(nbr);
+                adj_dists[i].push_back(it != dist_map.end() ? it->second : 0.f);
+            }
+        }
     }
     }
 
     rebuild_max_seeds_ = 0;
 
     graph_->resetEdges(adj);
+    if (build_edge_lens) {
+        graph_->buildEdgeLens(adj_dists);
+        fprintf(stderr, "[rebuildGraphSelf] FINGER edge lens built (N=%zu)\n", N);
+    }
 
     // Rebuild RoutingPQ packed neighbor codes after graph structure changed.
     if (has_routing_pq_)
@@ -3868,13 +3933,30 @@ void ArcFlareIndex::buildMultiTier() {
             fprintf(stderr, "[buildMultiTier] SAQ: per-subspace PCA rotation done (M=%d D_sub=%d)\n",
                     routing_pq_m_, D_sub_rpq);
         }
+        // AF_RPQ_ANISO_POWER > 0 uses per-sample weight = ||x_sub||^(2*power).
+        const float aniso_power = env_float("AF_RPQ_ANISO_POWER", 0.0f);
         for (int s = 0; s < routing_pq_m_; ++s) {
             KMeansCentering km(ROUTING_PQ_K, D_sub_rpq, (uint64_t)(s + 1000));
-            km.train(sub_data[s].data(), N, 262144, 25);
+            const float* sd = sub_data[s].data();
+            if (aniso_power > 0.0f) {
+                std::vector<float> wsub(N, 0.f);
+                for (size_t i = 0; i < N; ++i) {
+                    float nrm2 = 0.f;
+                    const float* v = sd + i * D_sub_rpq;
+                    for (int d = 0; d < D_sub_rpq; ++d) nrm2 += v[d] * v[d];
+                    wsub[i] = (aniso_power == 1.0f) ? nrm2
+                                                     : std::pow(nrm2, aniso_power);
+                }
+                km.train_weighted(sd, N, wsub.data(), 262144, 25);
+            } else {
+                km.train(sub_data[s].data(), N, 262144, 25);
+            }
             const float* c = km.centroids_data().data();
             std::copy(c, c + (size_t)ROUTING_PQ_K * D_sub_rpq,
                       routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq);
         }
+        if (aniso_power > 0.0f)
+            fprintf(stderr, "[buildMultiTier] RoutingPQ anisotropic (power=%.2f) done\n", aniso_power);
     }
     routing_pq_codebook_T_.resize(routing_pq_codebook_.size());
     build_tier2_codebook_T(routing_pq_codebook_.data(), routing_pq_m_, ROUTING_PQ_K, D_sub_rpq,
@@ -4122,9 +4204,23 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m) {
                 std::copy(xr + s * D_sub_rpq, xr + (s+1) * D_sub_rpq,
                           sub_data[s].data() + i * D_sub_rpq);
         }
+        const float aniso_power_rb = env_float("AF_RPQ_ANISO_POWER", 0.0f);
         for (int s = 0; s < routing_pq_m_; ++s) {
             KMeansCentering km(ROUTING_PQ_K, D_sub_rpq, (uint64_t)(s + 1000));
-            km.train(sub_data[s].data(), N, 262144, 25);
+            const float* sd = sub_data[s].data();
+            if (aniso_power_rb > 0.0f) {
+                std::vector<float> wsub(N, 0.f);
+                for (size_t i = 0; i < N; ++i) {
+                    float nrm2 = 0.f;
+                    const float* v = sd + i * D_sub_rpq;
+                    for (int d = 0; d < D_sub_rpq; ++d) nrm2 += v[d] * v[d];
+                    wsub[i] = (aniso_power_rb == 1.0f) ? nrm2
+                                                        : std::pow(nrm2, aniso_power_rb);
+                }
+                km.train_weighted(sd, N, wsub.data(), 262144, 25);
+            } else {
+                km.train(sub_data[s].data(), N, 262144, 25);
+            }
             const float* c = km.centroids_data().data();
             std::copy(c, c + (size_t)ROUTING_PQ_K * D_sub_rpq,
                       routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq);

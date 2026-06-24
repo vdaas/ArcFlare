@@ -44,6 +44,9 @@ if(HDF5_FOUND)
         ann_bench
         build_index
         test_fvecs_io
+        bench_fp16_early_exit
+        bench_aniso_rpq
+        bench_finger
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${HDF5_SRC}.cpp")
             add_executable(${HDF5_SRC} "${HDF5_SRC}.cpp")

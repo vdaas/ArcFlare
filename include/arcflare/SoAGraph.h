@@ -147,6 +147,8 @@ public:
             for (uint32_t nbr : adj[i]) edge_ids_.push_back(nbr);
             offsets_[i + 1] = static_cast<uint32_t>(edge_ids_.size());
         }
+        // Edge lens are invalidated by any topology change — caller must rebuild via buildEdgeLens().
+        edge_lens_.clear();
     }
 
     // Reorder node IDs in-place according to old_id → new_id mapping o2n.
@@ -156,11 +158,18 @@ public:
     void applyPermutation(const std::vector<uint32_t>& o2n) {
         const size_t N = state_.size();
         std::vector<std::vector<uint32_t>> adj(N);
+        // Permute edge_lens_ (fp16 per-edge distances) in lock-step with edge_ids_.
+        const bool has_lens = !edge_lens_.empty();
+        std::vector<std::vector<uint16_t>> adj_lens(has_lens ? N : 0);
         for (uint32_t old_i = 0; old_i < (uint32_t)N; ++old_i) {
             uint32_t ni = o2n[old_i];
             uint32_t b = offsets_[old_i], e = offsets_[old_i + 1];
             adj[ni].reserve(e - b);
             for (uint32_t k = b; k < e; ++k) adj[ni].push_back(o2n[edge_ids_[k]]);
+            if (has_lens) {
+                adj_lens[ni].reserve(e - b);
+                for (uint32_t k = b; k < e; ++k) adj_lens[ni].push_back(edge_lens_[k]);
+            }
         }
         std::vector<uint64_t> new_bq(sign_mag_data_.size());
         const size_t wstride = (size_t)words_ * 2;
@@ -176,7 +185,13 @@ public:
                 std::memcpy(&new_rec[(size_t)o2n[old_i] * rs], &vrec_flat_[(size_t)old_i * rs], rs);
             vrec_flat_.swap(new_rec);
         }
-        resetEdges(adj);
+        resetEdges(adj);   // also clears edge_lens_
+        if (has_lens) {
+            // Repack permuted per-edge distances in the same CSR order as edge_ids_.
+            edge_lens_.reserve(edge_ids_.size());
+            for (const auto& row : adj_lens)
+                for (uint16_t v : row) edge_lens_.push_back(v);
+        }
         finalizeCSR();
         rpq_m_ = 0; rpq_offsets_.clear(); rpq_blocks_.clear(); rpq_fused_norm_ = false;
         packed_nodes_.clear();
@@ -264,6 +279,7 @@ public:
         fresh.state_.reserve(new_id);
         fresh.offsets_.reserve(static_cast<size_t>(new_id) + 1);
 
+        const bool has_lens = !edge_lens_.empty();
         for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
             if (state_[i] != ACTIVE) continue;
             const uint64_t* bq = getNodeSign(i);
@@ -272,10 +288,14 @@ public:
             fresh.offsets_.push_back(static_cast<uint32_t>(fresh.edge_ids_.size()));
 
             auto nbrs = getNeighbors(i);
-            for (uint32_t nbr : nbrs) {
+            uint32_t b = offsets_[i];
+            for (uint32_t ki = 0; ki < static_cast<uint32_t>(nbrs.size()); ++ki) {
+                uint32_t nbr = nbrs[ki];
                 if (nbr >= static_cast<uint32_t>(N)) continue;
-                if (state_[nbr] == ACTIVE)
+                if (state_[nbr] == ACTIVE) {
                     fresh.edge_ids_.push_back(old_to_new[nbr]);
+                    if (has_lens) fresh.edge_lens_.push_back(edge_lens_[b + ki]);
+                }
             }
         }
         fresh.offsets_.push_back(static_cast<uint32_t>(fresh.edge_ids_.size()));
@@ -301,6 +321,7 @@ public:
         any_tombstone_ = false; tombstone_scanned_ = true;
         offsets_         = std::move(fresh.offsets_);
         edge_ids_        = std::move(fresh.edge_ids_);
+        edge_lens_       = std::move(fresh.edge_lens_);
         sign_mag_data_         = std::move(fresh.sign_mag_data_);
         vrec_flat_ = std::move(fresh.vrec_flat_);
         vrec_tier1_n_      = fresh.vrec_tier1_n_;
@@ -510,6 +531,36 @@ public:
 
     bool hasNeighborCodes() const { return !neighbor_codes_.empty(); }
 
+    // ---- FINGER: per-edge squared-distance overlay (fp16) ----
+    // Stores d(pivot, neighbor)² as fp16 for every edge, parallel to edge_ids_.
+    // Used in triangle-inequality early-exit during beam search:
+    //   lb = (sqrt(d_qx) - sqrt(d_xu))²  ≤  d(q,u)²  (sound lower bound)
+    // adj_dists[i][j] = float squared L2 distance from node i to its j-th neighbor.
+    // adj_dists.size() must equal state_.size(); adj_dists[i].size() must equal degree(i).
+    void buildEdgeLens(const std::vector<std::vector<float>>& adj_dists) {
+        finalizeCSR();
+        const size_t N = state_.size();
+        assert(adj_dists.size() == N);
+        edge_lens_.resize(edge_ids_.size());
+        for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
+            uint32_t b = offsets_[i], e = offsets_[i + 1];
+            assert(adj_dists[i].size() == static_cast<size_t>(e - b));
+            for (uint32_t k = b; k < e; ++k)
+                edge_lens_[k] = float_to_fp16(adj_dists[i][k - b]);
+        }
+    }
+
+    bool hasEdgeLens() const { return !edge_lens_.empty(); }
+
+    // Pointer to the fp16 per-edge distances for node_id's neighbor list.
+    // Parallel to getNeighbors(node_id): edge_lens_[k] = d(node_id, neighbors[k])².
+    // Returns nullptr if buildEdgeLens() was not called.
+    const uint16_t* getEdgeLens(uint32_t node_id) const {
+        if (edge_lens_.empty() || static_cast<size_t>(node_id) + 1 >= offsets_.size())
+            return nullptr;
+        return edge_lens_.data() + offsets_[node_id];
+    }
+
     // ---- Routing PQ: contiguous per-node neighbor-code store ----
     // rpq_blocks_ packs each node's neighbors' RoutingPQ codes in 16-wide blocks
     // for vpshufb batch scoring. See buildRoutingPQ() for the block layout.
@@ -626,6 +677,9 @@ private:
     // CSR edge list: node i's neighbors are edge_ids_[offsets_[i]..offsets_[i+1]-1].
     std::vector<uint32_t> offsets_;
     std::vector<uint32_t> edge_ids_;
+    // FINGER per-edge overlay: edge_lens_[k] = fp16(d(node_i, neighbor_k)²), parallel to edge_ids_.
+    // Empty unless buildEdgeLens() was called. Cleared by resetEdges().
+    std::vector<uint16_t> edge_lens_;
     // Interleaved sign/magnitude words: node i at index i*words_*2.
     // Pairs: (sign_word_j, mag_word_j) for j in [0, words_). Matches SignQuantizer layout.
     std::vector<uint64_t> sign_mag_data_;

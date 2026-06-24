@@ -213,6 +213,20 @@ struct SearchParameters {
     // Runtime beam quantization mode (see BeamMode enum above).
     // Default Auto picks fp16 if available, then sq8/sq4/sq2 in order.
     BeamMode beam_mode = BeamMode::Auto;
+    // fp16 early-exit factor for angular post-beam expansion (fp16_early_exit_factor, feef).
+    // When ≥ 0: expansion neighbors are scored with l2_sq_f32_fp16_thresh using
+    // (1+feef) × current_dk as the threshold. Neighbors whose partial sum at D/2
+    // already exceeds the threshold are pruned, saving ~50% compute on rejected candidates.
+    // Sound: no false pruning (partial_sum(0..D/2) > T → full_sum > T since terms ≥ 0).
+    // -1.0 = disabled (default). 0.0 = exact threshold (high precision cost); 0.2–0.5 typical.
+    float fp16_early_exit_factor   = -1.0f;
+    // FINGER triangle-inequality gate for standard fp16 beam path (finger_gate_factor, fgf).
+    // For each neighbor u of frontier x, compute lower bound lb = (sqrt(d_qx)-sqrt(d_xu))²
+    // using the stored fp16 edge length d_xu. Skip u if lb > fgf * d_k.
+    // Sound: triangle inequality guarantees lb ≤ d(q,u)², so lb > threshold implies d(q,u)² > threshold.
+    // Requires buildEdgeLens() to have been called during index construction.
+    // -1.0 = disabled (default). 0.8–1.2 typical; larger = less aggressive, better recall.
+    float finger_gate_factor       = -1.0f;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

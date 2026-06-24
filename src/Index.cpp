@@ -1540,11 +1540,14 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // diverge more often, requiring larger ef to achieve comparable recall.
     // L2-only: fp16 beam (AF_FP16_BEAM) is preferred when available.
     const bool use_sq8_beam = use_sq8 && !is_angular_;
-    const bool use_sq4_beam = sq4_routing_build && hasSQ4() && use_batch && !is_angular_;
+    // SQ4/SQ2 on Angular: L2²(q,x)=2(1-cos) for unit vectors, so L2² minimization is
+    // equivalent to cosine maximization.  SRHT is orthogonal so ||x_rot||=1 is preserved.
+    // SQ2 zero-representation bias is acceptable on SRHT-rotated data (see AsymDist.h).
+    const bool use_sq4_beam = sq4_routing_build && hasSQ4() && use_batch;
     // SQ2 beam requires enough subspaces to encode useful proximity signal.
     // routing_pq_m=16 (SIFT-128) yields only 32 bits total — too coarse, recall-matched QPS
     // regresses ~4%.  routing_pq_m=128 (GIST-960) yields 256 bits — +69% QPS.  Threshold at 32.
-    const bool use_sq2_beam = sq2_routing_build && hasSQ2() && use_batch && !is_angular_
+    const bool use_sq2_beam = sq2_routing_build && hasSQ2() && use_batch
                               && !use_sq4_beam && routing_pq_m_ >= 32;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
     const bool need_sq8_q = (use_sq8 || use_sq4_beam || use_sq2_beam ||

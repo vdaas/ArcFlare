@@ -399,6 +399,11 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
         // and searches have a valid traversal start point.
         entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     }
+    // Encode multi-tier codes for newly inserted node
+    if (has_multi_tier_) {
+        encodeNewNodeMultiTier(new_id);
+    }
+
     return new_id;
 }
 
@@ -576,11 +581,215 @@ void ArcFlareIndex::rebuild() {
     }
     raw_flat_ = std::move(new_flat);
 
+    // Compact per-node code arrays using old_to_new mapping
+    auto compact_codes = [&](auto& vec, size_t stride) {
+        if (vec.empty()) return;
+        using T = typename std::decay_t<decltype(vec)>::value_type;
+        std::vector<T> new_vec((size_t)next_id * stride);
+        for (uint32_t i = 0; i < (uint32_t)N; ++i) {
+            if (old_to_new[i] == static_cast<uint32_t>(-1)) continue;
+            std::memcpy(&new_vec[(size_t)old_to_new[i] * stride],
+                        &vec[(size_t)i * stride], stride * sizeof(T));
+        }
+        vec.swap(new_vec);
+    };
+
+    // Compact all per-node code arrays
+    if (has_routing_pq_) {
+        compact_codes(routing_pq_codes_, (size_t)routingPQM());
+        compact_codes(routing_pq_norm_sq_, 1);
+    }
+    if (has_sq8_) {
+        compact_codes(sq8_codes_, (size_t)sq8_dim_align_);
+        compact_codes(sq8_max_, 1);
+        compact_codes(sq8_norm_, 1);
+    }
+    if (has_global_pq_) {
+        compact_codes(global_codes_, (size_t)m_pq_);
+        compact_codes(global_pq_norm_sq_, 1);
+    }
+    if (has_soar_ && !secondary_cid_.empty()) {
+        compact_codes(secondary_cid_, 1);
+    }
+    if (has_global_sign_) {
+        compact_codes(global_sign_codes_, (size_t)bq_stride_);
+    }
+    if (!id_to_external_.empty()) {
+        compact_codes(id_to_external_, 1);
+    }
+
     graph_->rebuild();
+
+    // Rebuild RoutingPQ contiguous store post-compaction
+    if (has_routing_pq_ && !routing_pq_codes_.empty()) {
+        graph_->buildRoutingPQ(routingPQM(), routing_pq_codes_.data(), 
+                              routing_pq_norm_sq_.data());
+    }
+
+    // Invalidate lazy cluster cache after structural changes
+    cluster_members_once_ = std::make_unique<std::once_flag>();
+    cluster_members_.clear();
+    secondary_cluster_members_.clear();
+    cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
 
     int n_ep = std::min(prop_.n_entry_points, static_cast<int>(graph_->size()));
     entry_points_ = selectEntryPoints(*graph_, n_ep);
 }
+
+// ---------------------------------------------------------------------------
+// encodeNewNodeMultiTier
+//
+// Encode a newly inserted node into multi-tier code structures.
+// Called from insert() when has_multi_tier_ is true.
+// ---------------------------------------------------------------------------
+void ArcFlareIndex::encodeNewNodeMultiTier(uint32_t new_id) {
+    // Precondition check
+    if (!has_multi_tier_ || new_id >= graph_->size() || srht_ == nullptr || 
+        kmeans_ == nullptr) {
+        return;
+    }
+
+    const int D = prop_.dimension;
+    const size_t idx = (size_t)new_id;
+
+    // Step 1: Decode and rotate
+    std::vector<float> tmp(d_eff_, 0.f);
+    const uint16_t* h = raw_flat_.data() + idx * D;
+    for (int d = 0; d < D; ++d) tmp[d] = fp16_to_float(h[d]);
+    
+    std::vector<float> xrot(d_eff_);
+    srht_->apply(tmp.data(), xrot.data());
+
+    // Step 2: KMeans assignment
+    uint32_t cid = kmeans_->nearest_public(xrot.data());
+    
+    // Step 3: Compute residual and norms
+    std::vector<float> res(d_eff_);
+    kmeans_->get_residual(xrot.data(), cid, res.data());
+    
+    float res_nsq = 0.f;
+    for (int d = 0; d < d_eff_; ++d) res_nsq += res[d] * res[d];
+    
+    float xrot_nsq = 0.f;
+    for (int d = 0; d < d_eff_; ++d) xrot_nsq += xrot[d] * xrot[d];
+
+    // Step 4: Extend per-node code arrays
+    if (has_routing_pq_) {
+        size_t needed_rpq = (idx + 1) * routing_pq_m_;
+        if (routing_pq_codes_.size() < needed_rpq) {
+            routing_pq_codes_.resize(needed_rpq, uint8_t(0));
+        }
+        if (routing_pq_norm_sq_.size() <= idx) {
+            routing_pq_norm_sq_.resize(idx + 1, 0.f);
+        }
+    }
+
+    if (has_sq8_) {
+        size_t needed_sq8 = (idx + 1) * sq8_dim_align_;
+        if (sq8_codes_.size() < needed_sq8) {
+            sq8_codes_.resize(needed_sq8, int8_t(0));
+        }
+        if (sq8_max_.size() <= idx) {
+            sq8_max_.resize(idx + 1, 0.f);
+        }
+        if (sq8_norm_.size() <= idx) {
+            sq8_norm_.resize(idx + 1, 0.f);
+        }
+    }
+
+    if (has_global_pq_) {
+        size_t needed_gpq = (idx + 1) * m_pq_;
+        if (global_codes_.size() < needed_gpq) {
+            global_codes_.resize(needed_gpq, uint8_t(0));
+        }
+        if (global_pq_norm_sq_.size() <= idx) {
+            global_pq_norm_sq_.resize(idx + 1, 0.f);
+        }
+    }
+
+    if (has_soar_ && secondary_cid_.size() <= idx) {
+        secondary_cid_.resize(idx + 1, UINT32_MAX);
+    }
+
+    if (has_global_sign_) {
+        size_t needed_gs = (idx + 1) * bq_stride_;
+        if (global_sign_codes_.size() < needed_gs) {
+            global_sign_codes_.resize(needed_gs, uint8_t(0));
+        }
+    }
+
+    if (!id_to_external_.empty() && id_to_external_.size() <= idx) {
+        id_to_external_.resize(idx + 1);
+        id_to_external_[idx] = new_id;
+    }
+
+    // Step 5: Encode RoutingPQ codes (K=16)
+    if (has_routing_pq_) {
+        float rpq_nsq = 0.f;
+        const int D_sub_rpq = d_eff_ / routing_pq_m_;
+        for (int s = 0; s < routing_pq_m_; ++s) {
+            const float* sv = xrot.data() + s * D_sub_rpq;
+            const float* cb = routing_pq_codebook_.data() + 
+                             (size_t)s * ROUTING_PQ_K * D_sub_rpq;
+            float recon_nsq = 0.f;
+            routing_pq_codes_[idx * routing_pq_m_ + s] = 
+                gpq4_encode_sub(sv, cb, D_sub_rpq, recon_nsq);
+            rpq_nsq += recon_nsq;
+        }
+        routing_pq_norm_sq_[idx] = rpq_nsq;
+    }
+
+    // Step 6: Encode SQ8 codes
+    if (has_sq8_) {
+#ifdef AF_LVQ
+        static constexpr bool lvq_build = true;
+#else
+        static constexpr bool lvq_build = false;
+#endif
+        if (lvq_build) {
+            sq8_norm_[idx] = res_nsq;
+            sq8_max_[idx] = sq8_encode_sym(res.data(), 
+                                          sq8_codes_.data() + idx * sq8_dim_align_,
+                                          d_eff_);
+        } else {
+            sq8_norm_[idx] = xrot_nsq;
+            sq8_max_[idx] = sq8_encode_sym(xrot.data(), 
+                                          sq8_codes_.data() + idx * sq8_dim_align_,
+                                          d_eff_);
+        }
+    }
+
+    // Step 7: Encode global sign codes
+    if (has_global_sign_) {
+        uint8_t* gs = global_sign_codes_.data() + idx * bq_stride_;
+        std::fill(gs, gs + tier1_n_, uint8_t(0));
+        for (int b = 0; b < d_eff_; ++b) {
+            if (xrot[b] > 0.f) gs[b >> 3] |= (uint8_t)(1u << (b & 7));
+        }
+        uint16_t nfp16 = float_to_fp16(std::sqrt(xrot_nsq));
+        std::memcpy(gs + tier1_n_, &nfp16, 2);
+    }
+
+    // Step 8: Encode secondary CID for SOAR
+    if (has_soar_ && !secondary_cid_.empty()) {
+        secondary_cid_[idx] = kmeans_->nearest_public_except(res.data(), cid);
+    }
+
+    // Step 9: Update VectorRecord if present
+    if (graph_->hasVrecords()) {
+        auto rec = graph_->getRecordMutView(new_id);
+        rec.set_centroid_id(cid);
+    }
+
+    // Step 10: Invalidate lazy cluster cache
+    cluster_members_once_ = std::make_unique<std::once_flag>();
+    cluster_members_.clear();
+    secondary_cluster_members_.clear();
+    cluster_neighbors_.clear();
+    cluster_local_blocks_.clear();
+}
+
 
 // ---------------------------------------------------------------------------
 // size

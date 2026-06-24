@@ -151,6 +151,9 @@ public:
     // Remove all tombstoned nodes, compact the CSR graph, and re-select entry points.
     // Acquires a unique lock. Invalidates any node IDs above the first tombstone.
     void rebuild();
+    // Encode a newly inserted node into multi-tier code structures.
+    void encodeNewNodeMultiTier(uint32_t new_id);
+
 
     size_t size() const;
 

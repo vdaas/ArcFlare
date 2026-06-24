@@ -188,6 +188,11 @@ public:
     // Call after all inserts are complete, before save()/saveMultiTier().
     void buildMultiTier();
 
+    // Build SQ4/SQ2 codes only, reconstructing xrot from existing SQ8 codes.
+    // Use after loadMultiTier() to add sq4.bin/sq2.bin to an existing index that
+    // was built without AF_SQ4/AF_SQ2. Requires hasSQ8(). Faster than full rebuild.
+    void buildSQ4SQ2Only();
+
     // Persist all multi-tier state to dir/ as mt_*.bin files.
     // Must be called after buildMultiTier(); may be called after reorderForLocality().
     void saveMultiTier(const std::string& dir) const;

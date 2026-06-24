@@ -4528,6 +4528,78 @@ void ArcFlareIndex::rebuildCentroidRPQSpace() {
 }
 
 // ---------------------------------------------------------------------------
+// buildSQ4SQ2Only: reconstruct xrot from existing SQ8 codes, encode sq4/sq2.
+void ArcFlareIndex::buildSQ4SQ2Only() {
+    if (!has_sq8_ || sq8_codes_.empty())
+        throw std::runtime_error("buildSQ4SQ2Only: SQ8 must be built first (call loadMultiTier)");
+
+    const size_t N = size();
+    const int sq8_dim = sq8_dim_align_;
+
+    if (sq4_routing_build) {
+        const int raw4 = (d_eff_ + 1) / 2;
+        sq4_stride_ = (raw4 + 15) & ~15;
+        sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
+        sq4_max_.assign(N, 0.f);
+        sq4_norm_.assign(N, 0.f);
+    }
+    if (sq2_routing_build) {
+        const int raw2 = (d_eff_ + 3) / 4;
+        sq2_stride_ = (raw2 + 15) & ~15;
+        sq2_codes_.assign((size_t)N * sq2_stride_, uint8_t(0));
+        sq2_max_.assign(N, 0.f);
+        sq2_norm_.assign(N, 0.f);
+    }
+
+    std::vector<float> xrot(d_eff_);
+    for (size_t i = 0; i < N; ++i) {
+        if (graph_->isTombstone((uint32_t)i)) continue;
+
+        // Approximate xrot from sq8 codes: xrot[d] = code[d] * max / 127
+        const int8_t* src = sq8_codes_.data() + (size_t)i * sq8_dim;
+        const float inv127 = sq8_max_[i] * (1.f / 127.f);
+        for (int d = 0; d < d_eff_; ++d)
+            xrot[d] = (float)src[d] * inv127;
+
+        if (sq4_routing_build) {
+            sq4_max_[i] = sq4_encode_sym(xrot.data(), sq4_codes_.data() + i * sq4_stride_, d_eff_);
+            float sum_sq = 0.f;
+            const uint8_t* sc = sq4_codes_.data() + i * sq4_stride_;
+            const int stride4 = (d_eff_ + 1) / 2;
+            for (int j = 0; j < stride4; ++j) {
+                int c0 = (int)(sc[j] & 0xF) - 8;  sum_sq += (float)(c0 * c0);
+                if (2 * j + 1 < d_eff_) { int c1 = (int)(sc[j] >> 4) - 8;  sum_sq += (float)(c1 * c1); }
+            }
+            const float s7 = sq4_max_[i] / 7.f;
+            sq4_norm_[i] = sum_sq * s7 * s7;
+        }
+        if (sq2_routing_build) {
+            sq2_max_[i] = sq2_encode_sym(xrot.data(), sq2_codes_.data() + i * sq2_stride_, d_eff_);
+            float sum_sq = 0.f;
+            const uint8_t* sc2 = sq2_codes_.data() + i * sq2_stride_;
+            const int stride2 = (d_eff_ + 3) / 4;
+            for (int j = 0; j < stride2; ++j) {
+                uint8_t b = sc2[j];
+                for (int k = 0; k < 4; ++k) {
+                    int dd = 4 * j + k;
+                    if (dd >= d_eff_) break;
+                    int c = (b >> (2*k)) & 3;
+                    int cv = 2*c - 3;
+                    sum_sq += (float)(cv * cv);
+                }
+            }
+            const float s3 = sq2_max_[i] / 3.f;
+            sq2_norm_[i] = sum_sq * s3 * s3;
+        }
+    }
+
+    has_sq4_ = sq4_routing_build && !sq4_codes_.empty();
+    has_sq2_ = sq2_routing_build && !sq2_codes_.empty();
+    fprintf(stderr, "[buildSQ4SQ2Only] sq4=%s sq2=%s  N=%zu\n",
+            has_sq4_ ? "OK" : "SKIP", has_sq2_ ? "OK" : "SKIP", N);
+}
+
+// ---------------------------------------------------------------------------
 // saveMultiTier / loadMultiTier
 //
 // Persists the multi-tier index state to a directory.  Each component is

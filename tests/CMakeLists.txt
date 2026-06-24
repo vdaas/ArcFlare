@@ -16,6 +16,7 @@ foreach(TEST_SRC
     test_routing_pq_kernel
     test_routing_pq_store
     test_index
+    gen_sq4sq2
 )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${TEST_SRC}.cpp")
         add_executable(${TEST_SRC} "${TEST_SRC}.cpp")

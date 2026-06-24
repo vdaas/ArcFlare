@@ -511,6 +511,20 @@ private:
         }
     }
 
+    // 16-way batch SQ8: uses dot_s8_s8_16x (AVX512VNNI: 16 acc zmm; AVX2: 2×8-way).
+    void sq8Dist16x(const uint32_t ids[16], const int8_t* q_i8,
+                    float max_q, float q_nsq, float dists[16]) const {
+        const int8_t* xc[16];
+        for (int k = 0; k < 16; ++k)
+            xc[k] = sq8_codes_.data() + (size_t)ids[k] * sq8_dim_align_;
+        int32_t dots[16] = {};
+        dot_s8_s8_16x(q_i8, xc, sq8_dim_align_, dots);
+        for (int k = 0; k < 16; ++k) {
+            float scale = max_q * sq8_max_[ids[k]] * (1.0f / (127.0f * 127.0f));
+            dists[k] = q_nsq + sq8_norm_[ids[k]] - 2.0f * (float)dots[k] * scale;
+        }
+    }
+
     // Approximate squared-L2 from int8-encoded query to a SQ4-quantised node.
     float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;

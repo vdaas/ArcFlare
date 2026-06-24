@@ -1762,8 +1762,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             // Fast path: batch vpshufb seeding using cluster-local packed blocks.
             // Scores 16 nodes per vpshufb pass instead of one random-access scalar loop.
             // Requires dist_lut mode (ctx.batch_lut populated) and prebuilt local blocks.
-            const bool use_local_batch = use_coarse &&
-                use_dist_lut && cid_p < cluster_local_blocks_.size() &&
+            const bool use_local_batch = use_coarse && use_dist_lut &&
+                cid_p < cluster_local_blocks_.size() &&
                 !cluster_local_blocks_[cid_p].empty();
             if (use_local_batch) {
                 const int M_rpq = routingPQM();
@@ -2104,13 +2104,23 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                           [](const SeedScore& a, const SeedScore& b){ return a.score < b.score; }); \
         }
 
-        // SQ8 beam: re-score RoutingPQ-ordered seeds with sq8Dist8x (8x batch) + SRG gate,
-        // then partial_sort for early-break insertion (d == s.score, break on first reject).
-        // Invariant: scored contains only ids < N; sq8Dist8x unchecked access is safe.
+        // SQ8 beam: 16-way batch rescoring (sq8Dist16x) + SRG gate, 8-way tail, scalar tail.
+        // Invariant: scored contains only ids < N; sq8Dist16x unchecked access is safe.
         if (use_sq8_beam && !ctx.q_sq8.empty()) {
             const size_t ns_sq8_orig = scored.size();
             DECL_SRG(sq8, ns_sq8_orig, lp_ef)
             size_t ni = 0;
+            for (; ni + 16 <= ns_sq8; ni += 16) {
+                uint32_t ids[16];
+                for (int k = 0; k < 16; ++k) ids[k] = scored[ni+k].id;
+                float d16[16];
+                sq8Dist16x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d16);
+                for (int k = 0; k < 16; ++k) {
+                    scored[ni+k].score = d16[k];
+                    if (do_srg_sq8) srg_sq8_push(d16[k]);
+                }
+                srg_sq8_check(ni + 16);
+            }
             for (; ni + 8 <= ns_sq8; ni += 8) {
                 uint32_t ids[8];
                 for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
@@ -2693,19 +2703,19 @@ seeds_done:
                         const int8_t* p = sq8_codes_.data() + (size_t)id * sq8_dim_align_;
                         for (int cl = 0; cl < sq8_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
-                        // Prefetch sq8_norm_ and sq8_max_ (separate arrays, independent cache lines)
                         __builtin_prefetch(&sq8_norm_[id], 0, 1);
                         __builtin_prefetch(&sq8_max_[id], 0, 1);
                     }
                 };
                 for (int pf = 0; pf < SQ8_PFAH && (size_t)pf < sq8_cnt; ++pf)
                     prefetch_sq8(sq8_ids[pf]);
-                // Batch pool: accumulate unvisited nodes; flush every 8 with sq8Dist8x.
-                uint32_t sq8_batch[8]; int sq8_bcnt = 0;
-                float sq8_d8[8];
+                // Batch pool: accumulate unvisited nodes; flush every 16 with sq8Dist16x.
+                uint32_t sq8_batch[16]; int sq8_bcnt = 0;
+                float sq8_d16[16];
                 auto flush_sq8 = [&]() __attribute__((always_inline)) {
-                    sq8Dist8x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d8);
-                    lp.insert8(sq8_batch, sq8_d8);
+                    sq8Dist16x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d16);
+                    lp.insert8(sq8_batch,     sq8_d16);
+                    lp.insert8(sq8_batch + 8, sq8_d16 + 8);
                     sq8_bcnt = 0;
                 };
                 for (size_t ni = 0; ni < sq8_cnt; ++ni) {
@@ -2717,10 +2727,12 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq8_batch[sq8_bcnt++] = u;
-                    if (sq8_bcnt == 8) flush_sq8();
+                    if (sq8_bcnt == 16) flush_sq8();
                 }
-                for (int k = 0; k < sq8_bcnt; ++k)
-                    lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
+                if (sq8_bcnt > 0) {
+                    for (int k = 0; k < sq8_bcnt; ++k)
+                        lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
+                }
                 continue;
             }
 

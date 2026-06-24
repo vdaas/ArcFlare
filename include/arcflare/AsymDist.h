@@ -414,6 +414,66 @@ inline void dot_s8_s8_8x(const int8_t* __restrict__ x,
 #endif
 }
 
+// 16-way batch int8 dot product (symmetric, bias trick).
+// AVX512VNNI: 16 acc + 16 ssy zmm (fills all 32 vector regs; bias/ones spill to L1, negligible).
+// AVX2 fallback: two consecutive dot_s8_s8_8x calls.
+inline void dot_s8_s8_16x(const int8_t* __restrict__ x,
+                           const int8_t* const* __restrict__ ys,
+                           int D, int32_t dots[16]) {
+#if defined(__AVX512VNNI__)
+    __m512i acc0  = _mm512_setzero_si512(), acc1  = _mm512_setzero_si512();
+    __m512i acc2  = _mm512_setzero_si512(), acc3  = _mm512_setzero_si512();
+    __m512i acc4  = _mm512_setzero_si512(), acc5  = _mm512_setzero_si512();
+    __m512i acc6  = _mm512_setzero_si512(), acc7  = _mm512_setzero_si512();
+    __m512i acc8  = _mm512_setzero_si512(), acc9  = _mm512_setzero_si512();
+    __m512i acc10 = _mm512_setzero_si512(), acc11 = _mm512_setzero_si512();
+    __m512i acc12 = _mm512_setzero_si512(), acc13 = _mm512_setzero_si512();
+    __m512i acc14 = _mm512_setzero_si512(), acc15 = _mm512_setzero_si512();
+    __m512i ssy0  = _mm512_setzero_si512(), ssy1  = _mm512_setzero_si512();
+    __m512i ssy2  = _mm512_setzero_si512(), ssy3  = _mm512_setzero_si512();
+    __m512i ssy4  = _mm512_setzero_si512(), ssy5  = _mm512_setzero_si512();
+    __m512i ssy6  = _mm512_setzero_si512(), ssy7  = _mm512_setzero_si512();
+    __m512i ssy8  = _mm512_setzero_si512(), ssy9  = _mm512_setzero_si512();
+    __m512i ssy10 = _mm512_setzero_si512(), ssy11 = _mm512_setzero_si512();
+    __m512i ssy12 = _mm512_setzero_si512(), ssy13 = _mm512_setzero_si512();
+    __m512i ssy14 = _mm512_setzero_si512(), ssy15 = _mm512_setzero_si512();
+    const __m512i bias = _mm512_set1_epi8((char)(uint8_t)128);
+    const __m512i ones = _mm512_set1_epi8(1);
+    int i = 0;
+    for (; i + 64 <= D; i += 64) {
+        __m512i xv = _mm512_loadu_si512(x + i);
+        __m512i xu = _mm512_add_epi8(xv, bias);
+        __m512i yv;
+#define SQ8_16X_STEP(K) \
+        yv = _mm512_loadu_si512(ys[K] + i); \
+        acc##K = _mm512_dpbusd_epi32(acc##K, xu, yv); \
+        ssy##K = _mm512_dpbusd_epi32(ssy##K, _mm512_add_epi8(yv, bias), ones);
+        SQ8_16X_STEP(0)  SQ8_16X_STEP(1)  SQ8_16X_STEP(2)  SQ8_16X_STEP(3)
+        SQ8_16X_STEP(4)  SQ8_16X_STEP(5)  SQ8_16X_STEP(6)  SQ8_16X_STEP(7)
+        SQ8_16X_STEP(8)  SQ8_16X_STEP(9)  SQ8_16X_STEP(10) SQ8_16X_STEP(11)
+        SQ8_16X_STEP(12) SQ8_16X_STEP(13) SQ8_16X_STEP(14) SQ8_16X_STEP(15)
+#undef SQ8_16X_STEP
+    }
+    const int processed = i;
+#define SQ8_16X_REDUCE(K) do { \
+        int32_t db = _mm512_reduce_add_epi32(acc##K); \
+        int32_t sb = _mm512_reduce_add_epi32(ssy##K); \
+        dots[K] = db - 128 * (sb - 128 * processed); \
+    } while(0)
+    SQ8_16X_REDUCE(0);  SQ8_16X_REDUCE(1);  SQ8_16X_REDUCE(2);  SQ8_16X_REDUCE(3);
+    SQ8_16X_REDUCE(4);  SQ8_16X_REDUCE(5);  SQ8_16X_REDUCE(6);  SQ8_16X_REDUCE(7);
+    SQ8_16X_REDUCE(8);  SQ8_16X_REDUCE(9);  SQ8_16X_REDUCE(10); SQ8_16X_REDUCE(11);
+    SQ8_16X_REDUCE(12); SQ8_16X_REDUCE(13); SQ8_16X_REDUCE(14); SQ8_16X_REDUCE(15);
+#undef SQ8_16X_REDUCE
+    for (; i < D; ++i)
+        for (int k = 0; k < 16; ++k)
+            dots[k] += (int32_t)x[i] * (int32_t)ys[k][i];
+#else
+    dot_s8_s8_8x(x, ys,     D, dots);
+    dot_s8_s8_8x(x, ys + 8, D, dots + 8);
+#endif
+}
+
 // Encode float vector → symmetric int8 with per-vector max-absolute-value scale.
 // Scale = 127 / max(|v[i]|): maps the largest-magnitude component to exactly ±127.
 // Symmetric range [-127, 127] (not [-128, 127]) preserves the dot_s8_s8 symmetry invariant.

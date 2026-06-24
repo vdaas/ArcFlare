@@ -2729,9 +2729,13 @@ seeds_done:
                     sq8_batch[sq8_bcnt++] = u;
                     if (sq8_bcnt == 16) flush_sq8();
                 }
-                if (sq8_bcnt > 0) {
-                    for (int k = 0; k < sq8_bcnt; ++k)
-                        lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
+                if (sq8_bcnt >= 8) {
+                    float sq8_d8[8];
+                    sq8Dist8x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d8);
+                    for (int k = 0; k < 8; ++k) lp.insert(sq8_batch[k], sq8_d8[k]);
+                    for (int k = 8; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
+                } else {
+                    for (int k = 0; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
                 }
                 continue;
             }
@@ -2774,9 +2778,13 @@ seeds_done:
                     sq4_batch[sq4_bcnt++] = u;
                     if (sq4_bcnt == 16) flush_sq4();
                 }
-                if (sq4_bcnt > 0) {
-                    for (int k = 0; k < sq4_bcnt; ++k)
-                        lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
+                if (sq4_bcnt >= 8) {
+                    float sq4_d8[8];
+                    sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
+                    for (int k = 0; k < 8; ++k) lp.insert(sq4_batch[k], sq4_d8[k]);
+                    for (int k = 8; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
+                } else {
+                    for (int k = 0; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
                 }
                 continue;
             }
@@ -2821,9 +2829,13 @@ seeds_done:
                     sq2_batch[sq2_bcnt++] = u;
                     if (sq2_bcnt == 32) flush_sq2();
                 }
-                if (sq2_bcnt > 0) {
-                    for (int k = 0; k < sq2_bcnt; ++k)
-                        lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
+                if (sq2_bcnt >= 8) {
+                    float sq2_d8[8];
+                    sq2Dist8x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
+                    for (int k = 0; k < 8; ++k) lp.insert(sq2_batch[k], sq2_d8[k]);
+                    for (int k = 8; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
+                } else {
+                    for (int k = 0; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
                 }
                 continue;
             }

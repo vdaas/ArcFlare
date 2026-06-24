@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
             " [k=10] [n_probe=16] [ef=60] [n_cluster_seeds=128]"
             " [presort_seed_mult=0] [crinn_no_improve_limit=-1]"
             " [beam_rpq_gate_margin=-1.0] [term_eps_fp16=-1.0]"
-            " [n_threads=4]\n",
+            " [n_threads=4] [beam_mode=auto]\n",
             argv[0]);
     return 1;
   }
@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
   float beam_rpq_gate_margin = (argc > 9)  ? std::stof(argv[9])  : -1.0f;
   float term_eps_fp16        = (argc > 10) ? std::stof(argv[10]) : -1.0f;
   int   n_threads            = (argc > 11) ? std::stoi(argv[11]) : 4;
+  std::string beam_mode_str  = (argc > 12) ? argv[12] : "auto";
 
   fprintf(stderr, "[Load] ArcFlareIndex from: %s\n", idx_dir);
   ArcFlare::ArcFlareIndex idx =
@@ -61,6 +62,11 @@ int main(int argc, char **argv) {
   params.crinn_no_improve_limit = crinn;
   params.beam_rpq_gate_margin   = beam_rpq_gate_margin;
   params.term_eps_fp16          = term_eps_fp16;
+  if      (beam_mode_str == "fp16") params.beam_mode = ArcFlare::BeamMode::FP16;
+  else if (beam_mode_str == "sq8")  params.beam_mode = ArcFlare::BeamMode::SQ8;
+  else if (beam_mode_str == "sq4")  params.beam_mode = ArcFlare::BeamMode::SQ4;
+  else if (beam_mode_str == "sq2")  params.beam_mode = ArcFlare::BeamMode::SQ2;
+  // else: Auto (default)
 
   const int D_eff = idx.dEff();
 
@@ -71,9 +77,9 @@ int main(int argc, char **argv) {
   const int D  = test_ds.n_cols;
   fprintf(stderr,
           "  nq=%d  D=%d  D_eff=%d  k=%d  n_probe=%d  ef=%d"
-          "  ncs=%d  psm=%d  crinn=%d  rpqgm=%.2f  eps=%.2f  threads=%d\n",
+          "  ncs=%d  psm=%d  crinn=%d  rpqgm=%.2f  eps=%.2f  beam=%s  threads=%d\n",
           nq, D, D_eff, k, n_probe, ef, n_cluster_seeds, presort_seed_mult,
-          crinn, beam_rpq_gate_margin, term_eps_fp16, n_threads);
+          crinn, beam_rpq_gate_margin, term_eps_fp16, beam_mode_str.c_str(), n_threads);
 
   std::vector<std::vector<float>> queries(nq, std::vector<float>(D_eff, 0.f));
   for (int qi = 0; qi < nq; ++qi) {

@@ -105,6 +105,12 @@ impl Index {
         n_threads: i32,
         batch_size: i32,
     ) -> Result<()> {
+        if data.len() != n as usize * self.dim {
+            return Err(Error::DimensionMismatch {
+                expected: self.dim,
+                got: data.len() / (n as usize).max(1),
+            });
+        }
         let rc = unsafe {
             arcflare_build_from_data(self.ptr, data.as_ptr(), n, n_threads, batch_size)
         };

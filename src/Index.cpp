@@ -2732,7 +2732,7 @@ seeds_done:
                 if (sq8_bcnt >= 8) {
                     float sq8_d8[8];
                     sq8Dist8x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d8);
-                    for (int k = 0; k < 8; ++k) lp.insert(sq8_batch[k], sq8_d8[k]);
+                    lp.insert8(sq8_batch, sq8_d8);
                     for (int k = 8; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
                 } else {
                     for (int k = 0; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
@@ -2740,7 +2740,7 @@ seeds_done:
                 continue;
             }
 
-            // SQ4 beam: 4-bit nibble codes (~4× less DRAM than fp16), same prefetch pattern as SQ8.
+            // SQ4 beam: 4-bit nibble codes (~4× less DRAM than fp16).
             if (use_sq4_beam) {
                 SoAGraph::NeighborView sq4_csr = graph_->getNeighbors(x);
                 const uint32_t* sq4_ids = sq4_csr.data;
@@ -2757,8 +2757,6 @@ seeds_done:
                         __builtin_prefetch(&sq4_max_[id],  0, 1);
                     }
                 };
-                for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
-                    prefetch_sq4(sq4_ids[pf]);
                 uint32_t sq4_batch[16]; int sq4_bcnt = 0;
                 float sq4_d16[16];
                 auto flush_sq4 = [&]() __attribute__((always_inline)) {
@@ -2767,6 +2765,8 @@ seeds_done:
                     lp.insert8(sq4_batch + 8, sq4_d16 + 8);
                     sq4_bcnt = 0;
                 };
+                for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
+                    prefetch_sq4(sq4_ids[pf]);
                 for (size_t ni = 0; ni < sq4_cnt; ++ni) {
                     if ((size_t)(ni + SQ4_PFAH) < sq4_cnt)
                         prefetch_sq4(sq4_ids[ni + SQ4_PFAH]);
@@ -2781,7 +2781,7 @@ seeds_done:
                 if (sq4_bcnt >= 8) {
                     float sq4_d8[8];
                     sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
-                    for (int k = 0; k < 8; ++k) lp.insert(sq4_batch[k], sq4_d8[k]);
+                    lp.insert8(sq4_batch, sq4_d8);
                     for (int k = 8; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
                 } else {
                     for (int k = 0; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
@@ -2832,7 +2832,7 @@ seeds_done:
                 if (sq2_bcnt >= 8) {
                     float sq2_d8[8];
                     sq2Dist8x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
-                    for (int k = 0; k < 8; ++k) lp.insert(sq2_batch[k], sq2_d8[k]);
+                    lp.insert8(sq2_batch, sq2_d8);
                     for (int k = 8; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
                 } else {
                     for (int k = 0; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));

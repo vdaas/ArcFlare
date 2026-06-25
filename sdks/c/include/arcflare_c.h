@@ -1,10 +1,9 @@
 #pragma once
+#include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#include <stddef.h>
-#include <stdint.h>
 
 typedef struct ArcFlare_Index ArcFlare_Index;
 
@@ -56,6 +55,7 @@ typedef struct {
 
 ArcFlare_SearchParams arcflare_params_default(void);
 
+/* angular: 0=L2 (Euclidean), 1=Angular (cosine) */
 ArcFlare_Index* arcflare_new(int dim, float alpha, int max_edges,
                               int angular, int k_clusters,
                               int n_entry_points, int n_cluster_seeds);

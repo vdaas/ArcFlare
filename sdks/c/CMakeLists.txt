@@ -24,26 +24,27 @@ target_include_directories(arcflare_c PUBLIC
 )
 
 target_compile_options(arcflare_c PRIVATE
-  -O3 -DNDEBUG -march=native -Wall -Wextra -fopenmp
+  -O3 -march=native -Wall -Wextra
 )
 
 target_compile_definitions(arcflare_c PRIVATE
+  NDEBUG
   AF_BATCH_ROUTING AF_DIST_LUT AF_FP16_BEAM
 )
 
 if(OpenMP_CXX_FOUND)
+  target_compile_options(arcflare_c PRIVATE ${OpenMP_CXX_FLAGS})
   target_link_libraries(arcflare_c PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-# Tests (optional)
+enable_testing()
+
 option(ARCFLARE_C_BUILD_TESTS "Build C API tests" ON)
 if(ARCFLARE_C_BUILD_TESTS)
   add_executable(test_c_api tests/test_c_api.cpp)
   target_link_libraries(test_c_api PRIVATE arcflare_c)
   target_include_directories(test_c_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-  target_compile_options(test_c_api PRIVATE -O2 -march=native -fopenmp)
-
-  enable_testing()
+  target_compile_options(test_c_api PRIVATE -O2 -march=native)
   add_test(NAME test_c_api COMMAND test_c_api)
 endif()
 

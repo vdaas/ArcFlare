@@ -144,7 +144,8 @@ int arcflare_dim(const ArcFlare_Index* h) {
 int arcflare_build_from_data(ArcFlare_Index* h, const float* data, int n,
                               int n_threads, int batch_size) {
     if (!h) { set_error("null index"); return -1; }
-    if (h->impl_) { set_error("already built; use arcflare_insert_batch for incremental inserts"); return -1; }
+    if (n <= 0) { set_error("n must be positive"); return -1; }
+    if (h->impl_) { set_error("already built; use insert_batch for incremental inserts"); return -1; }
     if (!h->pre_bq_) { set_error("SignQuantizer not initialized"); return -1; }
     try {
         // calibrateTau on first min(n, 50000) samples
@@ -239,11 +240,13 @@ int arcflare_load(ArcFlare_Index** out, const char* dir) {
     try {
         std::string d(dir);
         auto* h = new ArcFlare_Index;
+        std::unique_ptr<ArcFlare_Index> guard(h);
         h->impl_ = std::make_unique<ArcFlare::ArcFlareIndex>(
             ArcFlare::ArcFlareIndex::load(d + "/aqindex"));
         h->impl_->loadMultiTier(d);
         h->dim_ = h->impl_->dim();
-        *out = h;
+        h->prop_ = h->impl_->prop();
+        *out = guard.release();
         return 0;
     } catch (const std::exception& e) { set_error(e); return -1; }
 }
@@ -285,8 +288,8 @@ int arcflare_search_batch(ArcFlare_Index* h, const float* queries, int nq,
         const float inf = std::numeric_limits<float>::infinity();
 
 #ifdef _OPENMP
-        if (n_threads > 0) omp_set_num_threads(n_threads);
-        #pragma omp parallel
+        const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        #pragma omp parallel num_threads(nt)
         {
             ArcFlare::SearchContext ctx;
             #pragma omp for schedule(dynamic, 4)

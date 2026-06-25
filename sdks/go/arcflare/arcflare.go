@@ -3,17 +3,23 @@ package arcflare
 /*
 #cgo CFLAGS:  -I${SRCDIR}/../../c/include
 #cgo LDFLAGS: -L${SRCDIR}/lib -larcflare_c -lstdc++ -lm -lomp
+// NOTE: -lomp requires LLVM libomp (Arch Linux, Clang builds).
+// For GCC builds use -lgomp. Override via CGO_LDFLAGS environment variable.
 #include "arcflare_c.h"
 #include <stdlib.h>
 */
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
 	"unsafe"
 )
+
+// ErrClosed は Close 後に操作が呼ばれた場合に返される。
+var ErrClosed = errors.New("arcflare: index is closed")
 
 // SearchResult は検索結果の1件。
 type SearchResult struct {
@@ -201,6 +207,9 @@ func New(opts ...IndexOption) (*Index, error) {
 
 // BuildFromData は tau 較正 + バッチ挿入を行う。BuildMultiTier の前に呼ぶこと。
 func (idx *Index) BuildFromData(data []float32, n int, opts ...BuildOption) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if len(data) == 0 || n <= 0 {
 		return nil
 	}
@@ -224,6 +233,9 @@ func (idx *Index) BuildFromData(data []float32, n int, opts ...BuildOption) erro
 
 // InsertBatch はインクリメンタルなバッチ挿入を行う (BuildFromData 後に使用)。
 func (idx *Index) InsertBatch(data []float32, n int, opts ...BuildOption) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if len(data) == 0 || n <= 0 {
 		return nil
 	}
@@ -247,6 +259,9 @@ func (idx *Index) InsertBatch(data []float32, n int, opts ...BuildOption) error 
 
 // Insert は単一ベクトルを挿入し、割り当てられたノード ID を返す。
 func (idx *Index) Insert(vec []float32) (uint32, error) {
+	if idx.ptr == nil {
+		return 0, ErrClosed
+	}
 	if len(vec) == 0 {
 		return 0, fmt.Errorf("arcflare: empty vector")
 	}
@@ -268,6 +283,9 @@ func (idx *Index) Insert(vec []float32) (uint32, error) {
 // BuildMultiTier は多層 ADC インデックスを構築する。
 // routingPQM=0 は自動選択。
 func (idx *Index) BuildMultiTier(routingPQM int) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_build_multi_tier((*C.ArcFlare_Index)(idx.ptr), C.int(routingPQM)); rc != 0 {
 		return lastError()
 	}
@@ -276,6 +294,9 @@ func (idx *Index) BuildMultiTier(routingPQM int) error {
 
 // BuildSQ4SQ2Only は SQ4/SQ2 量子化のみを構築する。
 func (idx *Index) BuildSQ4SQ2Only() error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_build_sq4sq2_only((*C.ArcFlare_Index)(idx.ptr)); rc != 0 {
 		return lastError()
 	}
@@ -284,6 +305,9 @@ func (idx *Index) BuildSQ4SQ2Only() error {
 
 // EncodeNewNode は新規ノードを多層コードにエンコードする。
 func (idx *Index) EncodeNewNode(newID uint32) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_encode_new_node((*C.ArcFlare_Index)(idx.ptr), C.uint32_t(newID)); rc != 0 {
 		return lastError()
 	}
@@ -292,6 +316,9 @@ func (idx *Index) EncodeNewNode(newID uint32) error {
 
 // Save はインデックスを dir に保存する。
 func (idx *Index) Save(dir string) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	cdir := C.CString(dir)
 	defer C.free(unsafe.Pointer(cdir))
 	if rc := C.arcflare_save((*C.ArcFlare_Index)(idx.ptr), cdir); rc != 0 {
@@ -319,6 +346,9 @@ func Load(dir string) (*Index, error) {
 
 // Search は単一クエリを検索する。
 func (idx *Index) Search(query []float32, opts ...SearchOption) ([]SearchResult, error) {
+	if idx.ptr == nil {
+		return nil, ErrClosed
+	}
 	if len(query) == 0 {
 		return nil, fmt.Errorf("arcflare: empty query")
 	}
@@ -351,6 +381,9 @@ func (idx *Index) Search(query []float32, opts ...SearchOption) ([]SearchResult,
 // queries は nq * dim の連続した float32 スライス。
 // 返り値は nq*k 件の結果 (query i の結果は [i*k : (i+1)*k])。
 func (idx *Index) SearchBatch(queries []float32, nq int, opts ...SearchOption) ([]SearchResult, error) {
+	if idx.ptr == nil {
+		return nil, ErrClosed
+	}
 	if len(queries) == 0 || nq <= 0 {
 		return nil, nil
 	}
@@ -381,6 +414,9 @@ func (idx *Index) SearchBatch(queries []float32, nq int, opts ...SearchOption) (
 
 // Remove はノードをトゥームストーンとしてマークする。
 func (idx *Index) Remove(id uint32) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_remove((*C.ArcFlare_Index)(idx.ptr), C.uint32_t(id)); rc != 0 {
 		return lastError()
 	}
@@ -389,6 +425,9 @@ func (idx *Index) Remove(id uint32) error {
 
 // Rebuild はトゥームストーンを圧縮し、グラフを再コンパクト化する。
 func (idx *Index) Rebuild() error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_rebuild((*C.ArcFlare_Index)(idx.ptr)); rc != 0 {
 		return lastError()
 	}
@@ -397,6 +436,9 @@ func (idx *Index) Rebuild() error {
 
 // RebuildBruteForce はブルートフォースでグラフを再構築する。
 func (idx *Index) RebuildBruteForce(kNeighbors, nThreads int, newAlpha float32, newMaxEdges, kCross, nCheck int) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	rc := C.arcflare_rebuild_brute_force(
 		(*C.ArcFlare_Index)(idx.ptr),
 		C.int(kNeighbors), C.int(nThreads), C.float(newAlpha),
@@ -410,6 +452,9 @@ func (idx *Index) RebuildBruteForce(kNeighbors, nThreads int, newAlpha float32, 
 
 // RebuildSelf は ADC self-search でグラフを再構築する。
 func (idx *Index) RebuildSelf(kSearch int, gamma float32, nThreads int, newAlpha float32, newMaxEdges int) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	rc := C.arcflare_rebuild_self(
 		(*C.ArcFlare_Index)(idx.ptr),
 		C.int(kSearch), C.float(gamma), C.int(nThreads),
@@ -423,6 +468,9 @@ func (idx *Index) RebuildSelf(kSearch int, gamma float32, nThreads int, newAlpha
 
 // RebuildMultiTier は多層インデックスを再構築する。
 func (idx *Index) RebuildMultiTier(kClusters, routingPQM, nThreads int) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	rc := C.arcflare_rebuild_multi_tier(
 		(*C.ArcFlare_Index)(idx.ptr),
 		C.int(kClusters), C.int(routingPQM), C.int(nThreads),
@@ -435,6 +483,9 @@ func (idx *Index) RebuildMultiTier(kClusters, routingPQM, nThreads int) error {
 
 // RebuildRoutingPQ は RoutingPQ コードブックを再訓練する。
 func (idx *Index) RebuildRoutingPQ(routingPQM int) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_rebuild_routing_pq((*C.ArcFlare_Index)(idx.ptr), C.int(routingPQM)); rc != 0 {
 		return lastError()
 	}
@@ -444,6 +495,9 @@ func (idx *Index) RebuildRoutingPQ(routingPQM int) error {
 // ReorderLocality はノード ID をキャッシュ局所性最適化のために再配置する。
 // mode: "bfs" | "rcm" | "gorder"
 func (idx *Index) ReorderLocality(mode string) error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	cmode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cmode))
 	if rc := C.arcflare_reorder_locality((*C.ArcFlare_Index)(idx.ptr), cmode); rc != 0 {
@@ -454,6 +508,9 @@ func (idx *Index) ReorderLocality(mode string) error {
 
 // CompactTombstones はトゥームストーンノードを圧縮する。
 func (idx *Index) CompactTombstones() error {
+	if idx.ptr == nil {
+		return ErrClosed
+	}
 	if rc := C.arcflare_compact_tombstones((*C.ArcFlare_Index)(idx.ptr)); rc != 0 {
 		return lastError()
 	}
@@ -462,7 +519,10 @@ func (idx *Index) CompactTombstones() error {
 
 // Size はインデックス内のベクトル数を返す。
 func (idx *Index) Size() int {
-	return int(C.size_t(C.arcflare_size((*C.ArcFlare_Index)(idx.ptr))))
+	if idx.ptr == nil {
+		return 0
+	}
+	return int(C.arcflare_size((*C.ArcFlare_Index)(idx.ptr)))
 }
 
 // Dim はインデックスの次元数を返す。

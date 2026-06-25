@@ -16,8 +16,12 @@ $(LIB_DIR)/libarcflare_c.a:
 build: $(LIB_DIR)/libarcflare_c.a
 	go build ./...
 
+# Detect OpenMP library: LLVM libomp (Arch/Clang) or GCC libgomp
+OMP_LIB ?= $(shell pkg-config --libs openmp 2>/dev/null || echo "-lgomp")
+# Override: OMP_LIB=-lomp make test  (for LLVM libomp)
+
 test: $(LIB_DIR)/libarcflare_c.a
-	go test -v ./...
+	CGO_LDFLAGS="-L$(shell pwd)/lib -larcflare_c -lstdc++ -lm $(OMP_LIB)" go test -v ./...
 
 clean:
 	rm -rf $(BUILD_DIR) $(LIB_DIR)

@@ -1,5 +1,26 @@
 use std::path::PathBuf;
 
+/// `root` 以下を再帰探索して `filename` を含む最初のディレクトリを返す。
+/// 外部コマンドに依存しないため Windows / 最小 CI コンテナでも動作する。
+fn find_lib_recursive(root: &PathBuf, filename: &str) -> Option<PathBuf> {
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().map(|n| n == filename).unwrap_or(false) {
+                return path.parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let c_sdk = manifest.join("../../c");
@@ -32,18 +53,8 @@ fn main() {
     }
 
     if !found {
-        // フォールバック: cmake が生成したビルドディレクトリ全体を再帰探索
-        let output = std::process::Command::new("find")
-            .args([dst.to_str().unwrap(), "-name", "libarcflare_c.a"])
-            .output()
-            .expect("find command failed");
-        let found_path = String::from_utf8_lossy(&output.stdout);
-        let found_path = found_path.trim();
-        if !found_path.is_empty() {
-            let lib_dir = PathBuf::from(found_path)
-                .parent()
-                .unwrap()
-                .to_path_buf();
+        // フォールバック: std::fs による再帰探索 (外部コマンド非依存)
+        if let Some(lib_dir) = find_lib_recursive(&dst, "libarcflare_c.a") {
             println!("cargo:rustc-link-search=native={}", lib_dir.display());
         } else {
             // 最終フォールバック: 既存の _build/ ディレクトリ

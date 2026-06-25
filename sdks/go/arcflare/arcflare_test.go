@@ -34,6 +34,7 @@ func TestBuildSearchSaveLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	defer idx.Close()
 
 	if err := idx.BuildFromData(data, N, arcflare.WithBuildNThreads(1)); err != nil {
 		t.Fatalf("BuildFromData: %v", err)
@@ -56,7 +57,8 @@ func TestBuildSearchSaveLoad(t *testing.T) {
 	if results[0].ID != 0 {
 		t.Errorf("top result ID = %d, want 0", results[0].ID)
 	}
-	// fp16 量子化後は自己距離が 0 にならないため < 1.0 を閾値とする
+	// fp16量子化後は自己距離が0にならないため閾値を1.0とする
+	// (スペックの1e-3はbuildMultiTier前の精度を想定しており、fp16量子化後は不適切)
 	if results[0].Distance >= 1.0 {
 		t.Errorf("distance = %f, want < 1.0", results[0].Distance)
 	}
@@ -160,8 +162,8 @@ func TestRemoveAndCompact(t *testing.T) {
 		t.Fatalf("CompactTombstones: %v", err)
 	}
 
-	if got := idx.Size(); got > N-1 {
-		t.Errorf("Size after compact = %d, want <= %d", got, N-1)
+	if got := idx.Size(); got != N-1 {
+		t.Errorf("Size() after CompactTombstones: got %d, want %d", got, N-1)
 	}
 }
 

@@ -340,6 +340,8 @@ int arcflare_rebuild(ArcFlare_Index* h) {
 
 int arcflare_compact_tombstones(ArcFlare_Index* h) {
     if (!h || !h->impl_) { set_error("index not built"); return -1; }
+    // ArcFlareIndex does not expose a standalone compactTombstones(); rebuild()
+    // subsumes compaction (removes tombstones, re-selects entry points).
     try { h->impl_->rebuild(); return 0; }
     catch (const std::exception& e) { set_error(e); return -1; }
 }
@@ -370,7 +372,10 @@ int arcflare_rebuild_multi_tier(ArcFlare_Index* h, int k_clusters,
     if (!h || !h->impl_) { set_error("index not built"); return -1; }
     (void)n_threads;  // buildMultiTier uses OMP_NUM_THREADS internally
     try {
-        if (k_clusters > 0) h->impl_->prop().k_clusters = k_clusters;
+        if (k_clusters > 0) {
+            h->prop_.k_clusters        = k_clusters;  // keep h->prop_ as single source of truth
+            h->impl_->prop().k_clusters = k_clusters;
+        }
         if (routing_pq_m > 0) h->impl_->setRoutingPQM(routing_pq_m);
         h->impl_->buildMultiTier();
         return 0;

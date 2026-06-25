@@ -5,6 +5,15 @@
 extern "C" {
 #endif
 
+/*
+ * Thread safety:
+ *   ArcFlare_Index uses std::shared_mutex internally.
+ *   Read operations (arcflare_search, arcflare_search_batch, arcflare_size)
+ *   are safe to call concurrently from multiple threads.
+ *   Write operations (arcflare_insert, arcflare_insert_batch, arcflare_build_*,
+ *   arcflare_rebuild*, arcflare_remove, arcflare_compact_tombstones) acquire
+ *   an exclusive lock and may block concurrent readers.
+ */
 typedef struct ArcFlare_Index ArcFlare_Index;
 
 typedef struct {
@@ -68,6 +77,11 @@ int arcflare_insert_batch(ArcFlare_Index* idx,
                            const float* data, int n, int n_threads);
 int arcflare_insert(ArcFlare_Index* idx, const float* vec, uint32_t* id_out);
 int arcflare_build_multi_tier(ArcFlare_Index* idx, int routing_pq_m);
+/* Build SQ4/SQ2 quantisation tiers.
+ * NOTE: Currently equivalent to arcflare_build_multi_tier() — all tiers
+ * including SQ8 are encoded.  SQ4/SQ2-only construction is planned for a
+ * future release.
+ */
 int arcflare_build_sq4sq2_only(ArcFlare_Index* idx);
 int arcflare_encode_new_node(ArcFlare_Index* idx, uint32_t new_id);
 

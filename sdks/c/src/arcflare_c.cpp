@@ -17,6 +17,7 @@
 #include <omp.h>
 #endif
 
+#include <atomic>
 #include <algorithm>
 #include <filesystem>
 #include <limits>
@@ -212,8 +213,9 @@ int arcflare_build_multi_tier(ArcFlare_Index* h, int routing_pq_m) {
 
 int arcflare_build_sq4sq2_only(ArcFlare_Index* h) {
     if (!h || !h->impl_) { set_error("index not built"); return -1; }
-    // buildSQ4SQ2Only() is available only in branches with SQ4/SQ2 support.
-    // Fall back to buildMultiTier() which encodes all tiers including SQ8.
+    // NOTE: Currently equivalent to arcflare_build_multi_tier() — all tiers
+    // including SQ8 are encoded.  SQ4/SQ2-only construction is planned for a
+    // future release.
     try { h->impl_->buildMultiTier(); return 0; }
     catch (const std::exception& e) { set_error(e); return -1; }
 }
@@ -289,23 +291,34 @@ int arcflare_search_batch(ArcFlare_Index* h, const float* queries, int nq,
 
 #ifdef _OPENMP
         const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        std::atomic<int> omp_err{0};
+        std::string omp_err_msg;
         #pragma omp parallel num_threads(nt)
         {
             ArcFlare::SearchContext ctx;
             #pragma omp for schedule(dynamic, 4)
             for (int qi = 0; qi < nq; ++qi) {
-                std::vector<float> qvec(queries + static_cast<size_t>(qi) * d,
-                                        queries + static_cast<size_t>(qi) * d + d);
-                auto res = h->impl_->search(qvec, sp, ctx);
-                ArcFlare_SearchResult* row = results_out + static_cast<size_t>(qi) * k;
-                for (int i = 0; i < k; ++i) {
-                    row[i] = (i < static_cast<int>(res.size()))
-                        ? ArcFlare_SearchResult{res[static_cast<size_t>(i)].id,
-                                                res[static_cast<size_t>(i)].distance}
-                        : ArcFlare_SearchResult{UINT32_MAX, inf};
+                if (omp_err.load(std::memory_order_relaxed)) continue;
+                try {
+                    std::vector<float> qvec(queries + static_cast<size_t>(qi) * d,
+                                            queries + static_cast<size_t>(qi) * d + d);
+                    auto res = h->impl_->search(qvec, sp, ctx);
+                    ArcFlare_SearchResult* row = results_out + static_cast<size_t>(qi) * k;
+                    for (int i = 0; i < k; ++i) {
+                        row[i] = (i < static_cast<int>(res.size()))
+                            ? ArcFlare_SearchResult{res[static_cast<size_t>(i)].id,
+                                                    res[static_cast<size_t>(i)].distance}
+                            : ArcFlare_SearchResult{UINT32_MAX, inf};
+                    }
+                } catch (const std::exception& ex) {
+                    if (!omp_err.exchange(1)) {
+                        #pragma omp critical
+                        omp_err_msg = ex.what();
+                    }
                 }
             }
         }
+        if (omp_err.load()) { set_error(omp_err_msg.c_str()); return -1; }
 #else
         (void)n_threads;
         ArcFlare::SearchContext ctx;

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <random>
 #include <vector>
+#include <unistd.h>
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -107,7 +108,9 @@ int main() {
 
     // ── 4. save / load ───────────────────────────────────────────────────────
     printf("[4] arcflare_save + arcflare_load ...\n");
-    const char* save_dir = "/tmp/arcflare_c_test";
+    char tmp_template[] = "/tmp/arcflare_c_test_XXXXXX";
+    const char* save_dir = mkdtemp(tmp_template);
+    if (!save_dir) { fprintf(stderr, "FAIL: mkdtemp failed\n"); arcflare_free(idx); return 1; }
     CHECK(arcflare_save(idx, save_dir));
     arcflare_free(idx);
     idx = nullptr;
@@ -143,6 +146,9 @@ int main() {
     printf("    size after remove: %zu  OK\n", sz_after);
 
     arcflare_free(idx2);
+
+    // cleanup temp dir
+    std::filesystem::remove_all(save_dir);
 
     printf("\nAll C API tests passed!\n");
     return 0;

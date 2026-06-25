@@ -582,6 +582,21 @@ private:
         }
     }
 
+    // 32-way batch SQ4: AVX512VNNI native 32 acc zmm (q_sum once, qv reloaded per iter);
+    // AVX2: 4×8-way. Halves flush count vs 16x (M=96: 6→3 flushes, M=128: 8→4 flushes).
+    void sq4Dist32x(const uint32_t ids[32], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[32]) const {
+        const uint8_t* xcs[32];
+        for (int k = 0; k < 32; ++k)
+            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+        int32_t dots[32] = {};
+        dot_q_sq4_32x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 32; ++k) {
+            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
     // 32-way batch SQ2: native dot_q_sq2_32x kernel (VNNI: 2×16-way;
     // AVX2: 4×8-way internally).
     void sq2Dist32x(const uint32_t ids[32], const int8_t* q_i8,

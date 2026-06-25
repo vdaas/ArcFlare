@@ -1014,6 +1014,81 @@ inline void dot_q_sq4_16x(const int8_t* __restrict__ q_i8,
 #endif
 }
 
+// ── SQ4 32-way ───────────────────────────────────────────────────────────────
+// VNNI: native 32 acc zmm — all 32 zmm registers used; qv reloaded per iter (~1-2 spills,
+//   cache-hit), q_sum computed once. Halves flush count vs 16x.
+// AVX2: 4×8-way (ymm file too small for native 32-way).
+
+inline void dot_q_sq4_32x(const int8_t* __restrict__ q_i8,
+                            const uint8_t* const* __restrict__ xcs,
+                            int D, int32_t dots[32]) {
+#if defined(__AVX512VNNI__)
+    const int stride = (D + 1) / 2;
+    int32_t q_sum = 0;
+    for (int d = 0; d < D; ++d) q_sum += (int32_t)q_i8[d];
+    __m512i a0 =_mm512_setzero_si512(), a1 =_mm512_setzero_si512();
+    __m512i a2 =_mm512_setzero_si512(), a3 =_mm512_setzero_si512();
+    __m512i a4 =_mm512_setzero_si512(), a5 =_mm512_setzero_si512();
+    __m512i a6 =_mm512_setzero_si512(), a7 =_mm512_setzero_si512();
+    __m512i a8 =_mm512_setzero_si512(), a9 =_mm512_setzero_si512();
+    __m512i a10=_mm512_setzero_si512(), a11=_mm512_setzero_si512();
+    __m512i a12=_mm512_setzero_si512(), a13=_mm512_setzero_si512();
+    __m512i a14=_mm512_setzero_si512(), a15=_mm512_setzero_si512();
+    __m512i a16=_mm512_setzero_si512(), a17=_mm512_setzero_si512();
+    __m512i a18=_mm512_setzero_si512(), a19=_mm512_setzero_si512();
+    __m512i a20=_mm512_setzero_si512(), a21=_mm512_setzero_si512();
+    __m512i a22=_mm512_setzero_si512(), a23=_mm512_setzero_si512();
+    __m512i a24=_mm512_setzero_si512(), a25=_mm512_setzero_si512();
+    __m512i a26=_mm512_setzero_si512(), a27=_mm512_setzero_si512();
+    __m512i a28=_mm512_setzero_si512(), a29=_mm512_setzero_si512();
+    __m512i a30=_mm512_setzero_si512(), a31=_mm512_setzero_si512();
+    int bi = 0;
+    for (; bi + 32 <= stride; bi += 32) {
+        __m512i qv = _mm512_loadu_si512((const __m512i*)(q_i8 + bi * 2));
+#define _SQ4V32(A,V) A = _mm512_dpbusd_epi32(A, _af_sq4_nib512(xcs[V] + bi), qv)
+        _SQ4V32(a0, 0); _SQ4V32(a1, 1); _SQ4V32(a2, 2); _SQ4V32(a3, 3);
+        _SQ4V32(a4, 4); _SQ4V32(a5, 5); _SQ4V32(a6, 6); _SQ4V32(a7, 7);
+        _SQ4V32(a8, 8); _SQ4V32(a9, 9); _SQ4V32(a10,10); _SQ4V32(a11,11);
+        _SQ4V32(a12,12); _SQ4V32(a13,13); _SQ4V32(a14,14); _SQ4V32(a15,15);
+        _SQ4V32(a16,16); _SQ4V32(a17,17); _SQ4V32(a18,18); _SQ4V32(a19,19);
+        _SQ4V32(a20,20); _SQ4V32(a21,21); _SQ4V32(a22,22); _SQ4V32(a23,23);
+        _SQ4V32(a24,24); _SQ4V32(a25,25); _SQ4V32(a26,26); _SQ4V32(a27,27);
+        _SQ4V32(a28,28); _SQ4V32(a29,29); _SQ4V32(a30,30); _SQ4V32(a31,31);
+#undef _SQ4V32
+    }
+    dots[0] =_af_hsum_si512(a0);  dots[1] =_af_hsum_si512(a1);
+    dots[2] =_af_hsum_si512(a2);  dots[3] =_af_hsum_si512(a3);
+    dots[4] =_af_hsum_si512(a4);  dots[5] =_af_hsum_si512(a5);
+    dots[6] =_af_hsum_si512(a6);  dots[7] =_af_hsum_si512(a7);
+    dots[8] =_af_hsum_si512(a8);  dots[9] =_af_hsum_si512(a9);
+    dots[10]=_af_hsum_si512(a10); dots[11]=_af_hsum_si512(a11);
+    dots[12]=_af_hsum_si512(a12); dots[13]=_af_hsum_si512(a13);
+    dots[14]=_af_hsum_si512(a14); dots[15]=_af_hsum_si512(a15);
+    dots[16]=_af_hsum_si512(a16); dots[17]=_af_hsum_si512(a17);
+    dots[18]=_af_hsum_si512(a18); dots[19]=_af_hsum_si512(a19);
+    dots[20]=_af_hsum_si512(a20); dots[21]=_af_hsum_si512(a21);
+    dots[22]=_af_hsum_si512(a22); dots[23]=_af_hsum_si512(a23);
+    dots[24]=_af_hsum_si512(a24); dots[25]=_af_hsum_si512(a25);
+    dots[26]=_af_hsum_si512(a26); dots[27]=_af_hsum_si512(a27);
+    dots[28]=_af_hsum_si512(a28); dots[29]=_af_hsum_si512(a29);
+    dots[30]=_af_hsum_si512(a30); dots[31]=_af_hsum_si512(a31);
+    for (; bi < stride; ++bi) {
+        const int db = bi * 2;
+        for (int v = 0; v < 32; ++v) {
+            dots[v] += (int)(xcs[v][bi] & 0x0F) * (int32_t)q_i8[db];
+            if (db + 1 < D) dots[v] += (int)(xcs[v][bi] >> 4) * (int32_t)q_i8[db + 1];
+        }
+    }
+    const int32_t corr = 8 * q_sum;
+    for (int v = 0; v < 32; ++v) dots[v] -= corr;
+#else
+    dot_q_sq4_8x(q_i8, xcs,      D, dots);
+    dot_q_sq4_8x(q_i8, xcs + 8,  D, dots + 8);
+    dot_q_sq4_8x(q_i8, xcs + 16, D, dots + 16);
+    dot_q_sq4_8x(q_i8, xcs + 24, D, dots + 24);
+#endif
+}
+
 // ── SQ2 8-way ────────────────────────────────────────────────────────────────
 // VNNI: dot(q, code_u8) * 2 - 3*q_sum. code ∈ [0,3] unsigned.
 // AVX2: loads 4 query blocks (xa..xd) once per 64-dim iteration, shared across 8 vectors.

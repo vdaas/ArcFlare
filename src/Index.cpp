@@ -2767,23 +2767,32 @@ seeds_done:
                             __builtin_prefetch(p + 64 * cl, 0, 1);
                     }
                 };
-                uint32_t sq4_batch[16]; int sq4_bcnt = 0;
-                float sq4_d16[16];
+                uint32_t sq4_batch[32]; int sq4_bcnt = 0;
+                float sq4_d32[32];
                 auto flush_sq4 = [&]() __attribute__((always_inline)) {
-                    sq4Dist16x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d16);
-                    lp.insert8(sq4_batch,     sq4_d16);
-                    lp.insert8(sq4_batch + 8, sq4_d16 + 8);
+                    sq4Dist32x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d32);
+                    lp.insert8(sq4_batch,      sq4_d32);
+                    lp.insert8(sq4_batch + 8,  sq4_d32 + 8);
+                    lp.insert8(sq4_batch + 16, sq4_d32 + 16);
+                    lp.insert8(sq4_batch + 24, sq4_d32 + 24);
                     sq4_bcnt = 0;
                 };
                 auto sq4_tail = [&]() __attribute__((always_inline)) {
-                    if (sq4_bcnt >= 8) {
-                        float sq4_d8[8];
-                        sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
-                        lp.insert8(sq4_batch, sq4_d8);
-                        for (int k = 8; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
-                    } else {
-                        for (int k = 0; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
+                    int k = 0;
+                    if (sq4_bcnt - k >= 16) {
+                        float sq4_d16[16];
+                        sq4Dist16x(sq4_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d16);
+                        lp.insert8(sq4_batch + k,     sq4_d16);
+                        lp.insert8(sq4_batch + k + 8, sq4_d16 + 8);
+                        k += 16;
                     }
+                    if (sq4_bcnt - k >= 8) {
+                        float sq4_d8[8];
+                        sq4Dist8x(sq4_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
+                        lp.insert8(sq4_batch + k, sq4_d8);
+                        k += 8;
+                    }
+                    for (; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
                 };
                 // SQ4 RPQ top-K pre-filter: rank unvisited neighbors by RPQ, eval SQ4 for top-K only.
                 // Uses beam_rpq_filter_k parameter. Reduces SQ4 DRAM by ~(sq4_cnt-K)/sq4_cnt.
@@ -2836,7 +2845,7 @@ seeds_done:
                             if (ni + SQ4_PFAH < filter_k)
                                 prefetch_sq4(pass_buf[ni + SQ4_PFAH]);
                             sq4_batch[sq4_bcnt++] = pass_buf[ni];
-                            if (sq4_bcnt == 16) flush_sq4();
+                            if (sq4_bcnt == 32) flush_sq4();
                         }
                         sq4_tail();
                         continue;
@@ -2854,7 +2863,7 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq4_batch[sq4_bcnt++] = u;
-                    if (sq4_bcnt == 16) flush_sq4();
+                    if (sq4_bcnt == 32) flush_sq4();
                 }
                 sq4_tail();
                 continue;

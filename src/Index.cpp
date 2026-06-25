@@ -2366,10 +2366,9 @@ seeds_done:
                     }
                 }
                 if (use_packed)         graph_->prefetchPackedNode(nxt);
-                else if (use_fp16_beam) graph_->prefetchNeighborsFull(nxt);
-                else                    graph_->prefetchNeighbors(nxt);
-                // fp16 beam: also issue second-level neighbor-list lookahead (4 lines each).
-                if (use_fp16_beam) {
+                else                    graph_->prefetchNeighborsFull(nxt);
+                // All non-packed beams: second-level neighbor-list lookahead (4 lines each).
+                if (!use_packed) {
                     for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
                         if (!BeamPool::checked(lp.data_[p].id)) {
                             graph_->prefetchNeighborsFull(BeamPool::rawid(lp.data_[p].id));
@@ -2703,8 +2702,6 @@ seeds_done:
                         const int8_t* p = sq8_codes_.data() + (size_t)id * sq8_dim_align_;
                         for (int cl = 0; cl < sq8_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
-                        __builtin_prefetch(&sq8_norm_[id], 0, 1);
-                        __builtin_prefetch(&sq8_max_[id], 0, 1);
                     }
                 };
                 for (int pf = 0; pf < SQ8_PFAH && (size_t)pf < sq8_cnt; ++pf)
@@ -2753,8 +2750,6 @@ seeds_done:
                         const uint8_t* p = sq4_codes_.data() + (size_t)id * sq4_stride_;
                         for (int cl = 0; cl < sq4_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
-                        __builtin_prefetch(&sq4_norm_[id], 0, 1);
-                        __builtin_prefetch(&sq4_max_[id],  0, 1);
                     }
                 };
                 uint32_t sq4_batch[16]; int sq4_bcnt = 0;
@@ -2765,6 +2760,74 @@ seeds_done:
                     lp.insert8(sq4_batch + 8, sq4_d16 + 8);
                     sq4_bcnt = 0;
                 };
+                auto sq4_tail = [&]() __attribute__((always_inline)) {
+                    if (sq4_bcnt >= 8) {
+                        float sq4_d8[8];
+                        sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
+                        lp.insert8(sq4_batch, sq4_d8);
+                        for (int k = 8; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
+                    } else {
+                        for (int k = 0; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
+                    }
+                };
+                // SQ4 RPQ top-K pre-filter: rank unvisited neighbors by RPQ, eval SQ4 for top-K only.
+                // Uses beam_rpq_filter_k parameter. Reduces SQ4 DRAM by ~(sq4_cnt-K)/sq4_cnt.
+                // All unvisited neighbors are marked visited (prevents re-visits, same as fp16 filter).
+                const int sq4_rpqk = params.beam_rpq_filter_k;
+                const bool do_sq4_rpq_filter = (sq4_rpqk > 0 &&
+                                                 need_routing_lut &&
+                                                 graph_->hasRoutingPQ() &&
+                                                 (int)sq4_cnt > sq4_rpqk);
+                if (do_sq4_rpq_filter) {
+                    const uint8_t* xrpq = graph_->rpqBlocks(x);
+                    if (xrpq) {
+                        const size_t   rpq_blk_bytes = graph_->rpqBlockBytes();
+                        const uint32_t rpq_nblk      = graph_->rpqNumBlocks(x);
+                        const bool     rpq_fused     = graph_->rpqFusedNorm();
+                        const uint32_t sq4_nblk = (uint32_t)((sq4_cnt + 15) / 16);
+                        const uint32_t nblk = std::min(rpq_nblk, sq4_nblk);
+                        // Collect all unvisited candidates with RPQ estimates into rpq_cands.
+                        std::pair<float, uint32_t> rpq_cands[256];
+                        int rpq_cnt = 0;
+                        alignas(64) float bip[16];
+                        for (uint32_t b = 0; b < nblk; ++b) {
+                            gpq4_batch_ip(xrpq + (size_t)b * rpq_blk_bytes, ctx.batch_lut, bip);
+                            const uint32_t cnt = (uint32_t)std::min<size_t>(16, sq4_cnt - (size_t)b * 16);
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                uint32_t u = sq4_ids[b * 16 + i];
+                                if (u >= N) [[unlikely]] continue;
+                                if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                                if (is_visited(u)) continue;
+                                mark_visited(u);
+                                const float rpq_est = use_dist_lut ? bip[i]
+                                    : (q_ns_batch + (rpq_fused
+                                        ? graph_->rpqBlockNorm(xrpq + (size_t)b * rpq_blk_bytes, (int)i)
+                                        : routing_pq_norm_sq_[u]) - 2.0f * bip[i]);
+                                rpq_cands[rpq_cnt++] = {rpq_est, u};
+                            }
+                        }
+                        // nth_element selects top-K by RPQ score; O(n) with no full sort.
+                        const int filter_k = std::min(sq4_rpqk, rpq_cnt);
+                        if (rpq_cnt > filter_k)
+                            std::nth_element(rpq_cands, rpq_cands + filter_k, rpq_cands + rpq_cnt,
+                                             [](const auto& a, const auto& b){ return a.first < b.first; });
+                        // Build pass_buf from top-K, then SQ4 eval with PFAH prefetch.
+                        uint32_t pass_buf[256];
+                        for (int ni = 0; ni < filter_k; ++ni)
+                            pass_buf[ni] = rpq_cands[ni].second;
+                        for (int pf = 0; pf < SQ4_PFAH && pf < filter_k; ++pf)
+                            prefetch_sq4(pass_buf[pf]);
+                        for (int ni = 0; ni < filter_k; ++ni) {
+                            if (ni + SQ4_PFAH < filter_k)
+                                prefetch_sq4(pass_buf[ni + SQ4_PFAH]);
+                            sq4_batch[sq4_bcnt++] = pass_buf[ni];
+                            if (sq4_bcnt == 16) flush_sq4();
+                        }
+                        sq4_tail();
+                        continue;
+                    }
+                }
+                // Standard SQ4 path (filter disabled or no RPQ blocks): processes all unvisited neighbors.
                 for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
                     prefetch_sq4(sq4_ids[pf]);
                 for (size_t ni = 0; ni < sq4_cnt; ++ni) {
@@ -2778,14 +2841,7 @@ seeds_done:
                     sq4_batch[sq4_bcnt++] = u;
                     if (sq4_bcnt == 16) flush_sq4();
                 }
-                if (sq4_bcnt >= 8) {
-                    float sq4_d8[8];
-                    sq4Dist8x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
-                    lp.insert8(sq4_batch, sq4_d8);
-                    for (int k = 8; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
-                } else {
-                    for (int k = 0; k < sq4_bcnt; ++k) lp.insert(sq4_batch[k], sq4_dist1(sq4_batch[k]));
-                }
+                sq4_tail();
                 continue;
             }
 
@@ -2802,8 +2858,6 @@ seeds_done:
                         const uint8_t* p = sq2_codes_.data() + (size_t)id * sq2_stride_;
                         for (int cl = 0; cl < sq2_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
-                        __builtin_prefetch(&sq2_norm_[id], 0, 1);
-                        __builtin_prefetch(&sq2_max_[id],  0, 1);
                     }
                 };
                 for (int pf = 0; pf < SQ2_PFAH && (size_t)pf < sq2_cnt; ++pf)

@@ -1,5 +1,6 @@
 [workspace]
 members = [
     "arcflare-sys",
+    "arcflare",
 ]
 resolver = "2"

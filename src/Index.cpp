@@ -1429,12 +1429,27 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     auto& results = ctx.results;
 
     // --- Phase 4: Visited set initialisation ---
-    ctx.vis.assign((N + 63) / 64, 0ULL);
+    // Lazy clear: zero only words touched by the previous query instead of memset-ing the full bitmap.
+    // vis_list holds every node ID marked during the previous query.  We clear whole words (not single
+    // bits) because a word contains ≤64 nodes and clearing it is idempotent when the same word appears
+    // multiple times in vis_list.  Fallback: if the bitmap is being grown (first query or N changed)
+    // assign() initialises it to zero and we skip the lazy path.
+    {
+        const size_t vis_words = (static_cast<size_t>(N) + 63) / 64;
+        if (ctx.vis.size() != vis_words) {
+            ctx.vis.assign(vis_words, 0ULL);
+        } else {
+            for (uint32_t id : ctx.vis_list) ctx.vis[id >> 6] = 0ULL;
+        }
+        ctx.vis_list.clear();
+        if (ctx.vis_list.capacity() < 16384) ctx.vis_list.reserve(16384);
+    }
     auto is_visited = [&](uint32_t id) -> bool {
         return (ctx.vis[id >> 6] >> (id & 63)) & 1ULL;
     };
     auto mark_visited = [&](uint32_t id) {
         ctx.vis[id >> 6] |= 1ULL << (id & 63);
+        ctx.vis_list.push_back(id);
     };
     float d_k = std::numeric_limits<float>::infinity();
 

@@ -343,6 +343,7 @@ struct SearchContext {
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
+    std::vector<uint32_t>   vis_list;        // dirty node IDs — lazy-clear instead of full memset per query
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch
 };
 

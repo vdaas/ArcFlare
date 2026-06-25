@@ -2721,14 +2721,33 @@ seeds_done:
                 };
                 for (int pf = 0; pf < SQ8_PFAH && (size_t)pf < sq8_cnt; ++pf)
                     prefetch_sq8(sq8_ids[pf]);
-                // Batch pool: accumulate unvisited nodes; flush every 16 with sq8Dist16x.
-                uint32_t sq8_batch[16]; int sq8_bcnt = 0;
-                float sq8_d16[16];
+                // Batch pool: accumulate unvisited nodes; flush every 32 with sq8Dist32x.
+                uint32_t sq8_batch[32]; int sq8_bcnt = 0;
+                float sq8_d32[32];
                 auto flush_sq8 = [&]() __attribute__((always_inline)) {
-                    sq8Dist16x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d16);
-                    lp.insert8(sq8_batch,     sq8_d16);
-                    lp.insert8(sq8_batch + 8, sq8_d16 + 8);
+                    sq8Dist32x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d32);
+                    lp.insert8(sq8_batch,      sq8_d32);
+                    lp.insert8(sq8_batch +  8, sq8_d32 +  8);
+                    lp.insert8(sq8_batch + 16, sq8_d32 + 16);
+                    lp.insert8(sq8_batch + 24, sq8_d32 + 24);
                     sq8_bcnt = 0;
+                };
+                auto sq8_tail = [&]() __attribute__((always_inline)) {
+                    int k = 0;
+                    if (sq8_bcnt - k >= 16) {
+                        float sq8_d16[16];
+                        sq8Dist16x(sq8_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d16);
+                        lp.insert8(sq8_batch + k,     sq8_d16);
+                        lp.insert8(sq8_batch + k + 8, sq8_d16 + 8);
+                        k += 16;
+                    }
+                    if (sq8_bcnt - k >= 8) {
+                        float sq8_d8[8];
+                        sq8Dist8x(sq8_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d8);
+                        lp.insert8(sq8_batch + k, sq8_d8);
+                        k += 8;
+                    }
+                    for (; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
                 };
                 for (size_t ni = 0; ni < sq8_cnt; ++ni) {
                     if (ni + SQ8_PFAH < sq8_cnt)
@@ -2739,16 +2758,9 @@ seeds_done:
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq8_batch[sq8_bcnt++] = u;
-                    if (sq8_bcnt == 16) flush_sq8();
+                    if (sq8_bcnt == 32) flush_sq8();
                 }
-                if (sq8_bcnt >= 8) {
-                    float sq8_d8[8];
-                    sq8Dist8x(sq8_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq8_d8);
-                    lp.insert8(sq8_batch, sq8_d8);
-                    for (int k = 8; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
-                } else {
-                    for (int k = 0; k < sq8_bcnt; ++k) lp.insert(sq8_batch[k], sq8_dist1(sq8_batch[k]));
-                }
+                sq8_tail();
                 continue;
             }
 
@@ -2907,13 +2919,22 @@ seeds_done:
                     sq2_batch[sq2_bcnt++] = u;
                     if (sq2_bcnt == 32) flush_sq2();
                 }
-                if (sq2_bcnt >= 8) {
-                    float sq2_d8[8];
-                    sq2Dist8x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
-                    lp.insert8(sq2_batch, sq2_d8);
-                    for (int k = 8; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
-                } else {
-                    for (int k = 0; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
+                {
+                    int k = 0;
+                    if (sq2_bcnt - k >= 16) {
+                        float sq2_d16[16];
+                        sq2Dist16x(sq2_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d16);
+                        lp.insert8(sq2_batch + k,     sq2_d16);
+                        lp.insert8(sq2_batch + k + 8, sq2_d16 + 8);
+                        k += 16;
+                    }
+                    if (sq2_bcnt - k >= 8) {
+                        float sq2_d8[8];
+                        sq2Dist8x(sq2_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
+                        lp.insert8(sq2_batch + k, sq2_d8);
+                        k += 8;
+                    }
+                    for (; k < sq2_bcnt; ++k) lp.insert(sq2_batch[k], sq2_dist1(sq2_batch[k]));
                 }
                 continue;
             }

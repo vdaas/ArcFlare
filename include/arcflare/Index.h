@@ -525,6 +525,15 @@ private:
         }
     }
 
+    // 32-way batch SQ8: 2×sq8Dist16x (acc+ssy = 2 zmm/vector ×32 = 64 zmm needed,
+    // exceeds the 32 physical zmm; native 32x is impossible).
+    // Halves flush count vs 16x: M=96 6→3 flushes, M=128 8→4 flushes.
+    void sq8Dist32x(const uint32_t ids[32], const int8_t* q_i8,
+                    float max_q, float q_nsq, float dists[32]) const {
+        sq8Dist16x(ids,      q_i8, max_q, q_nsq, dists);
+        sq8Dist16x(ids + 16, q_i8, max_q, q_nsq, dists + 16);
+    }
+
     // Approximate squared-L2 from int8-encoded query to a SQ4-quantised node.
     float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
@@ -562,6 +571,21 @@ private:
         int32_t dots[8] = {};
         dot_q_sq2_8x(q_i8, xcs, d_eff_, dots);
         for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
+            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 16-way batch SQ2: native dot_q_sq2_16x kernel (VNNI: 16 acc zmm;
+    // AVX2: 2×8-way internally).
+    void sq2Dist16x(const uint32_t ids[16], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[16]) const {
+        const uint8_t* xcs[16];
+        for (int k = 0; k < 16; ++k)
+            xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
+        int32_t dots[16] = {};
+        dot_q_sq2_16x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 16; ++k) {
             float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
             dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
         }

@@ -68,9 +68,10 @@ fn test_search_batch() {
         assert_eq!(
             results[qi * K as usize].id,
             qi as u32,
-            "query {} top-1 should be id {}",
+            "query {} top-1 should be id {}, got {}",
             qi,
-            qi
+            qi,
+            results[qi * K as usize].id
         );
     }
 }
@@ -99,6 +100,7 @@ fn test_search_batch_into() {
     )
     .unwrap();
     assert_eq!(out.len(), NQ as usize * K as usize);
+    assert!(out[0].id < N as u32, "top-1 id should be a valid index");
 }
 
 #[test]

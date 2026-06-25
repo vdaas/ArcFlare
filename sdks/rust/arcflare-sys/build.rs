@@ -77,10 +77,18 @@ fn main() {
     // libomp provides __kmpc_* symbols on both Linux and macOS.
     println!("cargo:rustc-link-lib=omp");
     // Also add LLVM libomp search path on Linux
-    if !cfg!(target_os = "macos") {
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "macos" {
+        let arch =
+            std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_string());
+        let lib_suffix = match arch.as_str() {
+            "aarch64" => "aarch64-linux-gnu",
+            "riscv64" => "riscv64-linux-gnu",
+            _ => "x86_64-linux-gnu",
+        };
+        let arch_lib = format!("/usr/lib/{}", lib_suffix);
         // Try common LLVM libomp locations
         for dir in &[
-            "/usr/lib/x86_64-linux-gnu",
+            arch_lib.as_str(),
             "/usr/lib/llvm-21/lib",
             "/usr/lib/llvm-20/lib",
             "/usr/lib/llvm-19/lib",

@@ -204,6 +204,9 @@ func (idx *Index) BuildFromData(data []float32, n int, opts ...BuildOption) erro
 	if len(data) == 0 || n <= 0 {
 		return nil
 	}
+	if len(data) < n*idx.dim {
+		return fmt.Errorf("arcflare: data length %d < n*dim (%d*%d=%d)", len(data), n, idx.dim, n*idx.dim)
+	}
 	cfg := buildConfig{}
 	for _, o := range opts {
 		o(&cfg)
@@ -223,6 +226,9 @@ func (idx *Index) BuildFromData(data []float32, n int, opts ...BuildOption) erro
 func (idx *Index) InsertBatch(data []float32, n int, opts ...BuildOption) error {
 	if len(data) == 0 || n <= 0 {
 		return nil
+	}
+	if len(data) < n*idx.dim {
+		return fmt.Errorf("arcflare: data length %d < n*dim (%d*%d=%d)", len(data), n, idx.dim, n*idx.dim)
 	}
 	cfg := buildConfig{}
 	for _, o := range opts {
@@ -316,6 +322,9 @@ func (idx *Index) Search(query []float32, opts ...SearchOption) ([]SearchResult,
 	params := defaultSearchParams()
 	for _, o := range opts {
 		o(&params)
+	}
+	if params.K <= 0 {
+		return nil, fmt.Errorf("arcflare: k must be > 0, got %d", params.K)
 	}
 	cparams := params.toCParams()
 	k := params.K
@@ -447,7 +456,7 @@ func (idx *Index) CompactTombstones() error {
 
 // Size はインデックス内のベクトル数を返す。
 func (idx *Index) Size() int {
-	return int(C.arcflare_size((*C.ArcFlare_Index)(idx.ptr)))
+	return int(C.size_t(C.arcflare_size((*C.ArcFlare_Index)(idx.ptr))))
 }
 
 // Dim はインデックスの次元数を返す。
@@ -459,5 +468,6 @@ func (idx *Index) Dim() int {
 func (idx *Index) Close() {
 	idx.once.Do(func() {
 		C.arcflare_free((*C.ArcFlare_Index)(idx.ptr))
+		idx.ptr = nil
 	})
 }

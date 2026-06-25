@@ -3040,12 +3040,23 @@ post_dabs:
     {
         const int nr = static_cast<int>(results.size());
         if (use_fp16_beam) {
-            // fp16 beam: distances already exact fp16 L2²; no recomputation needed.
+            // fp16 beam (use_batch path): distances in results[] are exact fp16 L2²
+            // computed during the beam loop — no recomputation needed.
+            // Non-batch path (d_eff < 128): results[] holds RoutingPQ coarse distances
+            // which may be negative (inner-product based); recompute fp16 L2² here.
             for (int ri = 0; ri < nr; ++ri) {
                 auto& [approx_d, id] = results[ri];
                 if (static_cast<size_t>(id) * Draw + Draw > raw_flat_.size()) continue;
                 if (graph_->isTombstone(static_cast<uint32_t>(id))) continue;
-                final_results.push_back({id, approx_d, approx_d});
+                float exact_d;
+                if (use_batch) {
+                    exact_d = approx_d;  // already fp16 L2² from beam loop
+                } else {
+                    exact_d = l2_sq_f32_fp16(q_ptr,
+                                             raw_flat_.data() + static_cast<size_t>(id) * Draw,
+                                             Draw);
+                }
+                final_results.push_back({id, exact_d, approx_d});
             }
         } else {
             // 4-way batch rerank: amortise query loads across 4 DB vectors per iteration.

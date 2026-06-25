@@ -73,11 +73,25 @@ fn main() {
     println!("cargo:rustc-link-lib=static=arcflare_c");
     println!("cargo:rustc-link-lib=stdc++");
 
-    // OpenMP (Linux: gomp, macOS: omp)
-    if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-lib=omp");
-    } else {
-        println!("cargo:rustc-link-lib=gomp");
+    // OpenMP: C library is compiled with clang/libomp, so always link libomp.
+    // libomp provides __kmpc_* symbols on both Linux and macOS.
+    println!("cargo:rustc-link-lib=omp");
+    // Also add LLVM libomp search path on Linux
+    if !cfg!(target_os = "macos") {
+        // Try common LLVM libomp locations
+        for dir in &[
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/llvm-21/lib",
+            "/usr/lib/llvm-20/lib",
+            "/usr/lib/llvm-19/lib",
+            "/usr/lib/llvm-18/lib",
+        ] {
+            let p = std::path::Path::new(dir);
+            if p.join("libomp.so").exists() || p.join("libomp.a").exists() {
+                println!("cargo:rustc-link-search=native={}", dir);
+                break;
+            }
+        }
     }
 
     // 2. bindgen で bindings.rs を生成

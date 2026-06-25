@@ -33,7 +33,6 @@ target_compile_definitions(arcflare_c PRIVATE
 )
 
 if(OpenMP_CXX_FOUND)
-  target_compile_options(arcflare_c PRIVATE ${OpenMP_CXX_FLAGS})
   target_link_libraries(arcflare_c PUBLIC OpenMP::OpenMP_CXX)
 endif()
 

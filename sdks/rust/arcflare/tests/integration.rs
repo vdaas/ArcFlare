@@ -34,7 +34,8 @@ fn test_build_search_save_load() {
     );
 
     // save / load
-    let dir = format!("/tmp/arcflare_rust_test_{}", std::process::id());
+    let dir = format!("/tmp/arcflare_rust_test_{}_{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos());
     idx.save(&dir).unwrap();
 
     let idx2 = Index::load(&dir).unwrap();

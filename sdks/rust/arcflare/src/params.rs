@@ -25,7 +25,7 @@ impl SearchParamsBuilder {
     pub fn seeds(mut self, v: i32) -> Self                    { self.0.seeds = v; self }
     pub fn n_cluster_seeds(mut self, v: i32) -> Self          { self.0.n_cluster_seeds = v; self }
     pub fn seeds_per_cluster(mut self, v: i32) -> Self        { self.0.seeds_per_cluster = v; self }
-    pub fn seed_cap_topk(mut self, v: i32) -> Self            { self.0.seed_cap_topk = v; self }
+    pub fn seed_cap_topk(mut self, v: bool) -> Self           { self.0.seed_cap_topk = v as i32; self }
     pub fn term_eps(mut self, v: f32) -> Self                 { self.0.term_eps = v; self }
     pub fn term_eps_fp16(mut self, v: f32) -> Self            { self.0.term_eps_fp16 = v; self }
     pub fn cap_cluster_members(mut self, v: i32) -> Self      { self.0.cap_cluster_members = v; self }

@@ -17,12 +17,12 @@ pub struct Index {
     dim: usize,
 }
 
-// SAFETY: ArcFlare_Index is owned by this wrapper (single owner, no aliasing).
-// The underlying C library serializes internal state with a mutex, making
-// shared &Index access from multiple threads safe.
+// SAFETY: ArcFlare_Index は内部に std::shared_mutex を持ち、
+//   読み取り操作 (search, search_batch) は shared_lock で、
+//   書き込み操作 (insert, build, rebuild, remove) は unique_lock で保護されている。
+//   (src/Index.cpp 参照)
+//   複数スレッドから &Index を共有して呼び出すことは安全。
 unsafe impl Send for Index {}
-// SAFETY: All mutating methods take &mut self; &Index is safe to share across threads
-// because the C core protects shared state with internal locking.
 unsafe impl Sync for Index {}
 
 /// Builder for `Index` construction with sensible defaults.
@@ -216,14 +216,7 @@ impl Index {
         if rc != 0 {
             return Err(last_error());
         }
-        // SAFETY: SearchResult and ArcFlare_SearchResult have identical layout:
-        // both are #[repr(C)] with fields (u32, f32) — size 8, align 4.
-        // buf is fully initialized by arcflare_search on success.
-        Ok(unsafe {
-            let len = buf.len();
-            let ptr = buf.as_ptr() as *const SearchResult;
-            std::slice::from_raw_parts(ptr, len).to_vec()
-        })
+        Ok(buf.into_iter().map(|r| SearchResult { id: r.id, distance: r.distance }).collect())
     }
 
     pub fn search_batch(

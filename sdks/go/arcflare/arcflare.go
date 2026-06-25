@@ -2,7 +2,7 @@ package arcflare
 
 /*
 #cgo CFLAGS:  -I${SRCDIR}/../../c/include
-#cgo LDFLAGS: -L${SRCDIR}/lib -larcflare_c -lstdc++ -lm -fopenmp
+#cgo LDFLAGS: -L${SRCDIR}/lib -larcflare_c -lstdc++ -lm -lomp
 #include "arcflare_c.h"
 #include <stdlib.h>
 */
@@ -11,6 +11,7 @@ import "C"
 import (
 	"fmt"
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
@@ -166,8 +167,9 @@ func WithBatchSize(v int) BuildOption     { return func(o *buildConfig) { o.Batc
 
 // Index は ArcFlare インデックスのハンドル。
 type Index struct {
-	ptr unsafe.Pointer
-	dim int
+	ptr  unsafe.Pointer
+	dim  int
+	once sync.Once
 }
 
 func lastError() error {
@@ -199,6 +201,9 @@ func New(opts ...IndexOption) (*Index, error) {
 
 // BuildFromData は tau 較正 + バッチ挿入を行う。BuildMultiTier の前に呼ぶこと。
 func (idx *Index) BuildFromData(data []float32, n int, opts ...BuildOption) error {
+	if len(data) == 0 || n <= 0 {
+		return nil
+	}
 	cfg := buildConfig{}
 	for _, o := range opts {
 		o(&cfg)
@@ -216,6 +221,9 @@ func (idx *Index) BuildFromData(data []float32, n int, opts ...BuildOption) erro
 
 // InsertBatch はインクリメンタルなバッチ挿入を行う (BuildFromData 後に使用)。
 func (idx *Index) InsertBatch(data []float32, n int, opts ...BuildOption) error {
+	if len(data) == 0 || n <= 0 {
+		return nil
+	}
 	cfg := buildConfig{}
 	for _, o := range opts {
 		o(&cfg)
@@ -233,6 +241,9 @@ func (idx *Index) InsertBatch(data []float32, n int, opts ...BuildOption) error 
 
 // Insert は単一ベクトルを挿入し、割り当てられたノード ID を返す。
 func (idx *Index) Insert(vec []float32) (uint32, error) {
+	if len(vec) == 0 {
+		return 0, fmt.Errorf("arcflare: empty vector")
+	}
 	var id C.uint32_t
 	rc := C.arcflare_insert(
 		(*C.ArcFlare_Index)(idx.ptr),
@@ -299,6 +310,9 @@ func Load(dir string) (*Index, error) {
 
 // Search は単一クエリを検索する。
 func (idx *Index) Search(query []float32, opts ...SearchOption) ([]SearchResult, error) {
+	if len(query) == 0 {
+		return nil, fmt.Errorf("arcflare: empty query")
+	}
 	params := defaultSearchParams()
 	for _, o := range opts {
 		o(&params)
@@ -325,6 +339,9 @@ func (idx *Index) Search(query []float32, opts ...SearchOption) ([]SearchResult,
 // queries は nq * dim の連続した float32 スライス。
 // 返り値は nq*k 件の結果 (query i の結果は [i*k : (i+1)*k])。
 func (idx *Index) SearchBatch(queries []float32, nq int, opts ...SearchOption) ([]SearchResult, error) {
+	if len(queries) == 0 || nq <= 0 {
+		return nil, nil
+	}
 	params := defaultSearchParams()
 	for _, o := range opts {
 		o(&params)
@@ -440,8 +457,7 @@ func (idx *Index) Dim() int {
 
 // Close はインデックスを解放する。SetFinalizer でも呼ばれる。
 func (idx *Index) Close() {
-	if idx.ptr != nil {
+	idx.once.Do(func() {
 		C.arcflare_free((*C.ArcFlare_Index)(idx.ptr))
-		idx.ptr = nil
-	}
+	})
 }

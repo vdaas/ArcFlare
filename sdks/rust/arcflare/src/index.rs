@@ -3,6 +3,9 @@ use crate::params::SearchParams;
 use arcflare_sys::*;
 use std::ffi::CString;
 
+/// Same memory layout as `ArcFlare_SearchResult` (`#[repr(C)]`, `{u32, f32}`).
+/// Both types are 8 bytes, align 4 — verified by bindgen layout tests.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SearchResult {
     pub id: u32,
@@ -14,10 +17,61 @@ pub struct Index {
     dim: usize,
 }
 
+// SAFETY: ArcFlare_Index is owned by this wrapper (single owner, no aliasing).
+// The underlying C library serializes internal state with a mutex, making
+// shared &Index access from multiple threads safe.
 unsafe impl Send for Index {}
+// SAFETY: All mutating methods take &mut self; &Index is safe to share across threads
+// because the C core protects shared state with internal locking.
 unsafe impl Sync for Index {}
 
+/// Builder for `Index` construction with sensible defaults.
+pub struct IndexBuilder {
+    dim: usize,
+    alpha: f32,
+    max_edges: i32,
+    angular: bool,
+    k_clusters: i32,
+    n_entry_points: i32,
+    n_cluster_seeds: i32,
+}
+
+impl IndexBuilder {
+    pub fn dim(mut self, v: usize) -> Self { self.dim = v; self }
+    pub fn alpha(mut self, v: f32) -> Self { self.alpha = v; self }
+    pub fn max_edges(mut self, v: i32) -> Self { self.max_edges = v; self }
+    pub fn angular(mut self, v: bool) -> Self { self.angular = v; self }
+    pub fn k_clusters(mut self, v: i32) -> Self { self.k_clusters = v; self }
+    pub fn n_entry_points(mut self, v: i32) -> Self { self.n_entry_points = v; self }
+    pub fn n_cluster_seeds(mut self, v: i32) -> Self { self.n_cluster_seeds = v; self }
+
+    pub fn build(self) -> Result<Index> {
+        Index::new(
+            self.dim as i32,
+            self.alpha,
+            self.max_edges,
+            self.angular,
+            self.k_clusters,
+            self.n_entry_points,
+            self.n_cluster_seeds,
+        )
+    }
+}
+
 impl Index {
+    /// Returns a builder with sensible defaults.
+    pub fn builder() -> IndexBuilder {
+        IndexBuilder {
+            dim: 128,
+            alpha: 1.2,
+            max_edges: 64,
+            angular: false,
+            k_clusters: 256,
+            n_entry_points: 1,
+            n_cluster_seeds: 4,
+        }
+    }
+
     pub fn new(
         dim: i32,
         alpha: f32,
@@ -61,6 +115,12 @@ impl Index {
     }
 
     pub fn insert_batch(&self, data: &[f32], n: i32, n_threads: i32) -> Result<()> {
+        if data.len() != n as usize * self.dim {
+            return Err(Error::DimensionMismatch {
+                expected: self.dim,
+                got: data.len() / (n as usize).max(1),
+            });
+        }
         let rc = unsafe { arcflare_insert_batch(self.ptr, data.as_ptr(), n, n_threads) };
         if rc != 0 {
             return Err(last_error());
@@ -108,7 +168,8 @@ impl Index {
     }
 
     pub fn save(&self, dir: &str) -> Result<()> {
-        let cdir = CString::new(dir).unwrap();
+        let cdir = CString::new(dir)
+            .map_err(|_| Error::C("path contains null byte".into()))?;
         let rc = unsafe { arcflare_save(self.ptr, cdir.as_ptr()) };
         if rc != 0 {
             return Err(last_error());
@@ -117,7 +178,8 @@ impl Index {
     }
 
     pub fn load(dir: &str) -> Result<Self> {
-        let cdir = CString::new(dir).unwrap();
+        let cdir = CString::new(dir)
+            .map_err(|_| Error::C("path contains null byte".into()))?;
         let mut ptr: *mut ArcFlare_Index = std::ptr::null_mut();
         let rc = unsafe { arcflare_load(&mut ptr, cdir.as_ptr()) };
         if rc != 0 {
@@ -131,6 +193,9 @@ impl Index {
     }
 
     pub fn search(&self, query: &[f32], params: &SearchParams) -> Result<Vec<SearchResult>> {
+        if query.len() != self.dim {
+            return Err(Error::DimensionMismatch { expected: self.dim, got: query.len() });
+        }
         let k = params.0.k as usize;
         let mut buf = vec![ArcFlare_SearchResult { id: 0, distance: 0.0 }; k];
         let rc = unsafe {
@@ -145,10 +210,14 @@ impl Index {
         if rc != 0 {
             return Err(last_error());
         }
-        Ok(buf
-            .into_iter()
-            .map(|r| SearchResult { id: r.id, distance: r.distance })
-            .collect())
+        // SAFETY: SearchResult and ArcFlare_SearchResult have identical layout:
+        // both are #[repr(C)] with fields (u32, f32) — size 8, align 4.
+        // buf is fully initialized by arcflare_search on success.
+        Ok(unsafe {
+            let len = buf.len();
+            let ptr = buf.as_ptr() as *const SearchResult;
+            std::slice::from_raw_parts(ptr, len).to_vec()
+        })
     }
 
     pub fn search_batch(
@@ -158,16 +227,26 @@ impl Index {
         n_threads: i32,
         params: &SearchParams,
     ) -> Result<Vec<SearchResult>> {
+        if queries.len() != nq as usize * self.dim {
+            return Err(Error::DimensionMismatch {
+                expected: self.dim,
+                got: queries.len() / (nq as usize).max(1),
+            });
+        }
         let k = params.0.k as usize;
-        let mut buf =
-            vec![ArcFlare_SearchResult { id: 0, distance: 0.0 }; nq as usize * k];
+        let total = nq as usize * k;
+        let mut out = vec![
+            SearchResult { id: 0, distance: 0.0 };
+            total
+        ];
         let rc = unsafe {
             arcflare_search_batch(
                 self.ptr,
                 queries.as_ptr(),
                 nq,
                 &params.0,
-                buf.as_mut_ptr(),
+                // SAFETY: SearchResult and ArcFlare_SearchResult are layout-compatible.
+                out.as_mut_ptr() as *mut ArcFlare_SearchResult,
                 k as i32,
                 n_threads,
             )
@@ -175,31 +254,45 @@ impl Index {
         if rc != 0 {
             return Err(last_error());
         }
-        Ok(buf
-            .into_iter()
-            .map(|r| SearchResult { id: r.id, distance: r.distance })
-            .collect())
+        Ok(out)
     }
 
-    /// Zero-alloc variant: writes into caller-provided buffer.
+    /// Zero-alloc variant: writes results directly into a caller-provided slice.
+    ///
+    /// `out` must have length `nq * params.k`. Use `search_batch` for the
+    /// allocating convenience variant.
     pub fn search_batch_into(
         &self,
         queries: &[f32],
         nq: i32,
         n_threads: i32,
         params: &SearchParams,
-        out: &mut Vec<SearchResult>,
+        out: &mut [SearchResult],
     ) -> Result<()> {
+        if queries.len() != nq as usize * self.dim {
+            return Err(Error::DimensionMismatch {
+                expected: self.dim,
+                got: queries.len() / (nq as usize).max(1),
+            });
+        }
         let k = params.0.k as usize;
-        let mut buf =
-            vec![ArcFlare_SearchResult { id: 0, distance: 0.0 }; nq as usize * k];
+        let expected_out = nq as usize * k;
+        if out.len() != expected_out {
+            return Err(Error::DimensionMismatch {
+                expected: expected_out,
+                got: out.len(),
+            });
+        }
         let rc = unsafe {
             arcflare_search_batch(
                 self.ptr,
                 queries.as_ptr(),
                 nq,
                 &params.0,
-                buf.as_mut_ptr(),
+                // SAFETY: SearchResult and ArcFlare_SearchResult are layout-compatible:
+                // both #[repr(C)] with fields (u32 @ offset 0, f32 @ offset 4), size 8, align 4.
+                // `out` has the exact length the C function will write.
+                out.as_mut_ptr() as *mut ArcFlare_SearchResult,
                 k as i32,
                 n_threads,
             )
@@ -207,8 +300,6 @@ impl Index {
         if rc != 0 {
             return Err(last_error());
         }
-        out.clear();
-        out.extend(buf.into_iter().map(|r| SearchResult { id: r.id, distance: r.distance }));
         Ok(())
     }
 
@@ -295,7 +386,8 @@ impl Index {
     }
 
     pub fn reorder_locality(&self, mode: &str) -> Result<()> {
-        let cmode = CString::new(mode).unwrap();
+        let cmode = CString::new(mode)
+            .map_err(|_| Error::C("mode contains null byte".into()))?;
         let rc = unsafe { arcflare_reorder_locality(self.ptr, cmode.as_ptr()) };
         if rc != 0 {
             return Err(last_error());

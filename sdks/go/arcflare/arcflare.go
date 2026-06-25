@@ -250,6 +250,9 @@ func (idx *Index) Insert(vec []float32) (uint32, error) {
 	if len(vec) == 0 {
 		return 0, fmt.Errorf("arcflare: empty vector")
 	}
+	if len(vec) < idx.dim {
+		return 0, fmt.Errorf("arcflare: vector length %d < dim %d", len(vec), idx.dim)
+	}
 	var id C.uint32_t
 	rc := C.arcflare_insert(
 		(*C.ArcFlare_Index)(idx.ptr),
@@ -354,6 +357,9 @@ func (idx *Index) SearchBatch(queries []float32, nq int, opts ...SearchOption) (
 	params := defaultSearchParams()
 	for _, o := range opts {
 		o(&params)
+	}
+	if params.K <= 0 {
+		return nil, fmt.Errorf("arcflare: k must be > 0, got %d", params.K)
 	}
 	cparams := params.toCParams()
 	k := params.K
@@ -465,6 +471,8 @@ func (idx *Index) Dim() int {
 }
 
 // Close はインデックスを解放する。SetFinalizer でも呼ばれる。
+// Close を呼び出した後は、他のメソッドを呼び出さないこと。
+// Close と他のメソッドの並走は undefined behavior となる。
 func (idx *Index) Close() {
 	idx.once.Do(func() {
 		C.arcflare_free((*C.ArcFlare_Index)(idx.ptr))

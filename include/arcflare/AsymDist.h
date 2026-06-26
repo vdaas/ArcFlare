@@ -593,6 +593,32 @@ inline float sq4_encode_sym(const float* __restrict__ v, uint8_t* __restrict__ o
     return mx;
 }
 
+// Asymmetric SQ4 encoder (min-max range quantization).
+// Encodes v[d] = round((v[d] - min_v) / range * 15), packed as 4+4 nibbles.
+// decode(c) = c * range/15 + min_v,  c ∈ [0,15] (unsigned).
+// Returns {min_v, range = max_v - min_v}.
+// sq4_max_ stores range (not abs-max as in symmetric encoding).
+inline std::pair<float,float> sq4_encode_asym(const float* __restrict__ v,
+                                               uint8_t* __restrict__ out, int D) {
+    float mn = v[0], mx = v[0];
+    for (int i = 1; i < D; ++i) { if (v[i] < mn) mn = v[i]; if (v[i] > mx) mx = v[i]; }
+    const float range = mx - mn;
+    const float inv = (range > 0.f) ? (15.f / range) : 0.f;
+    const int stride = (D + 1) / 2;
+    for (int i = 0; i < stride; ++i) {
+        int d0 = 2 * i;
+        int c0 = (int)((v[d0] - mn) * inv + 0.5f);
+        c0 = c0 < 0 ? 0 : c0 > 15 ? 15 : c0;
+        int c1 = 0;
+        if (d0 + 1 < D) {
+            int c1t = (int)((v[d0 + 1] - mn) * inv + 0.5f);
+            c1 = c1t < 0 ? 0 : c1t > 15 ? 15 : c1t;
+        }
+        out[i] = (uint8_t)((c0 & 0xF) | ((c1 & 0xF) << 4));
+    }
+    return {mn, range};
+}
+
 // Asymmetric dot product: q_i8 (int8, D elems) · decode(sq4 nibbles).
 // decode(c) = c - 8 ∈ [-7, 7].  interleaved layout: byte[i] = lo(dim 2i) | hi(dim 2i+1).
 // AVX2: 16-byte SQ4 block → 32 dims via unpacklo/hi_epi8 + madd_epi16.
@@ -658,6 +684,74 @@ inline float l2_sq_f32_sq4(const int8_t* __restrict__ q_i8, float max_q,
     int32_t dot = dot_q_sq4(q_i8, sq4, D);
     float scale = max_q * sq4_max * (1.f / (127.f * 7.f));
     return q_norm_sq + sq4_norm - 2.f * (float)dot * scale;
+}
+
+// Asymmetric dot product: q_i8 (int8) · unsigned nibbles [0,15] (no offset).
+// Used with sq4_encode_asym where decode(c) = c * range/15 + min_v.
+// AVX2: same as dot_q_sq4 but without the -8 subtraction on nibbles.
+inline int32_t dot_q_sq4_asym(const int8_t* __restrict__ q_i8,
+                               const uint8_t* __restrict__ sq4, int D) {
+    const int stride = (D + 1) / 2;
+#if defined(__AVX2__)
+    __m256i vacc0 = _mm256_setzero_si256();
+    __m256i vacc1 = _mm256_setzero_si256();
+    const __m128i mask0F = _mm_set1_epi8(0x0F);
+    int bi = 0;
+    for (; bi + 16 <= stride; bi += 16) {
+        __m128i data = _mm_loadu_si128((const __m128i*)(sq4 + bi));
+        // unsigned nibbles [0,15] — no subtraction of 8
+        __m128i lo = _mm_and_si128(data, mask0F);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(data, 4), mask0F);
+        __m128i seq_lo = _mm_unpacklo_epi8(lo, hi);
+        __m128i seq_hi = _mm_unpackhi_epi8(lo, hi);
+        const int db = bi * 2;
+        __m128i ql = _mm_loadu_si128((const __m128i*)(q_i8 + db));
+        __m128i qh = _mm_loadu_si128((const __m128i*)(q_i8 + db + 16));
+        vacc0 = _mm256_add_epi32(vacc0, _mm256_madd_epi16(
+            _mm256_cvtepi8_epi16(seq_lo), _mm256_cvtepi8_epi16(ql)));
+        vacc1 = _mm256_add_epi32(vacc1, _mm256_madd_epi16(
+            _mm256_cvtepi8_epi16(seq_hi), _mm256_cvtepi8_epi16(qh)));
+    }
+    __m256i vacc = _mm256_add_epi32(vacc0, vacc1);
+    __m128i lo128 = _mm256_castsi256_si128(vacc);
+    __m128i hi128 = _mm256_extracti128_si256(vacc, 1);
+    __m128i s = _mm_add_epi32(lo128, hi128);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    int32_t dot = _mm_cvtsi128_si32(s);
+    for (; bi < stride; ++bi) {
+        int db = bi * 2;
+        dot += (int32_t)q_i8[db] * (int)(sq4[bi] & 0xF);
+        if (db + 1 < D)
+            dot += (int32_t)q_i8[db + 1] * (int)(sq4[bi] >> 4);
+    }
+    return dot;
+#else
+    int32_t dot = 0;
+    for (int bi = 0; bi < stride; ++bi) {
+        int db = bi * 2;
+        dot += (int32_t)q_i8[db] * (int)(sq4[bi] & 0xF);
+        if (db + 1 < D)
+            dot += (int32_t)q_i8[db + 1] * (int)(sq4[bi] >> 4);
+    }
+    return dot;
+#endif
+}
+
+// Asymmetric SQ4 L2²: uses min_v offset.
+// decode_asym(c) = c * range/15 + min_v,  c ∈ [0,15] (unsigned nibbles).
+// dot(q_float, x_dec) = (max_q/127) * [range/15 * dot_unsigned + min_v * q_sum]
+// where q_sum = Σ q_i8[d] (precomputed).
+// Returns ||q||² + ||x_dec||² - 2 * (range/15 * dot_u + min_v * q_sum) * (max_q/127).
+inline float l2_sq_f32_sq4_asym(const int8_t* __restrict__ q_i8, float max_q,
+                                  const uint8_t* __restrict__ sq4,
+                                  float sq4_min, float sq4_range,
+                                  float sq4_norm, float q_norm_sq,
+                                  int32_t q_sum, int D) {
+    int32_t dot_u = dot_q_sq4_asym(q_i8, sq4, D);
+    float scale = max_q / 127.f;
+    float x_contribution = (sq4_range / 15.f) * (float)dot_u + sq4_min * (float)q_sum;
+    return q_norm_sq + sq4_norm - 2.f * x_contribution * scale;
 }
 
 // ============================================================
@@ -963,6 +1057,18 @@ inline void dot_q_sq4_8x(const int8_t* __restrict__ q_i8,
 #endif
 }
 
+// ── SQ4 asym 8-way ───────────────────────────────────────────────────────────
+// dot(q, unsigned_nibble[0..15]) = dot_q_sq4_8x result + 8*q_sum
+// (undoes the -8 signed-nibble correction from the symmetric kernel).
+// q_sum = Σ q_i8[d] must be precomputed by the caller.
+inline void dot_q_sq4_asym_8x(const int8_t* __restrict__ q_i8, int32_t q_sum,
+                                const uint8_t* const* __restrict__ xcs,
+                                int D, int32_t dots[8]) {
+    dot_q_sq4_8x(q_i8, xcs, D, dots);
+    const int32_t corr = 8 * q_sum;
+    for (int v = 0; v < 8; ++v) dots[v] += corr;
+}
+
 // ── SQ4 16-way ───────────────────────────────────────────────────────────────
 // VNNI: native 16 acc zmm.  AVX2: 2×8-way (avoids ymm register spill).
 
@@ -1012,6 +1118,15 @@ inline void dot_q_sq4_16x(const int8_t* __restrict__ q_i8,
     dot_q_sq4_8x(q_i8, xcs,     D, dots);
     dot_q_sq4_8x(q_i8, xcs + 8, D, dots + 8);
 #endif
+}
+
+// ── SQ4 asym 16-way ──────────────────────────────────────────────────────────
+inline void dot_q_sq4_asym_16x(const int8_t* __restrict__ q_i8, int32_t q_sum,
+                                 const uint8_t* const* __restrict__ xcs,
+                                 int D, int32_t dots[16]) {
+    dot_q_sq4_16x(q_i8, xcs, D, dots);
+    const int32_t corr = 8 * q_sum;
+    for (int v = 0; v < 16; ++v) dots[v] += corr;
 }
 
 // ── SQ4 32-way ───────────────────────────────────────────────────────────────
@@ -1087,6 +1202,15 @@ inline void dot_q_sq4_32x(const int8_t* __restrict__ q_i8,
     dot_q_sq4_8x(q_i8, xcs + 16, D, dots + 16);
     dot_q_sq4_8x(q_i8, xcs + 24, D, dots + 24);
 #endif
+}
+
+// ── SQ4 asym 32-way ──────────────────────────────────────────────────────────
+inline void dot_q_sq4_asym_32x(const int8_t* __restrict__ q_i8, int32_t q_sum,
+                                 const uint8_t* const* __restrict__ xcs,
+                                 int D, int32_t dots[32]) {
+    dot_q_sq4_32x(q_i8, xcs, D, dots);
+    const int32_t corr = 8 * q_sum;
+    for (int v = 0; v < 32; ++v) dots[v] += corr;
 }
 
 // ── SQ2 8-way ────────────────────────────────────────────────────────────────

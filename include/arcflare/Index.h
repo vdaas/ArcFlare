@@ -470,8 +470,9 @@ private:
     bool                 has_sq4_ = false;
     int                  sq4_stride_ = 0;
     std::vector<uint8_t> sq4_codes_;
-    std::vector<float>   sq4_max_;
+    std::vector<float>   sq4_max_;   // per-node range = max_v - min_v (asymmetric encoding)
     std::vector<float>   sq4_norm_;
+    std::vector<float>   sq4_min_;   // per-node min offset (asymmetric encoding)
     bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
 
     // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
@@ -544,10 +545,13 @@ private:
     }
 
     // Approximate squared-L2 from int8-encoded query to a SQ4-quantised node.
-    float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
+    // q_sum = Σ q_i8[d] (precomputed); sq4_min_[node_id] and sq4_max_[node_id]=range used.
+    float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq,
+                  int32_t q_sum) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
-        return l2_sq_f32_sq4(q_i8, max_q, xc, sq4_max_[node_id], sq4_norm_[node_id],
-                              q_norm_sq, d_eff_);
+        return l2_sq_f32_sq4_asym(q_i8, max_q, xc,
+                                   sq4_min_[node_id], sq4_max_[node_id],
+                                   sq4_norm_[node_id], q_norm_sq, q_sum, d_eff_);
     }
 
     // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node.
@@ -557,9 +561,9 @@ private:
                               q_norm_sq, d_eff_);
     }
 
-    // 8-way batch SQ4 distance (mirrors sq8Dist8x). Uses dot_q_sq4_8x (scalar fallback).
+    // 8-way batch SQ4 distance (asymmetric). Uses dot_q_sq4_asym_8x.
     void sq4Dist8x(const uint32_t ids[8], const int8_t* q_i8,
-                   float max_q, float q_norm_sq, float dists[8]) const {
+                   float max_q, float q_norm_sq, int32_t q_sum, float dists[8]) const {
         const uint8_t* xcs[8];
         for (int k = 0; k < 8; ++k) {
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
@@ -567,10 +571,12 @@ private:
             __builtin_prefetch(&sq4_norm_[ids[k]], 0, 1);
         }
         int32_t dots[8] = {};
-        dot_q_sq4_8x(q_i8, xcs, d_eff_, dots);
+        dot_q_sq4_asym_8x(q_i8, q_sum, xcs, d_eff_, dots);
+        const float scale = max_q / 127.f;
         for (int k = 0; k < 8; ++k) {
-            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
-            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+            float x_contrib = (sq4_max_[ids[k]] / 15.f) * (float)dots[k]
+                              + sq4_min_[ids[k]] * (float)q_sum;
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * x_contrib * scale;
         }
     }
 
@@ -603,10 +609,9 @@ private:
         }
     }
 
-    // 16-way batch SQ4: native dot_q_sq4_16x kernel (VNNI: 16 acc zmm;
-    // AVX2: 2×8-way internally to avoid ymm register spill).
+    // 16-way batch SQ4 (asymmetric). Uses dot_q_sq4_asym_16x.
     void sq4Dist16x(const uint32_t ids[16], const int8_t* q_i8,
-                    float max_q, float q_norm_sq, float dists[16]) const {
+                    float max_q, float q_norm_sq, int32_t q_sum, float dists[16]) const {
         const uint8_t* xcs[16];
         for (int k = 0; k < 16; ++k) {
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
@@ -614,17 +619,18 @@ private:
             __builtin_prefetch(&sq4_norm_[ids[k]], 0, 1);
         }
         int32_t dots[16] = {};
-        dot_q_sq4_16x(q_i8, xcs, d_eff_, dots);
+        dot_q_sq4_asym_16x(q_i8, q_sum, xcs, d_eff_, dots);
+        const float scale = max_q / 127.f;
         for (int k = 0; k < 16; ++k) {
-            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
-            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+            float x_contrib = (sq4_max_[ids[k]] / 15.f) * (float)dots[k]
+                              + sq4_min_[ids[k]] * (float)q_sum;
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * x_contrib * scale;
         }
     }
 
-    // 32-way batch SQ4: AVX512VNNI native 32 acc zmm (q_sum once, qv reloaded per iter);
-    // AVX2: 4×8-way. Halves flush count vs 16x (M=96: 6→3 flushes, M=128: 8→4 flushes).
+    // 32-way batch SQ4 (asymmetric). Uses dot_q_sq4_asym_32x.
     void sq4Dist32x(const uint32_t ids[32], const int8_t* q_i8,
-                    float max_q, float q_norm_sq, float dists[32]) const {
+                    float max_q, float q_norm_sq, int32_t q_sum, float dists[32]) const {
         const uint8_t* xcs[32];
         for (int k = 0; k < 32; ++k) {
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
@@ -632,10 +638,12 @@ private:
             __builtin_prefetch(&sq4_norm_[ids[k]], 0, 1);
         }
         int32_t dots[32] = {};
-        dot_q_sq4_32x(q_i8, xcs, d_eff_, dots);
+        dot_q_sq4_asym_32x(q_i8, q_sum, xcs, d_eff_, dots);
+        const float scale = max_q / 127.f;
         for (int k = 0; k < 32; ++k) {
-            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
-            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+            float x_contrib = (sq4_max_[ids[k]] / 15.f) * (float)dots[k]
+                              + sq4_min_[ids[k]] * (float)q_sum;
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * x_contrib * scale;
         }
     }
 
@@ -691,6 +699,15 @@ private:
     // Built alongside cluster_members_ when has_routing_pq_ is true.
     // Enables 16-at-a-time vpshufb batch scoring in seeding (vs scalar random access).
     mutable std::vector<std::vector<uint8_t>> cluster_local_blocks_;
+
+    // SOAR / secondary-cluster state (stub declarations for encodeNewNodeMultiTier).
+    bool                                         has_soar_        = false;
+    std::vector<uint32_t>                        secondary_cid_;
+    bool                                         has_global_sign_ = false;
+    std::vector<uint8_t>                         global_sign_codes_;
+    int                                          bq_stride_       = 0;
+    int                                          tier1_n_         = 0;
+    mutable std::vector<std::vector<uint32_t>>   secondary_cluster_members_;
 
 public:
     // Direct constructor used by load() and unit tests.

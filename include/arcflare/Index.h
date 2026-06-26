@@ -470,9 +470,9 @@ private:
     bool                 has_sq4_ = false;
     int                  sq4_stride_ = 0;
     std::vector<uint8_t> sq4_codes_;
-    std::vector<float>   sq4_max_;   // per-node range = max_v - min_v (asymmetric encoding)
-    std::vector<float>   sq4_norm_;
-    std::vector<float>   sq4_min_;   // per-node min offset (asymmetric encoding)
+    // max=range, norm=||x_dec||², min=offset, inv15=max/15 (precomputed; 16 bytes/node, SIMD-aligned)
+    struct SQ4Meta { float max, norm, min, inv15; };
+    std::vector<SQ4Meta> sq4_meta_;
     bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
 
     // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
@@ -549,9 +549,10 @@ private:
     float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq,
                   int32_t q_sum) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
+        const SQ4Meta& m = sq4_meta_[node_id];
         return l2_sq_f32_sq4_asym(q_i8, max_q, xc,
-                                   sq4_min_[node_id], sq4_max_[node_id],
-                                   sq4_norm_[node_id], q_norm_sq, q_sum, d_eff_);
+                                   m.min, m.max,
+                                   m.norm, q_norm_sq, q_sum, d_eff_);
     }
 
     // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node.
@@ -567,16 +568,15 @@ private:
         const uint8_t* xcs[8];
         for (int k = 0; k < 8; ++k) {
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
-            __builtin_prefetch(&sq4_max_[ids[k]], 0, 1);
-            __builtin_prefetch(&sq4_norm_[ids[k]], 0, 1);
+            __builtin_prefetch(&sq4_meta_[ids[k]], 0, 1);
         }
         int32_t dots[8] = {};
         dot_q_sq4_asym_8x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
         for (int k = 0; k < 8; ++k) {
-            float x_contrib = (sq4_max_[ids[k]] / 15.f) * (float)dots[k]
-                              + sq4_min_[ids[k]] * (float)q_sum;
-            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * x_contrib * scale;
+            const SQ4Meta& m = sq4_meta_[ids[k]];
+            float x_contrib = m.inv15 * (float)dots[k] + m.min * (float)q_sum;
+            dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
     }
 
@@ -615,16 +615,15 @@ private:
         const uint8_t* xcs[16];
         for (int k = 0; k < 16; ++k) {
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
-            __builtin_prefetch(&sq4_max_[ids[k]], 0, 1);
-            __builtin_prefetch(&sq4_norm_[ids[k]], 0, 1);
+            __builtin_prefetch(&sq4_meta_[ids[k]], 0, 1);
         }
         int32_t dots[16] = {};
         dot_q_sq4_asym_16x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
         for (int k = 0; k < 16; ++k) {
-            float x_contrib = (sq4_max_[ids[k]] / 15.f) * (float)dots[k]
-                              + sq4_min_[ids[k]] * (float)q_sum;
-            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * x_contrib * scale;
+            const SQ4Meta& m = sq4_meta_[ids[k]];
+            float x_contrib = m.inv15 * (float)dots[k] + m.min * (float)q_sum;
+            dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
     }
 
@@ -634,16 +633,15 @@ private:
         const uint8_t* xcs[32];
         for (int k = 0; k < 32; ++k) {
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
-            __builtin_prefetch(&sq4_max_[ids[k]], 0, 1);
-            __builtin_prefetch(&sq4_norm_[ids[k]], 0, 1);
+            __builtin_prefetch(&sq4_meta_[ids[k]], 0, 1);
         }
         int32_t dots[32] = {};
         dot_q_sq4_asym_32x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
         for (int k = 0; k < 32; ++k) {
-            float x_contrib = (sq4_max_[ids[k]] / 15.f) * (float)dots[k]
-                              + sq4_min_[ids[k]] * (float)q_sum;
-            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * x_contrib * scale;
+            const SQ4Meta& m = sq4_meta_[ids[k]];
+            float x_contrib = m.inv15 * (float)dots[k] + m.min * (float)q_sum;
+            dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
     }
 

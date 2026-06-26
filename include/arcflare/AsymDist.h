@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 
 // SIMD includes — compile with appropriate flags
 #if defined(__AVX512VNNI__) || defined(__AVX512F__) || defined(__AVX2__)
@@ -596,15 +597,22 @@ inline float sq4_encode_sym(const float* __restrict__ v, uint8_t* __restrict__ o
 // Asymmetric SQ4 encoder (min-max range quantization).
 // Encodes v[d] = round((v[d] - min_v) / range * 15), packed as 4+4 nibbles.
 // decode(c) = c * range/15 + min_v,  c ∈ [0,15] (unsigned).
-// Returns {min_v, range = max_v - min_v}.
-// sq4_max_ stores range (not abs-max as in symmetric encoding).
-inline std::pair<float,float> sq4_encode_asym(const float* __restrict__ v,
-                                               uint8_t* __restrict__ out, int D) {
+// Returns {min_v, range = max_v - min_v, ||x_decoded||²}.
+// norm_sq uses decoded (quantized) values for consistency with the distance kernel:
+//   dist = q_norm_sq + ||x_dec||² - 2*<q, x_dec>*scale = ||q - x_dec||²
+// sq4_meta_.max stores range (not abs-max as in symmetric encoding).
+inline std::tuple<float,float,float> sq4_encode_asym(const float* __restrict__ v,
+                                                      uint8_t* __restrict__ out, int D) {
     float mn = v[0], mx = v[0];
-    for (int i = 1; i < D; ++i) { if (v[i] < mn) mn = v[i]; if (v[i] > mx) mx = v[i]; }
+    for (int i = 1; i < D; ++i) {
+        if (v[i] < mn) mn = v[i];
+        if (v[i] > mx) mx = v[i];
+    }
     const float range = mx - mn;
-    const float inv = (range > 0.f) ? (15.f / range) : 0.f;
-    const int stride = (D + 1) / 2;
+    const float inv   = (range > 0.f) ? (15.f / range) : 0.f;
+    const float s15   = range / 15.f;
+    const int   stride = (D + 1) / 2;
+    float norm_sq = 0.f;
     for (int i = 0; i < stride; ++i) {
         int d0 = 2 * i;
         int c0 = (int)((v[d0] - mn) * inv + 0.5f);
@@ -615,8 +623,15 @@ inline std::pair<float,float> sq4_encode_asym(const float* __restrict__ v,
             c1 = c1t < 0 ? 0 : c1t > 15 ? 15 : c1t;
         }
         out[i] = (uint8_t)((c0 & 0xF) | ((c1 & 0xF) << 4));
+        // accumulate ||x_dec||² using quantized codes for distance consistency
+        float xd0 = (float)c0 * s15 + mn;
+        norm_sq += xd0 * xd0;
+        if (d0 + 1 < D) {
+            float xd1 = (float)c1 * s15 + mn;
+            norm_sq += xd1 * xd1;
+        }
     }
-    return {mn, range};
+    return {mn, range, norm_sq};
 }
 
 // Asymmetric dot product: q_i8 (int8, D elems) · decode(sq4 nibbles).

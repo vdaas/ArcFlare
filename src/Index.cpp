@@ -1291,7 +1291,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     permute_rows(routing_pq_norm_sq_,      1);
     if (has_global_pq_) { permute_rows(global_codes_, (size_t)m_pq_); permute_rows(global_pq_norm_sq_, 1); }
     if (has_sq8_) { permute_rows(sq8_codes_, (size_t)sq8_dim_align_); permute_rows(sq8_max_, 1); permute_rows(sq8_norm_, 1); }
-    if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_);    permute_rows(sq4_max_, 1); permute_rows(sq4_norm_, 1); permute_rows(sq4_min_, 1); }
+    if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_); permute_rows(sq4_meta_, 1); }
     if (has_sq2_) { permute_rows(sq2_codes_, (size_t)sq2_stride_);    permute_rows(sq2_max_, 1); permute_rows(sq2_norm_, 1); }
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
     coarse_entry_points_ = entry_points_;
@@ -4670,9 +4670,7 @@ void ArcFlareIndex::buildMultiTier() {
         const int raw4 = (d_eff_ + 1) / 2;
         sq4_stride_ = (raw4 + 15) & ~15;
         sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
-        sq4_max_.assign(N, 0.f);
-        sq4_norm_.assign(N, 0.f);
-        sq4_min_.assign(N, 0.f);
+        sq4_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
     }
     if (sq2_routing_build) {
         const int raw2 = (d_eff_ + 3) / 4;
@@ -4786,22 +4784,11 @@ void ArcFlareIndex::buildMultiTier() {
         sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
 
         if (sq4_routing_build) {
-            auto [mn, rng] = sq4_encode_asym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
-            sq4_min_[i] = mn;
-            sq4_max_[i] = rng;  // sq4_max_ stores range (not abs-max)
-            float sum_sq = 0.f;
-            const uint8_t* sc = sq4_codes_.data() + i * sq4_stride_;
-            const int stride4 = (d_eff_ + 1) / 2;
-            const float s15 = rng / 15.f;
-            for (int j = 0; j < stride4; ++j) {
-                float xd0 = (int)(sc[j] & 0xF) * s15 + mn;
-                sum_sq += xd0 * xd0;
-                if (2 * j + 1 < d_eff_) {
-                    float xd1 = (int)(sc[j] >> 4) * s15 + mn;
-                    sum_sq += xd1 * xd1;
-                }
-            }
-            sq4_norm_[i] = sum_sq;
+            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
+            sq4_meta_[i].min   = mn;
+            sq4_meta_[i].max   = rng;
+            sq4_meta_[i].norm  = sum_sq;
+            sq4_meta_[i].inv15 = rng / 15.f;
         }
         if (sq2_routing_build) {
             sq2_max_[i] = sq2_encode_sym(xrot, sq2_codes_.data() + i * sq2_stride_, d_eff_);
@@ -5001,9 +4988,7 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
         const int raw4 = (d_eff_ + 1) / 2;
         sq4_stride_ = (raw4 + 15) & ~15;
         sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
-        sq4_max_.assign(N, 0.f);
-        sq4_norm_.assign(N, 0.f);
-        sq4_min_.assign(N, 0.f);
+        sq4_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
     }
     if (sq2_routing_build) {
         const int raw2 = (d_eff_ + 3) / 4;
@@ -5024,22 +5009,11 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
             xrot[d] = (float)src[d] * inv127;
 
         if (sq4_routing_build) {
-            auto [mn, rng] = sq4_encode_asym(xrot.data(), sq4_codes_.data() + i * sq4_stride_, d_eff_);
-            sq4_min_[i] = mn;
-            sq4_max_[i] = rng;  // sq4_max_ stores range
-            float sum_sq = 0.f;
-            const uint8_t* sc = sq4_codes_.data() + i * sq4_stride_;
-            const int stride4 = (d_eff_ + 1) / 2;
-            const float s15 = rng / 15.f;
-            for (int j = 0; j < stride4; ++j) {
-                float xd0 = (int)(sc[j] & 0xF) * s15 + mn;
-                sum_sq += xd0 * xd0;
-                if (2 * j + 1 < d_eff_) {
-                    float xd1 = (int)(sc[j] >> 4) * s15 + mn;
-                    sum_sq += xd1 * xd1;
-                }
-            }
-            sq4_norm_[i] = sum_sq;
+            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot.data(), sq4_codes_.data() + i * sq4_stride_, d_eff_);
+            sq4_meta_[i].min   = mn;
+            sq4_meta_[i].max   = rng;
+            sq4_meta_[i].norm  = sum_sq;
+            sq4_meta_[i].inv15 = rng / 15.f;
         }
         if (sq2_routing_build) {
             sq2_max_[i] = sq2_encode_sym(xrot.data(), sq2_codes_.data() + i * sq2_stride_, d_eff_);
@@ -5179,14 +5153,14 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
     }
     if (has_sq4_ && !sq4_codes_.empty()) {
         std::ofstream f(dir + "/sq4.bin", std::ios::binary);
-        uint64_t n  = (uint64_t)sq4_max_.size();
+        uint64_t n  = (uint64_t)sq4_meta_.size();
         uint32_t st = (uint32_t)sq4_stride_;
         f.write(reinterpret_cast<const char*>(&n),  sizeof(n));
         f.write(reinterpret_cast<const char*>(&st), sizeof(st));
         f.write(reinterpret_cast<const char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
-        f.write(reinterpret_cast<const char*>(sq4_max_.data()),   sq4_max_.size()   * sizeof(float));
-        f.write(reinterpret_cast<const char*>(sq4_norm_.data()),  sq4_norm_.size()  * sizeof(float));
-        f.write(reinterpret_cast<const char*>(sq4_min_.data()),   sq4_min_.size()   * sizeof(float));
+        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.max),  sizeof(float));
+        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.norm), sizeof(float));
+        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.min),  sizeof(float));
     }
     if (has_sq2_ && !sq2_codes_.empty()) {
         std::ofstream f(dir + "/sq2.bin", std::ios::binary);
@@ -5380,14 +5354,15 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             if (f && n > 0 && st > 0) {
                 sq4_stride_ = (int)st;
                 sq4_codes_.resize((size_t)n * st);
-                sq4_max_.resize((size_t)n);
-                sq4_norm_.resize((size_t)n);
                 f.read(reinterpret_cast<char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
-                f.read(reinterpret_cast<char*>(sq4_max_.data()),   sq4_max_.size()   * sizeof(float));
-                f.read(reinterpret_cast<char*>(sq4_norm_.data()),  sq4_norm_.size()  * sizeof(float));
+                std::vector<float> tmp_max(n), tmp_norm(n), tmp_min(n, 0.f);
+                f.read(reinterpret_cast<char*>(tmp_max.data()),  n * sizeof(float));
+                f.read(reinterpret_cast<char*>(tmp_norm.data()), n * sizeof(float));
                 // sq4_min_ appended in asymmetric format; old files lack it → default 0 (symmetric).
-                sq4_min_.assign((size_t)n, 0.f);
-                f.read(reinterpret_cast<char*>(sq4_min_.data()),   sq4_min_.size()   * sizeof(float));
+                f.read(reinterpret_cast<char*>(tmp_min.data()),  n * sizeof(float));
+                sq4_meta_.resize(n);
+                for (size_t j = 0; j < n; ++j)
+                    sq4_meta_[j] = {tmp_max[j], tmp_norm[j], tmp_min[j], tmp_max[j] / 15.f};
                 has_sq4_ = (f.good() || f.eof());
             }
         }

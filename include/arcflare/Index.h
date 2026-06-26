@@ -262,6 +262,14 @@ public:
     // decode per-component with fp16_to_float. Used by standalone benchmarks.
     // Returns nullptr when raw_flat_ is empty (index not yet constructed).
     const uint16_t* rawFlat() const { return raw_flat_.empty() ? nullptr : raw_flat_.data(); }
+    // Replace raw_flat_ from a float32 source [n × d] (row-major, C-contiguous).
+    // Enables fp16 beam, feef, and FINGER gate even when the index was built without
+    // AF_FP16_BEAM=ON (e.g. add raw vectors after loading a SQ4-only index).
+    void setRawFlat(const float* data, int n, int d);
+    // Returns the internal→external ID mapping set by reorderForLocality().
+    // id_to_external_[internal_id] == original_data_index.
+    // Empty when no reorder was applied (internal ID == external ID).
+    const std::vector<uint32_t>& idToExternal() const { return id_to_external_; }
     // Input vector dimension (prop_.dimension).
     int dim() const { return prop_.dimension; }
     // Read/write access to the property bag; use prop().k_clusters = N before
@@ -477,14 +485,15 @@ private:
 
     // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
     // byte[i] = code[4i]|(code[4i+1]<<2)|(code[4i+2]<<4)|(code[4i+3]<<6).
-    // decode(k) = (2k-3)*sq2_max/3 ∈ {-mx,-mx/3,+mx/3,+mx}.
+    // Asymmetric min-max: decode(k) = min + k*(range/3), k ∈ {0,1,2,3}.
     // sq2_stride_ = ((d_eff_+3)/4 + 15) & ~15  (16-byte aligned).
     // Built at buildMultiTier when AF_SQ2=1; persisted in sq2.bin.
     bool                 has_sq2_ = false;
     int                  sq2_stride_ = 0;
     std::vector<uint8_t> sq2_codes_;
-    std::vector<float>   sq2_max_;
-    std::vector<float>   sq2_norm_;
+    // min=offset, range=mx-mn, norm=||x_dec||², inv3=range/3 (precomputed)
+    struct SQ2Meta { float min, range, norm, inv3; };
+    std::vector<SQ2Meta> sq2_meta_;
     bool hasSQ2() const { return has_sq2_ && !sq2_codes_.empty(); }
 
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
@@ -561,11 +570,16 @@ private:
         return q_norm_sq + m.norm - 2.f * x_contrib * scale;
     }
 
-    // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node.
-    float sq2Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
+    // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node (asymmetric).
+    // x_contrib = inv3 * dot_u + min * q_sum;  dist = q_norm_sq + norm - 2*x_contrib*scale
+    float sq2Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq,
+                  int32_t q_sum) const {
         const uint8_t* xc = sq2_codes_.data() + (size_t)node_id * sq2_stride_;
-        return l2_sq_f32_sq2(q_i8, max_q, xc, sq2_max_[node_id], sq2_norm_[node_id],
-                              q_norm_sq, d_eff_);
+        const SQ2Meta& m = sq2_meta_[node_id];
+        int32_t dot_u = dot_q_sq2_asym(q_i8, xc, d_eff_);
+        const float scale = max_q / 127.f;
+        float x_contrib = m.inv3 * (float)dot_u + m.min * (float)q_sum;
+        return q_norm_sq + m.norm - 2.f * x_contrib * scale;
     }
 
     // 8-way batch SQ4 distance (asymmetric). Uses dot_q_sq4_asym_8x.
@@ -584,32 +598,35 @@ private:
         }
     }
 
-    // 8-way batch SQ2 distance (mirrors sq8Dist8x). Uses dot_q_sq2_8x (scalar fallback).
+    // 8-way batch SQ2 distance (asymmetric). Uses dot_q_sq2_asym_8x.
     void sq2Dist8x(const uint32_t ids[8], const int8_t* q_i8,
-                   float max_q, float q_norm_sq, float dists[8]) const {
+                   float max_q, float q_norm_sq, int32_t q_sum, float dists[8]) const {
         const uint8_t* xcs[8];
         for (int k = 0; k < 8; ++k)
             xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
         int32_t dots[8] = {};
-        dot_q_sq2_8x(q_i8, xcs, d_eff_, dots);
+        dot_q_sq2_asym_8x(q_i8, xcs, d_eff_, dots);
+        const float scale = max_q / 127.f;
         for (int k = 0; k < 8; ++k) {
-            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
-            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+            const SQ2Meta& m = sq2_meta_[ids[k]];
+            float x_contrib = m.inv3 * (float)dots[k] + m.min * (float)q_sum;
+            dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
     }
 
-    // 16-way batch SQ2: native dot_q_sq2_16x kernel (VNNI: 16 acc zmm;
-    // AVX2: 2×8-way internally).
+    // 16-way batch SQ2 (asymmetric). Uses dot_q_sq2_asym_16x kernel.
     void sq2Dist16x(const uint32_t ids[16], const int8_t* q_i8,
-                    float max_q, float q_norm_sq, float dists[16]) const {
+                    float max_q, float q_norm_sq, int32_t q_sum, float dists[16]) const {
         const uint8_t* xcs[16];
         for (int k = 0; k < 16; ++k)
             xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
         int32_t dots[16] = {};
-        dot_q_sq2_16x(q_i8, xcs, d_eff_, dots);
+        dot_q_sq2_asym_16x(q_i8, xcs, d_eff_, dots);
+        const float scale = max_q / 127.f;
         for (int k = 0; k < 16; ++k) {
-            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
-            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+            const SQ2Meta& m = sq2_meta_[ids[k]];
+            float x_contrib = m.inv3 * (float)dots[k] + m.min * (float)q_sum;
+            dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
     }
 
@@ -645,18 +662,19 @@ private:
         }
     }
 
-    // 32-way batch SQ2: native dot_q_sq2_32x kernel (VNNI: 2×16-way;
-    // AVX2: 4×8-way internally).
+    // 32-way batch SQ2 (asymmetric). Uses dot_q_sq2_asym_32x kernel.
     void sq2Dist32x(const uint32_t ids[32], const int8_t* q_i8,
-                    float max_q, float q_norm_sq, float dists[32]) const {
+                    float max_q, float q_norm_sq, int32_t q_sum, float dists[32]) const {
         const uint8_t* xcs[32];
         for (int k = 0; k < 32; ++k)
             xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
         int32_t dots[32] = {};
-        dot_q_sq2_32x(q_i8, xcs, d_eff_, dots);
+        dot_q_sq2_asym_32x(q_i8, xcs, d_eff_, dots);
+        const float scale = max_q / 127.f;
         for (int k = 0; k < 32; ++k) {
-            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
-            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+            const SQ2Meta& m = sq2_meta_[ids[k]];
+            float x_contrib = m.inv3 * (float)dots[k] + m.min * (float)q_sum;
+            dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
     }
 

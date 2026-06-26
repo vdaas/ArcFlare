@@ -187,6 +187,32 @@ public:
         index_->loadMultiTier(dir);
     }
 
+    void set_raw_flat(nb::ndarray<float, nb::shape<-1,-1>, nb::c_contig, nb::device::cpu> data)
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        index_->setRawFlat(data.data(), static_cast<int>(data.shape(0)), static_cast<int>(data.shape(1)));
+    }
+
+    // Returns id_to_external_ as a 1-D uint32 numpy array.
+    // id_to_external[internal_id] == original_data_index.
+    // Empty array when no reorder was applied.
+    nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>> get_id_to_external()
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        const auto& m = index_->idToExternal();
+        const size_t n = m.size();
+        if (n == 0) {
+            // Return zero-length array; caller treats this as identity mapping.
+            uint32_t* buf = new uint32_t[0];
+            nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<uint32_t*>(p); });
+            return nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>>(buf, {0}, owner);
+        }
+        uint32_t* buf = new uint32_t[n];
+        std::memcpy(buf, m.data(), n * sizeof(uint32_t));
+        nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<uint32_t*>(p); });
+        return nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>>(buf, {n}, owner);
+    }
+
     // Single query → 1-D int64 array of k IDs.
     Int64_1D search(Float1D query, int k,
                     float gamma_enq, float gamma_term,
@@ -367,6 +393,10 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("batch_size") = 50000)
         .def("save",   &PyArcFlare::save,  nb::arg("dir"))
         .def("load",   &PyArcFlare::load,  nb::arg("dir"))
+        .def("set_raw_flat", &PyArcFlare::set_raw_flat, nb::arg("data"),
+             "Inject fp16 raw vectors into a loaded index (enables fp16 beam, feef, FINGER gate).")
+        .def("get_id_to_external", &PyArcFlare::get_id_to_external,
+             "Return internal→external ID mapping (uint32 array). Empty if no reorder was applied.")
         .def("search", &PyArcFlare::search,
              nb::arg("query"),
              nb::arg("k"),

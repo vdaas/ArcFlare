@@ -191,6 +191,11 @@ public:
     // Call after all inserts are complete, before save()/saveMultiTier().
     void buildMultiTier();
 
+    // Build SQ4/SQ2 codes only, reconstructing xrot from existing SQ8 codes.
+    // Use after loadMultiTier() to add sq4.bin/sq2.bin to an existing index that
+    // was built without AF_SQ4/AF_SQ2. Requires hasSQ8(). Faster than full rebuild.
+    void buildSQ4SQ2Only();
+
     // Persist all multi-tier state to dir/ as mt_*.bin files.
     // Must be called after buildMultiTier(); may be called after reorderForLocality().
     void saveMultiTier(const std::string& dir) const;
@@ -430,6 +435,20 @@ private:
     // [N] ||x_rpq||² per node (reconstructed from K=16 codes). Used with IP LUT mode to
     // assemble L2 = q_norm_sq + node_norm_sq - 2·IP; not needed in dist_lut mode.
     std::vector<float>   routing_pq_norm_sq_;
+    // BAPQ: d_eff_ indices sorted by descending per-dim variance. Applied to RoutingPQ
+    // training and encoding so high-variance dimensions get their own dedicated subspaces.
+    // Empty when AF_BAPQ is off or index was loaded from a pre-BAPQ save.
+    std::vector<int>     bapq_perm_;
+    // SAQ: per-subspace OPQ rotation matrices stored transposed (R^T).
+    // Size = M_rpq × D_sub_rpq × D_sub_rpq. Apply as y = R_s^T × x per subspace.
+    // Empty when AF_SAQ is off or index loaded from a pre-SAQ save.
+    std::vector<float>   saq_rots_;
+    // [K_clusters × routing_pq_m_ × 16] precomputed IP(centroid_sub_s[c], rpq_codebook_sub_s[k])
+    // in RoutingPQ input space (after BAPQ+SAQ). Populated by rebuildCentroidRPQSpace().
+    // At seeding time for probe cluster c (dist_lut mode):
+    //   dist_adj[s*16+k] = dist_global[s*16+k] + 2 * centroid_rpq_ip_[c * M * 16 + s * 16 + k]
+    // Approximates ||(q_rot - centroid) - cb||² retaining only the k-dependent cross-term.
+    std::vector<float>   centroid_rpq_ip_;
 
     // ---- SQ8: symmetric int8 in-loop routing distance ----
     // Each node stores a symmetric int8 encoding of its SRHT-rotated vector (D bytes,
@@ -444,64 +463,32 @@ private:
     std::vector<float>   sq8_norm_;           // [N] per-node ||x_rot||² for L2 assembly
     bool hasSQ8() const { return has_sq8_ && !sq8_codes_.empty(); }
 
-    // SOAR: secondary cluster assignment (Spilled Orthogonality-Amplified Residual).
-    // Each vector is assigned to a secondary cluster whose centroid is closest to the
-    // orthogonal component of the residual (residual minus its projection onto c1).
-    // Enabled at buildMultiTier time when AF_SOAR=1; persisted in mt_soar_cids.bin.
-    bool                   has_soar_      = false;
-    std::vector<uint32_t>  secondary_cid_; // [N] secondary cluster ID per vector
+    // SQ4: 4-bit nibble-packed quantisation (interleaved layout).
+    // byte[i] = (code[2i] & 0xF) | ((code[2i+1] & 0xF) << 4).
+    // sq4_stride_ = ((d_eff_+1)/2 + 15) & ~15  (16-byte aligned).
+    // Built at buildMultiTier when AF_SQ4=1; persisted in sq4.bin.
+    bool                 has_sq4_ = false;
+    int                  sq4_stride_ = 0;
+    std::vector<uint8_t> sq4_codes_;
+    std::vector<float>   sq4_max_;
+    std::vector<float>   sq4_norm_;
+    bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
 
-    // Global SRHT sign bits + norm_fp16, interleaved per node for cache locality.
-    // Layout: [sign_bytes (tier1_n_)] [norm_fp16 (2 bytes)] [pad to bq_stride_]
-    // bq_stride_ = ((tier1_n_ + 2) + 3) & ~3  (4-byte aligned)
-    // Computed from SRHT-rotated full vectors (no centroid subtraction).
-    // Used by BQ beam mode (AF_BQ_BEAM=1) for norm-compensated popcount distance.
-    bool                 has_global_sign_ = false;
-    int                  tier1_n_ = 0;              // D/8 bytes per sign code
-    int                  bq_stride_ = 0;            // stride in bytes = ((tier1_n_+2)+3)&~3
-    std::vector<uint8_t> global_sign_codes_;         // [N × bq_stride_] sign bits + norm_fp16
-    bool hasGlobalSign() const { return has_global_sign_ && !global_sign_codes_.empty(); }
+    // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
+    // byte[i] = code[4i]|(code[4i+1]<<2)|(code[4i+2]<<4)|(code[4i+3]<<6).
+    // decode(k) = (2k-3)*sq2_max/3 ∈ {-mx,-mx/3,+mx/3,+mx}.
+    // sq2_stride_ = ((d_eff_+3)/4 + 15) & ~15  (16-byte aligned).
+    // Built at buildMultiTier when AF_SQ2=1; persisted in sq2.bin.
+    bool                 has_sq2_ = false;
+    int                  sq2_stride_ = 0;
+    std::vector<uint8_t> sq2_codes_;
+    std::vector<float>   sq2_max_;
+    std::vector<float>   sq2_norm_;
+    bool hasSQ2() const { return has_sq2_ && !sq2_codes_.empty(); }
 
-    // Norm-compensated BQ distance: (norm_q - norm_x)^2 + 4*norm_q*norm_x*hamming/D.
-    // Approximates squared L2 using SRHT sign-bit Hamming + per-node norm (fp16, co-located).
-    float bqDistL2(uint32_t node_id, const uint64_t* q_gs, float norm_q) const {
-        const uint8_t* base = global_sign_codes_.data() + (size_t)node_id * bq_stride_;
-        const uint64_t* x = reinterpret_cast<const uint64_t*>(base);
-        int ham = 0;
-        const int full_words = tier1_n_ / 8;
-        for (int w = 0; w < full_words; ++w)
-            ham += __builtin_popcountll(q_gs[w] ^ x[w]);
-        // Partial last word (D < 64): mask off bytes beyond tier1_n_.
-        // bq_stride_ >= tier1_n_+2 guarantees x[full_words] is in bounds when rem>0.
-        const int rem = tier1_n_ % 8;
-        if (rem > 0) {
-            uint64_t mask = (uint64_t(1) << (rem * 8)) - 1;
-            ham += __builtin_popcountll((q_gs[full_words] ^ x[full_words]) & mask);
-        }
-        uint16_t nfp16;
-        std::memcpy(&nfp16, base + tier1_n_, 2);
-        float norm_x = fp16_to_float(nfp16);
-        float dn = norm_q - norm_x;
-        return dn * dn + (4.0f * norm_q * norm_x / static_cast<float>(d_eff_)) * static_cast<float>(ham);
-    }
-    // Pure-Hamming BQ distance for angular mode (LSH approximation of cosine distance).
-    float bqDist(uint32_t node_id, const uint64_t* q_gs) const {
-        const uint64_t* x = reinterpret_cast<const uint64_t*>(
-            global_sign_codes_.data() + (size_t)node_id * bq_stride_);
-        int ham = 0;
-        const int full_words = tier1_n_ / 8;
-        for (int w = 0; w < full_words; ++w)
-            ham += __builtin_popcountll(q_gs[w] ^ x[w]);
-        const int rem = tier1_n_ % 8;
-        if (rem > 0) {
-            uint64_t mask = (uint64_t(1) << (rem * 8)) - 1;
-            ham += __builtin_popcountll((q_gs[full_words] ^ x[full_words]) & mask);
-        }
-        return static_cast<float>(ham);
-    }
-
-    // Compute global sign codes from raw_flat_ + SRHT (called when mt_global_sign.bin missing).
-    void computeGlobalSignFromRawFlat();
+    // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
+    // requires a residual-trained codebook. Called after buildMultiTier and loadMultiTier.
+    void rebuildCentroidRPQSpace();
 
     // Approximate squared-L2 from a symmetric int8-encoded query to node_id.
     // Computes: ||q||² + ||x||² - 2 · dot(q_i8, x_i8) · max_q · max_x / 127².
@@ -511,6 +498,145 @@ private:
         int32_t dot = dot_s8_s8(q_i8, xc, sq8_dim_align_);
         float scale = max_q * sq8_max_[node_id] * (1.0f / (127.0f * 127.0f));
         return q_nsq + sq8_norm_[node_id] - 2.0f * (float)dot * scale;
+    }
+
+    // Approximate squared-L2 from int8-encoded query to 8 nodes simultaneously.
+    void sq8Dist8x(const uint32_t ids[8], const int8_t* q_i8,
+                   float max_q, float q_nsq, float dists[8]) const {
+        const int8_t* xc[8];
+        for (int k = 0; k < 8; ++k)
+            xc[k] = sq8_codes_.data() + (size_t)ids[k] * sq8_dim_align_;
+        int32_t dots[8] = {};
+        dot_s8_s8_8x(q_i8, xc, sq8_dim_align_, dots);
+        for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq8_max_[ids[k]] * (1.0f / (127.0f * 127.0f));
+            dists[k] = q_nsq + sq8_norm_[ids[k]] - 2.0f * (float)dots[k] * scale;
+        }
+    }
+
+    // 16-way batch SQ8: uses dot_s8_s8_16x (AVX512VNNI: 16 acc zmm; AVX2: 2×8-way).
+    void sq8Dist16x(const uint32_t ids[16], const int8_t* q_i8,
+                    float max_q, float q_nsq, float dists[16]) const {
+        const int8_t* xc[16];
+        for (int k = 0; k < 16; ++k)
+            xc[k] = sq8_codes_.data() + (size_t)ids[k] * sq8_dim_align_;
+        int32_t dots[16] = {};
+        dot_s8_s8_16x(q_i8, xc, sq8_dim_align_, dots);
+        for (int k = 0; k < 16; ++k) {
+            float scale = max_q * sq8_max_[ids[k]] * (1.0f / (127.0f * 127.0f));
+            dists[k] = q_nsq + sq8_norm_[ids[k]] - 2.0f * (float)dots[k] * scale;
+        }
+    }
+
+    // 32-way batch SQ8: 2×sq8Dist16x (acc+ssy = 2 zmm/vector ×32 = 64 zmm needed,
+    // exceeds the 32 physical zmm; native 32x is impossible).
+    // Halves flush count vs 16x: M=96 6→3 flushes, M=128 8→4 flushes.
+    void sq8Dist32x(const uint32_t ids[32], const int8_t* q_i8,
+                    float max_q, float q_nsq, float dists[32]) const {
+        sq8Dist16x(ids,      q_i8, max_q, q_nsq, dists);
+        sq8Dist16x(ids + 16, q_i8, max_q, q_nsq, dists + 16);
+    }
+
+    // Approximate squared-L2 from int8-encoded query to a SQ4-quantised node.
+    float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
+        const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
+        return l2_sq_f32_sq4(q_i8, max_q, xc, sq4_max_[node_id], sq4_norm_[node_id],
+                              q_norm_sq, d_eff_);
+    }
+
+    // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node.
+    float sq2Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq) const {
+        const uint8_t* xc = sq2_codes_.data() + (size_t)node_id * sq2_stride_;
+        return l2_sq_f32_sq2(q_i8, max_q, xc, sq2_max_[node_id], sq2_norm_[node_id],
+                              q_norm_sq, d_eff_);
+    }
+
+    // 8-way batch SQ4 distance (mirrors sq8Dist8x). Uses dot_q_sq4_8x (scalar fallback).
+    void sq4Dist8x(const uint32_t ids[8], const int8_t* q_i8,
+                   float max_q, float q_norm_sq, float dists[8]) const {
+        const uint8_t* xcs[8];
+        for (int k = 0; k < 8; ++k)
+            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+        int32_t dots[8] = {};
+        dot_q_sq4_8x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 8-way batch SQ2 distance (mirrors sq8Dist8x). Uses dot_q_sq2_8x (scalar fallback).
+    void sq2Dist8x(const uint32_t ids[8], const int8_t* q_i8,
+                   float max_q, float q_norm_sq, float dists[8]) const {
+        const uint8_t* xcs[8];
+        for (int k = 0; k < 8; ++k)
+            xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
+        int32_t dots[8] = {};
+        dot_q_sq2_8x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 8; ++k) {
+            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
+            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 16-way batch SQ2: native dot_q_sq2_16x kernel (VNNI: 16 acc zmm;
+    // AVX2: 2×8-way internally).
+    void sq2Dist16x(const uint32_t ids[16], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[16]) const {
+        const uint8_t* xcs[16];
+        for (int k = 0; k < 16; ++k)
+            xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
+        int32_t dots[16] = {};
+        dot_q_sq2_16x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 16; ++k) {
+            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
+            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 16-way batch SQ4: native dot_q_sq4_16x kernel (VNNI: 16 acc zmm;
+    // AVX2: 2×8-way internally to avoid ymm register spill).
+    void sq4Dist16x(const uint32_t ids[16], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[16]) const {
+        const uint8_t* xcs[16];
+        for (int k = 0; k < 16; ++k)
+            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+        int32_t dots[16] = {};
+        dot_q_sq4_16x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 16; ++k) {
+            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 32-way batch SQ4: AVX512VNNI native 32 acc zmm (q_sum once, qv reloaded per iter);
+    // AVX2: 4×8-way. Halves flush count vs 16x (M=96: 6→3 flushes, M=128: 8→4 flushes).
+    void sq4Dist32x(const uint32_t ids[32], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[32]) const {
+        const uint8_t* xcs[32];
+        for (int k = 0; k < 32; ++k)
+            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+        int32_t dots[32] = {};
+        dot_q_sq4_32x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 32; ++k) {
+            float scale = max_q * sq4_max_[ids[k]] * (1.f / (127.f * 7.f));
+            dists[k] = q_norm_sq + sq4_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
+    }
+
+    // 32-way batch SQ2: native dot_q_sq2_32x kernel (VNNI: 2×16-way;
+    // AVX2: 4×8-way internally).
+    void sq2Dist32x(const uint32_t ids[32], const int8_t* q_i8,
+                    float max_q, float q_norm_sq, float dists[32]) const {
+        const uint8_t* xcs[32];
+        for (int k = 0; k < 32; ++k)
+            xcs[k] = sq2_codes_.data() + (size_t)ids[k] * sq2_stride_;
+        int32_t dots[32] = {};
+        dot_q_sq2_32x(q_i8, xcs, d_eff_, dots);
+        for (int k = 0; k < 32; ++k) {
+            float scale = max_q * sq2_max_[ids[k]] * (1.f / (127.f * 3.f));
+            dists[k] = q_norm_sq + sq2_norm_[ids[k]] - 2.f * (float)dots[k] * scale;
+        }
     }
 
     // Approximate squared-L2 via single-node K=16 RoutingPQ scoring (IP LUT mode).
@@ -542,10 +668,6 @@ private:
     // cluster_members_[c] = sorted list of node IDs assigned to cluster c. Used by the
     // cluster seeding step to enumerate candidate beam seeds for each probed cluster.
     mutable std::vector<std::vector<uint32_t>> cluster_members_;
-    // secondary_cluster_members_[c] = node IDs whose SOAR secondary cluster is c,
-    // sorted by L2 distance to centroid[c] (nearest first).
-    // Populated when has_soar_ is true; enables probed-cluster SOAR seeding.
-    mutable std::vector<std::vector<uint32_t>> secondary_cluster_members_;
     // cluster_neighbors_[c] = nearby cluster IDs for cluster c (precomputed inter-cluster
     // graph). Enables 2-level KMeans probe: check clusters adjacent to the top match.
     mutable std::vector<std::vector<uint32_t>> cluster_neighbors_;

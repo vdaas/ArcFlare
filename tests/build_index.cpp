@@ -2,12 +2,15 @@
 // Build an ArcFlare multi-tier index from an ANN-Benchmarks HDF5 file.
 // Usage: build_index <hdf5_path> <out_dir> [max_edges=64] [k_clusters=256]
 //                   [alpha=1.2] [metric=l2] [reorder=gorder] [rebuild_k=0]
-//                   [n_threads=0] [batch_size=50000]
+//                   [n_threads=0] [batch_size=50000] [n_entry_points=32]
+//                   [n_cluster_seeds=128]
 //   metric: l2 | angular | cosine
 //   reorder: gorder | bfs | rcm | none
 //   rebuild_k > 0: run rebuildGraphSelf after buildMultiTier
 //   n_threads=0: use omp_get_max_threads()
 //   batch_size: vectors per insertBatch call (tune for your L3 cache size)
+//   n_entry_points: graph entry points (default 32 — higher = better recall, slower build)
+//   n_cluster_seeds: seeds per cluster probe during build (default 128)
 #include "arcflare/Index.h"
 #include "hdf5_io.h"
 
@@ -33,20 +36,23 @@ int main(int argc, char** argv) {
         fprintf(stderr,
             "Usage: %s <hdf5_path> <out_dir> [max_edges=64] [k_clusters=256]"
             " [alpha=1.2] [metric=l2] [reorder=gorder] [rebuild_k=0]"
-            " [n_threads=0] [batch_size=50000]\n",
+            " [n_threads=0] [batch_size=50000] [n_entry_points=32]"
+            " [n_cluster_seeds=128]\n",
             argv[0]);
         return 1;
     }
     const char* hdf5_path  = argv[1];
     const char* out_dir    = argv[2];
-    int   max_edges   = (argc > 3) ? std::stoi(argv[3]) : 64;
-    int   k_clusters  = (argc > 4) ? std::stoi(argv[4]) : 256;
-    float alpha       = (argc > 5) ? std::stof(argv[5]) : 1.2f;
+    int   max_edges        = (argc > 3)  ? std::stoi(argv[3])  : 64;
+    int   k_clusters       = (argc > 4)  ? std::stoi(argv[4])  : 256;
+    float alpha            = (argc > 5)  ? std::stof(argv[5])  : 1.2f;
     std::string metric_str  = (argc > 6) ? argv[6] : "l2";
     std::string reorder_str = (argc > 7) ? argv[7] : "gorder";
-    int   rebuild_k   = (argc > 8) ? std::stoi(argv[8]) : 0;
-    int   n_threads   = (argc > 9) ? std::stoi(argv[9]) : 0;
-    int   batch_size  = (argc > 10) ? std::stoi(argv[10]) : 50000;
+    int   rebuild_k        = (argc > 8)  ? std::stoi(argv[8])  : 0;
+    int   n_threads        = (argc > 9)  ? std::stoi(argv[9])  : 0;
+    int   batch_size       = (argc > 10) ? std::stoi(argv[10]) : 50000;
+    int   n_entry_points   = (argc > 11) ? std::stoi(argv[11]) : 32;
+    int   n_cluster_seeds  = (argc > 12) ? std::stoi(argv[12]) : 128;
 
 #ifdef _OPENMP
     if (n_threads <= 0) n_threads = omp_get_max_threads();
@@ -60,10 +66,10 @@ int main(int argc, char** argv) {
 
     fprintf(stderr, "[build_index] hdf5=%s  out=%s  max_edges=%d  k_clusters=%d"
             "  alpha=%.2f  metric=%s  reorder=%s  rebuild_k=%d"
-            "  n_threads=%d  batch_size=%d\n",
+            "  n_threads=%d  batch_size=%d  ep=%d  cs=%d\n",
             hdf5_path, out_dir, max_edges, k_clusters, alpha,
             metric_str.c_str(), reorder_str.c_str(), rebuild_k,
-            n_threads, batch_size);
+            n_threads, batch_size, n_entry_points, n_cluster_seeds);
 
     // Load training vectors
     double t0 = now_sec();
@@ -77,13 +83,13 @@ int main(int argc, char** argv) {
     prop.dimension       = D;
     prop.metric          = metric;
     prop.max_edges       = max_edges;
-    prop.n_entry_points  = 8;
+    prop.n_entry_points  = n_entry_points;
     prop.alpha           = alpha;
     prop.gamma_enq       = 0.15f;
     prop.gamma_term      = 0.35f;
     prop.k_prime_factor  = 2.0f;
     prop.k_clusters      = k_clusters;
-    prop.n_cluster_seeds = 32;
+    prop.n_cluster_seeds = n_cluster_seeds;
 
     // Build SignQuantizer
     ArcFlare::SignQuantizer bq;

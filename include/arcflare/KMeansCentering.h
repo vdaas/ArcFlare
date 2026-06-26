@@ -101,6 +101,68 @@ public:
         }
     }
 
+    // Weighted Lloyd's algorithm: same as train() but each sample i has weight weights[i].
+    // High-weight samples contribute proportionally more to centroid positions.
+    // Weights need not be normalised; zero weight excludes a sample entirely.
+    // Used for anisotropic RoutingPQ training: weight by ||x_sub||^p to bias centroids
+    // toward high-energy sub-vectors (more likely to be true nearest-neighbour directions).
+    void train_weighted(const float* data, size_t N, const float* weights,
+                        size_t max_train_pts = 262144, int max_iter = 25) {
+        size_t n = std::min(N, max_train_pts);
+        std::vector<size_t> idx(N);
+        std::iota(idx.begin(), idx.end(), 0);
+        if (n < N) {
+            std::mt19937_64 rng(seed_);
+            for (size_t i = 0; i < n; ++i) {
+                size_t j = i + (rng() % (N - i));
+                std::swap(idx[i], idx[j]);
+            }
+            idx.resize(n);
+        }
+
+        // Initialise centroids from random samples (weight-proportional would be ideal,
+        // but uniform gives a reasonable starting point for small weight variance).
+        std::mt19937_64 rng2(seed_ ^ 0xDEADBEEF);
+        std::uniform_int_distribution<size_t> unif(0, n - 1);
+        for (uint32_t k = 0; k < K_; ++k) {
+            size_t src = idx[unif(rng2)];
+            memcpy(centroids_.data() + k * D_, data + src * D_, D_ * sizeof(float));
+        }
+
+        std::vector<uint32_t> assignments(n, 0);
+        std::vector<float>    new_centroids((size_t)K_ * D_);
+        std::vector<float>    weight_sums(K_);
+
+        for (int iter = 0; iter < max_iter; ++iter) {
+            int any_changed = 0;
+#pragma omp parallel for schedule(static) reduction(|:any_changed)
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t best = nearest(data + idx[i] * D_);
+                if (best != assignments[i]) { assignments[i] = best; any_changed = 1; }
+            }
+            if (!any_changed && iter > 0) break;
+
+            std::fill(new_centroids.begin(), new_centroids.end(), 0.f);
+            std::fill(weight_sums.begin(),   weight_sums.end(),   0.f);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t k = assignments[i];
+                float w = weights[idx[i]];
+                if (w <= 0.f) continue;
+                float* c = new_centroids.data() + k * D_;
+                const float* v = data + idx[i] * D_;
+                for (int d = 0; d < D_; ++d) c[d] += w * v[d];
+                weight_sums[k] += w;
+            }
+            for (uint32_t k = 0; k < K_; ++k) {
+                if (weight_sums[k] <= 0.f) continue;
+                float inv = 1.f / weight_sums[k];
+                float* c = new_centroids.data() + k * D_;
+                for (int d = 0; d < D_; ++d) c[d] *= inv;
+            }
+            centroids_.swap(new_centroids);
+        }
+    }
+
     // Assign each of the N vectors to its nearest centroid and write the cluster ID into ids[].
     void assign(const float* data, size_t N, uint32_t* ids) const {
         for (size_t i = 0; i < N; ++i)
@@ -207,8 +269,9 @@ public:
 
     // Return the top-n nearest centroids using fp16 cache, sorted ascending by distance.
     // 4-way batch: l2_sq_f32_fp16_4x amortises query loads across 4 centroids per call.
-    // out must hold at least n entries. Returns actual count written (min(n, K_)).
-    int nearest_n_fp16(const float* x, int n, uint32_t* out) const {
+    // out must hold at least n entries. If out_dists != nullptr it receives the corresponding
+    // distances (same length as out). Returns actual count written (min(n, K_)).
+    int nearest_n_fp16(const float* x, int n, uint32_t* out, float* out_dists = nullptr) const {
         std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
         if (n <= 0) return 0;
         const int K = static_cast<int>(K_);
@@ -258,8 +321,10 @@ public:
 
         std::sort_heap(heap.begin(), heap.end());
         const int cnt = static_cast<int>(heap.size());
-        for (int i = 0; i < cnt; ++i)
+        for (int i = 0; i < cnt; ++i) {
             out[i] = heap[i].second;
+            if (out_dists) out_dists[i] = heap[i].first;
+        }
         return cnt;
     }
 

@@ -17,7 +17,6 @@
 #include <mutex>
 #include <memory>
 #include <cstdint>
-#include <cstring>
 #include <cstddef>
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
@@ -90,6 +89,65 @@ struct BeamPool {
         return true;
     }
 
+    // Batch-insert 8 candidates. Sorts them first (optimal 19-comparator network), then inserts
+    // sequentially with a lower-bound hint so each binary search starts where the previous ended.
+    // Fast-rejects all 8 with a single worst-check before sorting.
+    // data_ is allocated with capacity_+1 slots (see reset()), giving safe shift headroom.
+    inline void insert8(const uint32_t* __restrict__ ids, const float* __restrict__ dists) {
+        // Fast reject: all 8 worse than current pool worst (SIMD comparison)
+        if (size_ == capacity_) {
+            const float worst = data_[size_ - 1].dist;
+#if defined(__AVX2__)
+            if (!_mm256_movemask_ps(_mm256_cmp_ps(
+                    _mm256_loadu_ps(dists), _mm256_set1_ps(worst), _CMP_LT_OQ))) return;
+#else
+            int any = 0;
+            for (int i = 0; i < 8; ++i) any |= (dists[i] < worst);
+            if (!any) return;
+#endif
+        }
+        // Build local array and sort with Batcher's odd-even merge network (19 comparators)
+        Node c[8];
+        for (int i = 0; i < 8; ++i) c[i] = {ids[i], dists[i]};
+#define INS8_CMP(a, b) do { if (c[a].dist > c[b].dist) { Node _t = c[a]; c[a] = c[b]; c[b] = _t; } } while(0)
+        INS8_CMP(0,1); INS8_CMP(2,3); INS8_CMP(4,5); INS8_CMP(6,7);
+        INS8_CMP(0,2); INS8_CMP(1,3); INS8_CMP(4,6); INS8_CMP(5,7);
+        INS8_CMP(1,2); INS8_CMP(5,6);
+        INS8_CMP(0,4); INS8_CMP(1,5); INS8_CMP(2,6); INS8_CMP(3,7);
+        INS8_CMP(2,4); INS8_CMP(3,5);
+        INS8_CMP(1,2); INS8_CMP(3,4); INS8_CMP(5,6);
+#undef INS8_CMP
+        // Insert sorted candidates with lower-bound hint: each subsequent search
+        // starts at the previous insertion point (dist[i+1] >= dist[i] → lo[i+1] >= lo[i]).
+        int hint = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (size_ == capacity_ && c[i].dist >= data_[size_ - 1].dist) break;
+            int lo = hint, hi = size_;
+            while (lo < hi) { int mid = (lo + hi) >> 1;
+                if (data_[mid].dist > c[i].dist) hi = mid; else lo = mid + 1; }
+            int n = size_ - lo;
+#if defined(__AVX512F__)
+            { int k = lo + n;
+              for (; k - lo >= 8; k -= 8)
+                  _mm512_storeu_si512((__m512i*)(&data_[k - 7]),
+                                      _mm512_loadu_si512((__m512i*)(&data_[k - 8])));
+              for (; k > lo; --k) data_[k] = data_[k - 1]; }
+#elif defined(__AVX2__)
+            { int k = lo + n;
+              for (; k - lo >= 4; k -= 4)
+                  _mm256_storeu_si256((__m256i*)(&data_[k - 3]),
+                                      _mm256_loadu_si256((__m256i*)(&data_[k - 4])));
+              for (; k > lo; --k) data_[k] = data_[k - 1]; }
+#else
+            std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+#endif
+            data_[lo] = c[i];
+            if (size_ < capacity_) ++size_;
+            if (lo < cur_) cur_ = lo;
+            hint = lo;
+        }
+    }
+
     // Mark the current-best candidate as expanded (set MSB), advance cur_ past checked nodes,
     // and return the raw node ID for neighbor expansion.
     inline uint32_t pop() {
@@ -123,6 +181,18 @@ static_assert(offsetof(AsymDistSlotMeta, q_norm_sq) == 4,  "AsymDistSlotMeta fie
 static_assert(offsetof(AsymDistSlotMeta, q_norm)    == 8,  "AsymDistSlotMeta field order changed");
 static_assert(offsetof(AsymDistSlotMeta, q_sum)     == 12, "AsymDistSlotMeta field order changed");
 static_assert(sizeof(AsymDistSlotMeta) == 16, "AsymDistSlotMeta size changed");
+
+// Runtime beam quantization mode for ANN search.
+// Selects which per-node distance quantization is used during beam traversal.
+// The chosen mode must be encoded in the index at buildMultiTier() time.
+// Auto picks the best available: fp16 > sq8 > sq4 > sq2.
+enum class BeamMode : uint8_t {
+    Auto = 0,  // pick best available (default)
+    FP16 = 1,  // fp16 L2² exact beam   — highest accuracy, 2 bytes/dim
+    SQ8  = 2,  // SQ8 asymmetric beam   — 2× less bandwidth, L2 + Angular
+    SQ4  = 3,  // SQ4 4-bit nibble beam — 4× less bandwidth, L2 + Angular
+    SQ2  = 4,  // SQ2 2-bit beam        — 8× less bandwidth, routing_pq_m ≥ 32
+};
 
 struct SearchParameters {
     int   k                = 10;    // number of nearest neighbors to return
@@ -162,6 +232,60 @@ struct SearchParameters {
     // after the beam loop to recover nearby points missed by the beam's approximate routing.
     // 0 = use default (200). Only active for angular metric indices.
     int   angular_expand_n = 0;
+    // Adaptive n_probe: trim probe_clusters where centroid dist > dist[0] * (1 + ratio).
+    // 0.0 = disabled (probe all n_probe clusters). Reduces probe count for easy queries
+    // where the nearest cluster is much closer than the rest.
+    float adaptive_probe_ratio    = 0.0f;
+    // Weighted seed budget: allocate per-cluster seed budget proportionally to proximity.
+    // false (default): each cluster gets exactly N_CLUSTER_SEEDS seeds.
+    // true: nearer clusters get more seeds; farther get fewer; total unchanged.
+    bool  weighted_seed_budget     = false;
+    // Pre-filter seed count before fp16 rescoring (fp16 beam only).
+    // Keeps the top (ef * presort_seed_mult) seeds by RoutingPQ score before
+    // the expensive fp16 L2² rescore pass, reducing rescore bandwidth.
+    // 0 = disabled (rescore all seeds). Typical: 8–16 for large np*ncs sets.
+    int   presort_seed_mult        = 0;
+    // CRINN convergence limit: maximum non-improving beam iterations before early exit.
+    // -1 = use default formula max(1, ef * 2/3) (CRINN arXiv:2508.02091, tuned default).
+    // >0 = use this value directly. Smaller values trade recall for QPS.
+    // Typical sweep: ef/4 (aggressive, -1% recall), ef/3 (moderate), ef/2 (mild, -0.2% recall).
+    int   crinn_no_improve_limit   = -1;
+    // Within-beam RoutingPQ pre-filter for fp16 beam (beam_rpq_filter_k, brpqk).
+    // Pre-scores all M neighbors with RoutingPQ ADC, keeps only top-K for exact fp16 L2² scoring.
+    // 0 = disabled (score all M neighbors, default). K < M reduces fp16 bandwidth by (M-K)/M.
+    // Note: all M neighbors are marked visited (prevents revisit). High recall cost at M=128.
+    int   beam_rpq_filter_k        = 0;
+    // Dynamic RPQ gate for fp16 beam (beam_rpq_gate_margin, rpqgm).
+    // Per-neighbor: compute RPQ estimate, skip fp16 if rpq_est > (1+gamma_enq+margin)*d_k.
+    // Unlike brpqk, gated neighbors are NOT marked visited (can be re-scored via other paths).
+    // Gate activates only after k_out candidates are found (d_k is meaningful).
+    // -1.0 = disabled (default). 0.0–1.0 = margin; larger = less aggressive, better recall.
+    // Typical: 0.3 (safe, ~5-15% QPS gain); 0.1 (aggressive, possible recall cost).
+    float beam_rpq_gate_margin     = -1.0f;
+    // Seed RPQ gate for fp16 beam (seed_rpq_gate, srg).
+    // Sorts primary seeds by RoutingPQ score ascending before fp16 rescore.
+    // Tracks the ef-th best fp16 distance seen; gates remaining primary seeds when
+    // rpq_score > (1+srg) × ef-th-best. SOAR secondary seeds are always rescored.
+    // -1.0 = disabled (default). 0.0–2.0 = gate margin; smaller = more aggressive.
+    // Typical: 0.5 (safe, ~5-10% QPS gain); 0.2 (aggressive, possible recall cost).
+    float seed_rpq_gate            = -1.0f;
+    // Runtime beam quantization mode (see BeamMode enum above).
+    // Default Auto picks fp16 if available, then sq8/sq4/sq2 in order.
+    BeamMode beam_mode = BeamMode::Auto;
+    // fp16 early-exit factor for angular post-beam expansion (fp16_early_exit_factor, feef).
+    // When ≥ 0: expansion neighbors are scored with l2_sq_f32_fp16_thresh using
+    // (1+feef) × current_dk as the threshold. Neighbors whose partial sum at D/2
+    // already exceeds the threshold are pruned, saving ~50% compute on rejected candidates.
+    // Sound: no false pruning (partial_sum(0..D/2) > T → full_sum > T since terms ≥ 0).
+    // -1.0 = disabled (default). 0.0 = exact threshold (high precision cost); 0.2–0.5 typical.
+    float fp16_early_exit_factor   = -1.0f;
+    // FINGER triangle-inequality gate for standard fp16 beam path (finger_gate_factor, fgf).
+    // For each neighbor u of frontier x, compute lower bound lb = (sqrt(d_qx)-sqrt(d_xu))²
+    // using the stored fp16 edge length d_xu. Skip u if lb > fgf * d_k.
+    // Sound: triangle inequality guarantees lb ≤ d(q,u)², so lb > threshold implies d(q,u)² > threshold.
+    // Requires buildEdgeLens() to have been called during index construction.
+    // -1.0 = disabled (default). 0.8–1.2 typical; larger = less aggressive, better recall.
+    float finger_gate_factor       = -1.0f;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
@@ -179,6 +303,8 @@ struct SearchContext {
     std::vector<float>  q_padded_lut;        // padded query for LUT routing
     std::vector<float>  q_rot_lut;           // rotated query for LUT routing
     std::vector<float>  routing_pq_ip_scratch; // float IP table scratch [M*K] for RoutingPQ
+    std::vector<float>  q_bapq;              // BAPQ-permuted query for RoutingPQ LUT (empty = disabled)
+    std::vector<float>  q_saq;               // SAQ per-subspace rotated query for RoutingPQ LUT (empty = disabled)
 
     // Tier-2 PQ lookup tables
     std::vector<float>  t2_lut;              // tier-2 PQ LUT for the probe cluster
@@ -192,12 +318,6 @@ struct SearchContext {
     // Cached ADC states for recently visited clusters (avoids recompute on cluster switch)
     std::vector<int8_t> adc_int8;                               // int8 query per slot [SLOTS × D]
     std::array<AsymDistSlotMeta, ASYMDIST_SLOTS> adc_meta;      // metadata for each cached slot
-
-    // LVQ per-cluster SQ8 cache: when AF_LVQ=ON, the SQ8-encoded query depends on the active
-    // centroid (encode(q - c_i) differs per cluster). We cache it alongside the ADC state so
-    // sq8Dist stays accurate across cluster switches without re-encoding on every visit.
-    std::vector<int8_t> adc_sq8;                                // SQ8 query per slot [SLOTS × sq8_dim_align_]
-    std::array<float, ASYMDIST_SLOTS> adc_sq8_max = {};         // max_abs per slot (for sq8Dist scale)
 
     // SQ8 routing
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
@@ -219,12 +339,11 @@ struct SearchContext {
     std::vector<NbrCand>    nbr_buf;         // neighbor candidates from coarse seeding
     std::vector<SeedScore>  scored;          // scored candidates before beam start
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
+    std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
-
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
-    std::vector<uint16_t>   vis_ver;         // versioned visited array (node→epoch, avoids clear)
-    uint16_t                vis_cur = 0;     // current epoch tag for versioned visited set
+    std::vector<uint32_t>   vis_list;        // dirty node IDs — lazy-clear instead of full memset per query
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch
 };
 

@@ -304,7 +304,8 @@ inline void build_tier2_lut_fast_m(const float* q_res, int M,
 // Evaluate tier-2 ADC: Σ_{sub=0}^{M-1} lut[sub * 256 + tier2[sub]].
 // tier2[sub] is the 8-bit PQ code (0..255) for subspace sub.
 // AVX-512F: _mm512_i32gather_ps processes 16 subspaces per instruction (M=16: one gather).
-// AVX2: _mm256_i32gather_ps processes 8 subspaces per instruction.
+// AVX2: dual-gather (16 subspaces per iteration, 2x acc chains) hides ~15-cycle gather latency.
+//   Incremental vbase (add rather than set_epi32) eliminates 8 multiplies per iteration.
 // Index per lane: sub*256 + tier2[sub]; stride=4 bytes (scale=4 in gather).
 inline float tier2_adc_pq_m(const float* lut, const uint8_t* tier2, int M) {
 #if defined(__AVX512F__)
@@ -338,16 +339,31 @@ inline float tier2_adc_pq_m(const float* lut, const uint8_t* tier2, int M) {
     for (; sub < M; ++sub) r += lut[(size_t)sub * 256 + tier2[sub]];
     return r;
 #elif defined(__AVX2__)
-    __m256 acc = _mm256_setzero_ps();
+    // Dual-gather: two independent chains (acc0/acc1) process 16 subspaces per iteration.
+    // gather latency (~15 cycles) is hidden by issuing acc1's gather while acc0's is in-flight.
+    // vbase incremented by add_epi32 each step — avoids 8 multiplies per set_epi32.
+    const __m256i BASE_OFFSETS = _mm256_set_epi32(7*256, 6*256, 5*256, 4*256,
+                                                   3*256, 2*256, 1*256, 0);
+    const __m256i INC8  = _mm256_set1_epi32( 8 * 256);
+    const __m256i INC16 = _mm256_set1_epi32(16 * 256);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256i vb0 = BASE_OFFSETS;
+    __m256i vb1 = _mm256_add_epi32(BASE_OFFSETS, INC8);
     int sub = 0;
+    for (; sub + 16 <= M; sub += 16) {
+        __m256i vt0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(tier2 + sub)));
+        __m256i vt1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(tier2 + sub + 8)));
+        acc0 = _mm256_add_ps(acc0, _mm256_i32gather_ps(lut, _mm256_add_epi32(vb0, vt0), 4));
+        acc1 = _mm256_add_ps(acc1, _mm256_i32gather_ps(lut, _mm256_add_epi32(vb1, vt1), 4));
+        vb0 = _mm256_add_epi32(vb0, INC16);
+        vb1 = _mm256_add_epi32(vb1, INC16);
+    }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
     for (; sub + 8 <= M; sub += 8) {
-        __m256i vbase = _mm256_set_epi32(
-            (sub+7)*256, (sub+6)*256, (sub+5)*256, (sub+4)*256,
-            (sub+3)*256, (sub+2)*256, (sub+1)*256, (sub+0)*256);
-        __m256i vt2 = _mm256_cvtepu8_epi32(
-            _mm_loadl_epi64((const __m128i*)(tier2 + sub)));
-        __m256i idx = _mm256_add_epi32(vbase, vt2);
-        acc = _mm256_add_ps(acc, _mm256_i32gather_ps(lut, idx, 4));
+        __m256i vt = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(tier2 + sub)));
+        acc = _mm256_add_ps(acc, _mm256_i32gather_ps(lut, _mm256_add_epi32(vb0, vt), 4));
+        vb0 = _mm256_add_epi32(vb0, INC8);
     }
     __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
     __m128 s = _mm_add_ps(lo, hi);

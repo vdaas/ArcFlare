@@ -189,7 +189,12 @@ public:
                     float term_eps = -1.0f, float term_eps_fp16 = -1.0f,
                     int n_cluster_seeds = 0, int pool_extra = 0,
                     float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
-                    int rerank_sq8 = 0, int angular_expand_n = 0)
+                    int rerank_sq8 = 0, int angular_expand_n = 0,
+                    float adaptive_probe_ratio = 0.0f, bool weighted_seed_budget = false,
+                    int presort_seed_mult = 0, int crinn_no_improve_limit = 0,
+                    int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f,
+                    const std::string& beam_mode = "auto",
+                    float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -213,6 +218,18 @@ public:
         if (adaptive_ef_extended > 0) params.adaptive_ef_extended = adaptive_ef_extended;
         if (rerank_sq8 > 0) params.rerank_sq8 = rerank_sq8;
         if (angular_expand_n > 0) params.angular_expand_n = angular_expand_n;
+        if (adaptive_probe_ratio > 0.0f) params.adaptive_probe_ratio = adaptive_probe_ratio;
+        params.weighted_seed_budget = weighted_seed_budget;
+        if (presort_seed_mult > 0) params.presort_seed_mult = presort_seed_mult;
+        if (crinn_no_improve_limit > 0) params.crinn_no_improve_limit = crinn_no_improve_limit;
+        if (beam_rpq_filter_k > 0) params.beam_rpq_filter_k = beam_rpq_filter_k;
+        if (beam_rpq_gate_margin >= 0.0f) params.beam_rpq_gate_margin = beam_rpq_gate_margin;
+        if (beam_mode == "fp16")     params.beam_mode = ArcFlare::BeamMode::FP16;
+        else if (beam_mode == "sq8") params.beam_mode = ArcFlare::BeamMode::SQ8;
+        else if (beam_mode == "sq4") params.beam_mode = ArcFlare::BeamMode::SQ4;
+        else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
+        if (seed_rpq_gate >= 0.0f) params.seed_rpq_gate = seed_rpq_gate;
+        if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -228,7 +245,12 @@ public:
                            float term_eps = -1.0f, float term_eps_fp16 = -1.0f,
                            int n_cluster_seeds = 0, int pool_extra = 0,
                            float adaptive_ef_threshold = -1.0f, int adaptive_ef_extended = 0,
-                           int rerank_sq8 = 0, int angular_expand_n = 0)
+                           int rerank_sq8 = 0, int angular_expand_n = 0,
+                           float adaptive_probe_ratio = 0.0f, bool weighted_seed_budget = false,
+                           int presort_seed_mult = 0, int crinn_no_improve_limit = 0,
+                           int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f,
+                           const std::string& beam_mode = "auto",
+                           float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -253,6 +275,18 @@ public:
         if (adaptive_ef_extended > 0) params.adaptive_ef_extended = adaptive_ef_extended;
         if (rerank_sq8 > 0) params.rerank_sq8 = rerank_sq8;
         if (angular_expand_n > 0) params.angular_expand_n = angular_expand_n;
+        if (adaptive_probe_ratio > 0.0f) params.adaptive_probe_ratio = adaptive_probe_ratio;
+        params.weighted_seed_budget = weighted_seed_budget;
+        if (presort_seed_mult > 0) params.presort_seed_mult = presort_seed_mult;
+        if (crinn_no_improve_limit > 0) params.crinn_no_improve_limit = crinn_no_improve_limit;
+        if (beam_rpq_filter_k > 0) params.beam_rpq_filter_k = beam_rpq_filter_k;
+        if (beam_rpq_gate_margin >= 0.0f) params.beam_rpq_gate_margin = beam_rpq_gate_margin;
+        if (beam_mode == "fp16")     params.beam_mode = ArcFlare::BeamMode::FP16;
+        else if (beam_mode == "sq8") params.beam_mode = ArcFlare::BeamMode::SQ8;
+        else if (beam_mode == "sq4") params.beam_mode = ArcFlare::BeamMode::SQ4;
+        else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
+        if (seed_rpq_gate >= 0.0f) params.seed_rpq_gate = seed_rpq_gate;
+        if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -339,7 +373,16 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("adaptive_ef_threshold")= -1.0f,
              nb::arg("adaptive_ef_extended") = 0,
              nb::arg("rerank_sq8")           = 0,
-             nb::arg("angular_expand_n")     = 0)
+             nb::arg("angular_expand_n")     = 0,
+             nb::arg("adaptive_probe_ratio") = 0.0f,
+             nb::arg("weighted_seed_budget") = false,
+             nb::arg("presort_seed_mult")    = 0,
+             nb::arg("crinn_no_improve_limit") = 0,
+             nb::arg("beam_rpq_filter_k")    = 0,
+             nb::arg("beam_rpq_gate_margin") = -1.0f,
+             nb::arg("beam_mode")            = "auto",
+             nb::arg("seed_rpq_gate")        = -1.0f,
+             nb::arg("fp16_early_exit_factor") = -1.0f)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -359,7 +402,16 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("adaptive_ef_threshold")= -1.0f,
              nb::arg("adaptive_ef_extended") = 0,
              nb::arg("rerank_sq8")           = 0,
-             nb::arg("angular_expand_n")     = 0)
+             nb::arg("angular_expand_n")     = 0,
+             nb::arg("adaptive_probe_ratio") = 0.0f,
+             nb::arg("weighted_seed_budget") = false,
+             nb::arg("presort_seed_mult")    = 0,
+             nb::arg("crinn_no_improve_limit") = 0,
+             nb::arg("beam_rpq_filter_k")    = 0,
+             nb::arg("beam_rpq_gate_margin") = -1.0f,
+             nb::arg("beam_mode")            = "auto",
+             nb::arg("seed_rpq_gate")        = -1.0f,
+             nb::arg("fp16_early_exit_factor") = -1.0f)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

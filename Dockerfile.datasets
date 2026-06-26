@@ -1,0 +1,44 @@
+# Dockerfile.datasets
+# Builds a reusable image containing all ANN-benchmark HDF5 datasets.
+# Push to ghcr.io once; CI jobs pull from this cache instead of re-downloading.
+#
+# Build:
+#   docker build -f Dockerfile.datasets -t ghcr.io/<owner>/arcflare-datasets:latest .
+# Push:
+#   docker push ghcr.io/<owner>/arcflare-datasets:latest
+# Extract in CI:
+#   docker create --name ds ghcr.io/<owner>/arcflare-datasets:latest
+#   docker cp ds:/datasets ./datasets && docker rm ds
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /datasets
+
+# Base URL for ann-benchmarks datasets
+ARG BASE_URL=http://ann-benchmarks.com
+
+# Download all datasets in parallel with retry
+RUN set -e; \
+    for ds in \
+        sift-128-euclidean.hdf5 \
+        fashion-mnist-784-euclidean.hdf5 \
+        glove-50-angular.hdf5 \
+        glove-100-angular.hdf5 \
+        glove-200-angular.hdf5 \
+        gist-960-euclidean.hdf5 \
+        nytimes-256-angular.hdf5 \
+    ; do \
+        echo "Downloading $ds ..."; \
+        curl -fSL --retry 5 --retry-delay 10 \
+            "${BASE_URL}/${ds}" -o "${ds}"; \
+    done
+
+# Verify files are non-empty
+RUN ls -lh /datasets/*.hdf5
+
+LABEL org.opencontainers.image.description="ANN-benchmark HDF5 datasets for ArcFlare CI"

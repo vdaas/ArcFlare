@@ -2991,6 +2991,7 @@ seeds_done:
                         const uint8_t* p = sq4_codes_.data() + (size_t)id * sq4_stride_;
                         for (int cl = 0; cl < sq4_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
+                        __builtin_prefetch(&sq4_meta_[id], 0, 1);
                     }
                 };
                 uint32_t sq4_batch[32]; int sq4_bcnt = 0;

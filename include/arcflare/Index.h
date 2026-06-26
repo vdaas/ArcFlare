@@ -550,9 +550,10 @@ private:
                   int32_t q_sum) const {
         const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
         const SQ4Meta& m = sq4_meta_[node_id];
-        return l2_sq_f32_sq4_asym(q_i8, max_q, xc,
-                                   m.min, m.max,
-                                   m.norm, q_norm_sq, q_sum, d_eff_);
+        int32_t dot_u = dot_q_sq4_asym(q_i8, xc, d_eff_);
+        float scale = max_q / 127.f;
+        float x_contrib = m.inv15 * (float)dot_u + m.min * (float)q_sum;
+        return q_norm_sq + m.norm - 2.f * x_contrib * scale;
     }
 
     // Approximate squared-L2 from int8-encoded query to a SQ2-quantised node.

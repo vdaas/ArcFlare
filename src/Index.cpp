@@ -2578,10 +2578,11 @@ seeds_done:
                         for (int cl = 0; cl < n_cl_f; ++cl)
                             __builtin_prefetch(p + 32 * cl, 0, 1);  // p is uint16_t*, +32 = +64B
                     }
-                } else {
+                } else if (!use_sq4_beam && !use_sq8_beam && !use_sq2_beam) {
+                    // Coarse-only beam: prefetch RPQ blocks for next frontier(s).
+                    // Skip for quantized beams (sq4/sq8/sq2): RPQ is unused during expansion,
+                    // prefetching it wastes memory bandwidth.
                     graph_->prefetchRoutingPQ(nxt);
-                    // Second-level lookahead: prefetch the next unchecked node's block data
-                    // to overlap DRAM latency for 2 outstanding cache misses.
                     for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
                         if (!BeamPool::checked(lp.data_[p].id)) {
                             graph_->prefetchRoutingPQ(BeamPool::rawid(lp.data_[p].id));

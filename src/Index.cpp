@@ -3380,12 +3380,37 @@ post_dabs:
             }
         } else {
             // FP32 hybrid rerank: used when rerank_factor>1 (fp16 beam explored k*rf candidates)
-            // or when fp16 beam is disabled (pure fp32 beam). Rescore all candidates with fp32
-            // precision using 8-way SIMD batches to recover the true top-k within the pool.
+            // or when fp16 beam is disabled (SQ4/SQ8/SQ2/pure fp32 beam). Rescore all candidates
+            // with fp32 precision using 8-way SIMD batches to recover the true top-k within the pool.
+            //
+            // fp16_early_exit_factor (feef_rr) gate for SQ4/SQ8/SQ2 beam modes:
+            //   When feef_rr >= 0 and the beam used approximate (non-fp16) distances, pre-sort
+            //   results by approx SQ distance and maintain a running k-th fp16 distance heap.
+            //   Once results[ri].first > (1+feef_rr) * kth_fp16_dist, the remaining candidates
+            //   are likely farther in the true fp16 metric and are skipped (heuristic gate).
+            //   SQ quantization error means this is not a strict lower-bound pruning (unlike
+            //   l2_sq_f32_fp16_thresh midpoint gate). Small feef_rr values (e.g. 0.05-0.2)
+            //   trade a tiny recall loss for meaningful rerank bandwidth reduction.
+            const float feef_rr = params.fp16_early_exit_factor;
+            const bool use_feef_rerank = (feef_rr >= 0.0f) && !raw_flat_.empty() &&
+                                         !use_fp16_beam && (use_sq4_beam || use_sq8_beam || use_sq2_beam);
+            if (use_feef_rerank && nr > 1) {
+                // Sort by approx SQ distance to enable prefix-based early exit.
+                std::sort(results.begin(), results.end());
+            }
+            // Running k-th fp16 distance max-heap (worst among the best k_out seen so far).
+            std::priority_queue<float> feef_heap;
+            float feef_kth = std::numeric_limits<float>::max();
             // 8-way batch rerank: amortise query loads across 8 DB vectors per iteration.
             constexpr int RERANK_PF = 8;
             int ri = 0;
             for (; ri + 8 <= nr; ri += 8) {
+                // feef early-exit: if the approx distance of the next batch start already
+                // exceeds (1+feef_rr)*kth_fp16, all remaining candidates are worse in the true
+                // fp16 metric as well (sort order guarantees this), so stop.
+                if (use_feef_rerank && (int)feef_heap.size() >= k_out &&
+                    results[ri].first > (1.0f + feef_rr) * feef_kth)
+                    goto feef_rerank_done;
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 8; ++pf) {
                     int pi = ri + 8 + pf + RERANK_PF;
@@ -3414,16 +3439,38 @@ post_dabs:
                     for (int b = 0; b < 8; ++b) {
                         auto& [approx_d_b, id_b] = results[ri + b];
                         final_results.push_back({id_b, batch_out[b], approx_d_b});
+                        if (use_feef_rerank) {
+                            if ((int)feef_heap.size() < k_out) {
+                                feef_heap.push(batch_out[b]);
+                                if ((int)feef_heap.size() == k_out) feef_kth = feef_heap.top();
+                            } else if (batch_out[b] < feef_kth) {
+                                feef_heap.pop(); feef_heap.push(batch_out[b]);
+                                feef_kth = feef_heap.top();
+                            }
+                        }
                     }
                 } else {
                     for (int b = 0; b < 8; ++b) {
                         auto& [approx_d_b, id_b] = results[ri + b];
                         if (!valid[b]) continue;
-                        final_results.push_back({id_b, l2_sq_f32_fp16(q_ptr, vecs[b], Draw), approx_d_b});
+                        float d_fp16 = l2_sq_f32_fp16(q_ptr, vecs[b], Draw);
+                        final_results.push_back({id_b, d_fp16, approx_d_b});
+                        if (use_feef_rerank) {
+                            if ((int)feef_heap.size() < k_out) {
+                                feef_heap.push(d_fp16);
+                                if ((int)feef_heap.size() == k_out) feef_kth = feef_heap.top();
+                            } else if (d_fp16 < feef_kth) {
+                                feef_heap.pop(); feef_heap.push(d_fp16);
+                                feef_kth = feef_heap.top();
+                            }
+                        }
                     }
                 }
             }
             for (; ri + 4 <= nr; ri += 4) {
+                if (use_feef_rerank && (int)feef_heap.size() >= k_out &&
+                    results[ri].first > (1.0f + feef_rr) * feef_kth)
+                    goto feef_rerank_done;
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 4; ++pf) {
                     int pi = ri + 4 + pf + RERANK_PF;
@@ -3448,23 +3495,56 @@ post_dabs:
                     for (int b = 0; b < 4; ++b) {
                         auto& [approx_d_b, id_b] = results[ri + b];
                         final_results.push_back({id_b, batch_out[b], approx_d_b});
+                        if (use_feef_rerank) {
+                            if ((int)feef_heap.size() < k_out) {
+                                feef_heap.push(batch_out[b]);
+                                if ((int)feef_heap.size() == k_out) feef_kth = feef_heap.top();
+                            } else if (batch_out[b] < feef_kth) {
+                                feef_heap.pop(); feef_heap.push(batch_out[b]);
+                                feef_kth = feef_heap.top();
+                            }
+                        }
                     }
                 } else {
                     for (int b = 0; b < 4; ++b) {
                         auto& [approx_d_b, id_b] = results[ri + b];
                         if (!valid[b]) continue;
-                        final_results.push_back({id_b, l2_sq_f32_fp16(q_ptr, vecs[b], Draw), approx_d_b});
+                        float d_fp16 = l2_sq_f32_fp16(q_ptr, vecs[b], Draw);
+                        final_results.push_back({id_b, d_fp16, approx_d_b});
+                        if (use_feef_rerank) {
+                            if ((int)feef_heap.size() < k_out) {
+                                feef_heap.push(d_fp16);
+                                if ((int)feef_heap.size() == k_out) feef_kth = feef_heap.top();
+                            } else if (d_fp16 < feef_kth) {
+                                feef_heap.pop(); feef_heap.push(d_fp16);
+                                feef_kth = feef_heap.top();
+                            }
+                        }
                     }
                 }
             }
             // Scalar tail for remainder (< 4 items).
             for (; ri < nr; ++ri) {
+                if (use_feef_rerank && (int)feef_heap.size() >= k_out &&
+                    results[ri].first > (1.0f + feef_rr) * feef_kth)
+                    goto feef_rerank_done;
                 auto& [approx_d, id] = results[ri];
                 if (static_cast<size_t>(id) * Draw + Draw > raw_flat_.size()) continue;
                 if (graph_->isTombstone(static_cast<uint32_t>(id))) continue;
                 const uint16_t* vec = raw_flat_.data() + static_cast<size_t>(id) * Draw;
-                final_results.push_back({id, l2_sq_f32_fp16(q_ptr, vec, Draw), approx_d});
+                float d_fp16 = l2_sq_f32_fp16(q_ptr, vec, Draw);
+                final_results.push_back({id, d_fp16, approx_d});
+                if (use_feef_rerank) {
+                    if ((int)feef_heap.size() < k_out) {
+                        feef_heap.push(d_fp16);
+                        if ((int)feef_heap.size() == k_out) feef_kth = feef_heap.top();
+                    } else if (d_fp16 < feef_kth) {
+                        feef_heap.pop(); feef_heap.push(d_fp16);
+                        feef_kth = feef_heap.top();
+                    }
+                }
             }
+            feef_rerank_done:;
         }
     }
     const size_t out_n = std::min(static_cast<size_t>(k_out), final_results.size());

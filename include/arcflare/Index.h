@@ -567,10 +567,8 @@ private:
     void sq4Dist8x(const uint32_t ids[8], const int8_t* q_i8,
                    float max_q, float q_norm_sq, int32_t q_sum, float dists[8]) const {
         const uint8_t* xcs[8];
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 8; ++k)
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
-            __builtin_prefetch(&sq4_meta_[ids[k]], 0, 1);
-        }
         int32_t dots[8] = {};
         dot_q_sq4_asym_8x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
@@ -614,10 +612,8 @@ private:
     void sq4Dist16x(const uint32_t ids[16], const int8_t* q_i8,
                     float max_q, float q_norm_sq, int32_t q_sum, float dists[16]) const {
         const uint8_t* xcs[16];
-        for (int k = 0; k < 16; ++k) {
+        for (int k = 0; k < 16; ++k)
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
-            __builtin_prefetch(&sq4_meta_[ids[k]], 0, 1);
-        }
         int32_t dots[16] = {};
         dot_q_sq4_asym_16x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
@@ -632,10 +628,8 @@ private:
     void sq4Dist32x(const uint32_t ids[32], const int8_t* q_i8,
                     float max_q, float q_norm_sq, int32_t q_sum, float dists[32]) const {
         const uint8_t* xcs[32];
-        for (int k = 0; k < 32; ++k) {
+        for (int k = 0; k < 32; ++k)
             xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
-            __builtin_prefetch(&sq4_meta_[ids[k]], 0, 1);
-        }
         int32_t dots[32] = {};
         dot_q_sq4_asym_32x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;

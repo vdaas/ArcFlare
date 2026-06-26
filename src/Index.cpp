@@ -2984,7 +2984,7 @@ seeds_done:
                 const uint32_t* sq4_ids = sq4_csr.data;
                 const size_t    sq4_cnt = sq4_csr.size();
                 if (sq4_cnt == 0) continue;
-                constexpr int SQ4_PFAH = 32;
+                const int SQ4_PFAH = (params.sq4_pfah > 0) ? params.sq4_pfah : 32;
                 const int sq4_cl = (sq4_stride_ + 63) / 64;
                 auto prefetch_sq4 = [&](uint32_t id) __attribute__((always_inline)) {
                     if (id < N) {
@@ -3632,10 +3632,9 @@ post_dabs:
             int ri = 0;
             for (; ri + 8 <= nr; ri += 8) {
                 // feef early-exit: if the approx distance of the next batch start already
-                // exceeds (1+feef_rr)*kth_fp16, all remaining candidates are worse in the true
-                // fp16 metric as well (sort order guarantees this), so stop.
-                if (use_feef_rerank && (int)feef_heap.size() >= k_out &&
-                    results[ri].first > (1.0f + feef_rr) * feef_kth)
+                // exceeds (1+feef_rr)*threshold, all remaining candidates are likely worse.
+                if (use_feef_rerank && results[ri].first > (1.0f + feef_rr) * feef_kth &&
+                    (int)feef_heap.size() >= k_out)
                     goto feef_rerank_done;
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 8; ++pf) {

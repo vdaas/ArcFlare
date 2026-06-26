@@ -491,6 +491,11 @@ private:
     // requires a residual-trained codebook. Called after buildMultiTier and loadMultiTier.
     void rebuildCentroidRPQSpace();
 
+    // Post-hoc edge_lens computation from raw_flat_ without graph rebuild.
+    // Computes d(x_i, x_j)² for each edge (i→j) using fp16 raw vectors.
+    // Called from loadMultiTier when edge_lens.bin sidecar is absent.
+    void computeEdgeLensFromRaw();
+
     // Approximate squared-L2 from a symmetric int8-encoded query to node_id.
     // Computes: ||q||² + ||x||² - 2 · dot(q_i8, x_i8) · max_q · max_x / 127².
     // q_i8 is the int8 encoding of q_rot; max_q is its per-vector scale; q_nsq = ||q_rot||².

@@ -3079,6 +3079,19 @@ seeds_done:
                     }
                 }
                 // Standard SQ4 path (filter disabled or no RPQ blocks): processes all unvisited neighbors.
+                // FINGER triangle-inequality gate: skip neighbor u when
+                //   lb = (sqrt(d_qx) - sqrt(d_xu))²  >  fgf * d_k
+                // Uses same formula as fp16 beam. Applied only to this standard path
+                // (not RPQ filter path where neighbor order is shuffled).
+                const float fgf_sq4 = params.finger_gate_factor;
+                const uint16_t* sq4_finger_elens = nullptr;
+                float sq4_finger_thresh = std::numeric_limits<float>::max();
+                float sq4_sqrt_dx = 0.f;
+                if (fgf_sq4 >= 0.f && graph_->hasEdgeLens() && lp.size_ >= k_out && k_out > 0) {
+                    sq4_finger_elens = graph_->getEdgeLens(x);
+                    sq4_finger_thresh = fgf_sq4 * lp.data_[k_out - 1].dist;
+                    sq4_sqrt_dx = std::sqrt(dx);
+                }
                 for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
                     prefetch_sq4(sq4_ids[pf]);
                 for (size_t ni = 0; ni < sq4_cnt; ++ni) {
@@ -3087,6 +3100,13 @@ seeds_done:
                     uint32_t u = sq4_ids[ni];
                     if (u >= N) [[unlikely]] continue;
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                    // FINGER gate: triangle inequality lower bound on d(q,u).
+                    // Not marked visited when gated so the node may enter via another path.
+                    if (sq4_finger_elens) {
+                        float d_xu = fp16_to_float(sq4_finger_elens[ni]);
+                        float diff = sq4_sqrt_dx - std::sqrt(d_xu);
+                        if (diff * diff > sq4_finger_thresh) continue;
+                    }
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq4_batch[sq4_bcnt++] = u;
@@ -3850,6 +3870,42 @@ int ArcFlareIndex::fixHoleTombstones() {
 // significantly based on cluster membership, so dynamic scheduling prevents
 // thread stalls on imbalanced partitions.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// computeEdgeLensFromRaw
+//
+// Post-hoc edge_lens computation from raw_flat_ without graph rebuild.
+// Computes d(x_i, x_j)² for each edge (i→j) using fp16 raw vectors.
+// Called from loadMultiTier when edge_lens.bin sidecar is absent.
+// Uses scalar fp16→float conversion to avoid a dependency on a dedicated
+// fp16×fp16 SIMD kernel.
+// ---------------------------------------------------------------------------
+void ArcFlareIndex::computeEdgeLensFromRaw() {
+    if (raw_flat_.empty() || !graph_ || graph_->size() == 0) return;
+    const uint32_t N = static_cast<uint32_t>(graph_->size());
+    const size_t D   = static_cast<size_t>(d_eff_ > 0 ? d_eff_ : prop_.dimension);
+    std::vector<std::vector<float>> adj_dists(N);
+#pragma omp parallel for schedule(dynamic, 256)
+    for (uint32_t i = 0; i < N; ++i) {
+        SoAGraph::NeighborView nbrs = graph_->getNeighbors(i);
+        adj_dists[i].resize(nbrs.size());
+        const uint16_t* xi = raw_flat_.data() + static_cast<size_t>(i) * D;
+        for (size_t k = 0; k < nbrs.size(); ++k) {
+            uint32_t j = nbrs.data[k];
+            if (j >= N) { adj_dists[i][k] = 0.f; continue; }
+            const uint16_t* xj = raw_flat_.data() + static_cast<size_t>(j) * D;
+            float d = 0.f;
+            for (size_t k2 = 0; k2 < D; ++k2) {
+                float a = fp16_to_float(xi[k2]);
+                float b = fp16_to_float(xj[k2]);
+                float diff = a - b;
+                d += diff * diff;
+            }
+            adj_dists[i][k] = d;
+        }
+    }
+    graph_->buildEdgeLens(adj_dists);
+}
+
 void ArcFlareIndex::rebuildGraphSelf(int   k_search,
                                    float gamma,
                                    int   n_threads,
@@ -5193,6 +5249,12 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
         f.write(reinterpret_cast<const char*>(id_to_external_.data()), n * sizeof(uint32_t));
     }
+    // Save edge_lens (FINGER gate sidecar)
+    if (graph_ && graph_->hasEdgeLens()) {
+        std::string el_path = dir + "/edge_lens.bin";
+        std::ofstream el_os(el_path, std::ios::binary);
+        if (el_os) graph_->saveEdgeLens(el_os);
+    }
     {
         std::string meta_path = dir + "/mt_meta.bin";
         FILE* f = fopen(meta_path.c_str(), "wb");
@@ -5432,6 +5494,22 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 id_to_external_.resize((size_t)n);
                 f.read(reinterpret_cast<char*>(id_to_external_.data()), n * sizeof(uint32_t));
                 if (!(f.good() || f.eof())) id_to_external_.clear();
+            }
+        }
+    }
+    // Load or compute edge_lens (FINGER gate sidecar).
+    // Sidecar is absent on indices built before FINGER SQ4 support was added;
+    // compute from raw_flat_ on first load and persist for subsequent loads.
+    {
+        std::string el_path = dir + "/edge_lens.bin";
+        std::ifstream el_is(el_path, std::ios::binary);
+        if (!el_is || !graph_->loadEdgeLens(el_is)) {
+            if (!raw_flat_.empty()) {
+                fprintf(stderr, "[ArcFlare] Computing edge_lens from raw_flat_...\n");
+                computeEdgeLensFromRaw();
+                std::ofstream el_os(el_path, std::ios::binary);
+                if (el_os) graph_->saveEdgeLens(el_os);
+                fprintf(stderr, "[ArcFlare] edge_lens saved to %s\n", el_path.c_str());
             }
         }
     }

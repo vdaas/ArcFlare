@@ -552,6 +552,27 @@ public:
 
     bool hasEdgeLens() const { return !edge_lens_.empty(); }
 
+    // Save edge_lens_ to binary stream (separate sidecar file).
+    void saveEdgeLens(std::ostream& os) const {
+        uint64_t sz = static_cast<uint64_t>(edge_lens_.size());
+        os.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+        if (sz > 0)
+            os.write(reinterpret_cast<const char*>(edge_lens_.data()),
+                     static_cast<std::streamsize>(sz * sizeof(uint16_t)));
+    }
+
+    // Load edge_lens_ from binary stream. Returns true on success.
+    bool loadEdgeLens(std::istream& is) {
+        uint64_t sz = 0;
+        is.read(reinterpret_cast<char*>(&sz), sizeof(sz));
+        if (!is || sz == 0) return false;
+        edge_lens_.resize(sz);
+        is.read(reinterpret_cast<char*>(edge_lens_.data()),
+                static_cast<std::streamsize>(sz * sizeof(uint16_t)));
+        if (!is) { edge_lens_.clear(); return false; }
+        return true;
+    }
+
     // Pointer to the fp16 per-edge distances for node_id's neighbor list.
     // Parallel to getNeighbors(node_id): edge_lens_[k] = d(node_id, neighbors[k])².
     // Returns nullptr if buildEdgeLens() was not called.

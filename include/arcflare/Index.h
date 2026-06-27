@@ -724,6 +724,7 @@ private:
     int                                          bq_stride_       = 0;
     int                                          tier1_n_         = 0;
     mutable std::vector<std::vector<uint32_t>>   secondary_cluster_members_;
+    mutable std::vector<std::vector<uint8_t>>    cluster_secondary_local_blocks_;
 
 public:
     // Direct constructor used by load() and unit tests.

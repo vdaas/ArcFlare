@@ -416,4 +416,72 @@ inline void gpq4_batch_ip(const uint8_t* block, const RoutingPQLUT& lut, float* 
 #endif
 }
 
+#if defined(__AVX2__)
+// 2-block AVX2 variant: processes two consecutive blocks simultaneously.
+// Shares one LUT load per plane iteration across both blocks, doubling the number
+// of independent code loads in flight and better utilizing out-of-order execution
+// to hide cross-NUMA DRAM latency. Requires 13 of 16 AVX2 YMM registers.
+inline void gpq4_batch_ip_avx2_2block(
+        const uint8_t* __restrict block0,
+        const uint8_t* __restrict block1,
+        const RoutingPQLUT& lut,
+        float* __restrict out0 /* [16] */,
+        float* __restrict out1 /* [16] */) {
+    const int planes = (lut.M + 1) / 2;
+    const __m256i mask0F = _mm256_set1_epi16(0x000f);
+    const __m256i maskF0 = _mm256_set1_epi16(0x00f0);
+    __m256i acc_even0 = _mm256_setzero_si256();
+    __m256i acc_odd0  = _mm256_setzero_si256();
+    __m256i acc_even1 = _mm256_setzero_si256();
+    __m256i acc_odd1  = _mm256_setzero_si256();
+    const uint8_t* lp = lut.planes.data();
+    for (int p = 0; p < planes; ++p) {
+        __m256i lookup = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
+        __m256i pk0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block0 + (size_t)p * 16)));
+        __m256i obj0 = _mm256_or_si256(_mm256_and_si256(pk0, mask0F),
+                                        _mm256_slli_epi16(_mm256_and_si256(pk0, maskF0), 4));
+        __m256i v0   = _mm256_shuffle_epi8(lookup, obj0);
+        acc_even0 = _mm256_adds_epu16(acc_even0, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v0, 0)));
+        acc_odd0  = _mm256_adds_epu16(acc_odd0,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v0, 1)));
+        __m256i pk1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block1 + (size_t)p * 16)));
+        __m256i obj1 = _mm256_or_si256(_mm256_and_si256(pk1, mask0F),
+                                        _mm256_slli_epi16(_mm256_and_si256(pk1, maskF0), 4));
+        __m256i v1   = _mm256_shuffle_epi8(lookup, obj1);
+        acc_even1 = _mm256_adds_epu16(acc_even1, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v1, 0)));
+        acc_odd1  = _mm256_adds_epu16(acc_odd1,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v1, 1)));
+    }
+    const __m256 vscale = _mm256_set1_ps(lut.scale);
+    const __m256 voff   = _mm256_set1_ps(lut.total_offset);
+    {
+        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 0)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  0)));
+        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 1)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  1)));
+        _mm256_storeu_ps(out0,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
+        _mm256_storeu_ps(out0 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+    }
+    {
+        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 0)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  0)));
+        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 1)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  1)));
+        _mm256_storeu_ps(out1,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
+        _mm256_storeu_ps(out1 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+    }
+}
+#endif // __AVX2__
+
+// 2-block dispatch.
+inline void gpq4_batch_ip_2block(
+        const uint8_t* block0, const uint8_t* block1,
+        const RoutingPQLUT& lut,
+        float* out0, float* out1) {
+#if defined(__AVX2__)
+    gpq4_batch_ip_avx2_2block(block0, block1, lut, out0, out1);
+#else
+    gpq4_batch_ip(block0, lut, out0);
+    gpq4_batch_ip(block1, lut, out1);
+#endif
+}
+
 } // namespace ArcFlare

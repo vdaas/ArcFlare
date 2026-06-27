@@ -627,6 +627,7 @@ void ArcFlareIndex::rebuild() {
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
 
     int n_ep = std::min(prop_.n_entry_points, static_cast<int>(graph_->size()));
     entry_points_ = selectEntryPoints(*graph_, n_ep);
@@ -783,6 +784,7 @@ void ArcFlareIndex::encodeNewNodeMultiTier(uint32_t new_id) {
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
 }
 
 
@@ -1298,6 +1300,8 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
     cluster_members_once_ = std::make_unique<std::once_flag>();
 
     if (has_routing_pq_)
@@ -1626,6 +1630,41 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 }
             }
         }
+        // SOAR: build reverse index secondary_cluster_members_[cid_s] = {ep list}
+        // and packed blocks for fast batch seeding of boundary vectors.
+        if (has_soar_ && secondary_cid_.size() >= N && !secondary_cid_.empty()) {
+            secondary_cluster_members_.assign(K, {});
+            for (size_t i = 0; i < N; ++i) {
+                if (graph_->isTombstone(static_cast<uint32_t>(i))) continue;
+                uint32_t cid_s = secondary_cid_[i];
+                if (cid_s < K) secondary_cluster_members_[cid_s].push_back(static_cast<uint32_t>(i));
+            }
+            if (!routing_pq_codes_.empty()) {
+                const int M_rpq2 = routingPQM();
+                const int blk_bytes2 = ((M_rpq2 + 1) / 2) * 16;
+                cluster_secondary_local_blocks_.resize(K);
+                uint8_t tmp2[16 * 128];
+                for (uint32_t c = 0; c < K; ++c) {
+                    const auto& smems = secondary_cluster_members_[c];
+                    const int ns = static_cast<int>(smems.size());
+                    const int ns_blocks = (ns + 15) / 16;
+                    cluster_secondary_local_blocks_[c].assign(
+                        static_cast<size_t>(ns_blocks) * blk_bytes2, 0);
+                    uint8_t* dst2 = cluster_secondary_local_blocks_[c].data();
+                    for (int b = 0; b < ns_blocks; ++b, dst2 += blk_bytes2) {
+                        const int cnt2 = std::min(16, ns - b * 16);
+                        for (int i = 0; i < cnt2; ++i) {
+                            const uint32_t id = smems[static_cast<size_t>(b * 16 + i)];
+                            std::memcpy(tmp2 + i * M_rpq2,
+                                        routing_pq_codes_.data() + (size_t)id * M_rpq2,
+                                        M_rpq2);
+                        }
+                        gpq4_pack_block(tmp2, M_rpq2, cnt2, dst2);
+                    }
+                }
+                fprintf(stderr, "[ArcFlare] SOAR secondary blocks built (K=%u)\n", K);
+            }
+        }
     });
 
     using Entry = std::pair<float, uint32_t>;
@@ -1934,15 +1973,21 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         const size_t n_probes_outer = probe_clusters.size();
         for (size_t pi_outer = 0; pi_outer < n_probes_outer; ++pi_outer) {
             const uint32_t cid_p = probe_clusters[pi_outer];
-            // Prefetch next probe's first two cluster_local_blocks_ into L2 to hide the
+            // Prefetch next probe's leading cluster_local_blocks_ blocks into L2 to hide the
             // inter-probe cache-miss latency on the leading blocks of each new cluster.
+            // Warm up 8 blocks (8KB for M=128) to cover the first 128 neighbors immediately.
             if (pi_outer + 1 < n_probes_outer) {
                 const uint32_t next_cid = probe_clusters[pi_outer + 1];
                 if (next_cid < cluster_local_blocks_.size() &&
                     !cluster_local_blocks_[next_cid].empty()) {
                     const uint8_t* nb = cluster_local_blocks_[next_cid].data();
-                    __builtin_prefetch(nb,                     0, 1);
-                    __builtin_prefetch(nb + rpq_blk_bytes_pf,  0, 1);
+                    const size_t nb_bytes = cluster_local_blocks_[next_cid].size();
+                    static constexpr int N_WARM = 8;
+                    for (int wi = 0; wi < N_WARM; ++wi) {
+                        const size_t off = static_cast<size_t>(wi) * rpq_blk_bytes_pf;
+                        if (off < nb_bytes)
+                            __builtin_prefetch(nb + off, 0, 1);
+                    }
                 }
             }
             if (cid_p >= cluster_members_.size()) continue;
@@ -2017,27 +2062,64 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 const int blk_bytes_rpq = ((M_rpq + 1) / 2) * 16;
                 const auto& local_blocks = cluster_local_blocks_[cid_p];
                 const int n_blocks = static_cast<int>((take + 15) / 16);
-                float bip[16];
+                float bip0[16], bip1[16];
                 const RoutingPQLUT* seed_lut = &ctx.batch_lut;
-                // Prefetch distance: hide DRAM latency by requesting next block PF_DIST
-                // blocks ahead. Each block = blk_bytes_rpq bytes (1024 for M=128).
-                // Two prefetches cover first and second 512-byte halves of the target block.
-                static constexpr int PF_DIST = 3;
-                for (int b = 0; b < n_blocks; ++b) {
+                // Process blocks in pairs to issue 2 independent code loads per LUT iteration,
+                // increasing memory-level parallelism and hiding cross-NUMA DRAM latency.
+                // PF_DIST=8: for M=128 (1KB/block), 8 blocks ahead ≈ 2-3 DRAM latencies.
+                static constexpr int PF_DIST = 8;
+                const uint8_t* base_ptr = local_blocks.data();
+                int b = 0;
+                for (; b + 1 < n_blocks; b += 2) {
                     if (b + PF_DIST < n_blocks) {
-                        const uint8_t* pf = local_blocks.data() +
+                        const uint8_t* pf = base_ptr +
                             static_cast<size_t>(b + PF_DIST) * blk_bytes_rpq;
                         __builtin_prefetch(pf,       0, 1);
                         __builtin_prefetch(pf + 512, 0, 1);
                     }
-                    gpq4_batch_ip(local_blocks.data() +
-                                      static_cast<size_t>(b) * blk_bytes_rpq,
-                                  *seed_lut, bip);
+                    if (b + PF_DIST + 1 < n_blocks) {
+                        const uint8_t* pf = base_ptr +
+                            static_cast<size_t>(b + PF_DIST + 1) * blk_bytes_rpq;
+                        __builtin_prefetch(pf,       0, 1);
+                        __builtin_prefetch(pf + 512, 0, 1);
+                    }
+                    gpq4_batch_ip_2block(base_ptr + static_cast<size_t>(b) * blk_bytes_rpq,
+                                         base_ptr + static_cast<size_t>(b + 1) * blk_bytes_rpq,
+                                         *seed_lut, bip0, bip1);
+                    {
+                        const int cnt = std::min(16, static_cast<int>(take) - b * 16);
+                        for (int i = 0; i < cnt; ++i) {
+                            uint32_t ep = members[static_cast<size_t>(b * 16 + i)];
+                            if (ep >= N || graph_->isTombstone(ep)) continue;
+                            (stage_topk ? clus_buf : scored).push_back({bip0[i], ep});
+                        }
+                    }
+                    {
+                        const int cnt = std::min(16, static_cast<int>(take) - (b + 1) * 16);
+                        if (cnt > 0) {
+                            for (int i = 0; i < cnt; ++i) {
+                                uint32_t ep = members[static_cast<size_t>((b + 1) * 16 + i)];
+                                if (ep >= N || graph_->isTombstone(ep)) continue;
+                                (stage_topk ? clus_buf : scored).push_back({bip1[i], ep});
+                            }
+                        }
+                    }
+                }
+                // Tail: handle remaining odd block
+                if (b < n_blocks) {
+                    if (b + PF_DIST < n_blocks) {
+                        const uint8_t* pf = base_ptr +
+                            static_cast<size_t>(b + PF_DIST) * blk_bytes_rpq;
+                        __builtin_prefetch(pf,       0, 1);
+                        __builtin_prefetch(pf + 512, 0, 1);
+                    }
+                    gpq4_batch_ip(base_ptr + static_cast<size_t>(b) * blk_bytes_rpq,
+                                  *seed_lut, bip0);
                     const int cnt = std::min(16, static_cast<int>(take) - b * 16);
                     for (int i = 0; i < cnt; ++i) {
                         uint32_t ep = members[static_cast<size_t>(b * 16 + i)];
                         if (ep >= N || graph_->isTombstone(ep)) continue;
-                        (stage_topk ? clus_buf : scored).push_back({bip[i], ep});
+                        (stage_topk ? clus_buf : scored).push_back({bip0[i], ep});
                     }
                 }
             } else {
@@ -2109,6 +2191,36 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
+        // SOAR secondary seeds: score boundary vectors whose secondary cluster
+        // matches one of the probed clusters.  Added after primary presort so the
+        // RoutingPQ culling step does not discard them (boundary vectors have high
+        // primary-cluster RPQ distance but are true near-neighbors of the query).
+        if (has_soar_ && use_dist_lut &&
+            !cluster_secondary_local_blocks_.empty() &&
+            !secondary_cluster_members_.empty()) {
+            const int M_rpq_s = routingPQM();
+            const int blk_bytes_s = ((M_rpq_s + 1) / 2) * 16;
+            float sbip[16];
+            for (uint32_t cid_p : probe_clusters) {
+                if (cid_p >= cluster_secondary_local_blocks_.size() ||
+                    cluster_secondary_local_blocks_[cid_p].empty()) continue;
+                const auto& smems   = secondary_cluster_members_[cid_p];
+                const auto& sblocks = cluster_secondary_local_blocks_[cid_p];
+                const int ns = static_cast<int>(smems.size());
+                const int ns_blocks = (ns + 15) / 16;
+                const uint8_t* sbase = sblocks.data();
+                for (int b = 0; b < ns_blocks; ++b) {
+                    gpq4_batch_ip(sbase + static_cast<size_t>(b) * blk_bytes_s,
+                                  ctx.batch_lut, sbip);
+                    const int cnt = std::min(16, ns - b * 16);
+                    for (int i = 0; i < cnt; ++i) {
+                        uint32_t ep = smems[static_cast<size_t>(b * 16 + i)];
+                        if (ep >= N || graph_->isTombstone(ep)) continue;
+                        scored.push_back({sbip[i], ep});
+                    }
+                }
+            }
+        }
 
         if (scored.empty()) {
             for (uint32_t ep : entry_points_) {
@@ -3994,6 +4106,8 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
         cluster_members_.clear();
             cluster_neighbors_.clear();
         cluster_local_blocks_.clear();
+        cluster_secondary_local_blocks_.clear();
+        secondary_cluster_members_.clear();
         std::vector<float> dummy(D);
         const uint16_t* h = raw_flat_.data();
         for (int d = 0; d < D; ++d) dummy[d] = fp16_to_float(h[d]);
@@ -4104,6 +4218,8 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -4447,6 +4563,8 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -4913,6 +5031,8 @@ void ArcFlareIndex::buildMultiTier() {
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
     coarse_entry_points_ = entry_points_;
 
     has_multi_tier_ = true;
@@ -5031,6 +5151,8 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m) {
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
 
     fprintf(stderr, "[rebuildRoutingPQ] Done. routing_pq_m=%d has_routing_pq=%d\n",
             routing_pq_m_, (int)has_routing_pq_);
@@ -5513,6 +5635,29 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 id_to_external_.resize((size_t)n);
                 f.read(reinterpret_cast<char*>(id_to_external_.data()), n * sizeof(uint32_t));
                 if (!(f.good() || f.eof())) id_to_external_.clear();
+            }
+        }
+    }
+    // Load SOAR secondary cluster IDs (mt_soar_cids.bin).
+    // Format: uint64_t n + n × uint32_t (secondary CID per node).
+    // Absent on non-SOAR indices; silently skipped.
+    has_soar_ = false;
+    secondary_cid_.clear();
+    {
+        std::ifstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
+        if (f) {
+            uint64_t n = 0;
+            f.read(reinterpret_cast<char*>(&n), sizeof(n));
+            if (f && n > 0) {
+                secondary_cid_.resize((size_t)n);
+                f.read(reinterpret_cast<char*>(secondary_cid_.data()),
+                       (size_t)n * sizeof(uint32_t));
+                // has_soar_ stays false: secondary_cid_ is loaded for future use,
+                // but SOAR secondary search is disabled by default (K=256 shows +0.0005
+                // recall at 2× seeding cost — not worth the QPS penalty).
+                // Enable via has_soar_=true after load() to opt-in.
+                fprintf(stderr, "[loadMultiTier] SOAR data loaded: N=%llu (search disabled)\n",
+                        (unsigned long long)n);
             }
         }
     }

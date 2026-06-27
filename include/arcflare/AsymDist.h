@@ -1060,14 +1060,21 @@ static inline int32_t _af_hsum_si256p(const __m256i a, const __m256i b) {
 // byte[i] encodes dim 2i (lo nibble) and dim 2i+1 (hi nibble);
 // unpacklo_epi8(lo, hi) → lo[0],hi[0],lo[1],hi[1],... = sequential dim order.
 #if defined(__AVX512F__) || defined(__AVX512VNNI__)
+// _mm512_set_m128i is a Clang extension not available in GCC; use inserti64x4 instead.
+// _af_set4x128(e3,e2,e1,e0): e0→bits[127:0], e1→bits[255:128], e2→bits[383:256], e3→bits[511:384]
+static inline __m512i _af_set4x128(__m128i e3, __m128i e2, __m128i e1, __m128i e0) {
+    __m256i lo = _mm256_set_m128i(e1, e0);
+    __m256i hi = _mm256_set_m128i(e3, e2);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
 static inline __m512i _af_sq4_nib512(const uint8_t* __restrict__ p) {
     const __m128i m = _mm_set1_epi8(0x0F);
     __m128i d0 = _mm_loadu_si128((const __m128i*)p);
     __m128i d1 = _mm_loadu_si128((const __m128i*)(p + 16));
     __m128i l0 = _mm_and_si128(d0, m), h0 = _mm_and_si128(_mm_srli_epi16(d0, 4), m);
     __m128i l1 = _mm_and_si128(d1, m), h1 = _mm_and_si128(_mm_srli_epi16(d1, 4), m);
-    return _mm512_set_m128i(_mm_unpackhi_epi8(l1, h1), _mm_unpacklo_epi8(l1, h1),
-                             _mm_unpackhi_epi8(l0, h0), _mm_unpacklo_epi8(l0, h0));
+    return _af_set4x128(_mm_unpackhi_epi8(l1, h1), _mm_unpacklo_epi8(l1, h1),
+                        _mm_unpackhi_epi8(l0, h0), _mm_unpacklo_epi8(l0, h0));
 }
 
 // Unpack 16 sq2 bytes at ptr → __m512i with 64 uint8 2-bit codes, sequential dims.
@@ -1082,10 +1089,10 @@ static inline __m512i _af_sq2_code512(const uint8_t* __restrict__ p) {
     __m128i c3 = _mm_and_si128(_mm_srli_epi16(c, 6), m2);
     __m128i ab_lo = _mm_unpacklo_epi8(c0, c1), cd_lo = _mm_unpacklo_epi8(c2, c3);
     __m128i ab_hi = _mm_unpackhi_epi8(c0, c1), cd_hi = _mm_unpackhi_epi8(c2, c3);
-    return _mm512_set_m128i(_mm_unpackhi_epi16(ab_hi, cd_hi),
-                             _mm_unpacklo_epi16(ab_hi, cd_hi),
-                             _mm_unpackhi_epi16(ab_lo, cd_lo),
-                             _mm_unpacklo_epi16(ab_lo, cd_lo));
+    return _af_set4x128(_mm_unpackhi_epi16(ab_hi, cd_hi),
+                        _mm_unpacklo_epi16(ab_hi, cd_hi),
+                        _mm_unpackhi_epi16(ab_lo, cd_lo),
+                        _mm_unpacklo_epi16(ab_lo, cd_lo));
 }
 #endif
 

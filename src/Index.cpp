@@ -2067,14 +2067,44 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 const int blk_bytes_rpq = ((M_rpq + 1) / 2) * 16;
                 const auto& local_blocks = cluster_local_blocks_[cid_p];
                 const int n_blocks = static_cast<int>((take + 15) / 16);
-                float bip0[16], bip1[16];
+                float bip0[16], bip1[16], bip2[16], bip3[16];
                 const RoutingPQLUT* seed_lut = &ctx.batch_lut;
-                // Process blocks in pairs to issue 2 independent code loads per LUT iteration,
-                // increasing memory-level parallelism and hiding cross-NUMA DRAM latency.
+                // Process blocks in groups of 4 to maximise MLP and LUT broadcast reuse.
                 // PF_DIST=8: for M=128 (1KB/block), 8 blocks ahead ≈ 2-3 DRAM latencies.
                 static constexpr int PF_DIST = 8;
                 const uint8_t* base_ptr = local_blocks.data();
                 int b = 0;
+                // 4-block loop
+                for (; b + 3 < n_blocks; b += 4) {
+                    for (int k = 0; k < 4; ++k) {
+                        if (b + PF_DIST + k < n_blocks) {
+                            const uint8_t* pf = base_ptr +
+                                static_cast<size_t>(b + PF_DIST + k) * blk_bytes_rpq;
+                            __builtin_prefetch(pf,       0, 1);
+                            __builtin_prefetch(pf + 512, 0, 1);
+                        }
+                    }
+                    gpq4_batch_ip_4block(
+                        base_ptr + static_cast<size_t>(b)     * blk_bytes_rpq,
+                        base_ptr + static_cast<size_t>(b + 1) * blk_bytes_rpq,
+                        base_ptr + static_cast<size_t>(b + 2) * blk_bytes_rpq,
+                        base_ptr + static_cast<size_t>(b + 3) * blk_bytes_rpq,
+                        *seed_lut, bip0, bip1, bip2, bip3);
+                    {
+                        const float* bips[4] = {bip0, bip1, bip2, bip3};
+                        for (int bi_off = 0; bi_off < 4; ++bi_off) {
+                            const int bi = b + bi_off;
+                            const int cnt = std::min(16, static_cast<int>(take) - bi * 16);
+                            if (cnt <= 0) break;
+                            for (int i = 0; i < cnt; ++i) {
+                                uint32_t ep = members[static_cast<size_t>(bi * 16 + i)];
+                                if (ep >= N || graph_->isTombstone(ep)) continue;
+                                (stage_topk ? clus_buf : scored).push_back({bips[bi_off][i], ep});
+                            }
+                        }
+                    }
+                }
+                // 2-block tail
                 for (; b + 1 < n_blocks; b += 2) {
                     if (b + PF_DIST < n_blocks) {
                         const uint8_t* pf = base_ptr +
@@ -2110,7 +2140,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                         }
                     }
                 }
-                // Tail: handle remaining odd block
+                // 1-block tail
                 if (b < n_blocks) {
                     if (b + PF_DIST < n_blocks) {
                         const uint8_t* pf = base_ptr +

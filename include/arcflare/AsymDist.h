@@ -1183,7 +1183,35 @@ inline void dot_q_sq4_8x(const int8_t* __restrict__ q_i8,
 inline void dot_q_sq4_asym_8x(const int8_t* __restrict__ q_i8, int32_t q_sum,
                                 const uint8_t* const* __restrict__ xcs,
                                 int D, int32_t dots[8]) {
-#if defined(__AVX2__)
+#if defined(__AVX512VNNI__)
+    // VNNI: dpbusd(u8, s8) = Σ nibble_d * q_d directly.
+    // nibble ∈ [0,15] unsigned → no signed correction needed; q_sum unused.
+    const int stride = (D + 1) / 2;
+    __m512i a0=_mm512_setzero_si512(), a1=_mm512_setzero_si512();
+    __m512i a2=_mm512_setzero_si512(), a3=_mm512_setzero_si512();
+    __m512i a4=_mm512_setzero_si512(), a5=_mm512_setzero_si512();
+    __m512i a6=_mm512_setzero_si512(), a7=_mm512_setzero_si512();
+    int bi = 0;
+    for (; bi + 32 <= stride; bi += 32) {
+        __m512i qv = _mm512_loadu_si512((const __m512i*)(q_i8 + bi * 2));
+#define _SQ4A8V(A,V) A = _mm512_dpbusd_epi32(A, _af_sq4_nib512(xcs[V] + bi), qv)
+        _SQ4A8V(a0,0); _SQ4A8V(a1,1); _SQ4A8V(a2,2); _SQ4A8V(a3,3);
+        _SQ4A8V(a4,4); _SQ4A8V(a5,5); _SQ4A8V(a6,6); _SQ4A8V(a7,7);
+#undef _SQ4A8V
+    }
+    dots[0]=_af_hsum_si512(a0); dots[1]=_af_hsum_si512(a1);
+    dots[2]=_af_hsum_si512(a2); dots[3]=_af_hsum_si512(a3);
+    dots[4]=_af_hsum_si512(a4); dots[5]=_af_hsum_si512(a5);
+    dots[6]=_af_hsum_si512(a6); dots[7]=_af_hsum_si512(a7);
+    for (; bi < stride; ++bi) {
+        const int db = bi * 2;
+        for (int v = 0; v < 8; ++v) {
+            dots[v] += (unsigned)(xcs[v][bi] & 0x0F) * (int32_t)q_i8[db];
+            if (db + 1 < D) dots[v] += (unsigned)(xcs[v][bi] >> 4) * (int32_t)q_i8[db + 1];
+        }
+    }
+    (void)q_sum;
+#elif defined(__AVX2__)
     const int stride = (D + 1) / 2;
     // maddubs(u8,s8): unsigned nibble × signed query, no signed shift needed.
     // Single acc per vector vs dual in symmetric kernel → half register pressure.

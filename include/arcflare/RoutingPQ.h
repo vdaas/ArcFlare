@@ -416,6 +416,94 @@ inline void gpq4_batch_ip(const uint8_t* block, const RoutingPQLUT& lut, float* 
 #endif
 }
 
+#if defined(__AVX512BW__)
+// 2-block AVX-512BW variant: processes two consecutive blocks simultaneously.
+// Each loop iteration handles 2 LUT planes (64B) and 2 × 32B of block codes, halving
+// the loop count vs the AVX2 2-block kernel while sharing the same LUT broadcast.
+// Uses 4 YMM accumulator pairs (8 regs) + ZMM temporaries; fits in 32 ZMM registers.
+inline void gpq4_batch_ip_avx512_2block(
+        const uint8_t* __restrict block0,
+        const uint8_t* __restrict block1,
+        const RoutingPQLUT& lut,
+        float* __restrict out0 /* [16] */,
+        float* __restrict out1 /* [16] */) {
+    const int planes = (lut.M + 1) / 2;
+    const __m512i mask0F = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
+    __m256i acc_even0 = _mm256_setzero_si256();
+    __m256i acc_odd0  = _mm256_setzero_si256();
+    __m256i acc_even1 = _mm256_setzero_si256();
+    __m256i acc_odd1  = _mm256_setzero_si256();
+    const uint8_t* lp = lut.planes.data();
+    int p = 0;
+    for (; p + 1 < planes; p += 2) {
+        __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
+        // Block 0: decode 2 planes (32 bytes → zero-extend to 64 bytes of u16)
+        {
+            __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block0 + (size_t)p * 16)));
+            __m512i lo  = _mm512_and_si512(pk, mask0F);
+            __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
+            __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
+            __m128i v0  = _mm512_extracti32x4_epi32(v, 0);
+            __m128i v1  = _mm512_extracti32x4_epi32(v, 1);
+            __m128i v2  = _mm512_extracti32x4_epi32(v, 2);
+            __m128i v3  = _mm512_extracti32x4_epi32(v, 3);
+            acc_even0 = _mm256_adds_epu16(acc_even0,
+                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2)));
+            acc_odd0  = _mm256_adds_epu16(acc_odd0,
+                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3)));
+        }
+        // Block 1: same lookup, different codes
+        {
+            __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block1 + (size_t)p * 16)));
+            __m512i lo  = _mm512_and_si512(pk, mask0F);
+            __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
+            __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
+            __m128i v0  = _mm512_extracti32x4_epi32(v, 0);
+            __m128i v1  = _mm512_extracti32x4_epi32(v, 1);
+            __m128i v2  = _mm512_extracti32x4_epi32(v, 2);
+            __m128i v3  = _mm512_extracti32x4_epi32(v, 3);
+            acc_even1 = _mm256_adds_epu16(acc_even1,
+                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2)));
+            acc_odd1  = _mm256_adds_epu16(acc_odd1,
+                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3)));
+        }
+    }
+    // Tail: handle last plane when M is not divisible by 4
+    if (p < planes) {
+        __m256i lu256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
+        auto tail_block = [&](const uint8_t* blk, __m256i& ae, __m256i& ao) {
+            __m256i pk = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(blk + (size_t)p * 16)));
+            __m256i lo = _mm256_and_si256(pk, _mm256_set1_epi16(0x000f));
+            __m256i hi = _mm256_slli_epi16(_mm256_and_si256(pk, _mm256_set1_epi16(0x00f0)), 4);
+            __m256i v  = _mm256_shuffle_epi8(lu256, _mm256_or_si256(lo, hi));
+            ae = _mm256_adds_epu16(ae, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
+            ao = _mm256_adds_epu16(ao, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+        };
+        tail_block(block0, acc_even0, acc_odd0);
+        tail_block(block1, acc_even1, acc_odd1);
+    }
+    const __m256 vscale = _mm256_set1_ps(lut.scale);
+    const __m256 voff   = _mm256_set1_ps(lut.total_offset);
+    {
+        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 0)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  0)));
+        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 1)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  1)));
+        _mm256_storeu_ps(out0,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
+        _mm256_storeu_ps(out0 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+    }
+    {
+        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 0)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  0)));
+        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 1)),
+                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  1)));
+        _mm256_storeu_ps(out1,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
+        _mm256_storeu_ps(out1 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+    }
+}
+#endif // __AVX512BW__ (2-block)
+
 #if defined(__AVX2__)
 // 2-block AVX2 variant: processes two consecutive blocks simultaneously.
 // Shares one LUT load per plane iteration across both blocks, doubling the number
@@ -471,12 +559,16 @@ inline void gpq4_batch_ip_avx2_2block(
 }
 #endif // __AVX2__
 
-// 2-block dispatch.
+// 2-block dispatch: AVX-512BW (2-plane/iter, 2 blocks) > AVX2 (1-plane/iter, 2 blocks) > scalar.
+// On AVX-512BW hardware __AVX2__ is also defined; check __AVX512BW__ first to avoid
+// silently falling back to the AVX2 path on Ice Lake / Xeon.
 inline void gpq4_batch_ip_2block(
         const uint8_t* block0, const uint8_t* block1,
         const RoutingPQLUT& lut,
         float* out0, float* out1) {
-#if defined(__AVX2__)
+#if defined(__AVX512BW__)
+    gpq4_batch_ip_avx512_2block(block0, block1, lut, out0, out1);
+#elif defined(__AVX2__)
     gpq4_batch_ip_avx2_2block(block0, block1, lut, out0, out1);
 #else
     gpq4_batch_ip(block0, lut, out0);

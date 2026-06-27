@@ -1963,8 +1963,13 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
         auto& scored = ctx.scored;
         scored.clear();
-        if (scored.capacity() < static_cast<size_t>(n_probe) * 200)
-            scored.reserve(static_cast<size_t>(n_probe) * 200);
+        {
+            const uint32_t K_clust_pre = kmeans_ ? kmeans_->num_clusters() : 0;
+            const size_t avg_sz_pre = (N > 0 && K_clust_pre > 0)
+                ? N / static_cast<size_t>(K_clust_pre) : 200;
+            const size_t need = static_cast<size_t>(n_probe) * avg_sz_pre;
+            if (scored.capacity() < need) scored.reserve(need);
+        }
 
         if (is_angular_ && !use_coarse)
             ctx.t2_lut_probe.resize(static_cast<size_t>(M_PQ) * 256);

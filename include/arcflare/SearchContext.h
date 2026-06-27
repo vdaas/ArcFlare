@@ -286,6 +286,10 @@ struct SearchParameters {
     // Requires buildEdgeLens() to have been called during index construction.
     // -1.0 = disabled (default). 0.8–1.2 typical; larger = less aggressive, better recall.
     float finger_gate_factor       = -1.0f;
+    // SQ4 prefetch-ahead horizon (sq4_pfah). Number of nodes to prefetch ahead of the current
+    // position in the SQ4 beam inner loop. 0 = use default (32). Larger = more DRAM latency
+    // hiding but higher TLB/prefetch-buffer pressure. Sweep 16–48 on the target platform.
+    int   sq4_pfah                 = 0;
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).

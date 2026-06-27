@@ -158,6 +158,12 @@ public:
         index_->rebuildRoutingPQ(routing_pq_m);
     }
 
+    void build_sq4_only()
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        index_->buildSQ4SQ2Only();
+    }
+
     void compact_tombstones()
     {
         if (!index_) throw std::runtime_error("index not built");
@@ -181,6 +187,32 @@ public:
         index_->loadMultiTier(dir);
     }
 
+    void set_raw_flat(nb::ndarray<float, nb::shape<-1,-1>, nb::c_contig, nb::device::cpu> data)
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        index_->setRawFlat(data.data(), static_cast<int>(data.shape(0)), static_cast<int>(data.shape(1)));
+    }
+
+    // Returns id_to_external_ as a 1-D uint32 numpy array.
+    // id_to_external[internal_id] == original_data_index.
+    // Empty array when no reorder was applied.
+    nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>> get_id_to_external()
+    {
+        if (!index_) throw std::runtime_error("index not loaded");
+        const auto& m = index_->idToExternal();
+        const size_t n = m.size();
+        if (n == 0) {
+            // Return zero-length array; caller treats this as identity mapping.
+            uint32_t* buf = new uint32_t[0];
+            nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<uint32_t*>(p); });
+            return nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>>(buf, {0}, owner);
+        }
+        uint32_t* buf = new uint32_t[n];
+        std::memcpy(buf, m.data(), n * sizeof(uint32_t));
+        nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<uint32_t*>(p); });
+        return nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>>(buf, {n}, owner);
+    }
+
     // Single query → 1-D int64 array of k IDs.
     Int64_1D search(Float1D query, int k,
                     float gamma_enq, float gamma_term,
@@ -194,7 +226,8 @@ public:
                     int presort_seed_mult = 0, int crinn_no_improve_limit = 0,
                     int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f,
                     const std::string& beam_mode = "auto",
-                    float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f)
+                    float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f,
+                    int sq4_pfah = 0, float finger_gate_factor = -1.0f)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -230,6 +263,8 @@ public:
         else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
         if (seed_rpq_gate >= 0.0f) params.seed_rpq_gate = seed_rpq_gate;
         if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
+        if (sq4_pfah > 0) params.sq4_pfah = sq4_pfah;
+        if (finger_gate_factor >= 0.0f) params.finger_gate_factor = finger_gate_factor;
 
         ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
@@ -250,7 +285,8 @@ public:
                            int presort_seed_mult = 0, int crinn_no_improve_limit = 0,
                            int beam_rpq_filter_k = 0, float beam_rpq_gate_margin = -1.0f,
                            const std::string& beam_mode = "auto",
-                           float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f)
+                           float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f,
+                           int sq4_pfah = 0, float finger_gate_factor = -1.0f)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -287,6 +323,8 @@ public:
         else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
         if (seed_rpq_gate >= 0.0f) params.seed_rpq_gate = seed_rpq_gate;
         if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
+        if (sq4_pfah > 0) params.sq4_pfah = sq4_pfah;
+        if (finger_gate_factor >= 0.0f) params.finger_gate_factor = finger_gate_factor;
 
         int64_t* buf = new int64_t[static_cast<size_t>(nq) * k];
 
@@ -355,6 +393,10 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("batch_size") = 50000)
         .def("save",   &PyArcFlare::save,  nb::arg("dir"))
         .def("load",   &PyArcFlare::load,  nb::arg("dir"))
+        .def("set_raw_flat", &PyArcFlare::set_raw_flat, nb::arg("data"),
+             "Inject fp16 raw vectors into a loaded index (enables fp16 beam, feef, FINGER gate).")
+        .def("get_id_to_external", &PyArcFlare::get_id_to_external,
+             "Return internal→external ID mapping (uint32 array). Empty if no reorder was applied.")
         .def("search", &PyArcFlare::search,
              nb::arg("query"),
              nb::arg("k"),
@@ -382,7 +424,9 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("beam_rpq_gate_margin") = -1.0f,
              nb::arg("beam_mode")            = "auto",
              nb::arg("seed_rpq_gate")        = -1.0f,
-             nb::arg("fp16_early_exit_factor") = -1.0f)
+             nb::arg("fp16_early_exit_factor") = -1.0f,
+             nb::arg("sq4_pfah")             = 0,
+             nb::arg("finger_gate_factor")   = -1.0f)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -411,7 +455,9 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("beam_rpq_gate_margin") = -1.0f,
              nb::arg("beam_mode")            = "auto",
              nb::arg("seed_rpq_gate")        = -1.0f,
-             nb::arg("fp16_early_exit_factor") = -1.0f)
+             nb::arg("fp16_early_exit_factor") = -1.0f,
+             nb::arg("sq4_pfah")             = 0,
+             nb::arg("finger_gate_factor")   = -1.0f)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,
@@ -434,6 +480,7 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("new_max_edges") = -1)
         .def("rebuild_routing_pq", &PyArcFlare::rebuild_routing_pq,
              nb::arg("routing_pq_m") = 0)
+        .def("build_sq4_only", &PyArcFlare::build_sq4_only)
         .def("reorder_locality", &PyArcFlare::reorder_locality,
              nb::arg("mode") = "gorder")
         .def("compact_tombstones", &PyArcFlare::compact_tombstones,

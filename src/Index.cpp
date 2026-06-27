@@ -627,6 +627,7 @@ void ArcFlareIndex::rebuild() {
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
 
     int n_ep = std::min(prop_.n_entry_points, static_cast<int>(graph_->size()));
     entry_points_ = selectEntryPoints(*graph_, n_ep);
@@ -783,6 +784,7 @@ void ArcFlareIndex::encodeNewNodeMultiTier(uint32_t new_id) {
     secondary_cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
 }
 
 
@@ -1291,13 +1293,15 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     permute_rows(routing_pq_norm_sq_,      1);
     if (has_global_pq_) { permute_rows(global_codes_, (size_t)m_pq_); permute_rows(global_pq_norm_sq_, 1); }
     if (has_sq8_) { permute_rows(sq8_codes_, (size_t)sq8_dim_align_); permute_rows(sq8_max_, 1); permute_rows(sq8_norm_, 1); }
-    if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_);    permute_rows(sq4_max_, 1); permute_rows(sq4_norm_, 1); }
-    if (has_sq2_) { permute_rows(sq2_codes_, (size_t)sq2_stride_);    permute_rows(sq2_max_, 1); permute_rows(sq2_norm_, 1); }
+    if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_); permute_rows(sq4_meta_, 1); }
+    if (has_sq2_) { permute_rows(sq2_codes_, (size_t)sq2_stride_); permute_rows(sq2_meta_, 1); }
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
     coarse_entry_points_ = entry_points_;
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
     cluster_members_once_ = std::make_unique<std::once_flag>();
 
     if (has_routing_pq_)
@@ -1626,6 +1630,41 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 }
             }
         }
+        // SOAR: build reverse index secondary_cluster_members_[cid_s] = {ep list}
+        // and packed blocks for fast batch seeding of boundary vectors.
+        if (has_soar_ && secondary_cid_.size() >= N && !secondary_cid_.empty()) {
+            secondary_cluster_members_.assign(K, {});
+            for (size_t i = 0; i < N; ++i) {
+                if (graph_->isTombstone(static_cast<uint32_t>(i))) continue;
+                uint32_t cid_s = secondary_cid_[i];
+                if (cid_s < K) secondary_cluster_members_[cid_s].push_back(static_cast<uint32_t>(i));
+            }
+            if (!routing_pq_codes_.empty()) {
+                const int M_rpq2 = routingPQM();
+                const int blk_bytes2 = ((M_rpq2 + 1) / 2) * 16;
+                cluster_secondary_local_blocks_.resize(K);
+                uint8_t tmp2[16 * 128];
+                for (uint32_t c = 0; c < K; ++c) {
+                    const auto& smems = secondary_cluster_members_[c];
+                    const int ns = static_cast<int>(smems.size());
+                    const int ns_blocks = (ns + 15) / 16;
+                    cluster_secondary_local_blocks_[c].assign(
+                        static_cast<size_t>(ns_blocks) * blk_bytes2, 0);
+                    uint8_t* dst2 = cluster_secondary_local_blocks_[c].data();
+                    for (int b = 0; b < ns_blocks; ++b, dst2 += blk_bytes2) {
+                        const int cnt2 = std::min(16, ns - b * 16);
+                        for (int i = 0; i < cnt2; ++i) {
+                            const uint32_t id = smems[static_cast<size_t>(b * 16 + i)];
+                            std::memcpy(tmp2 + i * M_rpq2,
+                                        routing_pq_codes_.data() + (size_t)id * M_rpq2,
+                                        M_rpq2);
+                        }
+                        gpq4_pack_block(tmp2, M_rpq2, cnt2, dst2);
+                    }
+                }
+                fprintf(stderr, "[ArcFlare] SOAR secondary blocks built (K=%u)\n", K);
+            }
+        }
     });
 
     using Entry = std::pair<float, uint32_t>;
@@ -1705,6 +1744,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // Forward-declared here so maybe_rebuild_adc can capture them by reference.
     // Assigned in Phase 6 (SQ8 query encoding) below.
     float q_max_sq8 = 0.f, q_nsq_sq8 = 0.f;
+    int32_t q_sq8_sum = 0;  // Σ ctx.q_sq8[d]; needed for SQ4 asymmetric distance
 
     // maybe_rebuild_adc: switches the ADC query state when the active centroid changes.
     // ASYMDIST_SLOTS cached states avoid recomputing residuals for recently seen clusters.
@@ -1798,15 +1838,18 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         ctx.q_sq8.assign((size_t)sq8_dim_align_, 0);
         q_max_sq8 = sq8_encode_sym(ctx.q_rot.data(), ctx.q_sq8.data(), D);
         for (int d = 0; d < D; ++d) q_nsq_sq8 += ctx.q_rot[d] * ctx.q_rot[d];
+        if (can_sq4 || can_sq2) {
+            for (int d = 0; d < D; ++d) q_sq8_sum += (int32_t)ctx.q_sq8[d];
+        }
     }
     auto sq8_dist1 = [&](uint32_t id) -> float {
         return sq8Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
     };
     auto sq4_dist1 = [&](uint32_t id) -> float {
-        return sq4Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
+        return sq4Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum);
     };
     auto sq2_dist1 = [&](uint32_t id) -> float {
-        return sq2Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8);
+        return sq2Dist(id, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum);
     };
     auto batch_dist1 = [&](uint32_t id) -> float {
         if (use_sq8 && !use_fp16_beam) return sq8_dist1(id);
@@ -1920,12 +1963,38 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
         auto& scored = ctx.scored;
         scored.clear();
-        if (scored.capacity() < static_cast<size_t>(n_probe) * 200)
-            scored.reserve(static_cast<size_t>(n_probe) * 200);
+        {
+            const uint32_t K_clust_pre = kmeans_ ? kmeans_->num_clusters() : 0;
+            const size_t avg_sz_pre = (N > 0 && K_clust_pre > 0)
+                ? N / static_cast<size_t>(K_clust_pre) : 200;
+            const size_t need = static_cast<size_t>(n_probe) * avg_sz_pre;
+            if (scored.capacity() < need) scored.reserve(need);
+        }
 
         if (is_angular_ && !use_coarse)
             ctx.t2_lut_probe.resize(static_cast<size_t>(M_PQ) * 256);
-        for (uint32_t cid_p : probe_clusters) {
+        // Pre-compute block byte size for probe-to-probe prefetch.
+        const int rpq_blk_bytes_pf = ((routingPQM() + 1) / 2) * 16;
+        const size_t n_probes_outer = probe_clusters.size();
+        for (size_t pi_outer = 0; pi_outer < n_probes_outer; ++pi_outer) {
+            const uint32_t cid_p = probe_clusters[pi_outer];
+            // Prefetch next probe's leading cluster_local_blocks_ blocks into L2 to hide the
+            // inter-probe cache-miss latency on the leading blocks of each new cluster.
+            // Warm up 8 blocks (8KB for M=128) to cover the first 128 neighbors immediately.
+            if (pi_outer + 1 < n_probes_outer) {
+                const uint32_t next_cid = probe_clusters[pi_outer + 1];
+                if (next_cid < cluster_local_blocks_.size() &&
+                    !cluster_local_blocks_[next_cid].empty()) {
+                    const uint8_t* nb = cluster_local_blocks_[next_cid].data();
+                    const size_t nb_bytes = cluster_local_blocks_[next_cid].size();
+                    static constexpr int N_WARM = 8;
+                    for (int wi = 0; wi < N_WARM; ++wi) {
+                        const size_t off = static_cast<size_t>(wi) * rpq_blk_bytes_pf;
+                        if (off < nb_bytes)
+                            __builtin_prefetch(nb + off, 0, 1);
+                    }
+                }
+            }
             if (cid_p >= cluster_members_.size()) continue;
             const auto& members = cluster_members_[cid_p];
             if (members.empty()) continue;
@@ -1976,7 +2045,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             if (!use_coarse) {
                 for (size_t mi = 0; mi < take; ++mi)
                     if (members[mi] < N) graph_->prefetchRecord(members[mi]);
-            } else if (use_batch || need_routing_lut) {
+            } else if (!use_dist_lut && (use_batch || need_routing_lut)) {
+                // Skip when use_dist_lut=true: use_local_batch path scores via gpq4_batch_ip
+                // using cluster_local_blocks_ and never reads routing_pq_norm_sq_.
+                // Prefetching ~3906 random routing_pq_norm_sq_ entries per probe only
+                // evicts cluster_local_blocks_ cache lines, hurting the actual hot path.
                 for (size_t mi = 0; mi < take; ++mi)
                     if (members[mi] < N) __builtin_prefetch(&routing_pq_norm_sq_[members[mi]], 0, 1);
             }
@@ -1994,17 +2067,64 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 const int blk_bytes_rpq = ((M_rpq + 1) / 2) * 16;
                 const auto& local_blocks = cluster_local_blocks_[cid_p];
                 const int n_blocks = static_cast<int>((take + 15) / 16);
-                float bip[16];
+                float bip0[16], bip1[16];
                 const RoutingPQLUT* seed_lut = &ctx.batch_lut;
-                for (int b = 0; b < n_blocks; ++b) {
-                    gpq4_batch_ip(local_blocks.data() +
-                                      static_cast<size_t>(b) * blk_bytes_rpq,
-                                  *seed_lut, bip);
+                // Process blocks in pairs to issue 2 independent code loads per LUT iteration,
+                // increasing memory-level parallelism and hiding cross-NUMA DRAM latency.
+                // PF_DIST=8: for M=128 (1KB/block), 8 blocks ahead ≈ 2-3 DRAM latencies.
+                static constexpr int PF_DIST = 8;
+                const uint8_t* base_ptr = local_blocks.data();
+                int b = 0;
+                for (; b + 1 < n_blocks; b += 2) {
+                    if (b + PF_DIST < n_blocks) {
+                        const uint8_t* pf = base_ptr +
+                            static_cast<size_t>(b + PF_DIST) * blk_bytes_rpq;
+                        __builtin_prefetch(pf,       0, 1);
+                        __builtin_prefetch(pf + 512, 0, 1);
+                    }
+                    if (b + PF_DIST + 1 < n_blocks) {
+                        const uint8_t* pf = base_ptr +
+                            static_cast<size_t>(b + PF_DIST + 1) * blk_bytes_rpq;
+                        __builtin_prefetch(pf,       0, 1);
+                        __builtin_prefetch(pf + 512, 0, 1);
+                    }
+                    gpq4_batch_ip_2block(base_ptr + static_cast<size_t>(b) * blk_bytes_rpq,
+                                         base_ptr + static_cast<size_t>(b + 1) * blk_bytes_rpq,
+                                         *seed_lut, bip0, bip1);
+                    {
+                        const int cnt = std::min(16, static_cast<int>(take) - b * 16);
+                        for (int i = 0; i < cnt; ++i) {
+                            uint32_t ep = members[static_cast<size_t>(b * 16 + i)];
+                            if (ep >= N || graph_->isTombstone(ep)) continue;
+                            (stage_topk ? clus_buf : scored).push_back({bip0[i], ep});
+                        }
+                    }
+                    {
+                        const int cnt = std::min(16, static_cast<int>(take) - (b + 1) * 16);
+                        if (cnt > 0) {
+                            for (int i = 0; i < cnt; ++i) {
+                                uint32_t ep = members[static_cast<size_t>((b + 1) * 16 + i)];
+                                if (ep >= N || graph_->isTombstone(ep)) continue;
+                                (stage_topk ? clus_buf : scored).push_back({bip1[i], ep});
+                            }
+                        }
+                    }
+                }
+                // Tail: handle remaining odd block
+                if (b < n_blocks) {
+                    if (b + PF_DIST < n_blocks) {
+                        const uint8_t* pf = base_ptr +
+                            static_cast<size_t>(b + PF_DIST) * blk_bytes_rpq;
+                        __builtin_prefetch(pf,       0, 1);
+                        __builtin_prefetch(pf + 512, 0, 1);
+                    }
+                    gpq4_batch_ip(base_ptr + static_cast<size_t>(b) * blk_bytes_rpq,
+                                  *seed_lut, bip0);
                     const int cnt = std::min(16, static_cast<int>(take) - b * 16);
                     for (int i = 0; i < cnt; ++i) {
                         uint32_t ep = members[static_cast<size_t>(b * 16 + i)];
                         if (ep >= N || graph_->isTombstone(ep)) continue;
-                        (stage_topk ? clus_buf : scored).push_back({bip[i], ep});
+                        (stage_topk ? clus_buf : scored).push_back({bip0[i], ep});
                     }
                 }
             } else {
@@ -2076,6 +2196,36 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             }
         }
 
+        // SOAR secondary seeds: score boundary vectors whose secondary cluster
+        // matches one of the probed clusters.  Added after primary presort so the
+        // RoutingPQ culling step does not discard them (boundary vectors have high
+        // primary-cluster RPQ distance but are true near-neighbors of the query).
+        if (has_soar_ && use_dist_lut &&
+            !cluster_secondary_local_blocks_.empty() &&
+            !secondary_cluster_members_.empty()) {
+            const int M_rpq_s = routingPQM();
+            const int blk_bytes_s = ((M_rpq_s + 1) / 2) * 16;
+            float sbip[16];
+            for (uint32_t cid_p : probe_clusters) {
+                if (cid_p >= cluster_secondary_local_blocks_.size() ||
+                    cluster_secondary_local_blocks_[cid_p].empty()) continue;
+                const auto& smems   = secondary_cluster_members_[cid_p];
+                const auto& sblocks = cluster_secondary_local_blocks_[cid_p];
+                const int ns = static_cast<int>(smems.size());
+                const int ns_blocks = (ns + 15) / 16;
+                const uint8_t* sbase = sblocks.data();
+                for (int b = 0; b < ns_blocks; ++b) {
+                    gpq4_batch_ip(sbase + static_cast<size_t>(b) * blk_bytes_s,
+                                  ctx.batch_lut, sbip);
+                    const int cnt = std::min(16, ns - b * 16);
+                    for (int i = 0; i < cnt; ++i) {
+                        uint32_t ep = smems[static_cast<size_t>(b * 16 + i)];
+                        if (ep >= N || graph_->isTombstone(ep)) continue;
+                        scored.push_back({sbip[i], ep});
+                    }
+                }
+            }
+        }
 
         if (scored.empty()) {
             for (uint32_t ep : entry_points_) {
@@ -2377,7 +2527,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 uint32_t ids[16];
                 for (int k = 0; k < 16; ++k) ids[k] = scored[ni+k].id;
                 float d16[16];
-                sq4Dist16x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d16);
+                sq4Dist16x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, d16);
                 for (int k = 0; k < 16; ++k) {
                     scored[ni+k].score = d16[k];
                     if (do_srg_sq4) srg_sq4_push(d16[k]);
@@ -2388,7 +2538,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 uint32_t ids[8];
                 for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
                 float d8[8];
-                sq4Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d8);
+                sq4Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, d8);
                 for (int k = 0; k < 8; ++k) {
                     scored[ni+k].score = d8[k];
                     if (do_srg_sq4) srg_sq4_push(d8[k]);
@@ -2416,7 +2566,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 uint32_t ids[32];
                 for (int k = 0; k < 32; ++k) ids[k] = scored[ni+k].id;
                 float d32[32];
-                sq2Dist32x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d32);
+                sq2Dist32x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, d32);
                 for (int k = 0; k < 32; ++k) {
                     scored[ni+k].score = d32[k];
                     if (do_srg_sq2) srg_sq2_push(d32[k]);
@@ -2427,7 +2577,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                 uint32_t ids[8];
                 for (int k = 0; k < 8; ++k) ids[k] = scored[ni+k].id;
                 float d8[8];
-                sq2Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, d8);
+                sq2Dist8x(ids, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, d8);
                 for (int k = 0; k < 8; ++k) {
                     scored[ni+k].score = d8[k];
                     if (do_srg_sq2) srg_sq2_push(d8[k]);
@@ -2578,10 +2728,11 @@ seeds_done:
                         for (int cl = 0; cl < n_cl_f; ++cl)
                             __builtin_prefetch(p + 32 * cl, 0, 1);  // p is uint16_t*, +32 = +64B
                     }
-                } else {
+                } else if (!use_sq4_beam && !use_sq8_beam && !use_sq2_beam) {
+                    // Coarse-only beam: prefetch RPQ blocks for next frontier(s).
+                    // Skip for quantized beams (sq4/sq8/sq2): RPQ is unused during expansion,
+                    // prefetching it wastes memory bandwidth.
                     graph_->prefetchRoutingPQ(nxt);
-                    // Second-level lookahead: prefetch the next unchecked node's block data
-                    // to overlap DRAM latency for 2 outstanding cache misses.
                     for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
                         if (!BeamPool::checked(lp.data_[p].id)) {
                             graph_->prefetchRoutingPQ(BeamPool::rawid(lp.data_[p].id));
@@ -2979,19 +3130,20 @@ seeds_done:
                 const uint32_t* sq4_ids = sq4_csr.data;
                 const size_t    sq4_cnt = sq4_csr.size();
                 if (sq4_cnt == 0) continue;
-                constexpr int SQ4_PFAH = 32;
+                const int SQ4_PFAH = (params.sq4_pfah > 0) ? params.sq4_pfah : 32;
                 const int sq4_cl = (sq4_stride_ + 63) / 64;
                 auto prefetch_sq4 = [&](uint32_t id) __attribute__((always_inline)) {
                     if (id < N) {
                         const uint8_t* p = sq4_codes_.data() + (size_t)id * sq4_stride_;
                         for (int cl = 0; cl < sq4_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
+                        __builtin_prefetch(&sq4_meta_[id], 0, 1);
                     }
                 };
                 uint32_t sq4_batch[32]; int sq4_bcnt = 0;
                 float sq4_d32[32];
                 auto flush_sq4 = [&]() __attribute__((always_inline)) {
-                    sq4Dist32x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d32);
+                    sq4Dist32x(sq4_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, sq4_d32);
                     lp.insert8(sq4_batch,      sq4_d32);
                     lp.insert8(sq4_batch + 8,  sq4_d32 + 8);
                     lp.insert8(sq4_batch + 16, sq4_d32 + 16);
@@ -3002,14 +3154,14 @@ seeds_done:
                     int k = 0;
                     if (sq4_bcnt - k >= 16) {
                         float sq4_d16[16];
-                        sq4Dist16x(sq4_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d16);
+                        sq4Dist16x(sq4_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, sq4_d16);
                         lp.insert8(sq4_batch + k,     sq4_d16);
                         lp.insert8(sq4_batch + k + 8, sq4_d16 + 8);
                         k += 16;
                     }
                     if (sq4_bcnt - k >= 8) {
                         float sq4_d8[8];
-                        sq4Dist8x(sq4_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq4_d8);
+                        sq4Dist8x(sq4_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, sq4_d8);
                         lp.insert8(sq4_batch + k, sq4_d8);
                         k += 8;
                     }
@@ -3073,6 +3225,19 @@ seeds_done:
                     }
                 }
                 // Standard SQ4 path (filter disabled or no RPQ blocks): processes all unvisited neighbors.
+                // FINGER triangle-inequality gate: skip neighbor u when
+                //   lb = (sqrt(d_qx) - sqrt(d_xu))²  >  fgf * d_k
+                // Uses same formula as fp16 beam. Applied only to this standard path
+                // (not RPQ filter path where neighbor order is shuffled).
+                const float fgf_sq4 = params.finger_gate_factor;
+                const uint16_t* sq4_finger_elens = nullptr;
+                float sq4_finger_thresh = std::numeric_limits<float>::max();
+                float sq4_sqrt_dx = 0.f;
+                if (fgf_sq4 >= 0.f && graph_->hasEdgeLens() && lp.size_ >= k_out && k_out > 0) {
+                    sq4_finger_elens = graph_->getEdgeLens(x);
+                    sq4_finger_thresh = fgf_sq4 * lp.data_[k_out - 1].dist;
+                    sq4_sqrt_dx = std::sqrt(dx);
+                }
                 for (int pf = 0; pf < SQ4_PFAH && (size_t)pf < sq4_cnt; ++pf)
                     prefetch_sq4(sq4_ids[pf]);
                 for (size_t ni = 0; ni < sq4_cnt; ++ni) {
@@ -3081,6 +3246,13 @@ seeds_done:
                     uint32_t u = sq4_ids[ni];
                     if (u >= N) [[unlikely]] continue;
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                    // FINGER gate: triangle inequality lower bound on d(q,u).
+                    // Not marked visited when gated so the node may enter via another path.
+                    if (sq4_finger_elens) {
+                        float d_xu = fp16_to_float(sq4_finger_elens[ni]);
+                        float diff = sq4_sqrt_dx - std::sqrt(d_xu);
+                        if (diff * diff > sq4_finger_thresh) continue;
+                    }
                     if (is_visited(u)) continue;
                     mark_visited(u);
                     sq4_batch[sq4_bcnt++] = u;
@@ -3110,7 +3282,7 @@ seeds_done:
                 uint32_t sq2_batch[32]; int sq2_bcnt = 0;
                 float sq2_d32[32];
                 auto flush_sq2 = [&]() __attribute__((always_inline)) {
-                    sq2Dist32x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d32);
+                    sq2Dist32x(sq2_batch, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, sq2_d32);
                     lp.insert8(sq2_batch,      sq2_d32);
                     lp.insert8(sq2_batch +  8, sq2_d32 +  8);
                     lp.insert8(sq2_batch + 16, sq2_d32 + 16);
@@ -3132,14 +3304,14 @@ seeds_done:
                     int k = 0;
                     if (sq2_bcnt - k >= 16) {
                         float sq2_d16[16];
-                        sq2Dist16x(sq2_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d16);
+                        sq2Dist16x(sq2_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, sq2_d16);
                         lp.insert8(sq2_batch + k,     sq2_d16);
                         lp.insert8(sq2_batch + k + 8, sq2_d16 + 8);
                         k += 16;
                     }
                     if (sq2_bcnt - k >= 8) {
                         float sq2_d8[8];
-                        sq2Dist8x(sq2_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, sq2_d8);
+                        sq2Dist8x(sq2_batch + k, ctx.q_sq8.data(), q_max_sq8, q_nsq_sq8, q_sq8_sum, sq2_d8);
                         lp.insert8(sq2_batch + k, sq2_d8);
                         k += 8;
                     }
@@ -3626,10 +3798,9 @@ post_dabs:
             int ri = 0;
             for (; ri + 8 <= nr; ri += 8) {
                 // feef early-exit: if the approx distance of the next batch start already
-                // exceeds (1+feef_rr)*kth_fp16, all remaining candidates are worse in the true
-                // fp16 metric as well (sort order guarantees this), so stop.
-                if (use_feef_rerank && (int)feef_heap.size() >= k_out &&
-                    results[ri].first > (1.0f + feef_rr) * feef_kth)
+                // exceeds (1+feef_rr)*threshold, all remaining candidates are likely worse.
+                if (use_feef_rerank && results[ri].first > (1.0f + feef_rr) * feef_kth &&
+                    (int)feef_heap.size() >= k_out)
                     goto feef_rerank_done;
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 8; ++pf) {
@@ -3790,6 +3961,20 @@ post_dabs:
 }
 
 // ---------------------------------------------------------------------------
+// setRawFlat
+//
+// Replaces raw_flat_ from a float32 source without requiring a full index rebuild.
+// Enables fp16 beam / feef / FINGER gate on SQ4-only loaded indices.
+// ---------------------------------------------------------------------------
+void ArcFlareIndex::setRawFlat(const float* data, int n, int d) {
+    if (d != prop_.dimension)
+        throw std::runtime_error("setRawFlat: dimension mismatch");
+    raw_flat_.resize(static_cast<size_t>(n) * d);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < d; ++j)
+            raw_flat_[static_cast<size_t>(i) * d + j] = float_to_fp16(data[static_cast<size_t>(i) * d + j]);
+}
+
 // fixHoleTombstones
 //
 // Scans raw_flat_ for nodes whose stored fp16 vector has zero L2 norm.
@@ -3845,6 +4030,42 @@ int ArcFlareIndex::fixHoleTombstones() {
 // significantly based on cluster membership, so dynamic scheduling prevents
 // thread stalls on imbalanced partitions.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// computeEdgeLensFromRaw
+//
+// Post-hoc edge_lens computation from raw_flat_ without graph rebuild.
+// Computes d(x_i, x_j)² for each edge (i→j) using fp16 raw vectors.
+// Called from loadMultiTier when edge_lens.bin sidecar is absent.
+// Uses scalar fp16→float conversion to avoid a dependency on a dedicated
+// fp16×fp16 SIMD kernel.
+// ---------------------------------------------------------------------------
+void ArcFlareIndex::computeEdgeLensFromRaw() {
+    if (raw_flat_.empty() || !graph_ || graph_->size() == 0) return;
+    const uint32_t N = static_cast<uint32_t>(graph_->size());
+    const size_t D   = static_cast<size_t>(d_eff_ > 0 ? d_eff_ : prop_.dimension);
+    std::vector<std::vector<float>> adj_dists(N);
+#pragma omp parallel for schedule(dynamic, 256)
+    for (uint32_t i = 0; i < N; ++i) {
+        SoAGraph::NeighborView nbrs = graph_->getNeighbors(i);
+        adj_dists[i].resize(nbrs.size());
+        const uint16_t* xi = raw_flat_.data() + static_cast<size_t>(i) * D;
+        for (size_t k = 0; k < nbrs.size(); ++k) {
+            uint32_t j = nbrs.data[k];
+            if (j >= N) { adj_dists[i][k] = 0.f; continue; }
+            const uint16_t* xj = raw_flat_.data() + static_cast<size_t>(j) * D;
+            float d = 0.f;
+            for (size_t k2 = 0; k2 < D; ++k2) {
+                float a = fp16_to_float(xi[k2]);
+                float b = fp16_to_float(xj[k2]);
+                float diff = a - b;
+                d += diff * diff;
+            }
+            adj_dists[i][k] = d;
+        }
+    }
+    graph_->buildEdgeLens(adj_dists);
+}
+
 void ArcFlareIndex::rebuildGraphSelf(int   k_search,
                                    float gamma,
                                    int   n_threads,
@@ -3890,6 +4111,8 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
         cluster_members_.clear();
             cluster_neighbors_.clear();
         cluster_local_blocks_.clear();
+        cluster_secondary_local_blocks_.clear();
+        secondary_cluster_members_.clear();
         std::vector<float> dummy(D);
         const uint16_t* h = raw_flat_.data();
         for (int d = 0; d < D; ++d) dummy[d] = fp16_to_float(h[d]);
@@ -4000,6 +4223,8 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -4343,6 +4568,8 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -4665,15 +4892,13 @@ void ArcFlareIndex::buildMultiTier() {
         const int raw4 = (d_eff_ + 1) / 2;
         sq4_stride_ = (raw4 + 15) & ~15;
         sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
-        sq4_max_.assign(N, 0.f);
-        sq4_norm_.assign(N, 0.f);
+        sq4_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
     }
     if (sq2_routing_build) {
         const int raw2 = (d_eff_ + 3) / 4;
         sq2_stride_ = (raw2 + 15) & ~15;
         sq2_codes_.assign((size_t)N * sq2_stride_, uint8_t(0));
-        sq2_max_.assign(N, 0.f);
-        sq2_norm_.assign(N, 0.f);
+        sq2_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
     }
     if (build_routing_pq) {
         routing_pq_codes_.assign((size_t)N * routing_pq_m_, uint8_t(0));
@@ -4780,34 +5005,15 @@ void ArcFlareIndex::buildMultiTier() {
         sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
 
         if (sq4_routing_build) {
-            sq4_max_[i] = sq4_encode_sym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
-            float sum_sq = 0.f;
-            const uint8_t* sc = sq4_codes_.data() + i * sq4_stride_;
-            const int stride4 = (d_eff_ + 1) / 2;
-            for (int j = 0; j < stride4; ++j) {
-                int c0 = (int)(sc[j] & 0xF) - 8;  sum_sq += (float)(c0 * c0);
-                if (2 * j + 1 < d_eff_) { int c1 = (int)(sc[j] >> 4) - 8;  sum_sq += (float)(c1 * c1); }
-            }
-            const float s7 = sq4_max_[i] / 7.f;
-            sq4_norm_[i] = sum_sq * s7 * s7;
+            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
+            sq4_meta_[i].min   = mn;
+            sq4_meta_[i].max   = rng;
+            sq4_meta_[i].norm  = sum_sq;
+            sq4_meta_[i].inv15 = rng / 15.f;
         }
         if (sq2_routing_build) {
-            sq2_max_[i] = sq2_encode_sym(xrot, sq2_codes_.data() + i * sq2_stride_, d_eff_);
-            float sum_sq = 0.f;
-            const uint8_t* sc2 = sq2_codes_.data() + i * sq2_stride_;
-            const int stride2 = (d_eff_ + 3) / 4;
-            for (int j = 0; j < stride2; ++j) {
-                uint8_t b = sc2[j];
-                for (int k = 0; k < 4; ++k) {
-                    int dd = 4 * j + k;
-                    if (dd >= d_eff_) break;
-                    int c = (b >> (2*k)) & 3;
-                    int cv = 2*c - 3;  // decode value in units of mx/3
-                    sum_sq += (float)(cv * cv);
-                }
-            }
-            const float s3 = sq2_max_[i] / 3.f;
-            sq2_norm_[i] = sum_sq * s3 * s3;
+            auto [mn2, rng2, sum_sq2] = sq2_encode_asym(xrot, sq2_codes_.data() + i * sq2_stride_, d_eff_);
+            sq2_meta_[i] = {mn2, rng2, sum_sq2, rng2 / 3.f};
         }
 
     }
@@ -4830,6 +5036,8 @@ void ArcFlareIndex::buildMultiTier() {
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
     coarse_entry_points_ = entry_points_;
 
     has_multi_tier_ = true;
@@ -4948,6 +5156,8 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m) {
     cluster_members_.clear();
     cluster_neighbors_.clear();
     cluster_local_blocks_.clear();
+    cluster_secondary_local_blocks_.clear();
+    secondary_cluster_members_.clear();
 
     fprintf(stderr, "[rebuildRoutingPQ] Done. routing_pq_m=%d has_routing_pq=%d\n",
             routing_pq_m_, (int)has_routing_pq_);
@@ -4989,15 +5199,13 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
         const int raw4 = (d_eff_ + 1) / 2;
         sq4_stride_ = (raw4 + 15) & ~15;
         sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
-        sq4_max_.assign(N, 0.f);
-        sq4_norm_.assign(N, 0.f);
+        sq4_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
     }
     if (sq2_routing_build) {
         const int raw2 = (d_eff_ + 3) / 4;
         sq2_stride_ = (raw2 + 15) & ~15;
         sq2_codes_.assign((size_t)N * sq2_stride_, uint8_t(0));
-        sq2_max_.assign(N, 0.f);
-        sq2_norm_.assign(N, 0.f);
+        sq2_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
     }
 
     std::vector<float> xrot(d_eff_);
@@ -5011,34 +5219,15 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
             xrot[d] = (float)src[d] * inv127;
 
         if (sq4_routing_build) {
-            sq4_max_[i] = sq4_encode_sym(xrot.data(), sq4_codes_.data() + i * sq4_stride_, d_eff_);
-            float sum_sq = 0.f;
-            const uint8_t* sc = sq4_codes_.data() + i * sq4_stride_;
-            const int stride4 = (d_eff_ + 1) / 2;
-            for (int j = 0; j < stride4; ++j) {
-                int c0 = (int)(sc[j] & 0xF) - 8;  sum_sq += (float)(c0 * c0);
-                if (2 * j + 1 < d_eff_) { int c1 = (int)(sc[j] >> 4) - 8;  sum_sq += (float)(c1 * c1); }
-            }
-            const float s7 = sq4_max_[i] / 7.f;
-            sq4_norm_[i] = sum_sq * s7 * s7;
+            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot.data(), sq4_codes_.data() + i * sq4_stride_, d_eff_);
+            sq4_meta_[i].min   = mn;
+            sq4_meta_[i].max   = rng;
+            sq4_meta_[i].norm  = sum_sq;
+            sq4_meta_[i].inv15 = rng / 15.f;
         }
         if (sq2_routing_build) {
-            sq2_max_[i] = sq2_encode_sym(xrot.data(), sq2_codes_.data() + i * sq2_stride_, d_eff_);
-            float sum_sq = 0.f;
-            const uint8_t* sc2 = sq2_codes_.data() + i * sq2_stride_;
-            const int stride2 = (d_eff_ + 3) / 4;
-            for (int j = 0; j < stride2; ++j) {
-                uint8_t b = sc2[j];
-                for (int k = 0; k < 4; ++k) {
-                    int dd = 4 * j + k;
-                    if (dd >= d_eff_) break;
-                    int c = (b >> (2*k)) & 3;
-                    int cv = 2*c - 3;
-                    sum_sq += (float)(cv * cv);
-                }
-            }
-            const float s3 = sq2_max_[i] / 3.f;
-            sq2_norm_[i] = sum_sq * s3 * s3;
+            auto [mn2, rng2, sum_sq2] = sq2_encode_asym(xrot.data(), sq2_codes_.data() + i * sq2_stride_, d_eff_);
+            sq2_meta_[i] = {mn2, rng2, sum_sq2, rng2 / 3.f};
         }
     }
 
@@ -5160,23 +5349,26 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
     }
     if (has_sq4_ && !sq4_codes_.empty()) {
         std::ofstream f(dir + "/sq4.bin", std::ios::binary);
-        uint64_t n  = (uint64_t)sq4_max_.size();
+        uint64_t n  = (uint64_t)sq4_meta_.size();
         uint32_t st = (uint32_t)sq4_stride_;
         f.write(reinterpret_cast<const char*>(&n),  sizeof(n));
         f.write(reinterpret_cast<const char*>(&st), sizeof(st));
         f.write(reinterpret_cast<const char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
-        f.write(reinterpret_cast<const char*>(sq4_max_.data()),   sq4_max_.size()   * sizeof(float));
-        f.write(reinterpret_cast<const char*>(sq4_norm_.data()),  sq4_norm_.size()  * sizeof(float));
+        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.max),  sizeof(float));
+        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.norm), sizeof(float));
+        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.min),  sizeof(float));
     }
     if (has_sq2_ && !sq2_codes_.empty()) {
         std::ofstream f(dir + "/sq2.bin", std::ios::binary);
-        uint64_t n  = (uint64_t)sq2_max_.size();
+        uint64_t n  = (uint64_t)sq2_meta_.size();
         uint32_t st = (uint32_t)sq2_stride_;
         f.write(reinterpret_cast<const char*>(&n),  sizeof(n));
         f.write(reinterpret_cast<const char*>(&st), sizeof(st));
         f.write(reinterpret_cast<const char*>(sq2_codes_.data()), sq2_codes_.size() * sizeof(uint8_t));
-        f.write(reinterpret_cast<const char*>(sq2_max_.data()),   sq2_max_.size()   * sizeof(float));
-        f.write(reinterpret_cast<const char*>(sq2_norm_.data()),  sq2_norm_.size()  * sizeof(float));
+        // layout: range[], norm[], min[]  (min appended last for backward compat read)
+        for (const auto& m : sq2_meta_) f.write(reinterpret_cast<const char*>(&m.range), sizeof(float));
+        for (const auto& m : sq2_meta_) f.write(reinterpret_cast<const char*>(&m.norm),  sizeof(float));
+        for (const auto& m : sq2_meta_) f.write(reinterpret_cast<const char*>(&m.min),   sizeof(float));
     }
     if (!bapq_perm_.empty()) {
         std::ofstream f(dir + "/bapq_perm.bin", std::ios::binary);
@@ -5198,6 +5390,12 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         uint64_t n = (uint64_t)id_to_external_.size();
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
         f.write(reinterpret_cast<const char*>(id_to_external_.data()), n * sizeof(uint32_t));
+    }
+    // Save edge_lens (FINGER gate sidecar)
+    if (graph_ && graph_->hasEdgeLens()) {
+        std::string el_path = dir + "/edge_lens.bin";
+        std::ofstream el_os(el_path, std::ios::binary);
+        if (el_os) graph_->saveEdgeLens(el_os);
     }
     {
         std::string meta_path = dir + "/mt_meta.bin";
@@ -5360,11 +5558,15 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             if (f && n > 0 && st > 0) {
                 sq4_stride_ = (int)st;
                 sq4_codes_.resize((size_t)n * st);
-                sq4_max_.resize((size_t)n);
-                sq4_norm_.resize((size_t)n);
                 f.read(reinterpret_cast<char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
-                f.read(reinterpret_cast<char*>(sq4_max_.data()),   sq4_max_.size()   * sizeof(float));
-                f.read(reinterpret_cast<char*>(sq4_norm_.data()),  sq4_norm_.size()  * sizeof(float));
+                std::vector<float> tmp_max(n), tmp_norm(n), tmp_min(n, 0.f);
+                f.read(reinterpret_cast<char*>(tmp_max.data()),  n * sizeof(float));
+                f.read(reinterpret_cast<char*>(tmp_norm.data()), n * sizeof(float));
+                // sq4_min_ appended in asymmetric format; old files lack it → default 0 (symmetric).
+                f.read(reinterpret_cast<char*>(tmp_min.data()),  n * sizeof(float));
+                sq4_meta_.resize(n);
+                for (size_t j = 0; j < n; ++j)
+                    sq4_meta_[j] = {tmp_max[j], tmp_norm[j], tmp_min[j], tmp_max[j] / 15.f};
                 has_sq4_ = (f.good() || f.eof());
             }
         }
@@ -5378,11 +5580,15 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             if (f && n > 0 && st > 0) {
                 sq2_stride_ = (int)st;
                 sq2_codes_.resize((size_t)n * st);
-                sq2_max_.resize((size_t)n);
-                sq2_norm_.resize((size_t)n);
                 f.read(reinterpret_cast<char*>(sq2_codes_.data()), sq2_codes_.size() * sizeof(uint8_t));
-                f.read(reinterpret_cast<char*>(sq2_max_.data()),   sq2_max_.size()   * sizeof(float));
-                f.read(reinterpret_cast<char*>(sq2_norm_.data()),  sq2_norm_.size()  * sizeof(float));
+                std::vector<float> tmp_range(n), tmp_norm(n), tmp_min(n, 0.f);
+                f.read(reinterpret_cast<char*>(tmp_range.data()), n * sizeof(float));
+                f.read(reinterpret_cast<char*>(tmp_norm.data()),  n * sizeof(float));
+                // asymmetric: min appended; old symmetric files lack it → default 0 (symmetric approx)
+                f.read(reinterpret_cast<char*>(tmp_min.data()),   n * sizeof(float));
+                sq2_meta_.resize(n);
+                for (size_t j = 0; j < n; ++j)
+                    sq2_meta_[j] = {tmp_min[j], tmp_range[j], tmp_norm[j], tmp_range[j] / 3.f};
                 has_sq2_ = (f.good() || f.eof());
             }
         }
@@ -5434,6 +5640,45 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 id_to_external_.resize((size_t)n);
                 f.read(reinterpret_cast<char*>(id_to_external_.data()), n * sizeof(uint32_t));
                 if (!(f.good() || f.eof())) id_to_external_.clear();
+            }
+        }
+    }
+    // Load SOAR secondary cluster IDs (mt_soar_cids.bin).
+    // Format: uint64_t n + n × uint32_t (secondary CID per node).
+    // Absent on non-SOAR indices; silently skipped.
+    has_soar_ = false;
+    secondary_cid_.clear();
+    {
+        std::ifstream f(dir + "/mt_soar_cids.bin", std::ios::binary);
+        if (f) {
+            uint64_t n = 0;
+            f.read(reinterpret_cast<char*>(&n), sizeof(n));
+            if (f && n > 0) {
+                secondary_cid_.resize((size_t)n);
+                f.read(reinterpret_cast<char*>(secondary_cid_.data()),
+                       (size_t)n * sizeof(uint32_t));
+                // has_soar_ stays false: secondary_cid_ is loaded for future use,
+                // but SOAR secondary search is disabled by default (K=256 shows +0.0005
+                // recall at 2× seeding cost — not worth the QPS penalty).
+                // Enable via has_soar_=true after load() to opt-in.
+                fprintf(stderr, "[loadMultiTier] SOAR data loaded: N=%llu (search disabled)\n",
+                        (unsigned long long)n);
+            }
+        }
+    }
+    // Load or compute edge_lens (FINGER gate sidecar).
+    // Sidecar is absent on indices built before FINGER SQ4 support was added;
+    // compute from raw_flat_ on first load and persist for subsequent loads.
+    {
+        std::string el_path = dir + "/edge_lens.bin";
+        std::ifstream el_is(el_path, std::ios::binary);
+        if (!el_is || !graph_->loadEdgeLens(el_is)) {
+            if (!raw_flat_.empty()) {
+                fprintf(stderr, "[ArcFlare] Computing edge_lens from raw_flat_...\n");
+                computeEdgeLensFromRaw();
+                std::ofstream el_os(el_path, std::ios::binary);
+                if (el_os) graph_->saveEdgeLens(el_os);
+                fprintf(stderr, "[ArcFlare] edge_lens saved to %s\n", el_path.c_str());
             }
         }
     }

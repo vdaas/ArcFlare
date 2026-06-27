@@ -71,7 +71,7 @@ jobs:
           cmake -S . -B build-avx512 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DARCFLARE_BUILD_TESTS=ON \
-            -DCMAKE_CXX_FLAGS="-march=icelake-server -O3 -DNDEBUG"
+            -DARCFLARE_MARCH=icelake-server
 
       - name: Build SIMD unit tests
         run: |
@@ -127,7 +127,7 @@ jobs:
           cmake -S . -B build-avx2 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DARCFLARE_BUILD_TESTS=ON \
-            -DCMAKE_CXX_FLAGS="-march=znver2 -O3 -DNDEBUG"
+            -DARCFLARE_MARCH=znver2
 
       - name: Build SIMD unit tests (AVX2)
         run: |

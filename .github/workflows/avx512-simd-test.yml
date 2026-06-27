@@ -1,0 +1,164 @@
+name: AVX-512 SIMD Kernel Tests
+
+on:
+  push:
+    branches: [main, 'feat/simd-opt', 'feat/asym-sq4']
+    paths:
+      - 'include/arcflare/AsymDist.h'
+      - 'include/arcflare/RoutingPQ.h'
+      - 'src/Index.cpp'
+      - 'tests/test_asym_dist.cpp'
+      - 'tests/test_routing_pq_kernel.cpp'
+      - '.github/workflows/avx512-simd-test.yml'
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'include/arcflare/AsymDist.h'
+      - 'include/arcflare/RoutingPQ.h'
+      - 'src/Index.cpp'
+      - 'tests/test_asym_dist.cpp'
+      - 'tests/test_routing_pq_kernel.cpp'
+      - '.github/workflows/avx512-simd-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  avx512-simd-test:
+    name: AVX-512 SIMD kernel correctness
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------ #
+      # CPU capability detection                                             #
+      # ------------------------------------------------------------------ #
+      - name: Detect CPU features
+        id: cpu
+        run: |
+          echo "=== CPU model ==="
+          grep -m1 "model name" /proc/cpuinfo
+
+          echo ""
+          echo "=== AVX-512 flags ==="
+          FLAGS=$(grep -oP '(avx512[a-z0-9]*)' /proc/cpuinfo | sort -u | tr '\n' ' ')
+          echo "avx512_flags=$FLAGS"
+          echo "avx512_flags=$FLAGS" >> "$GITHUB_OUTPUT"
+
+          for f in avx512f avx512bw avx512vnni; do
+            if grep -qw "$f" /proc/cpuinfo; then
+              echo "$f: YES"
+              echo "has_${f/avx512/}=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$f: NO"
+            fi
+          done
+
+      # ------------------------------------------------------------------ #
+      # Build                                                                #
+      # ------------------------------------------------------------------ #
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build \
+            libomp-dev
+
+      - name: CMake configure (icelake-server)
+        run: |
+          cmake -S . -B build-avx512 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-march=icelake-server -O3 -DNDEBUG"
+
+      - name: Build SIMD unit tests
+        run: |
+          cmake --build build-avx512 \
+            --target test_asym_dist test_routing_pq_kernel \
+            -- -j$(nproc)
+
+      # ------------------------------------------------------------------ #
+      # Compiler macro verification                                          #
+      # ------------------------------------------------------------------ #
+      - name: Verify compiler-detected SIMD macros
+        run: |
+          cat > /tmp/check_simd.cpp << 'EOF'
+          #if defined(__AVX512VNNI__)
+          #pragma message "CHECK: AVX512VNNI=ON"
+          #else
+          #pragma message "CHECK: AVX512VNNI=OFF"
+          #endif
+          #if defined(__AVX512BW__)
+          #pragma message "CHECK: AVX512BW=ON"
+          #else
+          #pragma message "CHECK: AVX512BW=OFF"
+          #endif
+          #if defined(__AVX2__)
+          #pragma message "CHECK: AVX2=ON"
+          #else
+          #pragma message "CHECK: AVX2=OFF"
+          #endif
+          int main() { return 0; }
+          EOF
+          g++ -march=icelake-server -O0 /tmp/check_simd.cpp -o /dev/null 2>&1 | grep "CHECK:"
+
+      # ------------------------------------------------------------------ #
+      # Run tests                                                            #
+      # ------------------------------------------------------------------ #
+      - name: Run test_asym_dist (dot_q_sq4_asym_8x VNNI + AVX2 paths)
+        run: |
+          echo "=== test_asym_dist ==="
+          ./build-avx512/tests/test_asym_dist
+          echo "Exit code: $?"
+
+      - name: Run test_routing_pq_kernel (gpq4_batch_ip_4block AVX-512BW + 2-block paths)
+        run: |
+          echo "=== test_routing_pq_kernel ==="
+          ./build-avx512/tests/test_routing_pq_kernel
+          echo "Exit code: $?"
+
+      # ------------------------------------------------------------------ #
+      # Fallback build: AVX2-only (simulates local Zen2 environment)        #
+      # ------------------------------------------------------------------ #
+      - name: CMake configure (AVX2 fallback)
+        run: |
+          cmake -S . -B build-avx2 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-march=znver2 -O3 -DNDEBUG"
+
+      - name: Build SIMD unit tests (AVX2)
+        run: |
+          cmake --build build-avx2 \
+            --target test_asym_dist test_routing_pq_kernel \
+            -- -j$(nproc)
+
+      - name: Run test_asym_dist (AVX2 path)
+        run: |
+          echo "=== test_asym_dist [AVX2 build] ==="
+          ./build-avx2/tests/test_asym_dist
+
+      - name: Run test_routing_pq_kernel (AVX2 path)
+        run: |
+          echo "=== test_routing_pq_kernel [AVX2 build] ==="
+          ./build-avx2/tests/test_routing_pq_kernel
+
+      # ------------------------------------------------------------------ #
+      # Summary                                                              #
+      # ------------------------------------------------------------------ #
+      - name: Summarize results
+        if: always()
+        run: |
+          echo "## SIMD Test Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Build | CPU flags | test_asym_dist | test_routing_pq_kernel |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-----------|---------------|------------------------|" >> "$GITHUB_STEP_SUMMARY"
+          avx512_flags="${{ steps.cpu.outputs.avx512_flags }}"
+          echo "| icelake-server | avx512bw avx512vnni ${avx512_flags} | see above | see above |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| znver2 (AVX2 only) | avx2 | see above | see above |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Kernels under test:**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`dot_q_sq4_asym_8x\`: AVX512VNNI (\`dpbusd\`+\`_af_sq4_nib512\`) and AVX2 (\`maddubs\`) paths" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`gpq4_batch_ip_4block\`: AVX512BW (4-block ZMM LUT) and AVX2 (2×2-block) paths" >> "$GITHUB_STEP_SUMMARY"

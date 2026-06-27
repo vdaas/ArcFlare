@@ -69,6 +69,46 @@ int main() {
             }
         }
     }
+    // gpq4_batch_ip_4block: 4-block dispatch must match scalar × 4
+    for (int M : {16, 32, 64, 128, 18}) {
+        for (int trial = 0; trial < 100; ++trial) {
+            std::vector<float> ip((size_t)M * 16);
+            for (auto& x : ip) x = uf(rng);
+            RoutingPQLUT lut;
+            gpq4_build_lut(ip.data(), M, lut);
+
+            std::vector<uint8_t> codes((size_t)64 * M);
+            for (auto& c : codes) c = (uint8_t)uc(rng);
+            std::vector<uint8_t> blk[4];
+            for (int b = 0; b < 4; ++b)
+                pack_block(codes.data() + (size_t)b * 16 * M, M, blk[b]);
+
+            float out4[4][16], out_sc[4][16];
+            gpq4_batch_ip_4block(
+                blk[0].data(), blk[1].data(), blk[2].data(), blk[3].data(),
+                lut, out4[0], out4[1], out4[2], out4[3]);
+            for (int b = 0; b < 4; ++b)
+                gpq4_batch_ip_scalar(blk[b].data(), lut, out_sc[b]);
+
+            for (int b = 0; b < 4; ++b) {
+                for (int n = 0; n < 16; ++n) {
+                    if (std::fabs(out4[b][n] - out_sc[b][n]) > 1e-3f) {
+                        if (fails < 10)
+                            printf("4BLOCK MISMATCH M=%d trial=%d b=%d n=%d got=%.4f scalar=%.4f\n",
+                                   M, trial, b, n, out4[b][n], out_sc[b][n]);
+                        ++fails;
+                    }
+                }
+            }
+        }
+    }
+#if defined(__AVX512BW__)
+    printf("  [AVX512BW 4-block path active]\n");
+#elif defined(__AVX2__)
+    printf("  [AVX2 4-block path active]\n");
+#else
+    printf("  [scalar 4-block path active]\n");
+#endif
     if (fails == 0) { printf("ALL ROUTING_PQ KERNEL TESTS PASSED\n"); return 0; }
     printf("ROUTING_PQ KERNEL TESTS FAILED: %d\n", fails);
     return 1;

@@ -96,12 +96,61 @@ static void test_tier2_nibble_lookup_scalar() {
     EXPECT_NEAR(got, expected, 1.f);
 }
 
+static int32_t dot_q_sq4_asym_scalar_ref(const int8_t* q_i8, const uint8_t* xc, int D) {
+    const int stride = (D + 1) / 2;
+    int32_t dot = 0;
+    for (int bi = 0; bi < stride; ++bi) {
+        const int db = bi * 2;
+        dot += (int32_t)(xc[bi] & 0x0F) * (int32_t)q_i8[db];
+        if (db + 1 < D) dot += (int32_t)(xc[bi] >> 4) * (int32_t)q_i8[db + 1];
+    }
+    return dot;
+}
+
+static void test_dot_q_sq4_asym_8x_correctness() {
+    std::mt19937 rng(9876);
+    const int dims[] = {64, 128, 256, 960};
+    for (int D : dims) {
+        const int stride = (D + 1) / 2;
+        std::vector<int8_t>  q(D);
+        std::vector<uint8_t> xc[8];
+        for (int v = 0; v < 8; ++v) xc[v].resize(stride);
+        for (int trial = 0; trial < 50; ++trial) {
+            int32_t q_sum = 0;
+            for (auto& x : q) { x = (int8_t)((int)(rng() % 255) - 127); q_sum += x; }
+            for (int v = 0; v < 8; ++v)
+                for (auto& x : xc[v]) x = (uint8_t)(rng() & 0xFF);
+            const uint8_t* xcs[8];
+            for (int v = 0; v < 8; ++v) xcs[v] = xc[v].data();
+            int32_t dots[8];
+            ArcFlare::dot_q_sq4_asym_8x(q.data(), q_sum, xcs, D, dots);
+            for (int v = 0; v < 8; ++v) {
+                int32_t ref = dot_q_sq4_asym_scalar_ref(q.data(), xc[v].data(), D);
+                if (ref != dots[v]) {
+                    fprintf(stderr,
+                            "FAIL dot_q_sq4_asym_8x D=%d trial=%d v=%d: ref=%d got=%d\n",
+                            D, trial, v, ref, dots[v]);
+                    ++failures;
+                }
+            }
+        }
+    }
+}
+
 int main() {
     test_tier1_adc_all_same();
     test_tier1_adc_all_neg();
     test_tier1_adc_random_consistency();
     test_tier2_nibble_lookup_scalar();
     test_dot_q_sq2_correctness();
-    if (failures == 0) { printf("OK (5 tests)\n"); return 0; }
+    test_dot_q_sq4_asym_8x_correctness();
+#if defined(__AVX512VNNI__)
+    printf("  [AVX512VNNI path active]\n");
+#elif defined(__AVX2__)
+    printf("  [AVX2 path active]\n");
+#else
+    printf("  [scalar path active]\n");
+#endif
+    if (failures == 0) { printf("OK (6 tests)\n"); return 0; }
     fprintf(stderr, "%d test(s) FAILED\n", failures); return 1;
 }

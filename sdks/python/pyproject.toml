@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.3", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "arcflare"
+version = "1.0.0"
+description = "ArcFlare: high-performance ANN index — Python bindings via nanobind"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "Apache-2.0"}
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+dev = ["pytest", "h5py"]
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+wheel.packages = []
+wheel.expand-macos-universal-tags = false
+
+[tool.scikit-build.cmake.define]
+CMAKE_BUILD_TYPE = "Release"

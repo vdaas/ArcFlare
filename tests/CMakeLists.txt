@@ -1,0 +1,78 @@
+cmake_minimum_required(VERSION 3.16)
+
+# Unit tests (no HDF5 required)
+foreach(TEST_SRC
+    test_sign_distance
+    test_sign_quantizer
+    test_soa_graph
+    test_overflow_edges
+    test_alpha_rng
+    test_beam_searcher
+    test_vector_record
+    test_srht
+    test_kmeans
+    test_pca
+    test_asym_dist
+    test_rabitq_x0
+    test_rabitq_ext
+    bench_rabitq_ext
+    test_implicit_rerank
+    test_l2_fp16
+    test_routing_pq_kernel
+    test_routing_pq_deferred_maskshift
+    test_routing_pq_store
+    test_avq_rpq
+    test_index
+    test_prefetch_tune
+    test_scantier_batch_order_independence
+    gen_sq4sq2
+    graft_hnsw_graph
+)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${TEST_SRC}.cpp")
+        add_executable(${TEST_SRC} "${TEST_SRC}.cpp")
+        target_link_libraries(${TEST_SRC} PRIVATE arcflare)
+        target_compile_features(${TEST_SRC} PRIVATE cxx_std_20)
+        target_include_directories(${TEST_SRC} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+    endif()
+endforeach()
+
+# HDF5-dependent targets
+find_package(HDF5 QUIET COMPONENTS C)
+if(NOT HDF5_FOUND)
+    find_library(HDF5_C_LIB NAMES hdf5 hdf5_serial hdf5-serial)
+    if(HDF5_C_LIB)
+        set(HDF5_C_LIBRARIES ${HDF5_C_LIB})
+        set(HDF5_INCLUDE_DIRS "/usr/include" "/usr/include/hdf5/serial")
+        set(HDF5_FOUND TRUE)
+    endif()
+endif()
+
+if(HDF5_FOUND)
+    message(STATUS "HDF5 found: ${HDF5_C_LIBRARIES} -- building ann_bench and related tools")
+    foreach(HDF5_SRC
+        ann_bench
+        build_index
+        test_fvecs_io
+        bench_fp16_early_exit
+        bench_aniso_rpq
+        bench_finger
+        dyn_update_bench
+    )
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${HDF5_SRC}.cpp")
+            add_executable(${HDF5_SRC} "${HDF5_SRC}.cpp")
+            target_include_directories(${HDF5_SRC} PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}"
+                ${HDF5_INCLUDE_DIRS}
+            )
+            target_link_libraries(${HDF5_SRC} PRIVATE arcflare ${HDF5_C_LIBRARIES})
+            target_compile_features(${HDF5_SRC} PRIVATE cxx_std_20)
+            if(AF_PROFILE)
+                target_compile_definitions(${HDF5_SRC} PRIVATE AF_PROFILE)
+            endif()
+        endif()
+    endforeach()
+else()
+    message(WARNING "HDF5 not found -- skipping ann_bench and related tools")
+endif()

@@ -1,0 +1,494 @@
+// tests/test_index.cpp
+//
+// Integration tests for ArcFlareIndex (standalone).
+//
+#include "arcflare/Index.hpp"
+#include "arcflare/SignDistance.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Minimal test harness
+// ---------------------------------------------------------------------------
+static int g_failures = 0;
+#define EXPECT_TRUE(c) \
+    do { if (!(c)) { std::cerr << __FILE__ << ":" << __LINE__ << " FAIL " #c "\n"; ++g_failures; } } while (0)
+#define EXPECT_GE(a, b) \
+    do { if (!((a) >= (b))) { std::cerr << __FILE__ << ":" << __LINE__ << " FAIL " #a " >= " #b " got " << (a) << " vs " << (b) << "\n"; ++g_failures; } } while (0)
+#define EXPECT_EQ(a, b) \
+    do { if ((a) != (b)) { std::cerr << __FILE__ << ":" << __LINE__ << " FAIL " #a " == " #b " got " << (a) << " vs " << (b) << "\n"; ++g_failures; } } while (0)
+
+// ---------------------------------------------------------------------------
+// Helper: brute-force L2 nearest neighbors
+// ---------------------------------------------------------------------------
+static std::vector<uint32_t> bruteForceKNN(
+    const std::vector<float>& query,
+    const std::vector<std::vector<float>>& dataset,
+    int k)
+{
+    const int D = static_cast<int>(query.size());
+    std::vector<std::pair<float, uint32_t>> dists;
+    dists.reserve(dataset.size());
+    for (size_t i = 0; i < dataset.size(); ++i) {
+        float sq = 0.0f;
+        for (int j = 0; j < D; ++j) {
+            float d = query[j] - dataset[i][j];
+            sq += d * d;
+        }
+        dists.push_back({std::sqrt(sq), static_cast<uint32_t>(i)});
+    }
+    std::partial_sort(dists.begin(), dists.begin() + k, dists.end());
+    std::vector<uint32_t> ids;
+    ids.reserve(static_cast<size_t>(k));
+    for (int i = 0; i < k; ++i) ids.push_back(dists[i].second);
+    return ids;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: generate random Gaussian vectors
+// ---------------------------------------------------------------------------
+static std::vector<std::vector<float>> randomGaussianVectors(
+    int N, int D, uint32_t seed = 42)
+{
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<std::vector<float>> vecs(N, std::vector<float>(D));
+    for (auto& v : vecs) {
+        for (auto& x : v) x = dist(rng);
+    }
+    return vecs;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build ArcFlareIndex by inserting vectors one-by-one
+// ---------------------------------------------------------------------------
+static ArcFlare::ArcFlareIndex buildIndex(
+    const std::vector<std::vector<float>>& vecs,
+    int D,
+    const ArcFlare::ArcFlareIndex::Property& prop)
+{
+    ArcFlare::SignQuantizer bq;
+    bq.init(D);
+    bq.setRandomRotation(42);
+    // Calibrate tau from sample
+    std::vector<const float*> ptrs;
+    ptrs.reserve(vecs.size());
+    for (const auto& v : vecs) ptrs.push_back(v.data());
+    bq.calibrateTau(ptrs, 500, prop.metric);
+
+    auto graph = std::make_unique<ArcFlare::SoAGraph>(D / 64);
+    std::vector<uint32_t> eps;
+
+    ArcFlare::ArcFlareIndex idx(prop, std::move(bq), std::move(graph),
+                                std::move(eps), {});
+    for (const auto& v : vecs) {
+        idx.insert(v);
+    }
+    return idx;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build a full multi-tier ArcFlareIndex (insertBatch + buildMultiTier).
+// After buildMultiTier the VectorRecord store (vrec_flat_) is sized to N; this is
+// the state where insert() previously wrote out-of-bounds (task #4).
+// ---------------------------------------------------------------------------
+static ArcFlare::ArcFlareIndex buildMultiTierIndex(
+    const std::vector<std::vector<float>>& vecs,
+    int D,
+    const ArcFlare::ArcFlareIndex::Property& prop)
+{
+    ArcFlare::SignQuantizer bq;
+    bq.init(D);
+    bq.setRandomRotation(42);
+    std::vector<const float*> ptrs;
+    ptrs.reserve(vecs.size());
+    for (const auto& v : vecs) ptrs.push_back(v.data());
+    bq.calibrateTau(ptrs, static_cast<int>(std::min<size_t>(vecs.size(), 2000)), prop.metric);
+
+    auto graph = std::make_unique<ArcFlare::SoAGraph>(D / 64);
+    ArcFlare::ArcFlareIndex idx(prop, std::move(bq), std::move(graph), {}, {});
+
+    std::vector<float> flat;
+    flat.reserve(vecs.size() * static_cast<size_t>(D));
+    for (const auto& v : vecs) flat.insert(flat.end(), v.begin(), v.end());
+    idx.insertBatch(flat.data(), static_cast<int>(vecs.size()), 4);
+    idx.buildMultiTier();
+    return idx;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: insert + search — recall@10 >= 0.80
+// ---------------------------------------------------------------------------
+void testInsertAndSearch() {
+    std::cout << "testInsertAndSearch ... " << std::flush;
+
+    const int D = 128;
+    const int N  = 300;
+    const int Nq = 20;
+    auto dataset = randomGaussianVectors(N, D, 42);
+    auto queries  = randomGaussianVectors(Nq, D, 99);
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension       = D;
+    prop.n_entry_points  = 8;
+    prop.max_edges       = 32;
+    prop.k_prime_factor  = 50.0f;
+    prop.gamma_enq       = 1000.0f;
+    prop.gamma_term      = 1000.0f;
+    prop.metric          = ArcFlare::MetricType::L2;
+
+    auto aq = buildIndex(dataset, D, prop);
+    EXPECT_GE(aq.size(), static_cast<size_t>(N));
+
+    const int k = 5;
+    int total_recalled = 0;
+    int total_expected = 0;
+
+    for (const auto& q : queries) {
+        auto gt_ids = bruteForceKNN(q, dataset, k);
+        std::sort(gt_ids.begin(), gt_ids.end());
+
+        auto results = aq.search(q, k);
+        EXPECT_TRUE(!results.empty());
+
+        int recalled = 0;
+        for (const auto& r : results) {
+            if (std::binary_search(gt_ids.begin(), gt_ids.end(), r.id))
+                ++recalled;
+        }
+        total_recalled += recalled;
+        total_expected += k;
+    }
+
+    float recall = static_cast<float>(total_recalled) / static_cast<float>(total_expected);
+    std::cout << "recall@" << k << " = " << recall << " (min 0.80) ";
+    EXPECT_GE(recall, 0.80f);
+
+    // Test save/load round-trip
+    std::string save_path = "/tmp/arcflare_test_index.bin";
+    aq.save(save_path);
+    auto aq2 = ArcFlare::ArcFlareIndex::load(save_path);
+    EXPECT_GE(aq2.size(), static_cast<size_t>(N));
+
+    for (int qi = 0; qi < 3 && qi < static_cast<int>(queries.size()); ++qi) {
+        const auto& q = queries[static_cast<size_t>(qi)];
+        auto r1 = aq.search(q, k);
+        auto r2 = aq2.search(q, k);
+        EXPECT_EQ(r1.size(), r2.size());
+        if (!r1.empty() && !r2.empty()) {
+            EXPECT_EQ(r1[0].id, r2[0].id);
+        }
+    }
+    std::filesystem::remove(save_path);
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: incremental insert and remove
+// ---------------------------------------------------------------------------
+void testInsertAndRemove() {
+    std::cout << "testInsertAndRemove ... " << std::flush;
+
+    const int D = 128;
+    const int N = 100;
+    auto base_vecs = randomGaussianVectors(N, D, 7);
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension      = D;
+    prop.n_entry_points = 4;
+    prop.max_edges      = 16;
+    prop.metric         = ArcFlare::MetricType::L2;
+
+    auto aq = buildIndex(base_vecs, D, prop);
+    size_t initial_size = aq.size();
+    EXPECT_GE(initial_size, static_cast<size_t>(N));
+
+    // Insert a new vector
+    auto extra = randomGaussianVectors(1, D, 999);
+    const auto& new_vec = extra[0];
+    uint32_t new_id = aq.insert(new_vec);
+    EXPECT_EQ(aq.size(), initial_size + 1);
+
+    auto results = aq.search(new_vec, 5);
+    EXPECT_TRUE(!results.empty());
+    for (const auto& r : results) {
+        if (r.id == new_id) {
+            EXPECT_TRUE(r.distance < 0.1f);  // fp16 storage: roundtrip L2 error ~0.002 for D=128
+            break;
+        }
+    }
+
+    // Remove the inserted node
+    aq.remove(new_id);
+    EXPECT_EQ(aq.size(), initial_size);
+
+    // Rebuild compacts tombstones
+    aq.rebuild();
+    EXPECT_EQ(aq.size(), initial_size);
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 3 (WS-4 dynamic-update guard, task #4): insert() AFTER buildMultiTier().
+// Regression for the vrec_flat_ out-of-bounds write: reserveVrecords sized the
+// VectorRecord store to N at build time, and insert()'s encodeNewNodeMultiTier →
+// set_centroid_id wrote past it. The fix grows vrec_flat_ in addNode(). This case
+// was previously uncovered because the other dynamic guards insert WITHOUT a prior
+// buildMultiTier() (has_multi_tier_ == false, so encodeNewNodeMultiTier is skipped).
+//
+// BUILD-MATRIX NOTE (task #6): this test ALSO guards the SQ4/SQ2 code stores, but those
+// stores only exist in AF_SQ4=ON / AF_SQ2=ON builds. In the default build (AF_SQ4 OFF) the
+// SQ4/SQ2 insert path is NOT exercised, which is exactly why the sq4_codes_/sq2_codes_
+// "not grown on insert" bug (task #6, same shape as the vrec bug) slipped past task #4's
+// green run. Run this test under -DAF_SQ4=ON -DAF_SQ2=ON (ideally with ASan) to cover it.
+// ---------------------------------------------------------------------------
+void testMultiTierInsert() {
+    std::cout << "testMultiTierInsert ... " << std::flush;
+
+    const int D = 128, N = 2000, k = 5;
+    auto dataset = randomGaussianVectors(N, D, 123);
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension      = D;
+    prop.n_entry_points = 8;
+    prop.max_edges      = 32;
+    prop.k_clusters     = 32;
+    prop.metric         = ArcFlare::MetricType::L2;
+
+    auto aq = buildMultiTierIndex(dataset, D, prop);
+    const size_t n0 = aq.size();
+    EXPECT_GE(n0, static_cast<size_t>(N));
+
+    // Insert 100 new vectors AFTER buildMultiTier — the previously-OOB path.
+    auto extra = randomGaussianVectors(100, D, 456);
+    std::vector<uint32_t> new_ids;
+    for (const auto& v : extra) new_ids.push_back(aq.insert(v));
+    EXPECT_EQ(aq.size(), n0 + 100);
+
+    // Each inserted vector must be self-retrievable (its record/centroid written in-bounds).
+    int found = 0;
+    for (size_t i = 0; i < extra.size(); ++i) {
+        auto res = aq.search(extra[i], k);
+        for (const auto& r : res) if (r.id == new_ids[i]) { ++found; break; }
+    }
+    std::cout << "self-retrieved " << found << "/100 ";
+    EXPECT_GE(found, 90);
+
+    // Recall on the original set must survive the dynamic inserts.
+    auto queries = randomGaussianVectors(20, D, 789);
+    int hit = 0, tot = 0;
+    for (const auto& q : queries) {
+        auto gt = bruteForceKNN(q, dataset, k);
+        std::sort(gt.begin(), gt.end());
+        auto res = aq.search(q, k);
+        for (const auto& r : res)
+            if (std::binary_search(gt.begin(), gt.end(), r.id)) ++hit;
+        tot += k;
+    }
+    float recall = static_cast<float>(hit) / static_cast<float>(tot);
+    std::cout << "recall@" << k << "=" << recall << " ";
+    EXPECT_GE(recall, 0.70f);
+
+    // reorderForLocality AFTER dynamic inserts: exercises applyPermutation() with a grown
+    // vrec_flat_ (size == state_.size()*stride). Confirms the record store stays consistent.
+    aq.reorderForLocality(ArcFlare::ArcFlareIndex::ReorderMode::GORDER);
+    {
+        auto r = aq.search(extra[1], k);
+        EXPECT_TRUE(!r.empty());
+    }
+
+    // save/load roundtrip then insert AGAIN: proves the grown store round-trips through
+    // saveVrecords/loadVrecords (n_recs == node count) and post-reload insert stays in-bounds.
+    const std::string dir = "/tmp/arcflare_mt_insert_test";
+    std::filesystem::create_directories(dir);
+    aq.save(dir + "/aqindex");
+    aq.saveMultiTier(dir);
+    auto aq2 = ArcFlare::ArcFlareIndex::load(dir + "/aqindex");
+    aq2.loadMultiTier(dir);
+    EXPECT_EQ(aq2.size(), aq.size());
+    auto more = randomGaussianVectors(20, D, 321);
+    for (const auto& v : more) {
+        uint32_t rid = aq2.insert(v);   // previously would OOB again on the reloaded store
+        auto rr = aq2.search(v, k);
+        bool self = false;
+        for (const auto& r : rr) if (r.id == rid) { self = true; break; }
+        EXPECT_TRUE(self);
+    }
+    std::filesystem::remove_all(dir);
+
+    // Remove half the inserted nodes; search must stay correct (no OOB on tombstoned recs).
+    for (size_t i = 0; i < new_ids.size(); i += 2) aq.remove(new_ids[i]);
+    EXPECT_EQ(aq.size(), n0 + 100 - 50);
+    auto res = aq.search(extra[1], k);   // an un-removed inserted node
+    EXPECT_TRUE(!res.empty());
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 4 (task #3): rebuild() must compact EVERY per-node store.
+//
+// Same bug family as task #4 (vrec_flat_) and task #6 (sq4/sq2), now in the
+// COMPACTION path. rebuild() compacts raw_flat_, routing_pq_*, sq8_*, global_*,
+// secondary_cid_, global_sign_codes_, id_to_external_ — but NOT sq4_codes_/meta_,
+// sq2_codes_/meta_ (task #6 stores) or rabitq_x0_ (B3 Phase 1, default-ON). After
+// remove()+rebuild() those stores keep their pre-rebuild size while the graph
+// shrinks, so (a) the remapped nodes read stale codes / x0 scales, and (b) the very
+// next insert() trips the Step 11 per-node invariant (size != (id+1)*stride) and
+// aborts. rabitq_x0_ is enabled by default, so this reproduces WITHOUT AF_SQ4/SQ2;
+// those flags additionally exercise sq4/sq2. Removing every OTHER inserted node
+// keeps a live prefix (the originals) while forcing a >1-node remap.
+// ---------------------------------------------------------------------------
+void testRebuildCompaction() {
+    std::cout << "testRebuildCompaction ... " << std::flush;
+
+    const int D = 128, N = 2000, k = 5;
+    auto dataset = randomGaussianVectors(N, D, 4242);
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension      = D;
+    prop.n_entry_points = 8;
+    prop.max_edges      = 32;
+    prop.k_clusters     = 32;
+    prop.metric         = ArcFlare::MetricType::L2;
+
+    auto aq = buildMultiTierIndex(dataset, D, prop);
+    const size_t n0 = aq.size();
+
+    // Insert extras, then tombstone every other one so rebuild() must remap the
+    // live nodes (active count strictly less than node count, by more than 1).
+    auto extra = randomGaussianVectors(200, D, 4343);
+    std::vector<uint32_t> new_ids;
+    for (const auto& v : extra) new_ids.push_back(aq.insert(v));
+
+    std::vector<std::vector<float>> survivors;
+    for (size_t i = 0; i < new_ids.size(); ++i) {
+        if (i % 2 == 0) aq.remove(new_ids[i]);   // tombstone even-indexed inserts
+        else survivors.push_back(extra[i]);      // odd-indexed inserts survive
+    }
+    const size_t expect_active = n0 + survivors.size();
+    EXPECT_EQ(aq.size(), expect_active);
+
+    // Compact tombstones — must compact EVERY per-node store, not just some.
+    aq.rebuild();
+    EXPECT_EQ(aq.size(), expect_active);
+
+    // (a) Correctness: each surviving inserted vector must still self-retrieve.
+    // A remapped node reads its OWN code only if rebuild() compacted the store;
+    // a stale code degrades that node's routing/scoring. Queried by vector (IDs
+    // were remapped by rebuild), checking the nearest hit is the self (dist ~0).
+    int self_found = 0;
+    for (const auto& v : survivors) {
+        auto res = aq.search(v, k);
+        if (!res.empty() && res[0].distance < 0.1f) ++self_found;
+    }
+    std::cout << "post-rebuild self " << self_found << "/" << survivors.size() << " ";
+    EXPECT_GE(self_found, static_cast<int>(survivors.size() * 9 / 10));
+
+    // (b) Original-set recall must survive the compaction (originals keep ids 0..N-1
+    // since all tombstones lie in the inserted suffix).
+    auto queries = randomGaussianVectors(20, D, 4444);
+    int hit = 0, tot = 0;
+    for (const auto& q : queries) {
+        auto gt = bruteForceKNN(q, dataset, k);
+        std::sort(gt.begin(), gt.end());
+        auto res = aq.search(q, k);
+        for (const auto& r : res)
+            if (std::binary_search(gt.begin(), gt.end(), r.id)) ++hit;
+        tot += k;
+    }
+    float recall = static_cast<float>(hit) / static_cast<float>(tot);
+    std::cout << "recall@" << k << "=" << recall << " ";
+    EXPECT_GE(recall, 0.70f);
+
+    // (c) insert AFTER rebuild: with an un-compacted store this trips the Step 11
+    // per-node invariant (size != (id+1)*stride) and std::abort()s. After the fix
+    // the store sizes are consistent and the new node self-retrieves.
+    auto more = randomGaussianVectors(10, D, 4545);
+    for (const auto& v : more) {
+        uint32_t rid = aq.insert(v);
+        auto rr = aq.search(v, k);
+        bool self = false;
+        for (const auto& r : rr) if (r.id == rid) { self = true; break; }
+        EXPECT_TRUE(self);
+    }
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 5 (task #3 follow-up): legacy meta_version<4 indices load with routing_pq_m_==0
+// ("inherit m_pq_"). encodeNewNodeMultiTier previously keyed the RPQ stride/divisor off
+// the raw field, so the first insert() computed d_eff_/routing_pq_m_ == div-by-zero
+// (SIGFPE) — a latent bug independent of task #3's compaction gap but the same
+// routing_pq_m_/routingPQM() stride-mismatch family. Growth + encode now use
+// routingPQM() (m_pq_ fallback), matching the store/scan/rebuild layout. Simulate the
+// legacy state via the public setRoutingPQM(0) and confirm insert no longer crashes and
+// the new node self-retrieves.
+// ---------------------------------------------------------------------------
+void testLegacyRoutingPQMZeroInsert() {
+    std::cout << "testLegacyRoutingPQMZeroInsert ... " << std::flush;
+
+    const int D = 128, N = 1000, k = 5;
+    auto dataset = randomGaussianVectors(N, D, 5252);
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension      = D;
+    prop.n_entry_points = 8;
+    prop.max_edges      = 32;
+    prop.k_clusters     = 32;
+    prop.metric         = ArcFlare::MetricType::L2;
+
+    auto aq = buildMultiTierIndex(dataset, D, prop);
+    // Simulate a legacy meta_version<4 load: routing_pq_m_ reverts to 0 (inherit m_pq_),
+    // while the store keeps the stride it was built with (== m_pq_ == routingPQM()).
+    aq.setRoutingPQM(0);
+
+    auto extra = randomGaussianVectors(20, D, 5353);
+    int self_found = 0;
+    for (const auto& v : extra) {
+        uint32_t rid = aq.insert(v);   // previously SIGFPE at d_eff_ / routing_pq_m_
+        auto rr = aq.search(v, k);
+        for (const auto& r : rr) if (r.id == rid) { ++self_found; break; }
+    }
+    std::cout << "legacy-insert self " << self_found << "/" << extra.size() << " ";
+    EXPECT_GE(self_found, static_cast<int>(extra.size() * 9 / 10));
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+int main() {
+    std::cout << "=== ArcFlareIndex Integration Tests ===\n";
+    try {
+        testInsertAndSearch();
+        testInsertAndRemove();
+        testMultiTierInsert();
+        testRebuildCompaction();
+        testLegacyRoutingPQMZeroInsert();
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << "\n";
+        ++g_failures;
+    }
+    if (g_failures == 0) {
+        std::cout << "All tests PASSED\n";
+        return 0;
+    } else {
+        std::cout << g_failures << " test(s) FAILED\n";
+        return 1;
+    }
+}

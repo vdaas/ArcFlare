@@ -1,0 +1,863 @@
+{
+ "engine": "Glass (zilliztech/pyglass)",
+ "install_method": "source",
+ "versions": "pyglass git d2296ec (2025-09-09, main); prebuilt glass.cpython-314 .so, -march=native AVX2 (Zen2, no AVX512); python 3.14.6; numpy 2.5.0; h5py 3.16.0",
+ "machine": "AMD Ryzen Threadripper 3990X, 64C/128T, AVX2 (no AVX512)",
+ "results": {
+  "sift-128-euclidean": {
+   "1t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.7862,
+     "qps": 34073.9
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.8245,
+     "qps": 32487.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.8355,
+     "qps": 30747.6
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.9061,
+     "qps": 20540.6
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.9255,
+     "qps": 19048.3
+    },
+    {
+     "params": "R32,SQ8U,ef=80",
+     "recall": 0.9466,
+     "qps": 12222.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.9738,
+     "qps": 11291.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.9873,
+     "qps": 8015.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.9954,
+     "qps": 5091.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9986,
+     "qps": 2725.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9991,
+     "qps": 1390.4
+    }
+   ],
+   "80t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.7067,
+     "qps": 833520.4
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.8246,
+     "qps": 684486.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.8355,
+     "qps": 564993.2
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.9061,
+     "qps": 414264.3
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.9255,
+     "qps": 358070.0
+    },
+    {
+     "params": "R32,SQ8U,ef=80",
+     "recall": 0.9468,
+     "qps": 232106.6
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.9739,
+     "qps": 213327.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.9873,
+     "qps": 154822.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.9954,
+     "qps": 89873.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9986,
+     "qps": 54651.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9991,
+     "qps": 31489.7
+    }
+   ]
+  },
+  "glove-100-angular": {
+   "1t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.5969,
+     "qps": 19971.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=10",
+     "recall": 0.6183,
+     "qps": 17557.9
+    },
+    {
+     "params": "R50,SQ8U,ef=20",
+     "recall": 0.6544,
+     "qps": 16377.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=20",
+     "recall": 0.6655,
+     "qps": 15158.7
+    },
+    {
+     "params": "R50,SQ8U,ef=40",
+     "recall": 0.744,
+     "qps": 10670.5
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=40",
+     "recall": 0.7615,
+     "qps": 10109.2
+    },
+    {
+     "params": "R50,SQ8U,ef=80",
+     "recall": 0.8115,
+     "qps": 6281.4
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=80",
+     "recall": 0.8356,
+     "qps": 6083.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=120",
+     "recall": 0.8704,
+     "qps": 4335.9
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=200",
+     "recall": 0.9053,
+     "qps": 2747.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9128,
+     "qps": 1512.4
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=400",
+     "recall": 0.9434,
+     "qps": 1461.3
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9463,
+     "qps": 791.7
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=800",
+     "recall": 0.97,
+     "qps": 764.1
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=1500",
+     "recall": 0.9856,
+     "qps": 415.6
+    }
+   ],
+   "80t": [
+    {
+     "params": "R50,SQ8U+FP16,ef=10",
+     "recall": 0.548,
+     "qps": 492398.1
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.588,
+     "qps": 471782.6
+    },
+    {
+     "params": "R50,SQ8U,ef=20",
+     "recall": 0.6544,
+     "qps": 331952.4
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=20",
+     "recall": 0.6655,
+     "qps": 326200.0
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.6892,
+     "qps": 245583.0
+    },
+    {
+     "params": "R50,SQ8U,ef=40",
+     "recall": 0.744,
+     "qps": 225362.8
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=40",
+     "recall": 0.7615,
+     "qps": 206723.7
+    },
+    {
+     "params": "R32,SQ8U,ef=80",
+     "recall": 0.7678,
+     "qps": 134733.0
+    },
+    {
+     "params": "R50,SQ8U,ef=80",
+     "recall": 0.8115,
+     "qps": 132984.3
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=80",
+     "recall": 0.8356,
+     "qps": 116209.8
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=120",
+     "recall": 0.8704,
+     "qps": 69573.5
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=200",
+     "recall": 0.9053,
+     "qps": 55663.7
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=400",
+     "recall": 0.9434,
+     "qps": 29960.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9463,
+     "qps": 19120.7
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=800",
+     "recall": 0.97,
+     "qps": 15299.6
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=1500",
+     "recall": 0.9856,
+     "qps": 8527.5
+    }
+   ]
+  },
+  "gist-960-euclidean": {
+   "1t": [
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.5173,
+     "qps": 7091.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.5245,
+     "qps": 6049.7
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.6448,
+     "qps": 4000.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.664,
+     "qps": 3995.7
+    },
+    {
+     "params": "R32,SQ8U,ef=80",
+     "recall": 0.7443,
+     "qps": 2611.6
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.7777,
+     "qps": 2295.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.8398,
+     "qps": 1777.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.8955,
+     "qps": 1148.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9406,
+     "qps": 645.5
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9653,
+     "qps": 351.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=1500",
+     "recall": 0.9749,
+     "qps": 202.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=3000",
+     "recall": 0.9798,
+     "qps": 114.6
+    }
+   ],
+   "80t": [
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.5173,
+     "qps": 66421.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.5245,
+     "qps": 56908.1
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.6448,
+     "qps": 42048.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.664,
+     "qps": 36701.6
+    },
+    {
+     "params": "R32,SQ8U,ef=80",
+     "recall": 0.7443,
+     "qps": 23864.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.7777,
+     "qps": 22188.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.8398,
+     "qps": 15992.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.8955,
+     "qps": 10229.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9406,
+     "qps": 5648.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9653,
+     "qps": 2844.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=1500",
+     "recall": 0.9749,
+     "qps": 1801.6
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=3000",
+     "recall": 0.9798,
+     "qps": 924.8
+    }
+   ]
+  },
+  "nytimes-256-angular": {
+   "1t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.6619,
+     "qps": 22731.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.7095,
+     "qps": 18472.8
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=10",
+     "recall": 0.7523,
+     "qps": 14717.2
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=20",
+     "recall": 0.7893,
+     "qps": 12479.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.7996,
+     "qps": 11753.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=40",
+     "recall": 0.8518,
+     "qps": 7974.5
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.8562,
+     "qps": 7164.5
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.8771,
+     "qps": 5053.2
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=80",
+     "recall": 0.8893,
+     "qps": 4648.3
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=120",
+     "recall": 0.9047,
+     "qps": 3334.4
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=200",
+     "recall": 0.9215,
+     "qps": 2126.6
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=400",
+     "recall": 0.9445,
+     "qps": 1100.9
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=800",
+     "recall": 0.9631,
+     "qps": 550.6
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=1500",
+     "recall": 0.9743,
+     "qps": 280.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=3000",
+     "recall": 0.9761,
+     "qps": 46.7
+    }
+   ],
+   "80t": [
+    {
+     "params": "R50,SQ8U+FP16,ef=10",
+     "recall": 0.688,
+     "qps": 310133.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.7095,
+     "qps": 271470.4
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=20",
+     "recall": 0.7893,
+     "qps": 255936.3
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.7996,
+     "qps": 184500.4
+    },
+    {
+     "params": "R50,SQ8U,ef=40",
+     "recall": 0.8445,
+     "qps": 180587.6
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=40",
+     "recall": 0.8518,
+     "qps": 133983.9
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=80",
+     "recall": 0.8893,
+     "qps": 87757.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.8977,
+     "qps": 53172.4
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=120",
+     "recall": 0.9047,
+     "qps": 49150.7
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=200",
+     "recall": 0.9215,
+     "qps": 30311.3
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9238,
+     "qps": 29448.6
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=400",
+     "recall": 0.9445,
+     "qps": 15190.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9476,
+     "qps": 10477.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=800",
+     "recall": 0.9631,
+     "qps": 6197.5
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=1500",
+     "recall": 0.964,
+     "qps": 4522.7
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=1500",
+     "recall": 0.9743,
+     "qps": 2844.3
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=3000",
+     "recall": 0.9761,
+     "qps": 1520.6
+    }
+   ]
+  },
+  "fashion-mnist-784-euclidean": {
+   "1t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.9634,
+     "qps": 21096.9
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.9732,
+     "qps": 18371.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.9783,
+     "qps": 17765.4
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.9878,
+     "qps": 12203.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.9938,
+     "qps": 11942.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.9982,
+     "qps": 7649.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.999,
+     "qps": 5762.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.9994,
+     "qps": 4161.6
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9998,
+     "qps": 2513.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9999,
+     "qps": 1520.5
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=3000",
+     "recall": 1.0,
+     "qps": 520.8
+    }
+   ],
+   "80t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.931,
+     "qps": 319087.9
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.9732,
+     "qps": 250910.2
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.9783,
+     "qps": 247785.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.9938,
+     "qps": 167556.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.9982,
+     "qps": 104304.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.999,
+     "qps": 69778.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.9994,
+     "qps": 57513.5
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9998,
+     "qps": 34440.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9999,
+     "qps": 22790.6
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=3000",
+     "recall": 1.0,
+     "qps": 7570.4
+    }
+   ]
+  },
+  "glove-25-angular": {
+   "1t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.7859,
+     "qps": 45079.3
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.8026,
+     "qps": 43665.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.8317,
+     "qps": 39904.3
+    },
+    {
+     "params": "R50,SQ8U,ef=20",
+     "recall": 0.8442,
+     "qps": 33468.7
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.8738,
+     "qps": 27876.8
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.9163,
+     "qps": 24879.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.9644,
+     "qps": 15215.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.9791,
+     "qps": 10442.9
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=80",
+     "recall": 0.9804,
+     "qps": 7599.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.9887,
+     "qps": 6709.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9935,
+     "qps": 3533.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9945,
+     "qps": 1784.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=800",
+     "recall": 0.9946,
+     "qps": 970.7
+    }
+   ],
+   "80t": [
+    {
+     "params": "R32,SQ8U+FP16,ef=10",
+     "recall": 0.7123,
+     "qps": 2025407.9
+    },
+    {
+     "params": "R32,SQ8U,ef=20",
+     "recall": 0.8026,
+     "qps": 1586871.9
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=20",
+     "recall": 0.8317,
+     "qps": 1456344.3
+    },
+    {
+     "params": "R32,SQ8U,ef=40",
+     "recall": 0.8738,
+     "qps": 924801.2
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=40",
+     "recall": 0.9163,
+     "qps": 899246.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=80",
+     "recall": 0.9644,
+     "qps": 517219.7
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=120",
+     "recall": 0.9791,
+     "qps": 369168.9
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=80",
+     "recall": 0.9804,
+     "qps": 320077.8
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=120",
+     "recall": 0.9881,
+     "qps": 234621.1
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=200",
+     "recall": 0.9887,
+     "qps": 226989.9
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=200",
+     "recall": 0.9928,
+     "qps": 152589.0
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=400",
+     "recall": 0.9935,
+     "qps": 93239.4
+    },
+    {
+     "params": "R32,SQ8U+FP16,ef=800",
+     "recall": 0.9945,
+     "qps": 69033.0
+    },
+    {
+     "params": "R50,SQ8U+FP16,ef=800",
+     "recall": 0.9946,
+     "qps": 42985.6
+    }
+   ]
+  }
+ },
+ "build_times_sec": {
+  "sift-128-euclidean": {
+   "R32": 64.07
+  },
+  "glove-100-angular": {
+   "R32": 146.0,
+   "R50": 140.12
+  },
+  "gist-960-euclidean": {
+   "R32": 422.21
+  },
+  "nytimes-256-angular": {
+   "R32": 30.36,
+   "R50": 44.99
+  },
+  "fashion-mnist-784-euclidean": {
+   "R32": 5.72
+  },
+  "glove-25-angular": {
+   "R32": 11.61,
+   "R50": 15.07
+  }
+ },
+ "caveats": [
+  "Index: HNSW, ef_construction(L)=200, FP32 build distances. R (max degree) swept: R=32 (all datasets) and R=50 (hard/high-dim datasets) where run; the reported Pareto is the upper envelope over both R.",
+  "Search config = SQ8U primary quantizer + FP16 refine (refine_quant=FP16, factor 1.5): graph traversal on 8-bit SQ8U, top ~1.5*ef candidates re-ranked with near-exact FP16. This is the high-recall Pareto. A second SQ8U-no-refine config supplies the high-QPS/mid-recall tail; both merged into the frontier.",
+  "params field encodes R and ef, e.g. \"R50,SQ8U+FP16,ef=800\".",
+  "SQ4U (4-bit) with NO refine degenerates to ~0 recall on wide-dynamic-range L2 data (SIFT/GIST). The pyglass repo reference glass.py default (SQ4U-only for L2) would therefore score ~0 recall on SIFT; SQ8U+FP16-refine is the correct high-recall setup and is used here.",
+  "1T = single-thread, one query at a time via Searcher.search() after glass.set_num_threads(1); 200-query warmup before timing.",
+  "80T = Searcher.batch_search(queries, k=10, num_threads=80) (OpenMP, releases GIL); best of 3 timed runs after 1 warmup batch. Machine has 128 threads; 80 used per protocol.",
+  "recall@10 vs hdf5 \"neighbors\"[:, :10]. gist train is float64 -> cast float32. angular datasets L2-normalized (train+query) for IP metric. gist/nytimes test sets are 1000/? queries (fewer -> noisier QPS).",
+  "All QPS measurements serialized under flock -x /tmp/dig2_bench.lock; builds under same lock with nice -n 5. searcher.optimize() called once per config (auto-tunes prefetch po/pl, ~130-200% speedup).",
+  "Only HNSW measured (NSG not run due to time). Build times: R=32 sift 64s / glove-100 146s / gist 422s (960-dim heavy); R=50 higher."
+ ]
+}

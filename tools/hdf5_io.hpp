@@ -93,3 +93,45 @@ inline double compute_recall_k(const H5IntDataset& gt,
     }
     return total / nq;
 }
+
+/// ann-benchmarks distance (ann_benchmarks/distance.py): euclidean = L2 (not squared),
+/// angular = scipy "cosine" = 1 - a.b / (|a||b|). Inputs fp32, accumulated in double
+/// (scipy pdist also accumulates in double).
+inline double annb_distance(const float* a, const float* b, int D, bool angular) {
+    double dot = 0.0, na = 0.0, nb = 0.0, l2 = 0.0;
+    for (int i = 0; i < D; ++i) {
+        const double x = a[i], y = b[i];
+        dot += x * y; na += x * x; nb += y * y;
+        const double df = x - y; l2 += df * df;
+    }
+    if (!angular) return std::sqrt(l2);
+    const double den = std::sqrt(na) * std::sqrt(nb);
+    return den > 0.0 ? 1.0 - dot / den : 1.0;
+}
+
+/// ann-benchmarks recall@k (plotting/metrics.py get_recall_values + knn_threshold):
+/// a returned id counts if its true distance to the query is <= gt_dist[k-1] + epsilon.
+/// Only the first k results are considered; fewer than k results just lowers the count.
+/// `gt_dist` is the HDF5 "distances" dataset [nq, gt_k]; `train`/`test` are the HDF5 vectors.
+inline double compute_recall_annb(const H5FloatDataset& train,
+                                  const H5FloatDataset& test,
+                                  const H5FloatDataset& gt_dist,
+                                  const std::vector<std::vector<int>>& results,
+                                  int k, bool angular, double epsilon = 1e-3)
+{
+    const int nq = gt_dist.n_rows;
+    const int gt_col = std::min(k, gt_dist.n_cols) - 1;
+    double total = 0.0;
+    for (int qi = 0; qi < nq; ++qi) {
+        const double thr = (double)gt_dist.data[(size_t)qi * gt_dist.n_cols + gt_col] + epsilon;
+        int found = 0;
+        const int res_k = std::min(k, (int)results[qi].size());
+        for (int i = 0; i < res_k; ++i) {
+            const int id = results[qi][i];
+            if (id < 0 || id >= train.n_rows) continue;
+            if (annb_distance(test.row(qi), train.row(id), train.n_cols, angular) <= thr) ++found;
+        }
+        total += (double)found / k;
+    }
+    return total / nq;
+}

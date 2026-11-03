@@ -267,6 +267,9 @@ std::vector<SearchResult> ArcFlareIndex::search(
         });
     if (static_cast<int>(results.size()) > k)
         results.resize(static_cast<size_t>(k));
+    // Translate permuted internal ids back to external ids (same as the multi-tier path).
+    for (auto& r : results)
+        if (r.id < id_to_external_.size()) r.id = id_to_external_[r.id];
     return results;
 }
 
@@ -390,6 +393,14 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
 //      while preserving graph navigability.
 //   9. Commit pruned neighbour list with SoAGraph::setNeighbors.
 // ---------------------------------------------------------------------------
+// id_to_external_ is created by reorderForLocality() and must then cover every node
+// (empty == identity). Nodes added later get their own internal id as external id, so every
+// path that appends nodes extends the map here, whether or not the index is multi-tier.
+static void extendExternalIdentity(std::vector<uint32_t>& ext, size_t n_nodes) {
+    if (ext.empty()) return;
+    for (size_t i = ext.size(); i < n_nodes; ++i) ext.push_back(static_cast<uint32_t>(i));
+}
+
 uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
     if (static_cast<int>(vec.size()) < prop_.dimension)
         throw std::invalid_argument("ArcFlareIndex::insert: vector dimension mismatch");
@@ -485,6 +496,7 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
         // and searches have a valid traversal start point.
         entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     }
+    extendExternalIdentity(id_to_external_, graph_->size());
     // Encode multi-tier codes for newly inserted node
     if (has_multi_tier_) {
         encodeNewNodeMultiTier(new_id);
@@ -563,6 +575,7 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
                     raw_flat_.push_back(float_to_fp16(v[j]));
             }
         }
+        extendExternalIdentity(id_to_external_, graph_->size());
         graph_->finalizeCSR();
         if (entry_points_.empty() && graph_->size() > 0)
             entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
@@ -1497,10 +1510,19 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         }
     }
 
+    // Repair BEFORE permuting anything: permute_rows() below writes N rows, so a short
+    // id_to_external_ (a path that appended nodes without growing it) would be a heap overflow.
+    extendExternalIdentity(id_to_external_, N);
+    if (!id_to_external_.empty() && id_to_external_.size() != N)
+        throw std::logic_error("reorderForLocality: id_to_external_ larger than node count");
+
     graph_->applyPermutation(o2n);
 
     auto permute_rows = [&](auto& vec, size_t stride) {
         if (vec.empty()) return;
+        // A sidecar loaded for an index with trailing tombstones covers only the live prefix;
+        // pad with zero rows (tombstones are never scored) so all N rows can be moved safely.
+        if (vec.size() < N * stride) vec.resize(N * stride);
         using T = typename std::decay_t<decltype(vec)>::value_type;
         std::vector<T> nv(vec.size());
         for (uint32_t i = 0; i < (uint32_t)N; ++i)

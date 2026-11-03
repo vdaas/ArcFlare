@@ -273,6 +273,12 @@ static void runExternalIdScenario(bool multi_tier) {
     expectExternalMapConsistent(idx, "after reorder 2");
     expectSelfRetrieval(idx, data, want_orig, "originals after reorder 2");
     expectSelfRetrieval(idx, added, want_added, "inserted after reorder 2");
+
+    // reorderForLocality() repairs a short map (size only; the lost externals cannot be
+    // recovered, so it is no longer a permutation) rather than overflowing it.
+    idx.id_to_external_.resize(idx.id_to_external_.size() - 5);
+    idx.reorderForLocality(ArcFlareIndex::ReorderMode::BFS);
+    EXPECT_EQ(idx.idToExternal().size(), idx.nodeCount());
 }
 
 static void testExternalIdMapGrowsOnEveryInsertPath() {

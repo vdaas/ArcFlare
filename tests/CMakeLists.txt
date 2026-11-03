@@ -55,6 +55,7 @@ if(HDF5_FOUND)
         ann_bench
         build_index
         test_fvecs_io
+        test_recall_annb
         bench_fp16_early_exit
         bench_aniso_rpq
         bench_finger

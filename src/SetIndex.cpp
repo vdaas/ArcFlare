@@ -1,0 +1,773 @@
+// SetIndex kernels (exact Jaccard intersection, MinHash signatures) + index.
+#include "arcflare/SetIndex.hpp"
+
+#include "arcflare/AlphaRNGPruner.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#include <fcntl.h>
+#include <filesystem>
+#include <unistd.h>
+#include <fstream>
+#include <functional>
+#include <new>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+namespace ArcFlare {
+
+// ---- exact intersection ----------------------------------------------------------------
+// When |small| * kGallopRatio < |large| the merge wastes work on the long side; gallop instead.
+static constexpr uint32_t kGallopRatio = 32;
+
+uint32_t setIntersectScalar(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    uint32_t i = 0, j = 0, c = 0;
+    while (i < la && j < lb) {
+        const uint32_t x = a[i], y = b[j];
+        c += (x == y);
+        i += (x <= y);
+        j += (y <= x);
+    }
+    return c;
+}
+
+// s: short side, l: long side (ls <= ll). Exponential search of each s[i] in l[pos..].
+static uint32_t intersectGallop(const uint32_t* s, uint32_t ls, const uint32_t* l, uint32_t ll) {
+    uint32_t pos = 0, c = 0;
+    for (uint32_t i = 0; i < ls && pos < ll; ++i) {
+        const uint32_t x = s[i];
+        uint32_t lo = pos, hi = pos, step = 1;
+        while (hi < ll && l[hi] < x) {
+            lo = hi + 1;
+            hi += step;
+            step <<= 1;
+        }
+        const uint32_t end = hi < ll ? hi + 1 : ll;  // l[hi] >= x when hi < ll
+        pos = (uint32_t)(std::lower_bound(l + lo, l + end, x) - l);
+        if (pos < ll) c += (l[pos] == x);
+    }
+    return c;
+}
+
+#if defined(__AVX2__)
+// 8x8 all-pairs block merge: va is compared with the 8 rotations of vb; each lane of va has at
+// most one equal lane in vb (sets are strictly ascending), so popcount(mask) = matches.
+// Block advance compares the last elements as unsigned (scalar compare, not a SIMD signed one).
+static uint32_t intersectAvx2(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    const __m256i rot1 = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0);
+    uint32_t i = 0, j = 0, c = 0;
+    while (i + 8 <= la && j + 8 <= lb) {
+        const __m256i va = _mm256_loadu_si256((const __m256i*)(a + i));
+        __m256i vb = _mm256_loadu_si256((const __m256i*)(b + j));
+        __m256i m = _mm256_cmpeq_epi32(va, vb);
+        for (int r = 1; r < 8; ++r) {
+            vb = _mm256_permutevar8x32_epi32(vb, rot1);
+            m = _mm256_or_si256(m, _mm256_cmpeq_epi32(va, vb));
+        }
+        c += (uint32_t)__builtin_popcount((unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(m)));
+        const uint32_t amax = a[i + 7], bmax = b[j + 7];
+        i += (amax <= bmax) ? 8 : 0;
+        j += (bmax <= amax) ? 8 : 0;
+    }
+    return c + setIntersectScalar(a + i, la - i, b + j, lb - j);
+}
+#endif
+
+uint32_t setIntersect(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    if (la > lb) { std::swap(a, b); std::swap(la, lb); }
+    if (la == 0) return 0;
+    if ((uint64_t)la * kGallopRatio < lb) return intersectGallop(a, la, b, lb);
+#if defined(__AVX2__)
+    return intersectAvx2(a, la, b, lb);
+#else
+    return setIntersectScalar(a, la, b, lb);
+#endif
+}
+
+float setJaccardDist(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    if (la == 0 || lb == 0) return 1.0f;
+    const uint32_t inter = setIntersect(a, la, b, lb);
+    return 1.0f - (float)inter / (float)(la + lb - inter);
+}
+
+const char* setKernelName() {
+#if defined(__AVX2__)
+    return "avx2";
+#else
+    return "scalar";
+#endif
+}
+
+// ---- 1-bit MinHash ---------------------------------------------------------------------
+static inline uint32_t fmix32(uint32_t h) {
+    h ^= h >> 16; h *= 0x85ebca6bu;
+    h ^= h >> 13; h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h;
+}
+static inline uint32_t hashSeed(uint64_t seed, uint32_t k) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ull * (k + 1);  // splitmix64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return (uint32_t)((z ^ (z >> 31)) >> 16);
+}
+
+void minhashSigScalar(const uint32_t* items, uint32_t len, uint32_t bits, uint64_t seed, uint64_t* out) {
+    for (uint32_t w = 0; w < bits / 64; ++w) out[w] = 0;
+    for (uint32_t k = 0; k < bits; ++k) {
+        const uint32_t sk = hashSeed(seed, k);
+        uint32_t mn = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < len; ++i) mn = std::min(mn, fmix32(items[i] ^ sk));
+        out[k / 64] |= (uint64_t)(mn & 1u) << (k % 64);
+    }
+}
+
+void minhashSig(const uint32_t* items, uint32_t len, uint32_t bits, uint64_t seed, uint64_t* out) {
+#if defined(__AVX2__)
+    // 32 hash functions (4 ymm) per pass over the items; accumulators stay in registers.
+    alignas(32) uint32_t sk[32];
+    for (uint32_t w = 0; w < bits / 64; ++w) out[w] = 0;
+    for (uint32_t k0 = 0; k0 < bits; k0 += 32) {
+        for (uint32_t t = 0; t < 32; ++t) sk[t] = hashSeed(seed, k0 + t);
+        const __m256i s0 = _mm256_load_si256((const __m256i*)sk), s1 = _mm256_load_si256((const __m256i*)(sk + 8)),
+                      s2 = _mm256_load_si256((const __m256i*)(sk + 16)), s3 = _mm256_load_si256((const __m256i*)(sk + 24));
+        __m256i m0 = _mm256_set1_epi32(-1), m1 = m0, m2 = m0, m3 = m0;
+        const __m256i c1 = _mm256_set1_epi32((int)0x85ebca6bu), c2 = _mm256_set1_epi32((int)0xc2b2ae35u);
+        auto fm = [&](__m256i h) {
+            h = _mm256_xor_si256(h, _mm256_srli_epi32(h, 16)); h = _mm256_mullo_epi32(h, c1);
+            h = _mm256_xor_si256(h, _mm256_srli_epi32(h, 13)); h = _mm256_mullo_epi32(h, c2);
+            return _mm256_xor_si256(h, _mm256_srli_epi32(h, 16));
+        };
+        for (uint32_t i = 0; i < len; ++i) {
+            const __m256i x = _mm256_set1_epi32((int)items[i]);
+            m0 = _mm256_min_epu32(m0, fm(_mm256_xor_si256(x, s0)));
+            m1 = _mm256_min_epu32(m1, fm(_mm256_xor_si256(x, s1)));
+            m2 = _mm256_min_epu32(m2, fm(_mm256_xor_si256(x, s2)));
+            m3 = _mm256_min_epu32(m3, fm(_mm256_xor_si256(x, s3)));
+        }
+        // lane lsb -> sign bit -> movemask: lane t of vector g lands at bit (8g + t) of this 32-bit group
+        const uint64_t g0 = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(m0, 31)));
+        const uint64_t g1 = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(m1, 31)));
+        const uint64_t g2 = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(m2, 31)));
+        const uint64_t g3 = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(m3, 31)));
+        out[k0 / 64] |= (g0 | g1 << 8 | g2 << 16 | g3 << 24) << (k0 % 64);
+    }
+#else
+    minhashSigScalar(items, len, bits, seed, out);
+#endif
+}
+
+uint32_t sigHamming(const uint64_t* a, const uint64_t* b, uint32_t words) {
+    uint32_t h = 0;
+    for (uint32_t w = 0; w < words; ++w) h += (uint32_t)__builtin_popcountll(a[w] ^ b[w]);
+    return h;
+}
+
+// ---- index -----------------------------------------------------------------------------
+namespace {
+
+template <class T>
+struct Aligned64 {
+    using value_type = T;
+    Aligned64() = default;
+    template <class U> Aligned64(const Aligned64<U>&) {}
+    T* allocate(size_t n) {
+        void* p = std::aligned_alloc(64, ((n * sizeof(T) + 63) / 64) * 64 + 64);
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t) { std::free(p); }
+    template <class U> bool operator==(const Aligned64<U>&) const { return true; }
+};
+
+constexpr uint32_t kNone = 0xFFFFFFFFu;
+constexpr uint32_t kCand = 32;  // NN-descent new/old sample cap per node (fwd and rev each)
+
+inline int resolveThreads(int n) {
+#ifdef _OPENMP
+    return n > 0 ? n : omp_get_max_threads();
+#else
+    (void)n;
+    return 1;
+#endif
+}
+
+struct SpinLock {
+    std::atomic_flag f;
+    void lock() { while (f.test_and_set(std::memory_order_acquire)) {} }
+    void unlock() { f.clear(std::memory_order_release); }
+};
+
+struct SetData {
+    SetIndexParams p;
+    uint32_t n = 0;
+    uint32_t medoid = 0;
+    std::vector<uint32_t> landmarks;
+    uint32_t W = 0;                                       // sig words per node (0 = no signatures)
+    std::vector<uint64_t, Aligned64<uint64_t>> sig;       // n*W
+    std::vector<uint64_t, Aligned64<uint64_t>> nsig;      // n*R*W: signatures of adj[u][j], inline per node
+    std::vector<uint64_t> off;                           // n+1
+    std::vector<uint32_t, Aligned64<uint32_t>> items;    // CSR, rows strictly ascending
+    std::vector<uint32_t, Aligned64<uint32_t>> adj;      // n*R, kNone padded
+
+    const uint32_t* row(uint32_t i) const { return items.data() + off[i]; }
+    uint32_t len(uint32_t i) const { return (uint32_t)(off[i + 1] - off[i]); }
+    float dist(uint32_t a, uint32_t b) const { return setJaccardDist(row(a), len(a), row(b), len(b)); }
+};
+
+}  // namespace
+
+struct SetIndex::Impl : SetData {};
+
+namespace {
+
+// Per-thread search scratch. `epoch` only grows, so stale `vis` entries (even from another
+// index) are always < the current epoch.
+struct Scratch {
+    std::vector<uint32_t> vis;
+    uint32_t epoch = 0;
+    std::vector<uint32_t> q;
+    struct C { float d; uint32_t id; bool done; };
+    std::vector<C> pool;
+    std::vector<std::pair<float, uint32_t>> lm;
+    std::vector<uint64_t> qsig;
+    // Insert into the ascending bounded pool; returns the insert position or SIZE_MAX if rejected.
+    size_t add(size_t ef, uint32_t id, float d) {
+        if (pool.size() >= ef && d >= pool.back().d) return SIZE_MAX;
+        size_t pos = pool.size();
+        while (pos > 0 && pool[pos - 1].d > d) --pos;
+        pool.insert(pool.begin() + pos, {d, id, false});
+        if (pool.size() > ef) pool.pop_back();
+        return pos;
+    }
+};
+thread_local Scratch tls;
+
+void ingest(SetData& I, const uint64_t* offsets, const uint32_t* items, uint32_t n, int nt) {
+    I.n = n;
+    std::vector<uint32_t> tmp(items, items + offsets[n]);
+    std::vector<uint32_t> lens(n);
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t i = 0; i < (int64_t)n; ++i) {
+        uint32_t* b = tmp.data() + offsets[i];
+        uint32_t* e = tmp.data() + offsets[i + 1];
+        if (!std::is_sorted(b, e, std::less_equal<uint32_t>())) {  // not strictly ascending
+            std::sort(b, e);
+            e = std::unique(b, e);
+        }
+        lens[i] = (uint32_t)(e - b);
+    }
+    I.off.assign((size_t)n + 1, 0);
+    for (uint32_t i = 0; i < n; ++i) I.off[i + 1] = I.off[i] + lens[i];
+    I.items.assign(I.off[n], 0);
+    for (uint32_t i = 0; i < n; ++i)
+        std::copy(tmp.data() + offsets[i], tmp.data() + offsets[i] + lens[i], I.items.data() + I.off[i]);
+}
+
+uint32_t pickMedoid(const SetData& I) {
+    if (I.n <= 2) return 0;
+    std::mt19937_64 rng(I.p.seed ^ 0xA5A5ull);
+    const uint32_t nc = std::min<uint32_t>(128, I.n), ns = std::min<uint32_t>(256, I.n);
+    std::vector<uint32_t> smp(ns);
+    for (auto& x : smp) x = (uint32_t)(rng() % I.n);
+    uint32_t best = 0; double bm = 1e30;
+    for (uint32_t c = 0; c < nc; ++c) {
+        const uint32_t v = (uint32_t)(rng() % I.n);
+        double m = 0;
+        for (uint32_t u : smp) m += I.dist(v, u);
+        if (m < bm) { bm = m; best = v; }
+    }
+    return best;
+}
+
+// Farthest-first landmarks (max-min exact distance), starting from the medoid. A kNN graph of
+// clustered data is not connected, so a single entry point cannot reach every region.
+void pickLandmarks(SetData& I) {
+    I.landmarks.clear();
+    const uint32_t E = std::min(I.p.n_landmark, I.n);
+    if (E == 0) return;
+    std::vector<float> mind(I.n, 2.0f);
+    uint32_t cur = I.medoid;
+    for (uint32_t e = 0; e < E; ++e) {
+        I.landmarks.push_back(cur);
+        uint32_t nxt = cur; float far = -1.f;
+        for (uint32_t v = 0; v < I.n; ++v) {
+            mind[v] = std::min(mind[v], I.dist(cur, v));
+            if (mind[v] > far) { far = mind[v]; nxt = v; }
+        }
+        if (far <= 0.f) break;  // everything covered (duplicates only)
+        cur = nxt;
+    }
+}
+
+// NN-descent on exact Jaccard. Returns per-node ascending (dist, id) lists of width K.
+void nnDescent(const SetData& I, uint32_t K, int nt, std::vector<uint32_t>& nid, std::vector<float>& nd) {
+    const uint32_t n = I.n;
+    nid.assign((size_t)n * K, 0);
+    nd.assign((size_t)n * K, 0.f);
+    std::vector<uint8_t> flag((size_t)n * K, 1);
+    std::vector<std::atomic<float>> worst(n);
+    std::vector<SpinLock> lk(n);
+
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 256)
+    for (int64_t v = 0; v < (int64_t)n; ++v) {
+        std::mt19937_64 rng(I.p.seed * 1000003ull + (uint64_t)v);
+        std::vector<std::pair<float, uint32_t>> c;
+        c.reserve(K);
+        while (c.size() < K) {
+            const uint32_t u = (uint32_t)(rng() % n);
+            if (u == (uint32_t)v) continue;
+            bool dup = false;
+            for (auto& e : c) dup |= (e.second == u);
+            if (!dup) c.push_back({I.dist((uint32_t)v, u), u});
+        }
+        std::sort(c.begin(), c.end());
+        for (uint32_t j = 0; j < K; ++j) { nd[(size_t)v * K + j] = c[j].first; nid[(size_t)v * K + j] = c[j].second; }
+        worst[v].store(c[K - 1].first, std::memory_order_relaxed);
+    }
+
+    auto tryInsert = [&](uint32_t a, uint32_t b, float d) -> int {
+        if (d >= worst[a].load(std::memory_order_relaxed)) return 0;
+        lk[a].lock();
+        uint32_t* ids = &nid[(size_t)a * K];
+        float* ds = &nd[(size_t)a * K];
+        uint8_t* fl = &flag[(size_t)a * K];
+        int ok = 0;
+        if (d < ds[K - 1]) {
+            bool dup = false;
+            for (uint32_t j = 0; j < K; ++j) dup |= (ids[j] == b);
+            if (!dup) {
+                uint32_t pos = K - 1;
+                while (pos > 0 && ds[pos - 1] > d) { ds[pos] = ds[pos - 1]; ids[pos] = ids[pos - 1]; fl[pos] = fl[pos - 1]; --pos; }
+                ds[pos] = d; ids[pos] = b; fl[pos] = 1;
+                worst[a].store(ds[K - 1], std::memory_order_relaxed);
+                ok = 1;
+            }
+        }
+        lk[a].unlock();
+        return ok;
+    };
+
+    std::vector<std::vector<uint32_t>> nf(n), of(n), nr(n), orr(n);
+    for (uint32_t it = 0; it < I.p.nnd_iters; ++it) {
+        for (uint32_t v = 0; v < n; ++v) { nf[v].clear(); of[v].clear(); nr[v].clear(); orr[v].clear(); }
+        std::mt19937_64 rng(I.p.seed + 77ull * (it + 1));
+        // forward samples; only sampled "new" entries lose their flag
+        std::vector<uint32_t> fi;
+        for (uint32_t v = 0; v < n; ++v) {
+            fi.clear();
+            for (uint32_t j = 0; j < K; ++j) {
+                if (flag[(size_t)v * K + j]) fi.push_back(j);
+                else if (of[v].size() < kCand) of[v].push_back(nid[(size_t)v * K + j]);
+            }
+            if (fi.size() > kCand) {
+                for (uint32_t t = 0; t < kCand; ++t) std::swap(fi[t], fi[t + rng() % (fi.size() - t)]);
+                fi.resize(kCand);
+            }
+            for (uint32_t j : fi) { nf[v].push_back(nid[(size_t)v * K + j]); flag[(size_t)v * K + j] = 0; }
+        }
+        // reverse lists with reservoir cap
+        std::vector<uint32_t> seenN(n, 0), seenO(n, 0);
+        for (uint32_t v = 0; v < n; ++v) {
+            for (uint32_t u : nf[v]) {
+                if (nr[u].size() < kCand) nr[u].push_back(v);
+                else { const uint64_t j = rng() % (++seenN[u] + kCand); if (j < kCand) nr[u][j] = v; }
+            }
+            for (uint32_t u : of[v]) {
+                if (orr[u].size() < kCand) orr[u].push_back(v);
+                else { const uint64_t j = rng() % (++seenO[u] + kCand); if (j < kCand) orr[u][j] = v; }
+            }
+        }
+        std::atomic<uint64_t> updates{0};
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 64)
+        for (int64_t v = 0; v < (int64_t)n; ++v) {
+            std::vector<uint32_t> N = nf[v], O = of[v];
+            N.insert(N.end(), nr[v].begin(), nr[v].end());
+            O.insert(O.end(), orr[v].begin(), orr[v].end());
+            uint64_t c = 0;
+            for (size_t i = 0; i < N.size(); ++i) {
+                const uint32_t a = N[i];
+                for (size_t j = i + 1; j < N.size(); ++j) {
+                    const uint32_t b = N[j];
+                    if (a == b) continue;
+                    const float d = I.dist(a, b);
+                    c += tryInsert(a, b, d) + tryInsert(b, a, d);
+                }
+                for (uint32_t o : O) {
+                    if (a == o) continue;
+                    const float d = I.dist(a, o);
+                    c += tryInsert(a, o, d) + tryInsert(o, a, d);
+                }
+            }
+            updates.fetch_add(c, std::memory_order_relaxed);
+        }
+        if ((double)updates.load() < (double)I.p.nnd_delta * n * K) break;
+    }
+}
+
+// Node signatures and the per-node inline copy of each neighbor's signature (zero for padding).
+void buildSigs(SetData& I, int nt) {
+    I.W = I.p.sig_bits / 64;
+    const uint32_t n = I.n, R = I.p.R, W = I.W;
+    I.sig.assign((size_t)n * W, 0);
+    I.nsig.assign((size_t)n * R * W, 0);
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t v = 0; v < (int64_t)n; ++v)
+        minhashSig(I.row((uint32_t)v), I.len((uint32_t)v), I.p.sig_bits, I.p.seed, &I.sig[(size_t)v * W]);
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t v = 0; v < (int64_t)n; ++v)
+        for (uint32_t j = 0; j < R; ++j) {
+            const uint32_t u = I.adj[(size_t)v * R + j];
+            if (u == kNone) break;
+            std::memcpy(&I.nsig[((size_t)v * R + j) * W], &I.sig[(size_t)u * W], (size_t)W * 8);
+        }
+}
+
+void buildGraph(SetData& I, int nt) {
+    const uint32_t n = I.n, R = I.p.R;
+    I.adj.assign((size_t)n * R, kNone);
+    if (n < 2) return;
+    const uint32_t K = std::min<uint32_t>(I.p.nn_k, n - 1);
+    std::vector<uint32_t> nid;
+    std::vector<float> nd;
+    nnDescent(I, K, nt, nid, nd);
+
+    using Cd = std::pair<uint32_t, float>;
+    std::vector<std::vector<Cd>> rev(n);
+    for (uint32_t v = 0; v < n; ++v)
+        for (uint32_t j = 0; j < K; ++j) rev[nid[(size_t)v * K + j]].push_back({v, nd[(size_t)v * K + j]});
+
+    AlphaRNGPruner pruner(I.p.alpha, 0.0f);
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 64)
+    for (int64_t v = 0; v < (int64_t)n; ++v) {
+        std::vector<Cd> c;
+        c.reserve(2 * K);
+        for (uint32_t j = 0; j < K; ++j) c.push_back({nid[(size_t)v * K + j], nd[(size_t)v * K + j]});
+        c.insert(c.end(), rev[v].begin(), rev[v].end());
+        std::sort(c.begin(), c.end(), [](const Cd& a, const Cd& b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
+        c.erase(std::unique(c.begin(), c.end(), [](const Cd& a, const Cd& b) { return a.first == b.first; }), c.end());
+        if (c.size() > 3 * (size_t)K) c.resize(3 * (size_t)K);
+        auto kept = pruner.prune(c, 0.0f, [&](uint32_t a, uint32_t b) { return I.dist(a, b); });
+        if (kept.size() > R) kept.resize(R);
+        std::copy(kept.begin(), kept.end(), I.adj.data() + (size_t)v * R);
+    }
+}
+
+}  // namespace
+
+void SetIndex::validateParams(const SetIndexParams& p) {
+    if (p.R == 0 || p.R > 512) throw std::invalid_argument("SetIndex: need 0 < R <= 512");
+    if (p.nn_k == 0) throw std::invalid_argument("SetIndex: need nn_k > 0");
+    if (!std::isfinite(p.alpha) || !(p.alpha > 0.0f)) throw std::invalid_argument("SetIndex: alpha must be finite and > 0");
+    if (p.sig_bits != 0 && (p.sig_bits % 64 != 0 || p.sig_bits > 1024))
+        throw std::invalid_argument("SetIndex: sig_bits must be 0 or a multiple of 64 (<= 1024)");
+    if (!std::isfinite(p.nnd_delta) || p.nnd_delta < 0.0f) throw std::invalid_argument("SetIndex: nnd_delta must be finite and >= 0");
+}
+
+SetIndex::SetIndex(const SetIndexParams& p) : impl_(new Impl) { validateParams(p); impl_->p = p; }
+SetIndex::~SetIndex() = default;
+SetIndex::SetIndex(SetIndex&&) noexcept = default;
+SetIndex& SetIndex::operator=(SetIndex&&) noexcept = default;
+
+uint32_t SetIndex::size() const { return impl_->n; }
+
+void SetIndex::build(const uint64_t* offsets, const uint32_t* items, uint32_t n, int n_threads) {
+    const SetIndexParams& P = impl_->p;  // validated by the ctor / load()
+    if (n >= kNone) throw std::invalid_argument("SetIndex: too many rows (ids must be < 2^32 - 1)");
+    if (!offsets) throw std::invalid_argument("SetIndex: offsets is null");
+    if (offsets[0] != 0) throw std::invalid_argument("SetIndex: offsets[0] must be 0");
+    for (uint32_t i = 0; i < n; ++i)
+        if (offsets[i + 1] < offsets[i]) throw std::invalid_argument("SetIndex: offsets must be non-decreasing");
+    if (offsets[n] != 0 && !items) throw std::invalid_argument("SetIndex: items is null but offsets[n] > 0");
+    const int nt = resolveThreads(n_threads);
+    // Build into a local and swap on success: a throwing build leaves the existing index intact.
+    SetData L;
+    L.p = P;
+    ingest(L, offsets, items, n, nt);
+    buildGraph(L, nt);
+    L.medoid = pickMedoid(L);
+    pickLandmarks(L);
+    if (L.p.sig_bits) buildSigs(L, nt);
+    static_cast<SetData&>(*impl_) = std::move(L);
+}
+
+uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const SetSearchParams& sp,
+                          uint32_t* out_ids, float* out_dist) const {
+    const Impl& I = *impl_;
+    if (k == 0 || I.n == 0) return 0;
+    const uint32_t kk = std::min(k, I.n), R = I.p.R, W = I.W;
+    Scratch& S = tls;
+    // normalize the query: strictly ascending, unique
+    S.q.assign(q, q + qlen);
+    if (!std::is_sorted(S.q.begin(), S.q.end(), std::less_equal<uint32_t>())) {
+        std::sort(S.q.begin(), S.q.end());
+        S.q.erase(std::unique(S.q.begin(), S.q.end()), S.q.end());
+    }
+    const uint32_t* qp = S.q.data();
+    const uint32_t ql = (uint32_t)S.q.size();
+
+    if (S.vis.size() < I.n) S.vis.resize(I.n, 0);
+    if (++S.epoch == 0) { std::fill(S.vis.begin(), S.vis.end(), 0u); S.epoch = 1; }
+    const uint32_t ep = S.epoch;
+    const size_t ef = std::max(sp.ef, kk);
+    auto& pool = S.pool;
+    pool.clear();
+    pool.reserve(ef + 1);
+
+    auto exactTo = [&](uint32_t id) { return setJaccardDist(qp, ql, I.row(id), I.len(id)); };
+    // Beam score: exact 1-J when there are no signatures, else Hamming distance of the signatures
+    // (monotone in the estimated distance; the exact set is touched only in the final rerank).
+    if (W) {
+        S.qsig.resize(W);
+        minhashSig(qp, ql, I.p.sig_bits, I.p.seed, S.qsig.data());
+    }
+    auto seedTo = [&](uint32_t id) -> float {
+        return W ? (float)sigHamming(S.qsig.data(), &I.sig[(size_t)id * W], W) : exactTo(id);
+    };
+
+    S.vis[I.medoid] = ep;
+    S.add(ef, I.medoid, seedTo(I.medoid));
+    {
+        const uint32_t ne = sp.n_entry ? sp.n_entry : 4;
+        auto& lm = S.lm;
+        lm.clear();
+        for (uint32_t id : I.landmarks) lm.push_back({seedTo(id), id});
+        const size_t take = std::min<size_t>(ne, lm.size());
+        std::partial_sort(lm.begin(), lm.begin() + take, lm.end());
+        for (size_t i = 0; i < take; ++i)
+            if (S.vis[lm[i].second] != ep) { S.vis[lm[i].second] = ep; S.add(ef, lm[i].second, lm[i].first); }
+    }
+
+    uint32_t nb[512];
+    size_t cur = 0;
+    while (true) {
+        while (cur < pool.size() && pool[cur].done) ++cur;
+        if (cur >= pool.size()) break;
+        pool[cur].done = true;
+        const uint32_t u = pool[cur].id;
+        const uint32_t* a = I.adj.data() + (size_t)u * R;
+        size_t minpos = cur;
+        if (W) {
+            // neighbor signatures of u are one contiguous block: no set data is touched here
+            const uint64_t* ns = &I.nsig[(size_t)u * R * W];
+            for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                const uint32_t v = a[j];
+                if (S.vis[v] == ep) continue;
+                S.vis[v] = ep;
+                const float h = (float)sigHamming(S.qsig.data(), ns + (size_t)j * W, W);
+                const size_t pos = S.add(ef, v, h);
+                if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+            }
+        } else {
+            uint32_t cnt = 0;
+            for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                const uint32_t v = a[j];
+                if (S.vis[v] == ep) continue;
+                S.vis[v] = ep;
+                __builtin_prefetch(I.row(v));
+                nb[cnt++] = v;  // R <= 512 is enforced in build()/load()
+            }
+            for (uint32_t j = 0; j < cnt; ++j) {
+                const size_t pos = S.add(ef, nb[j], exactTo(nb[j]));
+                if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+            }
+        }
+        cur = minpos;
+    }
+
+    if (W) {  // exact rerank of the best `rr` pool entries
+        const size_t rr = sp.rerank ? std::min<size_t>(std::max<size_t>(sp.rerank, kk), pool.size()) : pool.size();
+        pool.resize(rr);
+        for (auto& c : pool) c.d = exactTo(c.id);
+        std::stable_sort(pool.begin(), pool.end(), [](const Scratch::C& x, const Scratch::C& y) { return x.d < y.d; });
+    }
+    // Contract: min(k, n) results. A disconnected graph (or a small rerank) can leave the pool
+    // short; top up with an exact scan of the unvisited nodes.
+    if (pool.size() < kk) {
+        std::vector<std::pair<float, uint32_t>> extra;
+        for (uint32_t id = 0; id < I.n; ++id)
+            if (S.vis[id] != ep) extra.push_back({exactTo(id), id});
+        std::sort(extra.begin(), extra.end());
+        for (size_t i = 0; pool.size() < kk && i < extra.size(); ++i) pool.push_back({extra[i].first, extra[i].second, true});
+        std::stable_sort(pool.begin(), pool.end(), [](const Scratch::C& x, const Scratch::C& y) { return x.d < y.d; });
+    }
+    for (uint32_t i = 0; i < kk; ++i) { out_ids[i] = pool[i].id; out_dist[i] = pool[i].d; }
+    return kk;
+}
+
+namespace {
+// 64 bytes, every byte is a field (no padding to hide corruption). tests/test_set_index.cpp patches
+// fields by offset: magic@0 R@8 nn_k@12 sig_bits@16 alpha@20 checksum@24 seed@32 nnz@40 n@48
+// medoid@52 n_landmark@56 n_lm_stored@60.
+struct Hdr {
+    char magic[8] = {'S', 'E', 'T', 'I', 'D', 'X', '0', '2'};
+    uint32_t R, nn_k, sig_bits;
+    float alpha;
+    uint64_t checksum;  // over this header with `checksum` = 0, then off, items, adj, landmarks
+    uint64_t seed, nnz;
+    uint32_t n, medoid;
+    uint32_t n_landmark, n_lm_stored;
+};
+static_assert(sizeof(Hdr) == 64, "on-disk header layout (tests/test_set_index.cpp patches fields by offset)");
+
+// 64-bit integrity hash over 8-byte words: state = ((state ^ w) * odd) then xorshift. Both steps are
+// bijections of the state, so a change in any single word always changes the result, and the
+// xorshift keeps high-bit flips from cancelling. Not cryptographic: it detects corruption, not forgery.
+struct Hash64 {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void mix(uint64_t w) { h = (h ^ w) * 0xFF51AFD7ED558CCDull; h ^= h >> 29; }
+    void update(const void* p, size_t len) {
+        const unsigned char* c = (const unsigned char*)p;
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) { uint64_t w; std::memcpy(&w, c + i, 8); mix(w); }
+        if (i < len) { uint64_t w = 0; std::memcpy(&w, c + i, len - i); mix(w); }
+        mix(len);  // section boundary
+    }
+};
+}  // namespace
+
+// Writes to a per-call unique temp file in the target directory (concurrent savers, e.g.
+// ann-benchmarks --parallelism sharing a cache dir, must never share a temp name), fsyncs it, then
+// renames over setindex.bin: readers see either the old or the new complete file.
+void SetIndex::save(const std::string& dir) const {
+    const Impl& I = *impl_;
+    namespace fs = std::filesystem;
+    fs::create_directories(dir);
+    const fs::path final_path = fs::path(dir) / "setindex.bin";
+    static std::atomic<uint64_t> seq{0};
+    fs::path tmp_path;
+    int fd = -1;
+    for (int attempt = 0; fd < 0 && attempt < 1000; ++attempt) {  // O_EXCL: a stale name just retries
+        tmp_path = fs::path(dir) / ("setindex.bin.tmp." + std::to_string(::getpid()) + "." + std::to_string(seq.fetch_add(1)));
+        fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0 && errno != EEXIST) break;
+    }
+    if (fd < 0) throw std::runtime_error("SetIndex::save: cannot create temp file in " + dir + ": " + std::strerror(errno));
+    auto fail = [&](const std::string& why) {
+        const int e = errno;
+        if (fd >= 0) ::close(fd);
+        std::error_code ec;
+        fs::remove(tmp_path, ec);  // our own unique temp only
+        throw std::runtime_error("SetIndex::save: " + why + ": " + std::strerror(e));
+    };
+    auto writeAll = [&](const void* p, size_t len) {
+        const char* c = (const char*)p;
+        while (len) {
+            const ssize_t w = ::write(fd, c, len);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) fail("write failed");
+            c += w; len -= (size_t)w;
+        }
+    };
+    Hdr h;
+    h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.checksum = 0;
+    h.alpha = I.p.alpha; h.seed = I.p.seed; h.nnz = I.n ? I.off[I.n] : 0; h.n = I.n; h.medoid = I.medoid;
+    h.n_landmark = I.p.n_landmark; h.n_lm_stored = (uint32_t)I.landmarks.size();
+    static const uint64_t kZeroOff = 0;  // never built: off = {0}, as load() expects (n+1) words
+    const uint64_t* offp = I.off.empty() ? &kZeroOff : I.off.data();
+    const size_t offw = I.off.empty() ? 1 : I.off.size();
+    {
+        Hash64 hs;
+        hs.update(&h, sizeof h);
+        hs.update(offp, offw * 8);
+        hs.update(I.items.data(), (size_t)h.nnz * 4);
+        hs.update(I.adj.data(), I.adj.size() * 4);
+        hs.update(I.landmarks.data(), I.landmarks.size() * 4);
+        h.checksum = hs.h;
+    }
+    writeAll(&h, sizeof h);
+    writeAll(offp, offw * 8);
+    writeAll(I.items.data(), (size_t)h.nnz * 4);
+    writeAll(I.adj.data(), I.adj.size() * 4);
+    writeAll(I.landmarks.data(), I.landmarks.size() * 4);
+    if (::fsync(fd) != 0) fail("fsync failed");
+    if (::close(fd) != 0) { fd = -1; fail("close failed"); }
+    fd = -1;
+    std::error_code ec;
+    fs::rename(tmp_path, final_path, ec);  // atomic replace on POSIX (same directory)
+    if (ec) { std::error_code ec2; fs::remove(tmp_path, ec2); throw std::runtime_error("SetIndex::save: rename failed: " + ec.message()); }
+}
+
+// Parses and validates everything into a local SetData; the index is replaced only on success.
+void SetIndex::load(const std::string& dir) {
+    namespace fs = std::filesystem;
+    const fs::path path = fs::path(dir) / "setindex.bin";
+    // Open first and size the same open file: stat-then-open would race a concurrent save()'s
+    // rename and pair one file's size with another's contents.
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("SetIndex::load: cannot open setindex.bin in " + dir);
+    const std::streamoff end = f.tellg();
+    if (end < 0) throw std::runtime_error("SetIndex::load: cannot size setindex.bin in " + dir);
+    const uint64_t fsize = (uint64_t)end;
+    f.seekg(0);
+    if (fsize < sizeof(Hdr)) throw std::runtime_error("SetIndex::load: file shorter than the header");
+    Hdr h;
+    f.read((char*)&h, sizeof h);
+    if (!f || std::memcmp(h.magic, "SETIDX02", 8) != 0) throw std::runtime_error("SetIndex::load: bad magic/version");
+    // Only what the size check and the allocations below need is trusted before the checksum is
+    // verified; the size check bounds every allocation by the real file size.
+    if (h.R == 0 || h.R > 512) throw std::runtime_error("SetIndex::load: bad R");
+    if (h.n >= kNone) throw std::runtime_error("SetIndex::load: bad n");
+    const unsigned __int128 expect = (unsigned __int128)sizeof(Hdr) + ((unsigned __int128)h.n + 1) * 8 +
+                                     (unsigned __int128)h.nnz * 4 + (unsigned __int128)h.n * h.R * 4 +
+                                     (unsigned __int128)h.n_lm_stored * 4;
+    if (expect != fsize) throw std::runtime_error("SetIndex::load: file size does not match the header");
+
+    SetData L;
+    L.p = impl_->p;
+    L.p.R = h.R; L.p.nn_k = h.nn_k; L.p.sig_bits = h.sig_bits;
+    L.p.alpha = h.alpha; L.p.seed = h.seed; L.p.n_landmark = h.n_landmark;
+    L.n = h.n; L.medoid = h.medoid;
+    L.landmarks.assign(h.n_lm_stored, 0);
+    L.off.assign((size_t)h.n + 1, 0);
+    L.items.assign(h.nnz, 0);
+    L.adj.assign((size_t)h.n * h.R, kNone);
+    f.read((char*)L.off.data(), (std::streamsize)(L.off.size() * 8));
+    f.read((char*)L.items.data(), (std::streamsize)(h.nnz * 4));
+    f.read((char*)L.adj.data(), (std::streamsize)(L.adj.size() * 4));
+    f.read((char*)L.landmarks.data(), (std::streamsize)(L.landmarks.size() * 4));
+    if (!f) throw std::runtime_error("SetIndex::load: truncated file");
+    {
+        Hdr z = h; z.checksum = 0;
+        Hash64 hs;
+        hs.update(&z, sizeof z);
+        hs.update(L.off.data(), L.off.size() * 8);
+        hs.update(L.items.data(), (size_t)h.nnz * 4);
+        hs.update(L.adj.data(), L.adj.size() * 4);
+        hs.update(L.landmarks.data(), L.landmarks.size() * 4);
+        if (hs.h != h.checksum) throw std::runtime_error("SetIndex::load: checksum mismatch (corrupt file)");
+    }
+    try { validateParams(L.p); } catch (const std::invalid_argument& e) { throw std::runtime_error(std::string("SetIndex::load: ") + e.what()); }
+    if (h.n_lm_stored > h.n || h.n_lm_stored > h.n_landmark) throw std::runtime_error("SetIndex::load: bad landmark count");
+    if (h.medoid >= (h.n ? h.n : 1u)) throw std::runtime_error("SetIndex::load: medoid out of range");
+    if (L.off[0] != 0 || L.off[h.n] != h.nnz) throw std::runtime_error("SetIndex::load: inconsistent offsets");
+    for (uint32_t i = 0; i < h.n; ++i) {
+        if (L.off[i + 1] < L.off[i]) throw std::runtime_error("SetIndex::load: offsets not monotone");
+        if (L.off[i + 1] > h.nnz) throw std::runtime_error("SetIndex::load: offset beyond nnz");
+        const uint32_t* r = L.items.data() + L.off[i];
+        if (!std::is_sorted(r, r + (L.off[i + 1] - L.off[i]), std::less_equal<uint32_t>()))
+            throw std::runtime_error("SetIndex::load: row not strictly ascending");
+    }
+    for (uint32_t a : L.adj)
+        if (a != kNone && a >= h.n) throw std::runtime_error("SetIndex::load: adjacency id out of range");
+    for (uint32_t lm : L.landmarks)
+        if (lm >= h.n) throw std::runtime_error("SetIndex::load: landmark out of range");
+    if (L.p.sig_bits) buildSigs(L, resolveThreads(0));  // deterministic from items + seed
+    static_cast<SetData&>(*impl_) = std::move(L);
+}
+
+}  // namespace ArcFlare

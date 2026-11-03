@@ -12,6 +12,7 @@
 #include "arcflare/SoAGraph.hpp"
 #include "arcflare/SearchContext.hpp"
 #include "arcflare/MetricType.hpp"
+#include "arcflare/SetIndex.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -429,3 +430,69 @@ size_t arcflare_size(const ArcFlare_Index* h) {
     if (!h || !h->impl_) return 0;
     return h->impl_->size();
 }
+
+// ─── SetIndex ─────────────────────────────────────────────────────────────────
+
+struct ArcFlare_SetIndex {
+    std::unique_ptr<ArcFlare::SetIndex> impl;
+};
+
+ArcFlare_SetIndex* arcflare_set_new(int R, int nn_k, float alpha, int sig_bits,
+                                    int n_landmark, uint64_t seed) {
+    if (R <= 0 || nn_k <= 0 || sig_bits < 0 || n_landmark < 0) {
+        set_error("invalid SetIndex parameters");
+        return nullptr;
+    }
+    try {
+        ArcFlare::SetIndexParams p;
+        p.R = static_cast<uint32_t>(R);
+        p.nn_k = static_cast<uint32_t>(nn_k);
+        p.alpha = alpha;
+        p.sig_bits = static_cast<uint32_t>(sig_bits);
+        p.n_landmark = static_cast<uint32_t>(n_landmark);
+        p.seed = seed;
+        auto h = std::make_unique<ArcFlare_SetIndex>();  // no leak if the next line throws
+        h->impl = std::make_unique<ArcFlare::SetIndex>(p);
+        return h.release();
+    } catch (const std::exception& e) { set_error(e); return nullptr; }
+}
+
+void arcflare_set_free(ArcFlare_SetIndex* h) { delete h; }
+
+int arcflare_set_build(ArcFlare_SetIndex* h, const uint64_t* offsets, const uint32_t* items,
+                       uint32_t n, int n_threads) {
+    if (!h || !h->impl || !offsets) { set_error("null argument"); return -1; }
+    try {
+        h->impl->build(offsets, items, n, n_threads);  // strong guarantee: a failed build keeps the old index
+        return 0;
+    } catch (const std::exception& e) { set_error(e); return -1; }
+}
+
+int arcflare_set_search(const ArcFlare_SetIndex* h, const uint32_t* q, uint32_t qlen, int k, int ef,
+                        int rerank, int n_entry, uint32_t* ids_out, float* dist_out) {
+    if (!h || !h->impl || (!q && qlen) || !ids_out || !dist_out || k < 0 || ef < 0 || rerank < 0 ||
+        n_entry < 0) {
+        set_error("invalid argument");
+        return -1;
+    }
+    try {
+        ArcFlare::SetSearchParams sp;
+        sp.ef = static_cast<uint32_t>(ef);
+        sp.rerank = static_cast<uint32_t>(rerank);
+        sp.n_entry = static_cast<uint32_t>(n_entry);
+        return static_cast<int>(
+            h->impl->search(q, qlen, static_cast<uint32_t>(k), sp, ids_out, dist_out));
+    } catch (const std::exception& e) { set_error(e); return -1; }
+}
+
+int arcflare_set_save(const ArcFlare_SetIndex* h, const char* dir) {
+    if (!h || !h->impl || !dir) { set_error("null argument"); return -1; }
+    try { h->impl->save(dir); return 0; } catch (const std::exception& e) { set_error(e); return -1; }
+}
+
+int arcflare_set_load(ArcFlare_SetIndex* h, const char* dir) {
+    if (!h || !h->impl || !dir) { set_error("null argument"); return -1; }
+    try { h->impl->load(dir); return 0; } catch (const std::exception& e) { set_error(e); return -1; }
+}
+
+size_t arcflare_set_size(const ArcFlare_SetIndex* h) { return (h && h->impl) ? h->impl->size() : 0; }

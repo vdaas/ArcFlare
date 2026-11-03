@@ -44,6 +44,7 @@ nanobind_add_module(arcflare_ext
   src/arcflare_binding.cpp
   "${ARCFLARE_ROOT}/src/Index.cpp"
   "${ARCFLARE_ROOT}/src/ScanTier.cpp"
+  "${ARCFLARE_ROOT}/src/SetIndex.cpp"
 )
 
 target_include_directories(arcflare_ext PRIVATE

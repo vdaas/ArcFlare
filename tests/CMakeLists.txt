@@ -27,6 +27,7 @@ foreach(TEST_SRC
     test_prefetch_tune
     test_scantier_batch_order_independence
     test_search_ctx_reuse
+    test_set_index
     gen_sq4sq2
     graft_hnsw_graph
 )
@@ -67,6 +68,7 @@ if(HDF5_FOUND)
         bench_aniso_rpq
         bench_finger
         dyn_update_bench
+        bench_set_index
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${HDF5_SRC}.cpp")
             add_executable(${HDF5_SRC} "${HDF5_SRC}.cpp")

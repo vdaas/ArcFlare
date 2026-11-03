@@ -513,6 +513,54 @@ static void test_build_rejects_bad_csr() {
     CHECK(idx.size() == 100, "failed build must leave the previous index, size=%u", idx.size());
 }
 
+// A row longer than UINT32_MAX would truncate in ingest()'s uint32 lens / SetData::len(). A real >4G
+// row is infeasible, but build() validates offsets before touching items, so offsets alone (items
+// never dereferenced) reach the check. The message must name the row length, not the null items.
+static void test_build_rejects_oversize_row() {
+    SetIndexParams p; p.R = 4; p.nn_k = 4;
+    const std::vector<uint64_t> off{0, (uint64_t)UINT32_MAX + 1};
+    const uint32_t dummy = 0;
+    for (const uint32_t* itp : {&dummy, (const uint32_t*)nullptr}) {
+        SetIndex idx(p);
+        std::string msg;
+        try { idx.build(off.data(), itp, 1, 1); } catch (const std::invalid_argument& e) { msg = e.what(); } catch (...) { msg = "<other>"; }
+        CHECK(msg.find("row too long") != std::string::npos, "oversize row: got '%s'", msg.c_str());
+        CHECK(idx.size() == 0, "rejected build must leave the index empty");
+    }
+}
+
+// Landmarks are stored last in setindex.bin (header n_lm_stored @60). They depend only on the data,
+// the seed and the medoid, never on the (thread-order dependent) graph, so they must be identical
+// for any thread count, including when the farthest-first argmax has many exact ties.
+static std::vector<uint32_t> savedLandmarks(const Csr& c, uint32_t n_landmark, int nt) {
+    SetIndexParams p; p.R = 8; p.nn_k = 8; p.n_landmark = n_landmark;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, nt);
+    char tmpl[] = "/tmp/setindex_lm_XXXXXX";
+    if (!mkdtemp(tmpl)) throw std::runtime_error("mkdtemp");
+    idx.save(tmpl);
+    const Bytes b = readFile(std::string(tmpl) + "/setindex.bin");
+    std::filesystem::remove_all(tmpl);
+    const uint32_t k = rd<uint32_t>(b, 60);
+    std::vector<uint32_t> lm(k);
+    if (k) std::memcpy(lm.data(), b.data() + b.size() - (size_t)k * 4, (size_t)k * 4);
+    return lm;
+}
+
+static void test_landmarks_thread_invariant() {
+    std::mt19937_64 rng(21);
+    std::vector<Set> rows; genData(rng, 3000, rows);
+    std::vector<Set> ties;  // disjoint singletons + duplicates: almost every distance is exactly 1 or 0
+    for (uint32_t i = 0; i < 3000; ++i) ties.push_back(Set{i % 700});
+    for (const auto* data : {&rows, &ties}) {
+        const Csr c = toCsr(*data);
+        const auto a = savedLandmarks(c, 64, 1);
+        const auto b = savedLandmarks(c, 64, 8);
+        CHECK(a.size() > 1, "expected several landmarks, got %zu", a.size());
+        CHECK(a == b, "landmarks differ between nt=1 and nt=8");
+    }
+}
+
 static void test_tiny_n() {
     SetIndexParams p; p.R = 4; p.nn_k = 4;
     uint32_t ids[4]; float ds[4];
@@ -1022,6 +1070,8 @@ int main() {
         {"load_corrupt", test_load_corrupt},
         {"load_failure_keeps_state", test_load_failure_keeps_state},
         {"build_rejects_bad_csr", test_build_rejects_bad_csr},
+        {"build_rejects_oversize_row", test_build_rejects_oversize_row},
+        {"landmarks_thread_invariant", test_landmarks_thread_invariant},
         {"tiny_n", test_tiny_n},
         {"rerank_below_k", test_rerank_below_k},
         {"load_corrupt_offsets", test_load_corrupt_offsets},

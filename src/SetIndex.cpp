@@ -16,7 +16,6 @@
 #include <fstream>
 #include <functional>
 #include <new>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -296,7 +295,9 @@ uint32_t pickMedoid(const SetData& I) {
 
 // Farthest-first landmarks (max-min exact distance), starting from the medoid. A kNN graph of
 // clustered data is not connected, so a single entry point cannot reach every region.
-void pickLandmarks(SetData& I) {
+// Deterministic for any `nt`: mind[v] depends only on v, and the argmax ties break to the smallest
+// id both inside a thread and in the cross-thread reduction (same pick as the serial scan).
+void pickLandmarks(SetData& I, int nt) {
     I.landmarks.clear();
     const uint32_t E = std::min(I.p.n_landmark, I.n);
     if (E == 0) return;
@@ -305,9 +306,17 @@ void pickLandmarks(SetData& I) {
     for (uint32_t e = 0; e < E; ++e) {
         I.landmarks.push_back(cur);
         uint32_t nxt = cur; float far = -1.f;
-        for (uint32_t v = 0; v < I.n; ++v) {
-            mind[v] = std::min(mind[v], I.dist(cur, v));
-            if (mind[v] > far) { far = mind[v]; nxt = v; }
+#pragma omp parallel num_threads(nt)
+        {
+            uint32_t lv = UINT32_MAX; float lf = -1.f;
+#pragma omp for schedule(static) nowait
+            for (int64_t i = 0; i < (int64_t)I.n; ++i) {
+                const uint32_t v = (uint32_t)i;
+                mind[v] = std::min(mind[v], I.dist(cur, v));
+                if (mind[v] > lf || (mind[v] == lf && v < lv)) { lf = mind[v]; lv = v; }
+            }
+#pragma omp critical(af_setidx_landmark)
+            if (lf > far || (lf == far && lv < nxt)) { far = lf; nxt = lv; }
         }
         if (far <= 0.f) break;  // everything covered (duplicates only)
         cur = nxt;
@@ -490,19 +499,22 @@ void SetIndex::build(const uint64_t* offsets, const uint32_t* items, uint32_t n,
     if (n >= kNone) throw std::invalid_argument("SetIndex: too many rows (ids must be < 2^32 - 1)");
     if (!offsets) throw std::invalid_argument("SetIndex: offsets is null");
     if (offsets[0] != 0) throw std::invalid_argument("SetIndex: offsets[0] must be 0");
-    for (uint32_t i = 0; i < n; ++i)
+    for (uint32_t i = 0; i < n; ++i) {
         if (offsets[i + 1] < offsets[i]) throw std::invalid_argument("SetIndex: offsets must be non-decreasing");
+        // ingest()'s lens[] and SetData::len() are uint32
+        if (offsets[i + 1] - offsets[i] > UINT32_MAX) throw std::invalid_argument("SetIndex: row too long (> UINT32_MAX elements)");
+    }
     if (offsets[n] != 0 && !items) throw std::invalid_argument("SetIndex: items is null but offsets[n] > 0");
     const int nt = resolveThreads(n_threads);
     // Build into a local and swap on success: a throwing build leaves the existing index intact.
-    SetData L;
+    Impl L;
     L.p = P;
     ingest(L, offsets, items, n, nt);
     buildGraph(L, nt);
     L.medoid = pickMedoid(L);
-    pickLandmarks(L);
+    pickLandmarks(L, nt);
     if (L.p.sig_bits) buildSigs(L, nt);
-    static_cast<SetData&>(*impl_) = std::move(L);
+    *impl_ = std::move(L);
 }
 
 uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const SetSearchParams& sp,
@@ -727,7 +739,7 @@ void SetIndex::load(const std::string& dir) {
                                      (unsigned __int128)h.n_lm_stored * 4;
     if (expect != fsize) throw std::runtime_error("SetIndex::load: file size does not match the header");
 
-    SetData L;
+    Impl L;
     L.p = impl_->p;
     L.p.R = h.R; L.p.nn_k = h.nn_k; L.p.sig_bits = h.sig_bits;
     L.p.alpha = h.alpha; L.p.seed = h.seed; L.p.n_landmark = h.n_landmark;
@@ -767,7 +779,7 @@ void SetIndex::load(const std::string& dir) {
     for (uint32_t lm : L.landmarks)
         if (lm >= h.n) throw std::runtime_error("SetIndex::load: landmark out of range");
     if (L.p.sig_bits) buildSigs(L, resolveThreads(0));  // deterministic from items + seed
-    static_cast<SetData&>(*impl_) = std::move(L);
+    *impl_ = std::move(L);
 }
 
 }  // namespace ArcFlare

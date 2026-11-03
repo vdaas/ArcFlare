@@ -92,9 +92,15 @@ int main() {
     const auto prod = [](float f) { return ArcFlare::float_to_fp16(f); };
     fail |= report("float_to_fp16 structured", run_structured(prod, "float_to_fp16"));
     fail |= report("float_to_fp16 strided 4099", run_strided(prod, "float_to_fp16"));
+    // Portable fallback, compiled and checked even when F16C is available.
+    const auto scal = [](float f) { return ArcFlare::float_to_fp16_scalar(f); };
+    fail |= report("float_to_fp16_scalar structured", run_structured(scal, "scalar"));
+    fail |= report("float_to_fp16_scalar strided 4099", run_strided(scal, "scalar"));
     const char* ex = std::getenv("AF_FP16_EXHAUSTIVE");
     if (ex && ex[0] == '1')
         fail |= report("float_to_fp16 EXHAUSTIVE 2^32", run_exhaustive(prod, "float_to_fp16"));
+    if (ex && ex[0] == '1')
+        fail |= report("scalar EXHAUSTIVE 2^32", run_exhaustive(scal, "scalar"));
     fprintf(stderr, fail ? "FAILED\n" : "OK\n");
     return fail;
 }

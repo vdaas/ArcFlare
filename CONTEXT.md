@@ -21,6 +21,10 @@
   - 実装結果 (2026-11-04, merge a5a0f30): MinHash routing は A/B で負 (docs/superpowers/specs/2026-11-03-set-index-minhash-routing-negative.md) のため opt-in・既定 OFF (`sig_bits=0`、exact beam が既定)。
     追加要素: farthest-first landmark 64 点から近い 4 点を seed、長さ比の大きい交差は galloping、永続化は SETIDX02 (全体 checksum)。
 
+- **D5 — insertBatch の backlink (2026-11-04, ユーザー決定):** insertBatch() も insert() と同じ O(1) overflow backlink (`addOverflowEdge`) を常に張る。
+  - 根拠: backlink 無しでは build 後の増分 insertBatch で追加点がほぼ到達不能 (fashion-mnist +6000 点で newGT recall_annb 0.85 vs insert() 0.996)。
+  - 初回 build のグラフも変わり得るため、ann-benchmarks の build 経路 (insertBatch → rebuild_brute_force) の recall/QPS 不変を計測で確認する。O(N)/batch の addBacklinksForBatch は使わない。
+
 ## 用語
 
 - **QCB:** Quantized-Complete Beam。探索を量子化距離のみで完結させ、exact は最終 rerank のみで計算するビーム。

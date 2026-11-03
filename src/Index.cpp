@@ -574,6 +574,11 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
                 for (int j = 0; j < D; ++j)
                     raw_flat_.push_back(float_to_fp16(v[j]));
             }
+            // Same as insert(): encode the new node into the multi-tier stores. Must run
+            // per node, right after its raw_flat_ row: encodeNewNodeMultiTier's Step 11
+            // invariant requires raw_flat_.size() == (new_id+1)*D at call time.
+            if (has_multi_tier_)
+                encodeNewNodeMultiTier(base_id + static_cast<uint32_t>(i));
         }
         extendExternalIdentity(id_to_external_, graph_->size());
         graph_->finalizeCSR();

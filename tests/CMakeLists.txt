@@ -25,6 +25,7 @@ foreach(TEST_SRC
     test_index
     test_prefetch_tune
     test_scantier_batch_order_independence
+    test_search_ctx_reuse
     gen_sq4sq2
     graft_hnsw_graph
 )

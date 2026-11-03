@@ -677,6 +677,120 @@ static void test_concurrent_save_atomic() {
     CHECK(leftovers == 0, "%zu stray files left in the save dir", leftovers);
 }
 
+// --- 6. integrity: whole-file checksum, semantic header validation, shared ctor validation -----
+// Any single-bit flip anywhere in the 64-byte header (magic, params, pads, seed, counts) must be
+// rejected, for an exact index and a MinHash-routing one.
+static void test_header_bitflip_sweep() {
+    for (uint32_t sig : {0u, 256u}) {
+        const Bytes good = goodIndexFile(sig);
+        CHECK(loadIsSafe(good, false), "pristine file must load, sig=%u", sig);
+        int bad = 0;
+        for (size_t byte = 0; byte < 64; ++byte)
+            for (int bit = 0; bit < 8; ++bit) {
+                Bytes b = good; b[byte] ^= (char)(1 << bit);
+                if (!loadIsSafe(b, true)) { if (++bad <= 8) std::fprintf(stderr, "  header flip accepted: sig=%u byte=%zu bit=%d\n", sig, byte, bit); }
+            }
+        CHECK(bad == 0, "%d/512 header bit flips were accepted, sig=%u", bad, sig);
+    }
+}
+
+// Payload corruption that keeps the file structurally valid (ids in range, rows ascending) cannot be
+// found by structure checks; only an integrity checksum catches it.
+static void test_payload_corruption_detected() {
+    const Bytes good = goodIndexFile(0);
+    const uint32_t R = rd<uint32_t>(good, 8), n = rd<uint32_t>(good, 48);
+    const uint64_t nnz = rd<uint64_t>(good, 40);
+    const size_t adjp = 64 + (size_t)(n + 1) * 8 + nnz * 4;
+    int bad = 0;
+    auto expectReject = [&](const char* what, const Bytes& b) {
+        if (!loadIsSafe(b, true)) { ++bad; std::fprintf(stderr, "  payload corruption accepted or crashed: %s\n", what); }
+    };
+    {   // re-point one adjacency edge at another valid node
+        Bytes b = good; bool done = false;
+        for (size_t i = 0; i < (size_t)n * R && !done; ++i) {
+            const uint32_t v = rd<uint32_t>(b, adjp + i * 4);
+            if (v != 0xFFFFFFFFu) { wr<uint32_t>(b, adjp + i * 4, (v + 1) % n); done = true; }
+        }
+        CHECK(done, "need an adjacency edge");
+        expectReject("adjacency edge re-pointed", b);
+    }
+    {   // swap two adjacent adjacency entries of one node (order is search-visible)
+        Bytes b = good; bool done = false;
+        for (uint32_t u = 0; u < n && !done; ++u) {
+            const uint32_t x = rd<uint32_t>(b, adjp + (size_t)u * R * 4), y = rd<uint32_t>(b, adjp + ((size_t)u * R + 1) * 4);
+            if (x != y && x != 0xFFFFFFFFu && y != 0xFFFFFFFFu) { wr<uint32_t>(b, adjp + (size_t)u * R * 4, y); wr<uint32_t>(b, adjp + ((size_t)u * R + 1) * 4, x); done = true; }
+        }
+        CHECK(done, "need two edges on one node");
+        expectReject("adjacency entries swapped", b);
+    }
+    {   // medoid moved to another valid node
+        Bytes b = good; wr<uint32_t>(b, 52, (rd<uint32_t>(b, 52) + 1) % n); expectReject("medoid moved", b);
+    }
+    std::mt19937_64 rng(77);
+    for (int t = 0; t < 1500; ++t) {
+        Bytes b = good; b[64 + rng() % (b.size() - 64)] ^= (char)(1 << (rng() % 8));
+        expectReject("random payload bit flip", b);
+    }
+    CHECK(bad == 0, "%d payload-corrupted files were not rejected", bad);
+}
+
+static void test_ctor_validates_params() {
+    auto rejects = [](const char* what, SetIndexParams p) {
+        try { SetIndex x(p); } catch (const std::invalid_argument&) { return true; } catch (...) {}
+        std::fprintf(stderr, "  ctor accepted / wrong exception: %s\n", what);
+        return false;
+    };
+    const float nanf_ = std::nanf(""), inf = INFINITY;
+    bool ok = true;
+    auto with = [](auto f) { SetIndexParams p; f(p); return p; };
+    ok &= rejects("R=0", with([](auto& p) { p.R = 0; }));
+    ok &= rejects("R=513", with([](auto& p) { p.R = 513; }));
+    ok &= rejects("nn_k=0", with([](auto& p) { p.nn_k = 0; }));
+    ok &= rejects("sig_bits=7", with([](auto& p) { p.sig_bits = 7; }));
+    ok &= rejects("sig_bits=65", with([](auto& p) { p.sig_bits = 65; }));
+    ok &= rejects("sig_bits=1088", with([](auto& p) { p.sig_bits = 1088; }));
+    ok &= rejects("alpha=0", with([](auto& p) { p.alpha = 0.f; }));
+    ok &= rejects("alpha<0", with([](auto& p) { p.alpha = -1.f; }));
+    ok &= rejects("alpha=NaN", with([&](auto& p) { p.alpha = nanf_; }));
+    ok &= rejects("alpha=inf", with([&](auto& p) { p.alpha = inf; }));
+    ok &= rejects("nnd_delta<0", with([](auto& p) { p.nnd_delta = -0.5f; }));
+    ok &= rejects("nnd_delta=NaN", with([&](auto& p) { p.nnd_delta = nanf_; }));
+    CHECK(ok, "SetIndex ctor must reject invalid params with std::invalid_argument");
+    // boundary values that load() accepts must also be constructible
+    for (const auto& p : {with([](auto& p) { p.R = 1; p.nn_k = 1; }), with([](auto& p) { p.R = 512; }),
+                          with([](auto& p) { p.sig_bits = 1024; }), with([](auto& p) { p.n_landmark = 0; }),
+                          with([](auto& p) { p.alpha = 1e-3f; p.nnd_delta = 0.f; p.nnd_iters = 0; })})
+        SetIndex x(p);  // must not throw
+}
+
+// What the ctor accepts, save() must write and load() must accept: an unbuilt index round-trips.
+static void test_unbuilt_roundtrip_boundary() {
+    const std::vector<SetIndexParams> cases = [] {
+        std::vector<SetIndexParams> v;
+        auto add = [&](auto f) { SetIndexParams p; f(p); v.push_back(p); };
+        add([](auto& p) { p.R = 1; p.nn_k = 1; });
+        add([](auto& p) { p.R = 512; p.nn_k = 512; });
+        add([](auto& p) { p.sig_bits = 64; });
+        add([](auto& p) { p.sig_bits = 1024; });
+        add([](auto& p) { p.n_landmark = 0; });
+        add([](auto& p) { p.n_landmark = 0xFFFFFFFFu; });
+        add([](auto& p) { p.alpha = 1e-3f; });
+        add([](auto& p) { p.alpha = 3e38f; });
+        add([](auto& p) { p.seed = ~0ull; });
+        return v;
+    }();
+    int i = 0;
+    for (const auto& p : cases) {
+        char tmpl[] = "/tmp/setindex_bound_XXXXXX";
+        CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+        bool ok = true; uint32_t sz = 99; std::string why;
+        try { SetIndex a(p); a.save(tmpl); SetIndex b(p); b.load(tmpl); sz = b.size(); } catch (const std::exception& e) { ok = false; why = e.what(); }
+        std::filesystem::remove_all(tmpl);
+        CHECK(ok && sz == 0, "unbuilt boundary case %d must round-trip (%s)", i, why.c_str());
+        ++i;
+    }
+}
+
 int main() {
     struct T { const char* name; std::function<void()> fn; };
     const T tests[] = {
@@ -702,6 +816,10 @@ int main() {
         {"load_corrupt_offsets", test_load_corrupt_offsets},
         {"save_unbuilt_roundtrips", test_save_unbuilt_roundtrips},
         {"concurrent_save_atomic", test_concurrent_save_atomic},
+        {"header_bitflip_sweep", test_header_bitflip_sweep},
+        {"payload_corruption_detected", test_payload_corruption_detected},
+        {"ctor_validates_params", test_ctor_validates_params},
+        {"unbuilt_roundtrip_boundary", test_unbuilt_roundtrip_boundary},
     };
     int failed_tests = 0;
     for (const auto& t : tests) {

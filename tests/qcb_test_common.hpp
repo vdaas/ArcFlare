@@ -4,11 +4,14 @@
 #include "arcflare/SearchContext.hpp"
 #include "arcflare/SignQuantizer.hpp"
 #include "arcflare/SoAGraph.hpp"
+#include "arcflare/VectorRecord.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace qcbtest {
@@ -61,11 +64,113 @@ inline void setResultExpansion([[maybe_unused]] P& p, [[maybe_unused]] int v) {
     if constexpr (kHasRE<P>) p.result_expansion = v;
 }
 
+// SearchContext::stats (per-query counters). Probed so the RED commit compiles before it exists.
+template <class C> inline constexpr bool kHasStats = requires(C c) { c.stats.exact_trav; };
+struct Stats { uint64_t exact_trav = 0, exact_rerank = 0, visits = 0, pool = 0; };
+template <class C = SearchContext>
+inline Stats statsOf([[maybe_unused]] const C& c) {
+    Stats s;
+    if constexpr (kHasStats<C>) {
+        s.exact_trav = c.stats.exact_trav; s.exact_rerank = c.stats.exact_rerank;
+        s.visits = c.stats.visits; s.pool = c.stats.pool;
+    }
+    return s;
+}
+
+// SearchContext.hpp pool_eps_stop (the term_eps stop rule). Feature-macro probe so the RED commit compiles
+// (and fails at run time) before the function exists.
+#ifdef AF_HAS_POOL_EPS_STOP
+template <class = void> inline constexpr bool kHasEpsRule = true;
+inline bool epsStop(float dx, float coeff, float dk, bool rpq) { return ArcFlare::pool_eps_stop(dx, coeff, dk, rpq); }
+#else
+template <class = void> inline constexpr bool kHasEpsRule = false;
+inline bool epsStop(float, float, float, bool) { return false; }
+#endif
+
+// fp16 reference using the LIBRARY's own encoder (not _Float16): the encoder rounds differently from
+// IEEE round-to-nearest-even in rare cases, and the index stores exactly what float_to_fp16 produces.
+inline float fp16Round(float x) { return fp16_to_float(float_to_fp16(x)); }
+
+// Everything that can change the bits of a search result in a given build. The golden test only
+// compares when this string is identical to the one stored in the golden.
+inline std::string buildFingerprint() {
+    std::ostringstream o;
+#if defined(__clang__)
+    o << "clang " << __clang_version__;
+#elif defined(__GNUC__)
+    o << "gcc " << __VERSION__;
+#else
+    o << "unknown-compiler";
+#endif
+    o << " | isa:"
+#ifdef __AVX2__
+      << " avx2"
+#endif
+#ifdef __FMA__
+      << " fma"
+#endif
+#ifdef __F16C__
+      << " f16c"
+#endif
+#ifdef __BMI2__
+      << " bmi2"
+#endif
+#ifdef __AVX512F__
+      << " avx512f"
+#endif
+#ifdef __AVX512BW__
+      << " avx512bw"
+#endif
+#ifdef __AVX512VL__
+      << " avx512vl"
+#endif
+#ifdef __AVX512VNNI__
+      << " avx512vnni"
+#endif
+#ifdef __FAST_MATH__
+      << " fast-math"
+#endif
+#ifdef __FP_FAST_FMA
+      << " fp-fast-fma"
+#endif
+      << " | af:"
+#ifdef AF_SQ4
+      << " SQ4"
+#endif
+#ifdef AF_SQ8
+      << " SQ8"
+#endif
+#ifdef AF_SQ2
+      << " SQ2"
+#endif
+#ifdef AF_FP16_BEAM
+      << " FP16_BEAM"
+#endif
+#ifdef AF_BATCH_ROUTING
+      << " BATCH_ROUTING"
+#endif
+#ifdef AF_DIST_LUT
+      << " DIST_LUT"
+#endif
+#ifdef AF_BAPQ
+      << " BAPQ"
+#endif
+#ifdef AF_SAQ
+      << " SAQ"
+#endif
+#ifdef AF_PROFILE
+      << " PROFILE"
+#endif
+      ;
+    return o.str();
+}
+
 // Single-threaded insert (deterministic) + buildMultiTier. rpq_m > 0 → rebuildRoutingPQ(rpq_m).
-inline ArcFlareIndex buildMT(const std::vector<std::vector<float>>& vecs, int D, int rpq_m = 0) {
+inline ArcFlareIndex buildMT(const std::vector<std::vector<float>>& vecs, int D, int rpq_m = 0,
+                             MetricType metric = MetricType::L2) {
     ArcFlareIndex::Property prop;
     prop.dimension = D; prop.n_entry_points = 8; prop.max_edges = 32;
-    prop.k_clusters = 32; prop.metric = MetricType::L2;
+    prop.k_clusters = 32; prop.metric = metric;
     SignQuantizer bq; bq.init(D); bq.setRandomRotation(42);
     std::vector<const float*> ptrs; for (const auto& v : vecs) ptrs.push_back(v.data());
     bq.calibrateTau(ptrs, (int)std::min<size_t>(vecs.size(), 2000), prop.metric);

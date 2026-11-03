@@ -31,12 +31,12 @@ static SearchParameters rpqParams(int ef, int re) {
     return p;
 }
 
-// Reference for "exact fp16 distance": query in fp32 vs the DB vector rounded to fp16 (what the
-// index's raw_flat_ rerank kernels compute). Plain fp32 L2 differs from it by ~0.3% (fp16 rounding),
-// which is the same order as the RPQ estimation error, so fp32 L2 cannot tell the two apart.
+// Reference for "exact fp16 distance": query in fp32 vs the DB vector rounded to fp16 BY THE LIBRARY'S OWN
+// ENCODER (float_to_fp16), i.e. exactly what raw_flat_ holds. Plain fp32 L2 would differ by ~0.3% (same order
+// as the RPQ error), and _Float16 rounding differs from the library encoder in rare carry cases.
 static float exactL2(const std::vector<float>& q, const std::vector<float>& x) {
     float s = 0.f;
-    for (int j = 0; j < D; ++j) { float t = q[j] - (float)(_Float16)x[j]; s += t * t; }
+    for (int j = 0; j < D; ++j) { float t = q[j] - fp16Round(x[j]); s += t * t; }
     return s;
 }
 static constexpr float kTol = 1e-4f;
@@ -91,11 +91,8 @@ int main() {
                 ++tot;
             }
         }
-        // Not "== 0": ~4% of final distances deviate 0.04-0.6% from this fp16 reference in the
-        // pre-existing exact kernel path too (reproduced on the pre-change implicit-rerank path,
-        // same ids), unrelated to beam_mode. RPQ estimates would match ~0% (see [B]).
         std::printf("[A] final distances matching exact fp16 L2: %d/%d\n", tot - bad, tot);
-        CHECK(tot > 0 && bad * 10 < tot, "rpq final distances are exact L2 (>=90% match, post-rerank)");
+        CHECK(tot > 0 && bad == 0, "rpq final distances are exact L2 (post-rerank)");
     }
 
     // ---- (B) no exact distance during traversal -----------------------------------

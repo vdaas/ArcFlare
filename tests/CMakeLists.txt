@@ -28,6 +28,8 @@ foreach(TEST_SRC
     test_scantier_batch_order_independence
     test_search_ctx_reuse
     test_qcb_regression
+    test_qcb_invariance
+    test_qcb_stats
     test_qcb_rpq
     gen_sq4sq2
     graft_hnsw_graph
@@ -42,7 +44,12 @@ foreach(TEST_SRC
         # Only self-contained test_* binaries are CTest cases; bench_*/gen_*/
         # graft_* tools need datasets or arguments.
         if(TEST_SRC STREQUAL "test_qcb_regression")
-            add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC} "${CMAKE_CURRENT_SOURCE_DIR}/golden/qcb_regression.golden")
+            # Golden path is compiled in (not argv): the CI SDE runner executes `.command[0]` only.
+            # Exit 77 = golden recorded under another build fingerprint -> SKIP (see the test header).
+            target_compile_definitions(${TEST_SRC} PRIVATE
+                QCB_GOLDEN_PATH="${CMAKE_CURRENT_SOURCE_DIR}/golden/qcb_regression.golden")
+            add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
+            set_tests_properties(${TEST_SRC} PROPERTIES SKIP_RETURN_CODE 77)
         elseif(TEST_SRC MATCHES "^test_")
             add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
         endif()

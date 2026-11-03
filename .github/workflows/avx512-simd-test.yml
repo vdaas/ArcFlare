@@ -186,10 +186,15 @@ jobs:
           export SDE SDE_LOGS
           run_one() {
             name=$1; exe=$2
-            if timeout 5400 "$SDE" -icx -- "$exe" > "$SDE_LOGS/$name.log" 2>&1; then
+            timeout 5400 "$SDE" -icx -- "$exe" > "$SDE_LOGS/$name.log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
               echo "PASS $name"
+            elif [ "$rc" -eq 77 ]; then
+              # 77 = CTest SKIP_RETURN_CODE (e.g. test_qcb_regression: golden recorded under another build fingerprint)
+              echo "SKIP $name (rc=77)"
             else
-              echo "FAIL $name (rc=$?)"
+              echo "FAIL $name (rc=$rc)"
               return 1
             fi
           }

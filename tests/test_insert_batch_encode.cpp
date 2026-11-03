@@ -11,9 +11,9 @@
 // states: (1) fresh buildMultiTier, (2) after reorderForLocality + save/load (non-identity
 // id_to_external_), (3) save/load + loadMultiTier.
 //
-// Deliberately NOT checked: recall. insertBatch() adds no backlinks, so its graph (and recall,
-// even in fp16 mode) differs from insert() for reasons unrelated to encoding; that gap is tracked
-// separately as task T05e. Do not add a recall-parity check here.
+// Deliberately NOT checked: recall. insertBatch() and insert() pick neighbours differently
+// (batch searches the pre-batch graph only), so their graphs differ for reasons unrelated to
+// encoding. Backlink reachability is covered by test_insert_batch_backlinks.
 //
 // Stores are private; reached via `#define private public` (deps included first).
 #include <algorithm>

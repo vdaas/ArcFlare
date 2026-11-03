@@ -183,10 +183,110 @@ static void testReorderPermutesAllPerNodeStores() {
     std::cout << "OK\n";
 }
 
+// ---------------------------------------------------------------------------
+// id_to_external_ must stay sized to the node count on EVERY insert path once it is
+// non-empty (reorderForLocality creates it). Regression: a non-multi-tier index never
+// grew it in insert()/insertBatch(), so the next reorderForLocality() permuted N rows into
+// an N-k element vector (heap corruption). New nodes get their own internal id as their
+// external id, so the map must stay a permutation of 0..nodeCount-1.
+// ---------------------------------------------------------------------------
+static void expectExternalMapConsistent(const ArcFlareIndex& idx, const char* where) {
+    const auto& ext = idx.idToExternal();
+    if (ext.size() != idx.nodeCount()) {
+        std::cerr << "  " << where << ": id_to_external_.size()=" << ext.size()
+                  << " nodeCount()=" << idx.nodeCount() << "\n";
+        ++g_failures;
+        return;
+    }
+    std::vector<uint8_t> seen(ext.size(), 0);
+    size_t bad = 0;
+    for (uint32_t e : ext) { if (e >= ext.size() || seen[e]) ++bad; else seen[e] = 1; }
+    if (bad) std::cerr << "  " << where << ": id_to_external_ is not a permutation (" << bad << " bad)\n";
+    EXPECT_EQ(bad, 0u);
+}
+
+// search(v,10) must rank `want` (an external id) first for most vectors.
+static void expectSelfRetrieval(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& vs,
+                                const std::vector<uint32_t>& want, const char* where) {
+    size_t hit = 0;
+    for (size_t i = 0; i < vs.size(); ++i) {
+        auto r = idx.search(vs[i], 10);
+        if (!r.empty() && r[0].id == want[i]) ++hit;
+    }
+    if (hit < vs.size() * 9 / 10)
+        std::cerr << "  " << where << ": self-retrieval " << hit << "/" << vs.size() << "\n";
+    EXPECT_TRUE(hit >= vs.size() * 9 / 10);
+}
+
+static void runExternalIdScenario(bool multi_tier) {
+    const int D = 128, N = multi_tier ? 1000 : 600, NI = 20, NB = 20;
+    auto data = gaussian(N, D, 7);
+    auto extra = gaussian(NI + NB, D, 8);
+
+    ArcFlareIndex::Property prop;
+    prop.dimension = D; prop.n_entry_points = 8; prop.max_edges = 32; prop.k_clusters = 16;
+    prop.metric = ArcFlare::MetricType::L2;
+
+    ArcFlare::SignQuantizer bq;
+    bq.init(D);
+    bq.setRandomRotation(42);
+    std::vector<const float*> ptrs;
+    for (const auto& v : data) ptrs.push_back(v.data());
+    bq.calibrateTau(ptrs, N, prop.metric);
+    auto graph = std::make_unique<ArcFlare::SoAGraph>(D / 64);
+    ArcFlareIndex idx(prop, std::move(bq), std::move(graph), {}, {});
+    std::vector<float> flat;
+    for (const auto& v : data) flat.insert(flat.end(), v.begin(), v.end());
+    idx.insertBatch(flat.data(), N, 2);
+    if (multi_tier) idx.buildMultiTier();
+
+    const char* tag = multi_tier ? "multi-tier" : "non-multi-tier";
+    std::vector<uint32_t> want_orig(N);
+    std::iota(want_orig.begin(), want_orig.end(), 0u);
+
+    idx.reorderForLocality(ArcFlareIndex::ReorderMode::BFS);
+    expectExternalMapConsistent(idx, "after reorder 1");
+    expectSelfRetrieval(idx, data, want_orig, "originals after reorder 1");
+
+    // New nodes: NI via insert(), NB via insertBatch(); their external id is their insertion id.
+    std::vector<std::vector<float>> added;
+    std::vector<uint32_t> want_added;
+    for (int j = 0; j < NI; ++j) {
+        EXPECT_EQ(idx.insert(extra[static_cast<size_t>(j)]), static_cast<uint32_t>(N + j));
+        added.push_back(extra[static_cast<size_t>(j)]);
+        want_added.push_back(static_cast<uint32_t>(N + j));
+    }
+    expectExternalMapConsistent(idx, "after insert()");
+    // insertBatch() adds forward edges only (backlinks are disabled), so batch-added nodes are
+    // not guaranteed to be reachable by search; only the id map is checked for them.
+    if (!multi_tier) {   // insertBatch after buildMultiTier does not encode multi-tier stores (separate, pre-existing)
+        std::vector<float> bflat;
+        for (int j = NI; j < NI + NB; ++j)
+            bflat.insert(bflat.end(), extra[static_cast<size_t>(j)].begin(), extra[static_cast<size_t>(j)].end());
+        idx.insertBatch(bflat.data(), NB, 2);
+        expectExternalMapConsistent(idx, "after insertBatch()");
+    }
+    expectSelfRetrieval(idx, added, want_added, "inserted before reorder 2");
+
+    std::cout << tag << " reorder2 " << std::flush;
+    idx.reorderForLocality(ArcFlareIndex::ReorderMode::BFS);   // previously: heap corruption
+    expectExternalMapConsistent(idx, "after reorder 2");
+    expectSelfRetrieval(idx, data, want_orig, "originals after reorder 2");
+    expectSelfRetrieval(idx, added, want_added, "inserted after reorder 2");
+}
+
+static void testExternalIdMapGrowsOnEveryInsertPath() {
+    std::cout << "testExternalIdMapGrowsOnEveryInsertPath ... " << std::flush;
+    runExternalIdScenario(false);
+    runExternalIdScenario(true);
+    std::cout << "OK\n";
+}
+
 int main() {
     std::cout << "=== reorderForLocality per-node store tests ===\n";
     try {
         testReorderPermutesAllPerNodeStores();
+        testExternalIdMapGrowsOnEveryInsertPath();
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         ++g_failures;

@@ -52,7 +52,12 @@ struct SetSearchParams {
 // of the same data can differ slightly in recall; a saved index is reproducible once built.
 class SetIndex {
 public:
+    // Throws std::invalid_argument on params that build()/save()/load() could not honor.
     explicit SetIndex(const SetIndexParams& p = {});
+    // The single rule set for construction params (ctor, C API, Python) and for the params stored
+    // in a saved file: 0 < R <= 512, nn_k > 0, alpha finite and > 0, sig_bits == 0 or a multiple
+    // of 64 up to 1024, nnd_delta finite and >= 0. Throws std::invalid_argument.
+    static void validateParams(const SetIndexParams& p);
     ~SetIndex();
     SetIndex(SetIndex&&) noexcept;
     SetIndex& operator=(SetIndex&&) noexcept;

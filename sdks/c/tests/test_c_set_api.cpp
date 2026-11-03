@@ -2,6 +2,7 @@
 // Smoke test for the SetIndex C ABI: build -> search -> save/load -> error paths.
 #include "arcflare_c.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -67,13 +68,24 @@ int main() {
     const uint64_t first_nonzero[3] = {1, 3, 6};
     REQUIRE(arcflare_set_build(idx, first_nonzero, bad_items, 2, 1) == -1);
     REQUIRE(arcflare_set_size(idx) == n);
-    // invalid sig_bits: build fails, no half-built state, search still safe
-    ArcFlare_SetIndex* idx3 = arcflare_set_new(16, 24, 1.2f, 7, 16, 42);
-    REQUIRE(idx3 != nullptr);
-    REQUIRE(arcflare_set_build(idx3, off.data(), items.data(), n, 1) == -1);
-    REQUIRE(arcflare_set_size(idx3) == 0);
-    REQUIRE(arcflare_set_search(idx3, q, qlen, 10, 64, 0, 0, ids3, ds3) == 0);
-    arcflare_set_free(idx3);
+    // invalid params are rejected at construction (the ctor validates; no half-built handle exists)
+    REQUIRE(arcflare_set_new(16, 24, 1.2f, 7, 16, 42) == nullptr);      // sig_bits not a multiple of 64
+    REQUIRE(arcflare_set_new(513, 24, 1.2f, 0, 16, 42) == nullptr);     // R > 512
+    REQUIRE(arcflare_set_new(16, 24, 0.0f, 0, 16, 42) == nullptr);      // alpha <= 0
+    REQUIRE(arcflare_set_new(16, 24, -1.0f, 0, 16, 42) == nullptr);
+    REQUIRE(arcflare_set_new(16, 24, std::nanf(""), 0, 16, 42) == nullptr);
+    REQUIRE(arcflare_set_new(16, 24, 1.2f, 2048, 16, 42) == nullptr);   // sig_bits > 1024
+    // an unbuilt index of boundary params round-trips
+    {
+        ArcFlare_SetIndex* e = arcflare_set_new(512, 1, 1.2f, 1024, 0, 42);
+        REQUIRE(e != nullptr);
+        char ut[] = "/tmp/af_c_set_unbuilt_XXXXXX";
+        REQUIRE(mkdtemp(ut) != nullptr);
+        REQUIRE(arcflare_set_save(e, ut) == 0);
+        REQUIRE(arcflare_set_load(e, ut) == 0);
+        REQUIRE(arcflare_set_size(e) == 0);
+        arcflare_set_free(e);
+    }
 
     arcflare_set_free(idx);
     arcflare_set_free(idx2);

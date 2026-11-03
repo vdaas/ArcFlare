@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -468,7 +469,16 @@ void buildGraph(SetData& I, int nt) {
 
 }  // namespace
 
-SetIndex::SetIndex(const SetIndexParams& p) : impl_(new Impl) { impl_->p = p; }
+void SetIndex::validateParams(const SetIndexParams& p) {
+    if (p.R == 0 || p.R > 512) throw std::invalid_argument("SetIndex: need 0 < R <= 512");
+    if (p.nn_k == 0) throw std::invalid_argument("SetIndex: need nn_k > 0");
+    if (!std::isfinite(p.alpha) || !(p.alpha > 0.0f)) throw std::invalid_argument("SetIndex: alpha must be finite and > 0");
+    if (p.sig_bits != 0 && (p.sig_bits % 64 != 0 || p.sig_bits > 1024))
+        throw std::invalid_argument("SetIndex: sig_bits must be 0 or a multiple of 64 (<= 1024)");
+    if (!std::isfinite(p.nnd_delta) || p.nnd_delta < 0.0f) throw std::invalid_argument("SetIndex: nnd_delta must be finite and >= 0");
+}
+
+SetIndex::SetIndex(const SetIndexParams& p) : impl_(new Impl) { validateParams(p); impl_->p = p; }
 SetIndex::~SetIndex() = default;
 SetIndex::SetIndex(SetIndex&&) noexcept = default;
 SetIndex& SetIndex::operator=(SetIndex&&) noexcept = default;
@@ -476,11 +486,7 @@ SetIndex& SetIndex::operator=(SetIndex&&) noexcept = default;
 uint32_t SetIndex::size() const { return impl_->n; }
 
 void SetIndex::build(const uint64_t* offsets, const uint32_t* items, uint32_t n, int n_threads) {
-    const SetIndexParams& P = impl_->p;
-    if (P.sig_bits != 0 && (P.sig_bits % 64 != 0 || P.sig_bits > 1024))
-        throw std::invalid_argument("SetIndex: sig_bits must be 0 or a multiple of 64 (<= 1024)");
-    if (P.R == 0 || P.R > 512 || P.nn_k == 0)
-        throw std::invalid_argument("SetIndex: need 0 < R <= 512 and nn_k > 0");
+    const SetIndexParams& P = impl_->p;  // validated by the ctor / load()
     if (n >= kNone) throw std::invalid_argument("SetIndex: too many rows (ids must be < 2^32 - 1)");
     if (!offsets) throw std::invalid_argument("SetIndex: offsets is null");
     if (offsets[0] != 0) throw std::invalid_argument("SetIndex: offsets[0] must be 0");
@@ -604,15 +610,34 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
 }
 
 namespace {
+// 64 bytes, every byte is a field (no padding to hide corruption). tests/test_set_index.cpp patches
+// fields by offset: magic@0 R@8 nn_k@12 sig_bits@16 alpha@20 checksum@24 seed@32 nnz@40 n@48
+// medoid@52 n_landmark@56 n_lm_stored@60.
 struct Hdr {
-    char magic[8] = {'S', 'E', 'T', 'I', 'D', 'X', '0', '1'};
-    uint32_t R, nn_k, sig_bits, pad32;
-    float alpha; uint32_t pad = 0;
+    char magic[8] = {'S', 'E', 'T', 'I', 'D', 'X', '0', '2'};
+    uint32_t R, nn_k, sig_bits;
+    float alpha;
+    uint64_t checksum;  // over this header with `checksum` = 0, then off, items, adj, landmarks
     uint64_t seed, nnz;
     uint32_t n, medoid;
     uint32_t n_landmark, n_lm_stored;
 };
 static_assert(sizeof(Hdr) == 64, "on-disk header layout (tests/test_set_index.cpp patches fields by offset)");
+
+// 64-bit integrity hash over 8-byte words: state = ((state ^ w) * odd) then xorshift. Both steps are
+// bijections of the state, so a change in any single word always changes the result, and the
+// xorshift keeps high-bit flips from cancelling. Not cryptographic: it detects corruption, not forgery.
+struct Hash64 {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void mix(uint64_t w) { h = (h ^ w) * 0xFF51AFD7ED558CCDull; h ^= h >> 29; }
+    void update(const void* p, size_t len) {
+        const unsigned char* c = (const unsigned char*)p;
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) { uint64_t w; std::memcpy(&w, c + i, 8); mix(w); }
+        if (i < len) { uint64_t w = 0; std::memcpy(&w, c + i, len - i); mix(w); }
+        mix(len);  // section boundary
+    }
+};
 }  // namespace
 
 // Writes to a per-call unique temp file in the target directory (concurrent savers, e.g.
@@ -649,12 +674,23 @@ void SetIndex::save(const std::string& dir) const {
         }
     };
     Hdr h;
-    h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.pad32 = 0;
+    h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.checksum = 0;
     h.alpha = I.p.alpha; h.seed = I.p.seed; h.nnz = I.n ? I.off[I.n] : 0; h.n = I.n; h.medoid = I.medoid;
     h.n_landmark = I.p.n_landmark; h.n_lm_stored = (uint32_t)I.landmarks.size();
+    static const uint64_t kZeroOff = 0;  // never built: off = {0}, as load() expects (n+1) words
+    const uint64_t* offp = I.off.empty() ? &kZeroOff : I.off.data();
+    const size_t offw = I.off.empty() ? 1 : I.off.size();
+    {
+        Hash64 hs;
+        hs.update(&h, sizeof h);
+        hs.update(offp, offw * 8);
+        hs.update(I.items.data(), (size_t)h.nnz * 4);
+        hs.update(I.adj.data(), I.adj.size() * 4);
+        hs.update(I.landmarks.data(), I.landmarks.size() * 4);
+        h.checksum = hs.h;
+    }
     writeAll(&h, sizeof h);
-    if (I.off.empty()) { const uint64_t zero = 0; writeAll(&zero, sizeof zero); }  // never built: off = {0}, as load() expects (n+1) words
-    else writeAll(I.off.data(), I.off.size() * 8);
+    writeAll(offp, offw * 8);
     writeAll(I.items.data(), (size_t)h.nnz * 4);
     writeAll(I.adj.data(), I.adj.size() * 4);
     writeAll(I.landmarks.data(), I.landmarks.size() * 4);
@@ -681,13 +717,11 @@ void SetIndex::load(const std::string& dir) {
     if (fsize < sizeof(Hdr)) throw std::runtime_error("SetIndex::load: file shorter than the header");
     Hdr h;
     f.read((char*)&h, sizeof h);
-    if (!f || std::memcmp(h.magic, "SETIDX01", 8) != 0) throw std::runtime_error("SetIndex::load: bad magic/version");
+    if (!f || std::memcmp(h.magic, "SETIDX02", 8) != 0) throw std::runtime_error("SetIndex::load: bad magic/version");
+    // Only what the size check and the allocations below need is trusted before the checksum is
+    // verified; the size check bounds every allocation by the real file size.
     if (h.R == 0 || h.R > 512) throw std::runtime_error("SetIndex::load: bad R");
-    if (h.nn_k == 0) throw std::runtime_error("SetIndex::load: bad nn_k");
-    if (h.sig_bits != 0 && (h.sig_bits % 64 != 0 || h.sig_bits > 1024)) throw std::runtime_error("SetIndex::load: bad sig_bits");
     if (h.n >= kNone) throw std::runtime_error("SetIndex::load: bad n");
-    if (h.n_lm_stored > h.n || h.n_lm_stored > h.n_landmark) throw std::runtime_error("SetIndex::load: bad landmark count");
-    if (h.medoid >= (h.n ? h.n : 1u)) throw std::runtime_error("SetIndex::load: medoid out of range");
     const unsigned __int128 expect = (unsigned __int128)sizeof(Hdr) + ((unsigned __int128)h.n + 1) * 8 +
                                      (unsigned __int128)h.nnz * 4 + (unsigned __int128)h.n * h.R * 4 +
                                      (unsigned __int128)h.n_lm_stored * 4;
@@ -707,6 +741,19 @@ void SetIndex::load(const std::string& dir) {
     f.read((char*)L.adj.data(), (std::streamsize)(L.adj.size() * 4));
     f.read((char*)L.landmarks.data(), (std::streamsize)(L.landmarks.size() * 4));
     if (!f) throw std::runtime_error("SetIndex::load: truncated file");
+    {
+        Hdr z = h; z.checksum = 0;
+        Hash64 hs;
+        hs.update(&z, sizeof z);
+        hs.update(L.off.data(), L.off.size() * 8);
+        hs.update(L.items.data(), (size_t)h.nnz * 4);
+        hs.update(L.adj.data(), L.adj.size() * 4);
+        hs.update(L.landmarks.data(), L.landmarks.size() * 4);
+        if (hs.h != h.checksum) throw std::runtime_error("SetIndex::load: checksum mismatch (corrupt file)");
+    }
+    try { validateParams(L.p); } catch (const std::invalid_argument& e) { throw std::runtime_error(std::string("SetIndex::load: ") + e.what()); }
+    if (h.n_lm_stored > h.n || h.n_lm_stored > h.n_landmark) throw std::runtime_error("SetIndex::load: bad landmark count");
+    if (h.medoid >= (h.n ? h.n : 1u)) throw std::runtime_error("SetIndex::load: medoid out of range");
     if (L.off[0] != 0 || L.off[h.n] != h.nnz) throw std::runtime_error("SetIndex::load: inconsistent offsets");
     for (uint32_t i = 0; i < h.n; ++i) {
         if (L.off[i + 1] < L.off[i]) throw std::runtime_error("SetIndex::load: offsets not monotone");

@@ -376,8 +376,8 @@ static void test_concurrent_search() {
 
 
 // --- 4. hardening: corrupt files, bad CSR input, rerank < k, tiny n -------------------------
-// setindex.bin layout (src/SetIndex.cpp Hdr, 64 bytes): magic[8] R@8 nn_k@12 sig_bits@16 pad@20
-// alpha@24 pad@28 seed@32 nnz@40 n@48 medoid@52 n_landmark@56 n_lm_stored@60; then off[(n+1)*8],
+// setindex.bin layout (src/SetIndex.cpp Hdr, 64 bytes): magic[8] R@8 nn_k@12 sig_bits@16 alpha@20
+// checksum@24 seed@32 nnz@40 n@48 medoid@52 n_landmark@56 n_lm_stored@60; then off[(n+1)*8],
 // items[nnz*4], adj[n*R*4], landmarks[n_lm_stored*4].
 using Bytes = std::vector<char>;
 static Bytes readFile(const std::string& p) {

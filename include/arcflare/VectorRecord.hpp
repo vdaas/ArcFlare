@@ -91,7 +91,10 @@ inline float fp16_to_float(uint16_t h) {
     if (exp16 == 0) {
         if (mant == 0) { exp32 = 0; mant32 = 0; }
         else {
-            exp32 = 127 - 14;
+            // value = mant * 2^-24. mant<<14 puts the 10-bit mantissa one bit above the
+            // fp32 field, so a mantissa with bit 9 set already has its leading 1 at bit 23
+            // and represents 2^-15 (not 2^-14): start at exponent 127-15.
+            exp32 = 127 - 15;
             mant32 = mant << (23 - 10 + 1);
             while (!(mant32 & 0x800000)) { mant32 <<= 1; exp32--; }
             mant32 &= ~0x800000;

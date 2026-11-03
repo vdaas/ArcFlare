@@ -791,6 +791,217 @@ static void test_unbuilt_roundtrip_boundary() {
     }
 }
 
+// --- 7. semantic validation behind a VALID checksum ----------------------------------------------
+// Sections 4 and 6 write corrupt bytes without fixing the checksum, so load() rejects them at the
+// checksum and never reaches the semantic checks. These tests patch a field and then recompute the
+// SETIDX02 checksum (reimplemented here from the documented algorithm: src/SetIndex.cpp Hash64 over
+// the header with checksum@24 zeroed, then off, items, adj, landmarks, each section hashed with its
+// byte length mixed in), so each case reaches exactly one semantic check. Every case also names the
+// rejection reason it expects: a case that merely threw "checksum mismatch" or tripped a different
+// check would otherwise keep passing after the check it targets is deleted.
+static uint64_t refChecksum(const Bytes& b) {
+    const uint32_t R = rd<uint32_t>(b, 8), n = rd<uint32_t>(b, 48), nlm = rd<uint32_t>(b, 60);
+    const uint64_t nnz = rd<uint64_t>(b, 40);
+    const size_t offw = (size_t)(n + 1) * 8, itw = (size_t)nnz * 4, adjw = (size_t)n * R * 4, lmw = (size_t)nlm * 4;
+    if (64 + offw + itw + adjw + lmw != b.size()) throw std::runtime_error("refChecksum: file size does not match its own header");
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    auto mix = [&](uint64_t w) { h = (h ^ w) * 0xFF51AFD7ED558CCDull; h ^= h >> 29; };
+    auto update = [&](const char* p, size_t len) {
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); mix(w); }
+        if (i < len) { uint64_t w = 0; std::memcpy(&w, p + i, len - i); mix(w); }
+        mix(len);
+    };
+    char hdr[64]; std::memcpy(hdr, b.data(), 64); std::memset(hdr + 24, 0, 8);
+    update(hdr, 64);
+    size_t at = 64;
+    for (size_t len : {offw, itw, adjw, lmw}) { update(b.data() + at, len); at += len; }
+    return h;
+}
+static Bytes refresh(Bytes b) { wr<uint64_t>(b, 24, refChecksum(b)); return b; }
+
+// true iff load() accepts `bytes` (unlike loadIsSafe(false), which also passes when load() throws).
+static bool loadsOk(const Bytes& bytes) {
+    char tmpl[] = "/tmp/setindex_ok_XXXXXX";
+    if (!mkdtemp(tmpl)) return false;
+    { std::ofstream f(std::string(tmpl) + "/setindex.bin", std::ios::binary | std::ios::trunc); f.write(bytes.data(), (std::streamsize)bytes.size()); }
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        try { SetIndex s; s.load(tmpl); _exit(0); } catch (const std::exception&) { _exit(1); }
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    std::filesystem::remove_all(tmpl);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+struct Layout { uint32_t R, n, nlm; uint64_t nnz; size_t offp, itp, adjp, lmp; };
+static Layout layoutOf(const Bytes& b) {
+    Layout l;
+    l.R = rd<uint32_t>(b, 8); l.n = rd<uint32_t>(b, 48); l.nlm = rd<uint32_t>(b, 60); l.nnz = rd<uint64_t>(b, 40);
+    l.offp = 64; l.itp = l.offp + (size_t)(l.n + 1) * 8; l.adjp = l.itp + l.nnz * 4; l.lmp = l.adjp + (size_t)l.n * l.R * 4;
+    return l;
+}
+
+// Guard against the helper drifting from the library: it must reproduce the stored checksum of
+// untouched files, and a field change that is semantically valid must load once refreshed (so a
+// "rejected" verdict in the cases below is never just a wrong checksum).
+static void test_checksum_helper_matches_library() {
+    std::vector<Bytes> files{goodIndexFile(0), goodIndexFile(256), emptyRowsFile()};
+    {   // never-built index
+        SetIndex a; char tmpl[] = "/tmp/setindex_hlp_XXXXXX";
+        CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+        a.save(tmpl); files.push_back(readFile(std::string(tmpl) + "/setindex.bin")); std::filesystem::remove_all(tmpl);
+    }
+    int i = 0;
+    for (const Bytes& f : files) {
+        CHECK(refChecksum(f) == rd<uint64_t>(f, 24), "helper checksum differs from the library's stored value, file %d", i);
+        CHECK(refresh(f) == f, "refresh() must be the identity on an untouched file, file %d", i);
+        ++i;
+    }
+    const Bytes good = files[0];
+    const Layout l = layoutOf(good);
+    CHECK(loadsOk(good), "pristine file must load");
+    { Bytes b = good; wr<uint64_t>(b, 32, 12345); b = refresh(b); CHECK(loadsOk(b), "valid seed change + refresh must load"); CHECK(b != good, "patch applied"); }
+    { Bytes b = good; wr<uint32_t>(b, 56, l.nlm + 100); b = refresh(b); CHECK(loadsOk(b), "larger n_landmark + refresh must load"); }
+    { Bytes b = good; wr<float>(b, 20, 2.5f); b = refresh(b); CHECK(loadsOk(b), "valid alpha + refresh must load"); }
+    { Bytes b = good; wr<uint64_t>(b, 24, rd<uint64_t>(b, 24) ^ 1); CHECK(!loadsOk(b), "an unrefreshed patch must still be rejected"); }
+}
+
+// A fresh load of `bytes` into an index that already holds data must throw with a message that
+// contains `why`, and leave that index exactly as it was.
+static void test_load_semantic_checks_behind_valid_checksum() {
+    // victim index, deliberately unlike every corrupted file
+    std::mt19937_64 rng(31);
+    std::vector<Set> vrows; genData(rng, 150, vrows);
+    Csr vc = toCsr(vrows);
+    SetIndexParams vp; vp.R = 12; vp.nn_k = 20;
+    SetIndex victim(vp);
+    victim.build(vc.off.data(), vc.items.data(), vc.n, 1);
+    auto snap = [&](SetIndex& x) {
+        std::vector<uint32_t> out{x.size()};
+        for (int qi = 0; qi < 6; ++qi) {
+            const Set& q = vrows[qi * 17];
+            uint32_t ids[8]; float ds[8];
+            const uint32_t g = x.search(q.data(), (uint32_t)q.size(), 8, SetSearchParams{}, ids, ds);
+            out.push_back(g);
+            for (uint32_t i = 0; i < g; ++i) { out.push_back(ids[i]); uint32_t d; std::memcpy(&d, &ds[i], 4); out.push_back(d); }
+        }
+        return out;
+    };
+    const std::vector<uint32_t> ref = snap(victim);
+    CHECK(ref[0] == 150 && ref.size() > 20, "victim snapshot");
+
+    int bad = 0, cases = 0;
+    auto expectRejected = [&](const char* name, const Bytes& bytes, const char* why) {
+        ++cases;
+        char tmpl[] = "/tmp/setindex_sem_XXXXXX";
+        if (!mkdtemp(tmpl)) { ++bad; return; }
+        { std::ofstream f(std::string(tmpl) + "/setindex.bin", std::ios::binary | std::ios::trunc); f.write(bytes.data(), (std::streamsize)bytes.size()); }
+        std::fflush(nullptr);
+        const pid_t pid = fork();  // a crash or hang is a failed case, not a dead test binary
+        if (pid == 0) {
+            alarm(20);
+            std::string msg;
+            try { victim.load(tmpl); } catch (const std::exception& e) { msg = e.what(); }
+            if (msg.empty()) { std::fprintf(stderr, "  [%s] corrupt file ACCEPTED\n", name); _exit(3); }
+            if (msg.find(why) == std::string::npos) { std::fprintf(stderr, "  [%s] rejected for another reason: \"%s\" (expected \"%s\")\n", name, msg.c_str(), why); _exit(4); }
+            if (snap(victim) != ref) { std::fprintf(stderr, "  [%s] failed load changed the existing index\n", name); _exit(5); }
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        std::filesystem::remove_all(tmpl);
+        if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) { ++bad; if (!WIFEXITED(st)) std::fprintf(stderr, "  [%s] load crashed/hung (status %d)\n", name, st); }
+    };
+
+    const Bytes good = goodIndexFile(0);
+    CHECK(refresh(good) == good, "helper sanity");
+    const Layout l = layoutOf(good);
+    CHECK(l.nlm >= 2 && l.n == 200 && l.nnz > 400, "layout assumption");
+    auto patched = [&](auto f) { Bytes b = good; f(b); return refresh(b); };
+    constexpr uint32_t kNoneU = 0xFFFFFFFFu;
+
+    // -- params behind validateParams (alpha@20 sig_bits@16 nn_k@12 R@8)
+    for (float a : {std::nanf(""), INFINITY, -INFINITY, 0.0f, -1.0f, -0.0f})
+        expectRejected("alpha", patched([&](Bytes& b) { wr<float>(b, 20, a); }), "alpha");
+    for (uint32_t v : {7u, 65u, 2048u, 1088u})
+        expectRejected("sig_bits", patched([&](Bytes& b) { wr<uint32_t>(b, 16, v); }), "sig_bits");
+    expectRejected("nn_k=0", patched([&](Bytes& b) { wr<uint32_t>(b, 12, 0); }), "nn_k");
+    for (uint32_t Rn : {0u, 513u, 4096u}) {  // re-lay the file out so only R is wrong, not the size
+        Bytes b(good.begin(), good.begin() + (long)l.adjp);
+        b.insert(b.end(), (size_t)l.n * Rn * 4, (char)0xFF);
+        b.insert(b.end(), good.begin() + (long)l.lmp, good.end());
+        wr<uint32_t>(b, 8, Rn);
+        expectRejected("R", refresh(b), "bad R");
+    }
+    // -- landmarks
+    expectRejected("n_lm_stored > n_landmark", patched([&](Bytes& b) { wr<uint32_t>(b, 56, l.nlm - 1); }), "landmark count");
+    expectRejected("n_landmark = 0", patched([&](Bytes& b) { wr<uint32_t>(b, 56, 0); }), "landmark count");
+    for (uint32_t v : {l.n, l.n + 1, 0x00FFFFFFu, kNoneU})
+        expectRejected("landmark >= n", patched([&](Bytes& b) { wr<uint32_t>(b, l.lmp, v); }), "landmark out of range");
+    expectRejected("last landmark >= n", patched([&](Bytes& b) { wr<uint32_t>(b, l.lmp + (size_t)(l.nlm - 1) * 4, l.n); }), "landmark out of range");
+    {   // n_lm_stored > n while still <= n_landmark: one extra (otherwise valid) landmark on an n=8 index
+        const Bytes e = emptyRowsFile();
+        const Layout le = layoutOf(e);
+        CHECK(le.nlm == le.n && le.n == 8, "empty-rows layout");
+        Bytes b = e; b.insert(b.end(), 4, 0); wr<uint32_t>(b, 60, le.nlm + 1);
+        expectRejected("n_lm_stored > n", refresh(b), "landmark count");
+    }
+    // -- medoid
+    for (uint32_t v : {l.n, l.n + 1, 0x00FFFFFFu, kNoneU})
+        expectRejected("medoid >= n", patched([&](Bytes& b) { wr<uint32_t>(b, 52, v); }), "medoid");
+    {   // n == 0: the only legal medoid is 0
+        SetIndex z; char tmpl[] = "/tmp/setindex_n0m_XXXXXX";
+        CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+        const uint64_t off0[1] = {0};
+        z.build(off0, nullptr, 0, 1); z.save(tmpl);
+        Bytes b = readFile(std::string(tmpl) + "/setindex.bin"); std::filesystem::remove_all(tmpl);
+        wr<uint32_t>(b, 52, 1);
+        expectRejected("medoid=1 on n=0", refresh(b), "medoid");
+    }
+    // -- offsets
+    expectRejected("off[0] != 0", patched([&](Bytes& b) { wr<uint64_t>(b, l.offp, 1); }), "inconsistent offsets");
+    expectRejected("off[n] != nnz (short)", patched([&](Bytes& b) { wr<uint64_t>(b, l.offp + (size_t)l.n * 8, l.nnz - 1); }), "inconsistent offsets");
+    expectRejected("off[n] != nnz (long)", patched([&](Bytes& b) { wr<uint64_t>(b, l.offp + (size_t)l.n * 8, l.nnz + 1); }), "inconsistent offsets");
+    for (uint32_t i : {2u, l.n / 2, l.n - 2}) {  // off[i+1] = off[i] - 1 (interior, so off[n] == nnz still holds)
+        Bytes g = good;
+        const uint64_t hi = rd<uint64_t>(g, l.offp + (size_t)i * 8);
+        CHECK(hi >= 1, "off[%u] >= 1", i);
+        wr<uint64_t>(g, l.offp + (size_t)(i + 1) * 8, hi - 1);
+        expectRejected("off non-monotone", refresh(g), "not monotone");
+    }
+    for (uint32_t i : {1u, l.n / 2, l.n - 1})
+        expectRejected("off[i] > nnz", patched([&](Bytes& b) { wr<uint64_t>(b, l.offp + (size_t)i * 8, l.nnz + 1); }), "beyond nnz");
+    expectRejected("off[i] = 2^40", patched([&](Bytes& b) { wr<uint64_t>(b, l.offp + (size_t)(l.n / 2) * 8, (uint64_t)1 << 40); }), "beyond nnz");
+    {   // nnz = 0 (null items): off[1] = 2 and off[4] = 2^40
+        const Bytes e = emptyRowsFile();
+        expectRejected("nnz=0 off[1]=2", [&] { Bytes b = e; wr<uint64_t>(b, 64 + 8, 2); return refresh(b); }(), "beyond nnz");
+        expectRejected("nnz=0 off[4]=2^40", [&] { Bytes b = e; wr<uint64_t>(b, 64 + 4 * 8, (uint64_t)1 << 40); return refresh(b); }(), "beyond nnz");
+    }
+    // -- rows strictly ascending
+    uint32_t row = 0;
+    for (; row < l.n; ++row) if (rd<uint64_t>(good, l.offp + (size_t)(row + 1) * 8) - rd<uint64_t>(good, l.offp + (size_t)row * 8) >= 3) break;
+    CHECK(row < l.n, "need a row with >= 3 items");
+    const size_t r0 = l.itp + rd<uint64_t>(good, l.offp + (size_t)row * 8) * 4;
+    expectRejected("row duplicate (first pair)", patched([&](Bytes& b) { wr<uint32_t>(b, r0 + 4, rd<uint32_t>(b, r0)); }), "strictly ascending");
+    expectRejected("row duplicate (second pair)", patched([&](Bytes& b) { wr<uint32_t>(b, r0 + 8, rd<uint32_t>(b, r0 + 4)); }), "strictly ascending");
+    expectRejected("row descending", patched([&](Bytes& b) { const uint32_t a = rd<uint32_t>(b, r0), c = rd<uint32_t>(b, r0 + 4); wr<uint32_t>(b, r0, c); wr<uint32_t>(b, r0 + 4, a); }), "strictly ascending");
+    expectRejected("row descending (reversed)", patched([&](Bytes& b) { const uint32_t a = rd<uint32_t>(b, r0), c = rd<uint32_t>(b, r0 + 8); wr<uint32_t>(b, r0, c); wr<uint32_t>(b, r0 + 8, a); }), "strictly ascending");
+    // -- adjacency ids
+    size_t ai = 0;
+    for (; ai < (size_t)l.n * l.R; ++ai) if (rd<uint32_t>(good, l.adjp + ai * 4) != kNoneU) break;
+    CHECK(ai < (size_t)l.n * l.R, "need an adjacency edge");
+    for (uint32_t v : {l.n, l.n + 1, 0x7FFFFFFFu, kNoneU - 1})
+        expectRejected("adj >= n", patched([&](Bytes& b) { wr<uint32_t>(b, l.adjp + ai * 4, v); }), "adjacency");
+    expectRejected("adj >= n (last slot)", patched([&](Bytes& b) { wr<uint32_t>(b, l.adjp + ((size_t)l.n * l.R - 1) * 4, l.n); }), "adjacency");
+
+    CHECK(cases >= 45, "expected many cases, ran %d", cases);
+    CHECK(bad == 0, "%d/%d semantic-corruption cases were not rejected as intended", bad, cases);
+}
+
 int main() {
     struct T { const char* name; std::function<void()> fn; };
     const T tests[] = {
@@ -820,6 +1031,8 @@ int main() {
         {"payload_corruption_detected", test_payload_corruption_detected},
         {"ctor_validates_params", test_ctor_validates_params},
         {"unbuilt_roundtrip_boundary", test_unbuilt_roundtrip_boundary},
+        {"checksum_helper_matches_library", test_checksum_helper_matches_library},
+        {"load_semantic_checks_behind_valid_checksum", test_load_semantic_checks_behind_valid_checksum},
     };
     int failed_tests = 0;
     for (const auto& t : tests) {

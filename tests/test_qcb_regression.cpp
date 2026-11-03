@@ -20,6 +20,10 @@
 //   into <scratch>/tests; cmake -S <scratch> -B <b> -DAF_SQ4=ON -DAF_SQ8=ON -DAF_FP16_BEAM=ON ...;
 //   cmake --build <b> --target test_qcb_regression -j4; <b>/tests/test_qcb_regression --gen golden
 // --gen builds every index twice and refuses to write unless both runs are bit-identical.
+// Regenerated 2026-11-04 at merge ae5096c (T05b): the float_to_fp16 fix changes stored fp16 data of
+// newly built indexes, so the existing-mode outputs legitimately moved. The golden still passed at the
+// pre-T05b mission HEAD 288c56b, so the change is attributable to T05b alone. When a later commit
+// intentionally changes existing-mode outputs, regenerate the same way and record why here.
 // SQ2 note: with AF_SQ2=OFF, BeamMode::SQ2 falls through to the coarse-RPQ batch beam (+ implicit rerank),
 // the path the QCB change sits next to — deliberately covered.
 #include "qcb_test_common.hpp"

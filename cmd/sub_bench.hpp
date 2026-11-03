@@ -215,12 +215,12 @@ inline int run_bench(int argc, char** argv) {
         "  nq=%d  D=%d  D_eff=%d  k=%d  n_probe=%d  ef=%d"
         "  ncs=%d  psm=%d  crinn=%d  rpqgm=%.2f  eps=%.2f  teps=%.2f  beam=%s"
         "  apr=%.2f  srg=%.2f  feef=%.2f  fgf=%.2f  nbrchunk=%d  scan_reorder=%d"
-        "  aeft=%.2f  aefx=%d  threads=%d\n",
+        "  aeft=%.2f  aefx=%d  re=%d  threads=%d\n",
         nq, D, D_eff, k, n_probe, ef, n_cluster_seeds, presort_seed_mult,
         crinn, beam_rpq_gate_margin, term_eps_fp16, term_eps, beam_mode_str.c_str(),
         adaptive_probe_ratio, seed_rpq_gate,
         fp16_early_exit_factor, finger_gate_factor, nbr_chunk, scan_reorder,
-        adaptive_ef_threshold, adaptive_ef_extended, n_threads);
+        adaptive_ef_threshold, adaptive_ef_extended, result_expansion, n_threads);
 
     std::vector<std::vector<float>> queries(nq, std::vector<float>(D_eff, 0.f));
     for (int qi = 0; qi < nq; ++qi) {

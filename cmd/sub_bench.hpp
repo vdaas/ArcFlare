@@ -79,7 +79,8 @@ inline int run_bench(int argc, char** argv) {
             " [fp16_early_exit_factor=-1.0] [finger_gate_factor=-1.0]"
             " [weighted_seed_budget=0] [nbr_chunk=-1] [scan_reorder=-1]"
             " [rpq_m_retrain=0] [avq_threshold=-1] [enable_soar=0]"
-            " [term_eps=-1.0] [adaptive_ef_threshold=-1.0] [adaptive_ef_extended=0]\n",
+            " [term_eps=-1.0] [adaptive_ef_threshold=-1.0] [adaptive_ef_extended=0]"
+            " [result_expansion=0]\n",
             argv[0]);
         return 1;
     }
@@ -118,6 +119,8 @@ inline int run_bench(int argc, char** argv) {
     // to adaptive_ef_extended before the main beam loop starts. -1.0/0 = disabled (no-op).
     float adaptive_ef_threshold    = (argc > 24) ? std::stof(argv[24]) : -1.0f;
     int   adaptive_ef_extended     = (argc > 25) ? std::stoi(argv[25]) : 0;
+    // beam_mode=rpq only: final fp16 rerank pool = result_expansion x k (0 = default 10).
+    int   result_expansion         = (argc > 26) ? std::stoi(argv[26]) : 0;
 
     // Contention mode: measured thread on the first allowed core, N background threads on the
     // next N allowed cores (honors an outer taskset/cgroup mask).
@@ -183,6 +186,8 @@ inline int run_bench(int argc, char** argv) {
     else if (beam_mode_str == "sq8")  params.beam_mode = ArcFlare::BeamMode::SQ8;
     else if (beam_mode_str == "sq4")  params.beam_mode = ArcFlare::BeamMode::SQ4;
     else if (beam_mode_str == "sq2")  params.beam_mode = ArcFlare::BeamMode::SQ2;
+    else if (beam_mode_str == "rpq")  params.beam_mode = ArcFlare::BeamMode::RPQ;  // QCB (RoutingPQ-only beam)
+    params.result_expansion = result_expansion;  // read only by beam_mode=rpq
     // Round-5C forced per-query prefetch depths (b) — isolate the po/pl effect on one binary.
     if (cli_beam_pfah > 0) params.beam_pfah = cli_beam_pfah;
     if (cli_seed_pfah > 0) params.seed_pfah = cli_seed_pfah;
@@ -210,12 +215,12 @@ inline int run_bench(int argc, char** argv) {
         "  nq=%d  D=%d  D_eff=%d  k=%d  n_probe=%d  ef=%d"
         "  ncs=%d  psm=%d  crinn=%d  rpqgm=%.2f  eps=%.2f  teps=%.2f  beam=%s"
         "  apr=%.2f  srg=%.2f  feef=%.2f  fgf=%.2f  nbrchunk=%d  scan_reorder=%d"
-        "  aeft=%.2f  aefx=%d  threads=%d\n",
+        "  aeft=%.2f  aefx=%d  re=%d  threads=%d\n",
         nq, D, D_eff, k, n_probe, ef, n_cluster_seeds, presort_seed_mult,
         crinn, beam_rpq_gate_margin, term_eps_fp16, term_eps, beam_mode_str.c_str(),
         adaptive_probe_ratio, seed_rpq_gate,
         fp16_early_exit_factor, finger_gate_factor, nbr_chunk, scan_reorder,
-        adaptive_ef_threshold, adaptive_ef_extended, n_threads);
+        adaptive_ef_threshold, adaptive_ef_extended, result_expansion, n_threads);
 
     std::vector<std::vector<float>> queries(nq, std::vector<float>(D_eff, 0.f));
     for (int qi = 0; qi < nq; ++qi) {

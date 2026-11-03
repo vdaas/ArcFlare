@@ -69,6 +69,12 @@ typedef struct {
     // existing callers using arcflare_params_default() + field-name assignment, or Go/Rust
     // bindings that build this struct via keyed/explicit-field construction, are unaffected.
     int   scan_reorder;
+
+    // QCB (appended for the same ABI reason as scan_reorder). beam_mode: 0=auto (default),
+    // 1=fp16, 2=sq8, 3=sq4, 4=sq2, 5=rpq (RoutingPQ-only beam, then fp16 rerank of the top
+    // result_expansion*k). result_expansion is read only when beam_mode==5; 0 = default (10).
+    int   beam_mode;
+    int   result_expansion;
 } ArcFlare_SearchParams;
 
 ArcFlare_SearchParams arcflare_params_default(void);

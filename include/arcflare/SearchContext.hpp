@@ -193,6 +193,16 @@ enum class BeamMode : uint8_t {
     SQ8  = 2,  // SQ8 asymmetric beam   — 2× less bandwidth, L2 + Angular
     SQ4  = 3,  // SQ4 4-bit nibble beam — 4× less bandwidth, L2 + Angular
     SQ2  = 4,  // SQ2 2-bit beam        — 8× less bandwidth, routing_pq_m ≥ 32
+    // QCB (quantized-complete beam): traversal uses ONLY RoutingPQ 4-bit neighbor-block distances.
+    // No exact fp16 distance, implicit rerank, or fp16 gate inside the beam; the top
+    // result_expansion×k pool entries are fp16-reranked once after termination. Opt-in only
+    // (never chosen by Auto); needs a RoutingPQ index (without one a one-time stderr warning is printed and
+    // the default beam runs). Accuracy is tuned via routing_pq_m.
+    // Exceptions to "no exact distance in the beam": (1) online-inserted overflow backlinks are still pushed
+    // with exact fp16 (they have no RoutingPQ entry; zero cost on a static index); (2) rerank_sq8 > 0 is NOT
+    // gated off for rpq: it still SQ8-rescores and prefilters the pool to rerank_sq8 entries BEFORE the final
+    // fp16 rerank, so leave it 0 with rpq.
+    RPQ  = 5,
 };
 
 struct SearchParameters {
@@ -324,6 +334,9 @@ struct SearchParameters {
     int   sq2_pfah    = 0;   // SQ2 beam node-ahead                     (constexpr default 48)
     int   scan_pf_dist= 0;   // scan_tier partition block-ahead (po)    (constexpr default 12)
     int   beam_pl     = 0;   // fp16 beam cachelines/vec SW-prefetched  (0 = full vector, default)
+    // beam_mode=RPQ only (never read otherwise): final fp16 rerank pool = result_expansion × k.
+    // 0 = default (10). An explicit rerank_n > 0 takes precedence.
+    int   result_expansion = 0;
 };
 
 // Round-5C: memory-only tuned prefetch depths (NO index-format change; held in a
@@ -371,7 +384,26 @@ struct PrefetchTuneResult {
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
+// term_eps stop rule on the beam pool's own distances: stop when the frontier distance dx exceeds
+// (1+eps)*d_k, coeff = 1+eps. Under beam_mode=rpq the pool holds RoutingPQ estimates, which can be <= 0 in
+// IP-LUT mode (quantization noise on near-duplicates); there (1+eps)*d_k inverts and an unguarded rule would
+// stop at the first node. So for rpq the rule only applies while d_k > 0. Non-rpq: exactly `dx > coeff*d_k`.
+inline bool pool_eps_stop(float dx, float coeff, float d_k, bool rpq) {
+    return (!rpq || d_k > 0.0f) && dx > coeff * d_k;
+}
+#define AF_HAS_POOL_EPS_STOP 1   // feature probe for tests
+
+// Per-query counters of the most recent search() on a SearchContext (overwritten every call; 0 on paths that
+// do not reach the beam, e.g. scan_tier). Used by the QCB tests; cheap enough to stay always on.
+struct SearchStats {
+    uint64_t exact_trav   = 0;   // exact fp16 vectors scored from query start up to the end of the beam
+    uint64_t exact_rerank = 0;   // exact fp16 vectors scored by the final rerank / expansion stage
+    uint64_t visits       = 0;   // nodes expanded by the beam
+    uint64_t pool         = 0;   // candidates in `results` when the final rerank pool was selected
+};
+
 struct SearchContext {
+    SearchStats stats;
     // Query vector buffers
     std::vector<float>  q_normalized;        // L2-normalized query (Angular metric)
     std::vector<float>  q_padded;            // query zero-padded to rotation dimension

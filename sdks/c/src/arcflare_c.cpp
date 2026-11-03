@@ -77,6 +77,10 @@ static ArcFlare::SearchParameters to_cpp(const ArcFlare_SearchParams& p) {
     sp.adaptive_ef_extended = p.adaptive_ef_extended;
     sp.angular_expand_n     = p.angular_expand_n;
     sp.scan_reorder         = p.scan_reorder;
+    // API boundary: unknown values fall back to Auto instead of an out-of-range enum.
+    if (p.beam_mode >= 0 && p.beam_mode <= static_cast<int>(ArcFlare::BeamMode::RPQ))
+        sp.beam_mode = static_cast<ArcFlare::BeamMode>(p.beam_mode);
+    sp.result_expansion     = p.result_expansion;
     return sp;
 }
 
@@ -108,6 +112,8 @@ ArcFlare_SearchParams arcflare_params_default(void) {
     p.adaptive_ef_extended  = 0;
     p.angular_expand_n      = 0;
     p.scan_reorder          = -1;
+    p.beam_mode             = 0;
+    p.result_expansion      = 0;
     return p;
 }
 

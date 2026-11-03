@@ -165,7 +165,7 @@ int main() {
         ad.adaptive_ef_extended = 200;
         check("adaptive_ef", warm, *legacy, wq, tq, DW, DT, ad);
 
-        for (BeamMode m : {BeamMode::FP16, BeamMode::SQ8, BeamMode::SQ4, BeamMode::SQ2}) {
+        for (BeamMode m : {BeamMode::FP16, BeamMode::SQ8, BeamMode::SQ4, BeamMode::SQ2, BeamMode::RPQ}) {
             SearchParameters bm = feef;
             bm.beam_mode = m;
             bm.adaptive_ef_threshold = 0.0f;

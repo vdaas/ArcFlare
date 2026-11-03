@@ -31,6 +31,10 @@ foreach(TEST_SRC
     test_search_ctx_reuse
     test_set_index
     test_assert_active
+    test_qcb_regression
+    test_qcb_invariance
+    test_qcb_stats
+    test_qcb_rpq
     gen_sq4sq2
     graft_hnsw_graph
 )
@@ -47,6 +51,15 @@ foreach(TEST_SRC
             # Release adds -DNDEBUG globally, which would turn every assert() in a test into a no-op.
             # Per-target so it never reaches the arcflare library; test_assert_active enforces it.
             target_compile_options(${TEST_SRC} PRIVATE -UNDEBUG)
+        endif()
+        if(TEST_SRC STREQUAL "test_qcb_regression")
+            # Golden path is compiled in (not argv): the CI SDE runner executes `.command[0]` only.
+            # Exit 77 = golden recorded under another build fingerprint -> SKIP (see the test header).
+            target_compile_definitions(${TEST_SRC} PRIVATE
+                QCB_GOLDEN_PATH="${CMAKE_CURRENT_SOURCE_DIR}/golden/qcb_regression.golden")
+            add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
+            set_tests_properties(${TEST_SRC} PROPERTIES SKIP_RETURN_CODE 77)
+        elseif(TEST_SRC MATCHES "^test_")
             add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
         endif()
     endif()

@@ -4,6 +4,7 @@
 #include "arcflare/AnisoPQ.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -55,6 +56,26 @@ namespace { struct SearchProfiler { double seed=0,dabs=0,refine=0,expand=0,reran
 #endif
 
 namespace ArcFlare {
+
+// Exact-distance accounting for SearchContext::stats (used by the QCB tests to prove "no exact fp16 distance
+// during traversal; the final rerank scores exactly N vectors"). Every exact fp16 kernel call in this file is
+// routed through these counting wrappers by the macros below (kernel name -> wrapper), so these call sites are
+// counted wherever they move. Only the five kernels wrapped here are covered: a call to any other exact kernel
+// (e.g. ip_f32_fp16_4x/_8x, l2_sq_f32_fp16_8x_thresh) must be added to the wrapper set. Cost: one thread_local
+// increment per call; results are untouched.
+namespace {
+thread_local uint64_t g_exact_n = 0;   // vectors scored by exact fp16 kernels on this thread
+template <class... A> inline float cnt_l2_fp16(A... a)        { ++g_exact_n;     return l2_sq_f32_fp16(a...); }
+template <class... A> inline float cnt_l2_fp16_thresh(A... a) { ++g_exact_n;     return l2_sq_f32_fp16_thresh(a...); }
+template <class... A> inline float cnt_ip_fp16(A... a)        { ++g_exact_n;     return ip_f32_fp16(a...); }
+template <class... A> inline void  cnt_l2_fp16_4x(A... a)     { g_exact_n += 4;  l2_sq_f32_fp16_4x(a...); }
+template <class... A> inline void  cnt_l2_fp16_8x(A... a)     { g_exact_n += 8;  l2_sq_f32_fp16_8x(a...); }
+}  // namespace
+#define l2_sq_f32_fp16        cnt_l2_fp16
+#define l2_sq_f32_fp16_thresh cnt_l2_fp16_thresh
+#define ip_f32_fp16           cnt_ip_fp16
+#define l2_sq_f32_fp16_4x     cnt_l2_fp16_4x
+#define l2_sq_f32_fp16_8x     cnt_l2_fp16_8x
 
 // ---------------------------------------------------------------------------
 // SearchConfig: process-wide search tuning resolved once from AF_* env vars.
@@ -1765,6 +1786,7 @@ PrefetchTuneResult ArcFlareIndex::optimizePrefetch(
             case BeamMode::SQ8:  ax_sq8  = true; break;
             case BeamMode::SQ4:  ax_sq4  = true; break;
             case BeamMode::SQ2:  ax_sq2  = true; break;
+            case BeamMode::RPQ:  break;                       // QCB: no per-axis prefetch tuning
             case BeamMode::Auto:
             default:
                 // Mirror search()'s Auto preference: fp16 first, then sq8.
@@ -1870,6 +1892,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     float gamma_term    = params.gamma_term;
     int   rerank_factor = params.rerank_factor;
     int   max_visits    = params.max_visits;
+    const uint64_t exact_n0 = g_exact_n;
+    ctx.stats = {};
 
     if (!has_multi_tier_)
         throw std::runtime_error("search: call buildIndex() first");
@@ -1910,7 +1934,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                                (params.beam_mode == BeamMode::FP16 ||
                                 params.beam_mode == BeamMode::Auto);
     // SQ8 hybrid: tier-2 ADC seeding when SQ8 is the active beam mode.
-    const bool use_sq8_e     = use_batch_e && can_sq8 && !use_fp16_beam;
+    // QCB (RPQ) skips the tier-2/SQ8 residual state like the plain coarse path: it never reads it.
+    const bool use_sq8_e     = use_batch_e && can_sq8 && !use_fp16_beam &&
+                               params.beam_mode != BeamMode::RPQ;
 
     // --- Phase 1: Query setup ---
     // Angular: L2-normalize so inner products equal cosines.
@@ -2195,6 +2221,15 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_sq2_beam = use_batch && can_sq2 &&
                               (params.beam_mode == BeamMode::SQ2 ||
                                (params.beam_mode == BeamMode::Auto && !use_fp16_beam && !use_sq8 && !use_sq4_beam));
+    // QCB: RoutingPQ-only traversal (see BeamMode::RPQ). The other use_* flags are all false for it
+    // (their beam_mode/Auto conditions exclude RPQ), so the coarse RPQ block-scoring branch runs.
+    const bool use_rpq_beam = use_batch && params.beam_mode == BeamMode::RPQ;
+    if (params.beam_mode == BeamMode::RPQ && !use_batch) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            std::fprintf(stderr, "[arcflare] beam_mode=rpq requested but the index has no RoutingPQ batch path; "
+                                 "falling back to the default beam\n");
+    }
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
     const bool need_sq8_q = (use_sq8 || use_sq4_beam || use_sq2_beam ||
                               (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();
@@ -2228,8 +2263,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // (SQ4/SQ8/coarse). fp16 batch already stores exact distances (its end-rerank is a no-op),
     // so implicit is redundant there. Requires an fp16 store. Declared at function scope because
     // both the batch beam loop and the post_dabs rerank block read it.
+    // QCB never computes exact distances during traversal, so implicit rerank is off for it.
     const bool implicit_active = params.implicit_rerank && use_batch && !use_fp16_beam
-                                 && !raw_flat_.empty();
+                                 && !use_rpq_beam && !raw_flat_.empty();
 
     AF_ADD(setup);
 
@@ -3195,7 +3231,8 @@ seeds_done:
             ? params.crinn_no_improve_limit
             : std::max(1, lp.ef_ * 2 / 3);  // CRINN-style: 2/3 of ef; uses lp.ef_ to respect adaptive_ef extension
         const float term_eps_fp16 = params.term_eps_fp16;
-        const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
+        const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !use_rpq_beam &&
+                                   !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
         // Compute the visited node's exact fp16 distance once when either the fp16 gate
         // (term_eps_fp16) or implicit rerank (function-scope implicit_active) needs it.
@@ -3204,7 +3241,7 @@ seeds_done:
         while (lp.has_next()) {
             float dx = lp.data_[lp.cur_].dist;
             if (term_eps >= 0.0f && lp.size_ >= k_out &&
-                dx > term_coeff_cur * lp.data_[k_out - 1].dist)
+                pool_eps_stop(dx, term_coeff_cur, lp.data_[k_out - 1].dist, use_rpq_beam))
                 break;
             uint32_t frontier_id = BeamPool::rawid(lp.data_[lp.cur_].id);
             float dxf = 0.f;
@@ -4477,6 +4514,8 @@ seeds_done:
     AF_ADD(dabs);
 
 post_dabs:
+    ctx.stats.exact_trav = g_exact_n - exact_n0;   // exact fp16 vectors scored before the final rerank
+    ctx.stats.visits     = n_visits;
 
     if (rerank_factor < 0) {
         const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());
@@ -4523,6 +4562,10 @@ post_dabs:
     }
     const int rerank_n_env = params.rerank_n;
     if (use_batch && rerank_n_env > 0) refine_n = static_cast<size_t>(rerank_n_env);
+    else if (use_rpq_beam)   // QCB: rerank the top result_expansion x k pool entries (default 10)
+        refine_n = static_cast<size_t>(params.result_expansion > 0 ? params.result_expansion : 10) *
+                   static_cast<size_t>(k_out);
+    ctx.stats.pool = results.size();
     if (results.size() > refine_n) {
         std::nth_element(results.begin(), results.begin() + refine_n, results.end());
         results.resize(refine_n);
@@ -4544,7 +4587,8 @@ post_dabs:
         const size_t default_expand = (lp_ef < 100)
             ? static_cast<size_t>(lp_ef / 2 + 1)
             : 200;
-        const size_t EXPAND_N = is_angular_
+        // QCB skips the angular post-beam expansion (extra coarse traversal) unless explicitly requested.
+        const size_t EXPAND_N = (is_angular_ && !(use_rpq_beam && params.angular_expand_n == 0))
             ? (params.angular_expand_n > 0
                ? static_cast<size_t>(params.angular_expand_n)
                : default_expand)
@@ -4856,6 +4900,7 @@ post_dabs:
 #ifdef AF_PROFILE
     ++g_profiler.n;
 #endif
+    ctx.stats.exact_rerank = g_exact_n - exact_n0 - ctx.stats.exact_trav;
     return final_results;
 }
 

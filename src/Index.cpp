@@ -2267,7 +2267,11 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // graph-only entry from 32 distributed entry_points_ cannot route to true NNs
     // across cluster boundaries (recall stalls at ~0.015 even at ef=5000).
     // The d_eff<=48 auto-bypass was removed: IVF centroid routing is required for recall.
-    const bool graph_entry = (params.n_probe < 0);
+    // graph_entry scores seeds with coarse_dist() == routingPQDist(), which reads
+    // routing_pq_codes_ — empty when the RoutingPQ sidecars are absent (e.g. missing at
+    // loadMultiTier), so without RoutingPQ fall back to the standard cluster seeding
+    // below (n_probe < 0 then resolves to the default probe count, like n_probe == 0).
+    const bool graph_entry = (params.n_probe < 0) && hasRoutingPQ();
     if (graph_entry) {
         auto& scored = ctx.scored;
         scored.clear();

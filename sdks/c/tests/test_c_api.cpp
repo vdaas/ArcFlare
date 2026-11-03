@@ -2,6 +2,9 @@
 // Smoke test for the ArcFlare C ABI.
 // Exercises the full insert → search → save/load → remove flow.
 
+#ifdef NDEBUG
+#error "tests must be built with assert enabled (-UNDEBUG); see sdks/c/CMakeLists.txt"
+#endif
 #include "arcflare_c.h"
 #include <algorithm>
 #include <cstdio>

@@ -29,6 +29,7 @@ foreach(TEST_SRC
     test_scantier_batch_order_independence
     test_search_ctx_reuse
     test_set_index
+    test_assert_active
     gen_sq4sq2
     graft_hnsw_graph
 )
@@ -42,14 +43,13 @@ foreach(TEST_SRC
         # Only self-contained test_* binaries are CTest cases; bench_*/gen_*/
         # graft_* tools need datasets or arguments.
         if(TEST_SRC MATCHES "^test_")
+            # Release adds -DNDEBUG globally, which would turn every assert() in a test into a no-op.
+            # Per-target so it never reaches the arcflare library; test_assert_active enforces it.
+            target_compile_options(${TEST_SRC} PRIVATE -UNDEBUG)
             add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
         endif()
     endif()
 endforeach()
-
-# Guard: assert() in test sources is a no-op under -DNDEBUG (Release); see script header.
-add_test(NAME check_no_assert
-         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/check_no_assert.sh" "${PROJECT_SOURCE_DIR}")
 
 # HDF5-dependent targets
 find_package(HDF5 QUIET COMPONENTS C)
@@ -89,6 +89,7 @@ if(HDF5_FOUND)
             # test_fvecs_io / test_recall_annb are self-contained (no dataset);
             # the rest are benchmark tools needing HDF5 data files.
             if(HDF5_SRC MATCHES "^test_")
+                target_compile_options(${HDF5_SRC} PRIVATE -UNDEBUG)
                 add_test(NAME ${HDF5_SRC} COMMAND ${HDF5_SRC})
             endif()
         endif()

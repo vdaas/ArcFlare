@@ -8,7 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <fcntl.h>
 #include <filesystem>
+#include <unistd.h>
 #include <fstream>
 #include <functional>
 #include <new>
@@ -612,27 +615,52 @@ struct Hdr {
 static_assert(sizeof(Hdr) == 64, "on-disk header layout (tests/test_set_index.cpp patches fields by offset)");
 }  // namespace
 
+// Writes to a per-call unique temp file in the target directory (concurrent savers, e.g.
+// ann-benchmarks --parallelism sharing a cache dir, must never share a temp name), fsyncs it, then
+// renames over setindex.bin: readers see either the old or the new complete file.
 void SetIndex::save(const std::string& dir) const {
     const Impl& I = *impl_;
     namespace fs = std::filesystem;
     fs::create_directories(dir);
     const fs::path final_path = fs::path(dir) / "setindex.bin";
-    const fs::path tmp_path = fs::path(dir) / "setindex.bin.tmp";
-    {
-        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!f) throw std::runtime_error("SetIndex::save: cannot open file in " + dir);
-        Hdr h;
-        h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.pad32 = 0;
-        h.alpha = I.p.alpha; h.seed = I.p.seed; h.nnz = I.n ? I.off[I.n] : 0; h.n = I.n; h.medoid = I.medoid;
-        h.n_landmark = I.p.n_landmark; h.n_lm_stored = (uint32_t)I.landmarks.size();
-        f.write((const char*)&h, sizeof h);
-        f.write((const char*)I.off.data(), (std::streamsize)(I.off.size() * 8));
-        f.write((const char*)I.items.data(), (std::streamsize)(h.nnz * 4));
-        f.write((const char*)I.adj.data(), (std::streamsize)(I.adj.size() * 4));
-        f.write((const char*)I.landmarks.data(), (std::streamsize)(I.landmarks.size() * 4));
-        f.flush();
-        if (!f) { std::error_code ec; fs::remove(tmp_path, ec); throw std::runtime_error("SetIndex::save: write failed"); }
+    static std::atomic<uint64_t> seq{0};
+    fs::path tmp_path;
+    int fd = -1;
+    for (int attempt = 0; fd < 0 && attempt < 1000; ++attempt) {  // O_EXCL: a stale name just retries
+        tmp_path = fs::path(dir) / ("setindex.bin.tmp." + std::to_string(::getpid()) + "." + std::to_string(seq.fetch_add(1)));
+        fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0 && errno != EEXIST) break;
     }
+    if (fd < 0) throw std::runtime_error("SetIndex::save: cannot create temp file in " + dir + ": " + std::strerror(errno));
+    auto fail = [&](const std::string& why) {
+        const int e = errno;
+        if (fd >= 0) ::close(fd);
+        std::error_code ec;
+        fs::remove(tmp_path, ec);  // our own unique temp only
+        throw std::runtime_error("SetIndex::save: " + why + ": " + std::strerror(e));
+    };
+    auto writeAll = [&](const void* p, size_t len) {
+        const char* c = (const char*)p;
+        while (len) {
+            const ssize_t w = ::write(fd, c, len);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) fail("write failed");
+            c += w; len -= (size_t)w;
+        }
+    };
+    Hdr h;
+    h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.pad32 = 0;
+    h.alpha = I.p.alpha; h.seed = I.p.seed; h.nnz = I.n ? I.off[I.n] : 0; h.n = I.n; h.medoid = I.medoid;
+    h.n_landmark = I.p.n_landmark; h.n_lm_stored = (uint32_t)I.landmarks.size();
+    writeAll(&h, sizeof h);
+    if (I.off.empty()) { const uint64_t zero = 0; writeAll(&zero, sizeof zero); }  // never built: off = {0}, as load() expects (n+1) words
+    else writeAll(I.off.data(), I.off.size() * 8);
+    writeAll(I.items.data(), (size_t)h.nnz * 4);
+    writeAll(I.adj.data(), I.adj.size() * 4);
+    writeAll(I.landmarks.data(), I.landmarks.size() * 4);
+    if (::fsync(fd) != 0) fail("fsync failed");
+    if (::close(fd) != 0) { fd = -1; fail("close failed"); }
+    fd = -1;
     std::error_code ec;
     fs::rename(tmp_path, final_path, ec);  // atomic replace on POSIX (same directory)
     if (ec) { std::error_code ec2; fs::remove(tmp_path, ec2); throw std::runtime_error("SetIndex::save: rename failed: " + ec.message()); }
@@ -642,11 +670,14 @@ void SetIndex::save(const std::string& dir) const {
 void SetIndex::load(const std::string& dir) {
     namespace fs = std::filesystem;
     const fs::path path = fs::path(dir) / "setindex.bin";
-    std::error_code ec;
-    const uint64_t fsize = fs::file_size(path, ec);
-    if (ec) throw std::runtime_error("SetIndex::load: cannot stat setindex.bin in " + dir);
-    std::ifstream f(path, std::ios::binary);
+    // Open first and size the same open file: stat-then-open would race a concurrent save()'s
+    // rename and pair one file's size with another's contents.
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("SetIndex::load: cannot open setindex.bin in " + dir);
+    const std::streamoff end = f.tellg();
+    if (end < 0) throw std::runtime_error("SetIndex::load: cannot size setindex.bin in " + dir);
+    const uint64_t fsize = (uint64_t)end;
+    f.seekg(0);
     if (fsize < sizeof(Hdr)) throw std::runtime_error("SetIndex::load: file shorter than the header");
     Hdr h;
     f.read((char*)&h, sizeof h);
@@ -655,7 +686,7 @@ void SetIndex::load(const std::string& dir) {
     if (h.nn_k == 0) throw std::runtime_error("SetIndex::load: bad nn_k");
     if (h.sig_bits != 0 && (h.sig_bits % 64 != 0 || h.sig_bits > 1024)) throw std::runtime_error("SetIndex::load: bad sig_bits");
     if (h.n >= kNone) throw std::runtime_error("SetIndex::load: bad n");
-    if (h.n_lm_stored > h.n) throw std::runtime_error("SetIndex::load: bad landmark count");
+    if (h.n_lm_stored > h.n || h.n_lm_stored > h.n_landmark) throw std::runtime_error("SetIndex::load: bad landmark count");
     if (h.medoid >= (h.n ? h.n : 1u)) throw std::runtime_error("SetIndex::load: medoid out of range");
     const unsigned __int128 expect = (unsigned __int128)sizeof(Hdr) + ((unsigned __int128)h.n + 1) * 8 +
                                      (unsigned __int128)h.nnz * 4 + (unsigned __int128)h.n * h.R * 4 +
@@ -679,6 +710,7 @@ void SetIndex::load(const std::string& dir) {
     if (L.off[0] != 0 || L.off[h.n] != h.nnz) throw std::runtime_error("SetIndex::load: inconsistent offsets");
     for (uint32_t i = 0; i < h.n; ++i) {
         if (L.off[i + 1] < L.off[i]) throw std::runtime_error("SetIndex::load: offsets not monotone");
+        if (L.off[i + 1] > h.nnz) throw std::runtime_error("SetIndex::load: offset beyond nnz");
         const uint32_t* r = L.items.data() + L.off[i];
         if (!std::is_sorted(r, r + (L.off[i + 1] - L.off[i]), std::less_equal<uint32_t>()))
             throw std::runtime_error("SetIndex::load: row not strictly ascending");

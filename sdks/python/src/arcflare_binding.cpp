@@ -418,7 +418,8 @@ public:
         if (offsets.data()[n] != items.size())
             throw std::invalid_argument("offsets[n] must equal len(items)");
         if (n > 0xFFFFFFFEull) throw std::invalid_argument("too many rows");
-        nb::gil_scoped_release rel;
+        // The GIL stays held: SetIndex::build() must not overlap search()/load() (SetIndex.hpp), and
+        // search()/load() run with the GIL, so holding it here serializes them with no extra lock.
         idx_->build(offsets.data(), items.data(), static_cast<uint32_t>(n), n_threads);  // strong guarantee
     }
 

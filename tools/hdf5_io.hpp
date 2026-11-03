@@ -135,3 +135,31 @@ inline double compute_recall_annb(const H5FloatDataset& train,
     }
     return total / nq;
 }
+
+/// Dataset metric for compute_recall_annb: true if angular. ann-benchmarks stores it as the root
+/// attribute "distance" ("angular"/"euclidean"); falls back to "metric", then to the file name,
+/// then to euclidean.
+inline bool h5_is_angular(const std::string& path) {
+    std::string m;
+    hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (file >= 0) {
+        for (const char* name : {"distance", "metric"}) {
+            if (!m.empty() || H5Aexists(file, name) <= 0) continue;
+            hid_t attr = H5Aopen(file, name, H5P_DEFAULT);
+            hid_t type = H5Aget_type(attr);
+            if (H5Tget_class(type) == H5T_STRING) {
+                if (H5Tis_variable_str(type) > 0) {
+                    char* p = nullptr;
+                    if (H5Aread(attr, type, &p) >= 0 && p) { m = p; H5free_memory(p); }
+                } else {
+                    std::vector<char> buf(H5Tget_size(type) + 1, '\0');
+                    if (H5Aread(attr, type, buf.data()) >= 0) m = buf.data();
+                }
+            }
+            H5Tclose(type); H5Aclose(attr);
+        }
+        H5Fclose(file);
+    }
+    if (m.empty()) m = path;
+    return m.find("angular") != std::string::npos || m.find("cosine") != std::string::npos;
+}

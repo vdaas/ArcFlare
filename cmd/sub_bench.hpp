@@ -11,6 +11,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <pthread.h>
+#include <sched.h>
 
 inline int run_bench(int argc, char** argv) {
     // Round-5C: pull `--` flags out of argv up front so the positional parsing below is
@@ -19,10 +21,13 @@ inline int run_bench(int argc, char** argv) {
     //   --beam-pfah=N          force fp16 beam node-ahead (per-query param, isolates po)
     //   --seed-pfah=N          force seeding fp16-rescore node-ahead
     //   --beam-pl=N            force fp16 beam cachelines/vec prefetched (0=full)
+    //   --contend=N            1T pinned measured run + N pinned background threads running the
+    //                          same search workload on other cores (emulates ann-benchmarks
+    //                          --parallelism); forces n_threads=1. Absent = unchanged behavior.
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, contend = 0;
     {
         bool arg_err = false;
         // Parse a `--key=<int>` flag. Any arg that *starts* with `--key` is claimed by this
@@ -56,6 +61,7 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--beam-pfah", cli_beam_pfah)) continue;
             else if (parse_int_flag(a, "--seed-pfah", cli_seed_pfah)) continue;
             else if (parse_int_flag(a, "--beam-pl",   cli_beam_pl))   continue;
+            else if (parse_int_flag(a, "--contend",   contend))       continue;
             argv[w++] = argv[r];
         }
         argc = w;
@@ -113,6 +119,35 @@ inline int run_bench(int argc, char** argv) {
     float adaptive_ef_threshold    = (argc > 24) ? std::stof(argv[24]) : -1.0f;
     int   adaptive_ef_extended     = (argc > 25) ? std::stoi(argv[25]) : 0;
 
+    // Contention mode: measured thread on the first allowed core, N background threads on the
+    // next N allowed cores (honors an outer taskset/cgroup mask).
+    std::vector<int> cont_cores;
+    if (contend < 0) { fprintf(stderr, "[error] --contend must be >= 0\n"); return 1; }
+    if (contend > 0) {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+            perror("sched_getaffinity"); return 1;
+        }
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &allowed)) cont_cores.push_back(c);
+        if ((int)cont_cores.size() < contend + 1) {
+            fprintf(stderr, "[error] --contend=%d needs %d allowed cores, have %zu\n",
+                    contend, contend + 1, cont_cores.size());
+            return 1;
+        }
+        if (n_threads != 1)
+            fprintf(stderr, "[warn] --contend forces n_threads=1 (was %d)\n", n_threads);
+        n_threads = 1;
+    }
+    auto pin_to_core = [](int core) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(core, &cs);
+        if (pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) != 0)
+            fprintf(stderr, "[warn] pthread_setaffinity_np(core %d) failed\n", core);
+    };
+
     fprintf(stderr, "[Load] ArcFlareIndex from: %s\n", idx_dir);
     ArcFlare::ArcFlareIndex idx =
         ArcFlare::ArcFlareIndex::load(std::string(idx_dir) + "/aqindex");
@@ -168,6 +203,7 @@ inline int run_bench(int argc, char** argv) {
     fprintf(stderr, "[Load] HDF5 from: %s\n", hdf5_path);
     H5FloatDataset test_ds = h5_read_float(hdf5_path, "test");
     H5IntDataset   gt_ds   = h5_read_int(hdf5_path, "neighbors");
+    H5FloatDataset gt_dist = h5_read_float(hdf5_path, "distances");
     const int nq = test_ds.n_rows;
     const int D  = test_ds.n_cols;
     fprintf(stderr,
@@ -226,9 +262,24 @@ inline int run_bench(int argc, char** argv) {
     std::vector<std::thread> threads;
     threads.reserve(n_threads);
 
+    std::atomic<bool> stop_bg{false};
+    std::vector<std::thread> bg;
+    for (int b = 0; b < contend; ++b) {
+        bg.emplace_back([&, b]() {
+            pin_to_core(cont_cores[1 + b]);
+            ArcFlare::SearchContext ctx;
+            // Stagger start offsets so background threads don't run in lock-step.
+            for (size_t i = (size_t)b * nq / contend; !stop_bg.load(std::memory_order_relaxed); ++i)
+                idx.search(queries[i % nq], params, ctx);
+        });
+    }
+    if (contend > 0)   // let the background load reach steady state before measuring
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
     const double t_start = now_us();
     for (int t = 0; t < n_threads; ++t) {
         threads.emplace_back([&]() {
+            if (contend > 0) pin_to_core(cont_cores[0]);
             ArcFlare::SearchContext ctx;
             for (;;) {
                 int qi = next_qi.fetch_add(1, std::memory_order_relaxed);
@@ -245,9 +296,15 @@ inline int run_bench(int argc, char** argv) {
     }
     for (auto& th : threads) th.join();
     const double elapsed_s = (now_us() - t_start) / 1e6;
+    stop_bg.store(true, std::memory_order_relaxed);
+    for (auto& th : bg) th.join();
 
     const double qps    = nq / elapsed_s;
     const double recall = compute_recall_k(gt_ds, results, k);
+    // ann-benchmarks-compatible recall (distance threshold). Loaded after timing: train is large.
+    H5FloatDataset train_ds = h5_read_float(hdf5_path, "train");
+    const double recall_annb = compute_recall_annb(train_ds, test_ds, gt_dist, results, k,
+                                                   h5_is_angular(hdf5_path));
     std::vector<double> lats = latencies;
     std::sort(lats.begin(), lats.end());
     const double p50 = lats[(size_t)(nq * 0.50)];
@@ -260,11 +317,13 @@ inline int run_bench(int argc, char** argv) {
            "  crinn=%d  rpqgm=%.2f  eps=%.2f  teps=%.2f  nbrchunk=%d  threads=%d\n",
            k, n_probe, ef, n_cluster_seeds, presort_seed_mult,
            crinn, beam_rpq_gate_margin, term_eps_fp16, term_eps, nbr_chunk, n_threads);
+    if (contend > 0) printf("Contend : contend=%d  measured_core=%d\n", contend, cont_cores[0]);
     printf("recall@%d  = %.4f%s\n", k, recall,
            recall >= 0.99 ? "  *** >=0.99 ***" : "");
     printf("agg_QPS   = %.0f\n", qps);
     printf("P50(us)   = %.1f\n", p50);
     printf("P99(us)   = %.1f\n", p99);
+    printf("recall_id = %.4f  recall_annb = %.4f\n", recall, recall_annb);
 
     return (recall >= 0.99) ? 0 : 1;
 }

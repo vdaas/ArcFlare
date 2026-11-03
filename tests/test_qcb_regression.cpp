@@ -22,8 +22,12 @@
 // --gen builds every index twice and refuses to write unless both runs are bit-identical.
 // Regenerated 2026-11-04 at merge ae5096c (T05b): the float_to_fp16 fix changes stored fp16 data of
 // newly built indexes, so the existing-mode outputs legitimately moved. The golden still passed at the
-// pre-T05b mission HEAD 288c56b, so the change is attributable to T05b alone. When a later commit
-// intentionally changes existing-mode outputs, regenerate the same way and record why here.
+// pre-T05b mission HEAD 288c56b, so the change is attributable to T05b alone.
+// Regenerated 2026-11-04 on top of a0da020 (T05e): insertBatch() now adds O(1) overflow backlinks (decision D5),
+// and the golden indexes are built through insertBatch, so their graphs (and the outputs of every graph-walking
+// mode) legitimately changed: 27/29 configs mismatched, only the graph-free scan_tier configs stayed identical.
+// The golden passed at a0da020 and failed only after the T05e commits (e47bb69 test, 9e01fcf fix).
+// When a later commit intentionally changes existing-mode outputs, regenerate the same way and record why here.
 // SQ2 note: with AF_SQ2=OFF, BeamMode::SQ2 falls through to the coarse-RPQ batch beam (+ implicit rerank),
 // the path the QCB change sits next to — deliberately covered.
 #include "qcb_test_common.hpp"

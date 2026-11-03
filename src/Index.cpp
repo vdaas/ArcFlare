@@ -652,14 +652,18 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
         }
     }
 
-    // Phase 4: commit new edges + bidirectional backlinks (exclusive lock).
-    // appendBatchEdges adds forward edges (new→existing); addBacklinksForBatch
-    // adds reverse edges (existing→new) to restore navigability, capped at
-    // max_edges per node (no re-prune — caller may run rebuildGraphSelf if needed).
+    // Phase 4: commit new edges + backlinks (exclusive lock).
+    // appendBatchEdges adds forward edges (new→existing). Each forward edge also gets a
+    // backlink (existing→new) via addOverflowEdge() — O(1) push_back, same as insert() — so
+    // new nodes have in-degree > 0 and are reachable. Do NOT use addBacklinksForBatch():
+    // it rebuilds the full N-node adjacency on every batch (O(N) per call). Overflow edges
+    // are folded into the CSR by consolidateOverflow() (buildMultiTier/rebuild/save).
     {
         std::unique_lock<std::shared_mutex> lock(graph_->mutex());
         graph_->appendBatchEdges(base_id, new_adj);
-        // graph_->addBacklinksForBatch(base_id, new_adj, prop_.max_edges);  // backlinks: disabled (degrades recall ceiling)
+        for (int i = 0; i < n; ++i)
+            for (uint32_t nbr : new_adj[i])
+                graph_->addOverflowEdge(nbr, base_id + static_cast<uint32_t>(i));
         entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     }
 }

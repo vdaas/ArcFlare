@@ -47,6 +47,10 @@ foreach(TEST_SRC
     endif()
 endforeach()
 
+# Guard: assert() in test sources is a no-op under -DNDEBUG (Release); see script header.
+add_test(NAME check_no_assert
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/check_no_assert.sh" "${PROJECT_SOURCE_DIR}")
+
 # HDF5-dependent targets
 find_package(HDF5 QUIET COMPONENTS C)
 if(NOT HDF5_FOUND)

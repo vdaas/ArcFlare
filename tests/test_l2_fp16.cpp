@@ -1,12 +1,20 @@
 // tests/arcflare/test_l2_fp16.cpp — fp32-query vs fp16-stored squared-L2 distance.
 #include "arcflare/SIMDUtils.hpp"
 #include "arcflare/VectorRecord.hpp"
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
 using namespace ArcFlare;
+// The assert macro is compiled away under -DNDEBUG (Release), so failures are counted explicitly.
+static int g_fail = 0;
+#define CHECK_REL(rel, what)                                                            \
+    do {                                                                                \
+        if (!((rel) < 1e-4f)) {                                                         \
+            ++g_fail;                                                                   \
+            std::fprintf(stderr, "  FAIL %s:%d: %s (rel=%.2e)\n", __FILE__, __LINE__, what, (double)(rel)); \
+        }                                                                               \
+    } while (0)
 int main() {
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> U(-1.f, 1.f);
@@ -19,7 +27,7 @@ int main() {
         float got = l2_sq_f32_fp16(a.data(), bh.data(), D);
         float rel = std::fabs(got-ref)/(ref+1e-9f);
         printf("l2_sq D=%4d ref=%.6f got=%.6f rel=%.2e\n", D, ref, got, rel);
-        assert(rel < 1e-4f && "l2_sq_f32_fp16 mismatch vs scalar reference");
+        CHECK_REL(rel, "l2_sq_f32_fp16 mismatch vs scalar reference");
     }
     // --- l2_sq_f32_fp16_8x ---
     for (int D : {64, 128, 256, 960}) {
@@ -40,7 +48,7 @@ int main() {
         for (int v = 0; v < 8; ++v) {
             float rel = std::fabs(got[v]-ref[v])/(ref[v]+1e-9f);
             printf("l2_sq_8x D=%4d v=%d ref=%.6f got=%.6f rel=%.2e\n", D, v, ref[v], got[v], rel);
-            assert(rel < 1e-4f && "l2_sq_f32_fp16_8x mismatch vs scalar reference");
+            CHECK_REL(rel, "l2_sq_f32_fp16_8x mismatch vs scalar reference");
         }
     }
     // --- ip_f32_fp16_8x ---
@@ -63,8 +71,9 @@ int main() {
             float denom = std::fabs(ref[v]) + 1e-9f;
             float rel = std::fabs(got[v]-ref[v])/denom;
             printf("ip_8x     D=%4d v=%d ref=%.6f got=%.6f rel=%.2e\n", D, v, ref[v], got[v], rel);
-            assert(rel < 1e-4f && "ip_f32_fp16_8x mismatch vs scalar reference");
+            CHECK_REL(rel, "ip_f32_fp16_8x mismatch vs scalar reference");
         }
     }
+    if (g_fail) { std::fprintf(stderr, "test_l2_fp16: FAIL (%d mismatches)\n", g_fail); return 1; }
     printf("test_l2_fp16: PASS\n"); return 0;
 }

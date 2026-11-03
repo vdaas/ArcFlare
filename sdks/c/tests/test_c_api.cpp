@@ -4,7 +4,6 @@
 
 #include "arcflare_c.h"
 #include <algorithm>
-#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +29,15 @@ static std::vector<float> make_data(int n, int dim, uint32_t seed) {
         if (_rc != 0) {                                                     \
             fprintf(stderr, "FAIL [%s:%d] %s → %d  err=%s\n",             \
                     __FILE__, __LINE__, #expr, _rc, arcflare_last_error()); \
+            return 1;                                                       \
+        }                                                                   \
+    } while (0)
+
+// The assert macro is compiled away under NDEBUG (Release); verify explicitly.
+#define CHECK_TRUE(cond)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            fprintf(stderr, "FAIL [%s:%d] %s\n", __FILE__, __LINE__, #cond); \
             return 1;                                                       \
         }                                                                   \
     } while (0)
@@ -64,8 +72,8 @@ int main() {
     CHECK(arcflare_build_from_data(idx, data.data(), N, /*n_threads=*/1, /*batch_size=*/0));
     CHECK(arcflare_build_multi_tier(idx, /*routing_pq_m=*/0));
 
-    assert(arcflare_size(idx) == static_cast<size_t>(N));
-    assert(arcflare_dim(idx) == DIM);
+    CHECK_TRUE(arcflare_size(idx) == static_cast<size_t>(N));
+    CHECK_TRUE(arcflare_dim(idx) == DIM);
     printf("    size=%zu  dim=%d  OK\n", arcflare_size(idx), arcflare_dim(idx));
 
     // ── 2. search (query = data[0], expect top-1 = ID 0, dist ≈ 0) ──────────
@@ -163,8 +171,8 @@ int main() {
     ArcFlare_Index* idx2 = nullptr;
     CHECK(arcflare_load(&idx2, save_dir));
     CHECK_PTR(idx2);
-    assert(arcflare_size(idx2) == static_cast<size_t>(N));
-    assert(arcflare_dim(idx2) == DIM);
+    CHECK_TRUE(arcflare_size(idx2) == static_cast<size_t>(N));
+    CHECK_TRUE(arcflare_dim(idx2) == DIM);
 
     std::vector<ArcFlare_SearchResult> results2(K);
     CHECK(arcflare_search(idx2, data.data(), &params, results2.data(), K));

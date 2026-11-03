@@ -125,6 +125,42 @@ int main() {
         CHECK(va == ids_dists(c), "term_eps_fp16 has no effect under beam_mode=rpq (no fp16 gate in beam)");
     }
 
+    // ---- (D) the rpq beam traverses with RoutingPQ block scores (not SQ4/SQ8 codes) -----------------
+    // Oracle: without AF_SQ2, beam_mode=SQ2 is not available and falls through to the pre-existing coarse
+    // RoutingPQ block-scoring branch (implicit rerank off => no exact distances). With rerank_factor=-1 both
+    // return the raw pool distances, so rpq must be bit-identical to that branch, and must differ from the
+    // SQ4/SQ8 beams (which this index has: hasSQ4/hasSQ8) -- otherwise routing rpq through them would pass.
+#ifndef AF_SQ2
+    for (MetricType metric : {MetricType::L2, MetricType::Angular}) {
+        auto idx2 = buildMT(clusteredVecs(6000, D, 42), D, 64, metric);
+        auto q2 = clusteredVecs(30, D, 99);
+        auto hashOf = [&](BeamMode m, bool rpqMode) {
+            SearchParameters p; p.k = K; p.ef = 128; p.n_cluster_probe = 8; p.rerank_factor = -1;
+            p.beam_mode = m; p.implicit_rerank = false;
+            if (rpqMode) setResultExpansion(p, 10);
+            SearchContext c; uint64_t h = 1469598103934665603ull;
+            for (auto& q : q2) for (auto& r : idx2.search(q, p, c)) {
+                uint32_t b; std::memcpy(&b, &r.distance, 4);
+                h = (h ^ r.id) * 1099511628211ull; h = (h ^ b) * 1099511628211ull;
+            }
+            return h;
+        };
+        const uint64_t hr = hashOf(kRPQ, true), hc = hashOf(BeamMode::SQ2, false);
+        const uint64_t h4 = hashOf(BeamMode::SQ4, false), h8 = hashOf(BeamMode::SQ8, false);
+        std::printf("[D] metric=%d rpq=%llx coarse-RPQ branch=%llx sq4=%llx sq8=%llx\n", (int)metric,
+                    (unsigned long long)hr, (unsigned long long)hc, (unsigned long long)h4, (unsigned long long)h8);
+        CHECK(hr == hc, "rpq pool distances are the RoutingPQ block-scoring branch's");
+#if defined(AF_SQ4)
+        CHECK(hr != h4, "rpq is not the SQ4 beam");
+#endif
+#if defined(AF_SQ8)
+        CHECK(hr != h8, "rpq is not the SQ8 beam");
+#endif
+    }
+#else
+    std::printf("[D] skipped: AF_SQ2 build has a real SQ2 beam, so the coarse-branch oracle is unavailable\n");
+#endif
+
     // ---- (C) D3 hook: term_eps in RPQ distance space ------------------------------
     {
         double last = -1.0;

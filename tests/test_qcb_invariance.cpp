@@ -4,7 +4,8 @@
 // scan_tier), on both an L2 and an Angular index, and with implicit rerank on and off (the off variants
 // exercise the explicit rerank_n / refine path that result_expansion would corrupt), the search output
 // (ids and distance bits) with result_expansion in {0, 1, 7, 1000} must be bit-identical to the output
-// with the field left at its default.
+// with the field left at its default. A second block repeats this on hard angular data with an early-stopped
+// beam, where the angular post-beam expansion decides the result (and asserts it is exercised).
 #include "qcb_test_common.hpp"
 
 #include <cstdio>
@@ -55,6 +56,36 @@ int main() {
                 }
                 std::printf("[%-7s %-9s implicit=%d] %s\n", mn, m.name, (int)implicit, bad ? "MISMATCH" : "identical for re in {0,1,7,1000}");
                 CHECK(bad == 0, "non-rpq output must not depend on result_expansion");
+            }
+        }
+    }
+    // ---- Hard angular data + early-stopped beam (term_eps=0, 4 seeds) ------------------------------------------
+    // On the clustered data above the angular post-beam expansion never changes the top-k, so a mutant that lets
+    // result_expansion switch the expansion off for non-rpq modes survived. Here the expansion DECIDES the result:
+    // angular_expand_n is left at its default, so the default expansion runs, and any dependence on
+    // result_expansion (e.g. skipping the expansion when re>0) changes the output.
+    {
+        auto idx = buildMT(gaussianVecs(4000, D, 43), D, 0, MetricType::Angular);
+        auto qg = gaussianVecs(NQ, D, 99);
+        for (const auto& m : modes) {
+            for (bool implicit : {true, false}) {
+                SearchParameters p;
+                p.k = K; p.ef = 64; p.n_cluster_probe = 8; p.term_eps = 0.0f; p.n_cluster_seeds = 4;
+                p.beam_mode = m.m; p.scan_reorder = m.scan; p.implicit_rerank = implicit;
+                const auto ref = run(idx, qg, p);
+                int bad = 0;
+                for (int re : {0, 1, 7, 1000}) { SearchParameters q = p; setResultExpansion(q, re); bad += run(idx, qg, q) != ref; }
+                std::printf("[Angular-hard %-9s implicit=%d] %s\n", m.name, (int)implicit, bad ? "MISMATCH" : "identical for re in {0,1,7,1000}");
+                CHECK(bad == 0, "non-rpq output must not depend on result_expansion (hard angular, early stop)");
+            }
+            // non-vacuity: in this setup the expansion really changes the output (explicit 1 vs 200 nodes)
+            if (m.scan < 0 && m.m != BeamMode::SQ8) {
+                SearchParameters p;
+                p.k = K; p.ef = 64; p.n_cluster_probe = 8; p.term_eps = 0.0f; p.n_cluster_seeds = 4; p.beam_mode = m.m;
+                SearchParameters a = p, b = p; a.angular_expand_n = 1; b.angular_expand_n = 200;
+                const bool alive = run(idx, qg, a) != run(idx, qg, b);
+                std::printf("[Angular-hard %-9s] expansion exercised: %s\n", m.name, alive ? "yes" : "NO (vacuous)");
+                CHECK(alive, "hard-angular early-stop config exercises the post-beam expansion (test is not vacuous)");
             }
         }
     }

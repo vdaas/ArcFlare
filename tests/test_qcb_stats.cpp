@@ -4,8 +4,10 @@
 //   (1) traversal exact calls == 0 under rpq, whatever implicit_rerank / term_eps_fp16 / term_eps say
 //   (2) final rerank scores exactly min(pool, result_expansion*k) vectors (default re=10; rerank_n wins)
 //   (3) term_eps changes the number of expanded nodes (visits) and is monotone in eps
-//   (4) the d_k<=0 guard: with exact-duplicate data the pool's k-th RPQ distance is exactly 0, where
-//       (1+eps)*d_k is 0 and an unguarded rule would stop at the first node with dx>0.
+//   (4) the d_k<=0 guard, tested on the pure rule pool_eps_stop() only: in AF_DIST_LUT builds RPQ distances are
+//       never <= 0, so the guard cannot be exercised through search(). A call site that passes rpq=false would
+//       therefore NOT be caught here (it is only observable in an AF_DIST_LUT=OFF build).
+//   (5) the non-rpq angular post-beam expansion stays alive; rpq skips it by default.
 // Counters are verified non-vacuous: the fp16 beam shows traversal exact calls > 0.
 #include "qcb_test_common.hpp"
 

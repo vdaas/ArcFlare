@@ -1,164 +1,264 @@
 name: AVX-512 SIMD Kernel Tests
 
+# Validates every ISA path the code compiles in:
+#   - avx512 job: -march=icelake-server build, all CTest cases, run natively when the
+#     runner CPU has every required AVX-512 feature, otherwise under Intel SDE (-icx).
+#   - avx2 job:   -march=haswell build (no AVX-512 codegen), all CTest cases.
+#
+# AVX-512 macros the code gates on (grep of include/ src/ tests/):
+#   __AVX512F__, __AVX512BW__, __AVX512VNNI__, __AVX512VBMI__ (RoutingPQ.hpp gpq4
+#   permutex2var_epi8 path + test_routing_pq_kernel), __AVX512VPOPCNTDQ__ (SignDistance.hpp).
+#   VL is required by icelake-server codegen; AVX2/FMA/F16C paths are covered by the avx2 job.
+
 on:
   push:
-    branches: [main, 'feat/simd-opt', 'feat/asym-sq4']
     paths:
-      - 'include/arcflare/AsymDist.hpp'
-      - 'include/arcflare/RoutingPQ.hpp'
-      - 'src/Index.cpp'
-      - 'tests/test_asym_dist.cpp'
-      - 'tests/test_routing_pq_kernel.cpp'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - 'tests/CMakeLists.txt'
       - '.github/workflows/avx512-simd-test.yml'
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
-      - 'include/arcflare/AsymDist.hpp'
-      - 'include/arcflare/RoutingPQ.hpp'
-      - 'src/Index.cpp'
-      - 'tests/test_asym_dist.cpp'
-      - 'tests/test_routing_pq_kernel.cpp'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - 'tests/CMakeLists.txt'
       - '.github/workflows/avx512-simd-test.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # ---------------------------------------------------------------------------
+  # Intel SDE pin (used only when the runner lacks native AVX-512).
+  #
+  # TODO(unverified): neither value below could be verified from an official source
+  # when this workflow was written (intel.com download pages return 403 to scripted
+  # clients). Until BOTH are filled in, the SDE fallback step FAILS CLOSED.
+  #   1. Open https://www.intel.com/content/www/us/en/download/684897/intel-software-development-emulator.html
+  #      in a browser, pick the Linux "sde-external-<ver>-lin.tar.xz" build and copy its
+  #      downloadmirror.intel.com URL into SDE_URL.
+  #   2. Download it once and run:  sha256sum sde-external-<ver>-lin.tar.xz
+  #      Compare with the checksum Intel prints on the download page (if shown), then
+  #      paste the 64-hex digest into SDE_SHA256.
+  #   3. Set SDE_VERSION to <ver> (it only namespaces the cache key).
+  # ---------------------------------------------------------------------------
+  SDE_VERSION: ''
+  SDE_URL: ''
+  SDE_SHA256: ''
+
 jobs:
-  avx512-simd-test:
-    name: AVX-512 SIMD kernel correctness
-    runs-on: ubuntu-latest
+  avx512:
+    name: AVX-512 icelake-server (${{ matrix.config }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: fp16-beam
+            cmake_args: ''
+          - config: sq4-sq8
+            cmake_args: '-DAF_SQ4=ON -DAF_SQ8=ON'
+    env:
+      BUILD_DIR: build-avx512
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      # ------------------------------------------------------------------ #
-      # CPU capability detection                                             #
-      # ------------------------------------------------------------------ #
-      - name: Detect CPU features
+      # Required: every ISA feature the icelake-server build can emit. Missing any one
+      # means native execution could SIGILL, so we fall back to SDE instead.
+      - name: Detect native AVX-512 support
         id: cpu
         run: |
-          echo "=== CPU model ==="
-          grep -m1 "model name" /proc/cpuinfo
-
-          echo ""
-          echo "=== AVX-512 flags ==="
-          FLAGS=$(grep -oP '(avx512[a-z0-9]*)' /proc/cpuinfo | sort -u | tr '\n' ' ')
-          echo "avx512_flags=$FLAGS"
-          echo "avx512_flags=$FLAGS" >> "$GITHUB_OUTPUT"
-
-          for f in avx512f avx512bw avx512vnni; do
-            if grep -qw "$f" /proc/cpuinfo; then
-              echo "$f: YES"
-              echo "has_${f/avx512/}=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "$f: NO"
-            fi
+          grep -m1 'model name' /proc/cpuinfo
+          REQUIRED="avx512f avx512dq avx512cd avx512bw avx512vl avx512ifma avx512vbmi avx512_vbmi2 avx512_vnni avx512_bitalg avx512_vpopcntdq gfni vaes vpclmulqdq"
+          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          MISSING=""
+          for f in $REQUIRED; do
+            case "$FLAGS" in *" $f "*) ;; *) MISSING="$MISSING $f" ;; esac
           done
+          if [ -z "$MISSING" ]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            echo "Native AVX-512: all required features present"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+            echo "Native AVX-512 unavailable, missing:$MISSING -> will run under Intel SDE"
+          fi
 
-      # ------------------------------------------------------------------ #
-      # Build                                                                #
-      # ------------------------------------------------------------------ #
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build \
-            libomp-dev
+          sudo apt-get install -y --no-install-recommends cmake ninja-build jq libhdf5-dev
 
-      - name: CMake configure (icelake-server)
+      - name: Configure (icelake-server, ${{ matrix.config }})
         run: |
-          cmake -S . -B build-avx512 -G Ninja \
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DARCFLARE_BUILD_TESTS=ON \
-            -DARCFLARE_MARCH=icelake-server
+            -DARCFLARE_MARCH=icelake-server \
+            ${{ matrix.cmake_args }}
 
-      - name: Build SIMD unit tests
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      # test_fvecs_io / test_recall_annb exist only when HDF5 is found; fail if they vanish.
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_fvecs_io|test_recall_annb' | grep -qx 2
+
+      # Dispatch evidence: icelake-server codegen must contain zmm instructions,
+      # otherwise the AVX-512 kernels were compiled out and this job proves nothing.
+      - name: Evidence - zmm instructions in built binaries
+        id: evidence
         run: |
-          cmake --build build-avx512 \
-            --target test_asym_dist test_routing_pq_kernel \
-            -- -j$(nproc)
+          set -euo pipefail
+          {
+            echo "### AVX-512 codegen evidence (${{ matrix.config }})"
+            echo '| binary | zmm lines |'
+            echo '|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for bin in "$BUILD_DIR/libarcflare.a" "$BUILD_DIR/tests/test_asym_dist" "$BUILD_DIR/tests/test_routing_pq_kernel" "$BUILD_DIR/tests/test_index"; do
+            n=$(objdump -d --no-show-raw-insn "$bin" | grep -c zmm || true)
+            echo "$bin: zmm=$n"
+            echo "| \`$(basename "$bin")\` | $n |" >> "$GITHUB_STEP_SUMMARY"
+            case "$bin" in
+              *test_asym_dist|*test_routing_pq_kernel)
+                if [ "$n" -eq 0 ]; then echo "::error::no zmm instructions in $bin; AVX-512 not generated"; exit 1; fi ;;
+            esac
+          done
+
+      - name: Run all tests natively (ctest)
+        if: steps.cpu.outputs.native == 'true'
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800
 
       # ------------------------------------------------------------------ #
-      # Compiler macro verification                                          #
+      # SDE fallback (runner CPU lacks native AVX-512)                       #
       # ------------------------------------------------------------------ #
-      - name: Verify compiler-detected SIMD macros
-        run: |
-          cat > /tmp/check_simd.cpp << 'EOF'
-          #if defined(__AVX512VNNI__)
-          #pragma message "CHECK: AVX512VNNI=ON"
-          #else
-          #pragma message "CHECK: AVX512VNNI=OFF"
-          #endif
-          #if defined(__AVX512BW__)
-          #pragma message "CHECK: AVX512BW=ON"
-          #else
-          #pragma message "CHECK: AVX512BW=OFF"
-          #endif
-          #if defined(__AVX2__)
-          #pragma message "CHECK: AVX2=ON"
-          #else
-          #pragma message "CHECK: AVX2=OFF"
-          #endif
-          int main() { return 0; }
-          EOF
-          g++ -march=icelake-server -O0 /tmp/check_simd.cpp -o /dev/null 2>&1 | grep "CHECK:"
+      - name: Restore SDE tarball cache
+        if: steps.cpu.outputs.native != 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: sde-cache
+          key: sde-${{ env.SDE_VERSION }}-${{ env.SDE_SHA256 }}
 
-      # ------------------------------------------------------------------ #
-      # Run tests                                                            #
-      # ------------------------------------------------------------------ #
-      - name: Run test_asym_dist (dot_q_sq4_asym_8x VNNI + AVX2 paths)
+      # Fails closed: the tarball is verified against the pinned sha256 on every run
+      # (including cache hits, since a cache entry is not trusted) before extraction.
+      - name: Install Intel SDE (pinned, checksum-verified)
+        if: steps.cpu.outputs.native != 'true'
         run: |
-          echo "=== test_asym_dist ==="
-          ./build-avx512/tests/test_asym_dist
-          echo "Exit code: $?"
+          set -euo pipefail
+          if [ -z "$SDE_URL" ] || ! printf '%s' "$SDE_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::SDE_URL / SDE_SHA256 are not pinned (see TODO at top of env:). Refusing to run unverified SDE."
+            exit 1
+          fi
+          mkdir -p sde-cache
+          TARBALL=sde-cache/sde.tar.xz
+          verify() { echo "$SDE_SHA256  $TARBALL" | sha256sum -c -; }
+          if [ ! -f "$TARBALL" ] || ! verify; then
+            rm -f "$TARBALL"
+            curl -fsSL --retry 3 -o "$TARBALL" "$SDE_URL"
+            verify
+          fi
+          mkdir sde
+          tar -xJf "$TARBALL" -C sde --strip-components=1
+          echo "SDE=$PWD/sde/sde64" >> "$GITHUB_ENV"
+          # SDE attaches via ptrace; Ubuntu's Yama default can block it.
+          sudo sysctl -w kernel.yama.ptrace_scope=0
 
-      - name: Run test_routing_pq_kernel (gpq4_batch_ip_4block AVX-512BW + 2-block paths)
+      # ctest cannot wrap each test in a launcher, so take the exact commands from
+      # ctest itself and run each under SDE (-icx = Ice Lake server).
+      - name: Run all tests under Intel SDE (-icx)
+        if: steps.cpu.outputs.native != 'true'
         run: |
-          echo "=== test_routing_pq_kernel ==="
-          ./build-avx512/tests/test_routing_pq_kernel
-          echo "Exit code: $?"
+          set -euo pipefail
+          "$SDE" -icx -- /bin/true
+          mkdir -p sde-logs
+          SDE_LOGS="$PWD/sde-logs"
+          export SDE SDE_LOGS
+          run_one() {
+            name=$1; exe=$2
+            if timeout 5400 "$SDE" -icx -- "$exe" > "$SDE_LOGS/$name.log" 2>&1; then
+              echo "PASS $name"
+            else
+              echo "FAIL $name (rc=$?)"
+              return 1
+            fi
+          }
+          export -f run_one
+          ctest --test-dir "$BUILD_DIR" --show-only=json-v1 \
+            | jq -r '.tests[] | .name, .command[0]' \
+            | (cd "$BUILD_DIR/tests" && xargs -P "$(nproc)" -n 2 bash -c 'run_one "$@"' _)
 
-      # ------------------------------------------------------------------ #
-      # Fallback build: AVX2-only (simulates local Zen2 environment)        #
-      # ------------------------------------------------------------------ #
-      - name: CMake configure (AVX2 fallback)
+      - name: Show SDE logs of failed tests
+        if: failure() && steps.cpu.outputs.native != 'true'
         run: |
-          cmake -S . -B build-avx2 -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DARCFLARE_BUILD_TESTS=ON \
-            -DARCFLARE_MARCH=znver2
+          for f in sde-logs/*.log; do
+            echo "=== $f (tail) ==="; tail -n 40 "$f"
+          done
 
-      - name: Build SIMD unit tests (AVX2)
-        run: |
-          cmake --build build-avx2 \
-            --target test_asym_dist test_routing_pq_kernel \
-            -- -j$(nproc)
-
-      - name: Run test_asym_dist (AVX2 path)
-        run: |
-          echo "=== test_asym_dist [AVX2 build] ==="
-          ./build-avx2/tests/test_asym_dist
-
-      - name: Run test_routing_pq_kernel (AVX2 path)
-        run: |
-          echo "=== test_routing_pq_kernel [AVX2 build] ==="
-          ./build-avx2/tests/test_routing_pq_kernel
-
-      # ------------------------------------------------------------------ #
-      # Summary                                                              #
-      # ------------------------------------------------------------------ #
-      - name: Summarize results
+      - name: Summary
         if: always()
         run: |
-          echo "## SIMD Test Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Build | CPU flags | test_asym_dist | test_routing_pq_kernel |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|-------|-----------|---------------|------------------------|" >> "$GITHUB_STEP_SUMMARY"
-          avx512_flags="${{ steps.cpu.outputs.avx512_flags }}"
-          echo "| icelake-server | avx512bw avx512vnni ${avx512_flags} | see above | see above |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| znver2 (AVX2 only) | avx2 | see above | see above |" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Kernels under test:**" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`dot_q_sq4_asym_8x\`: AVX512VNNI (\`dpbusd\`+\`_af_sq4_nib512\`) and AVX2 (\`maddubs\`) paths" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`gpq4_batch_ip_4block\`: AVX512BW (4-block ZMM LUT) and AVX2 (2×2-block) paths" >> "$GITHUB_STEP_SUMMARY"
+          mode=$([ "${{ steps.cpu.outputs.native }}" = "true" ] && echo "native AVX-512" || echo "Intel SDE -icx")
+          echo "**avx512 / ${{ matrix.config }}**: executed via ${mode}" >> "$GITHUB_STEP_SUMMARY"
+
+  avx2:
+    name: AVX2 haswell (${{ matrix.config }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: fp16-beam
+            cmake_args: ''
+          - config: sq4-sq8
+            cmake_args: '-DAF_SQ4=ON -DAF_SQ8=ON'
+    env:
+      BUILD_DIR: build-avx2
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libhdf5-dev
+
+      # haswell (AVX2+FMA+F16C+BMI2) runs on every x86-64 GitHub runner, unlike znver2.
+      - name: Configure (haswell, ${{ matrix.config }})
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=haswell \
+            ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      # test_fvecs_io / test_recall_annb exist only when HDF5 is found; fail if they vanish.
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_fvecs_io|test_recall_annb' | grep -qx 2
+
+      - name: Evidence - AVX2 build has no zmm instructions
+        run: |
+          set -euo pipefail
+          for bin in "$BUILD_DIR/libarcflare.a" "$BUILD_DIR/tests/test_asym_dist" "$BUILD_DIR/tests/test_routing_pq_kernel"; do
+            z=$(objdump -d --no-show-raw-insn "$bin" | grep -c zmm || true)
+            y=$(objdump -d --no-show-raw-insn "$bin" | grep -c ymm || true)
+            echo "$bin: zmm=$z ymm=$y"
+            if [ "$z" -ne 0 ]; then echo "::error::unexpected zmm in AVX2 build: $bin"; exit 1; fi
+          done
+
+      - name: Run all tests (ctest)
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800

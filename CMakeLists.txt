@@ -112,6 +112,7 @@ endif()
 # ---------------------------------------------------------------------------
 option(ARCFLARE_BUILD_TESTS "Build ArcFlare test executables" ON)
 if(ARCFLARE_BUILD_TESTS)
+  enable_testing()
   add_subdirectory(tests)
 endif()
 

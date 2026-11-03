@@ -37,6 +37,11 @@ foreach(TEST_SRC
         target_include_directories(${TEST_SRC} PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}"
         )
+        # Only self-contained test_* binaries are CTest cases; bench_*/gen_*/
+        # graft_* tools need datasets or arguments.
+        if(TEST_SRC MATCHES "^test_")
+            add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
+        endif()
     endif()
 endforeach()
 
@@ -73,6 +78,11 @@ if(HDF5_FOUND)
             target_compile_features(${HDF5_SRC} PRIVATE cxx_std_20)
             if(AF_PROFILE)
                 target_compile_definitions(${HDF5_SRC} PRIVATE AF_PROFILE)
+            endif()
+            # test_fvecs_io / test_recall_annb are self-contained (no dataset);
+            # the rest are benchmark tools needing HDF5 data files.
+            if(HDF5_SRC MATCHES "^test_")
+                add_test(NAME ${HDF5_SRC} COMMAND ${HDF5_SRC})
             endif()
         endif()
     endforeach()

@@ -392,6 +392,8 @@ public:
     PySetIndex(int R, int nn_k, float alpha, int sig_bits, int n_landmark, uint64_t seed,
                int nnd_iters, float nnd_delta)
     {
+        if (R <= 0 || nn_k <= 0 || sig_bits < 0 || n_landmark < 0 || nnd_iters < 0)
+            throw std::invalid_argument("SetIndex: R, nn_k must be > 0; sig_bits, n_landmark, nnd_iters >= 0");
         ArcFlare::SetIndexParams p;
         p.R = static_cast<uint32_t>(R);
         p.nn_k = static_cast<uint32_t>(nn_k);
@@ -402,7 +404,6 @@ public:
         p.nnd_iters = static_cast<uint32_t>(nnd_iters);
         p.nnd_delta = nnd_delta;
         idx_ = std::make_unique<ArcFlare::SetIndex>(p);
-        params_ = p;
     }
 
     using U64 = nb::ndarray<const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
@@ -410,19 +411,22 @@ public:
     using I64 = nb::ndarray<const int64_t,  nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
     // CSR input: offsets[n+1], items[offsets[n]] (rows may be unsorted / hold duplicates).
+    // Bound with .noconvert(): a wrong dtype is an error, never a silent astype wrap.
     void build(U64 offsets, U32 items, int n_threads) {
         if (offsets.size() < 1) throw std::invalid_argument("offsets must have n+1 entries");
         const size_t n = offsets.size() - 1;
         if (offsets.data()[n] != items.size())
             throw std::invalid_argument("offsets[n] must equal len(items)");
         if (n > 0xFFFFFFFEull) throw std::invalid_argument("too many rows");
-        idx_ = std::make_unique<ArcFlare::SetIndex>(params_);
         nb::gil_scoped_release rel;
-        idx_->build(offsets.data(), items.data(), static_cast<uint32_t>(n), n_threads);
+        idx_->build(offsets.data(), items.data(), static_cast<uint32_t>(n), n_threads);  // strong guarantee
     }
 
     // q: int64 ids (the dtype ann-benchmarks passes); every id must fit in uint32.
     Int64Out search(I64 q, int k, int ef, int rerank, int n_entry) {
+        if (k < 0 || ef < 0 || rerank < 0 || n_entry < 0)
+            throw std::invalid_argument("k, ef, rerank, n_entry must be >= 0");
+        if (q.size() > 0xFFFFFFFFull) throw std::invalid_argument("query too long");
         thread_local std::vector<uint32_t> qbuf;
         qbuf.resize(q.size());
         for (size_t i = 0; i < q.size(); ++i) {
@@ -434,14 +438,18 @@ public:
         sp.ef = static_cast<uint32_t>(ef);
         sp.rerank = static_cast<uint32_t>(rerank);
         sp.n_entry = static_cast<uint32_t>(n_entry);
-        std::vector<uint32_t> ids(static_cast<size_t>(k));
-        std::vector<float> ds(static_cast<size_t>(k));
+        const size_t kk = std::min<size_t>(static_cast<size_t>(k), idx_->size());
+        std::vector<uint32_t> ids(kk);
+        std::vector<float> ds(kk);
         const uint32_t got = idx_->search(qbuf.data(), static_cast<uint32_t>(qbuf.size()),
-                                          static_cast<uint32_t>(k), sp, ids.data(), ds.data());
-        int64_t* buf = new int64_t[got];
+                                          static_cast<uint32_t>(kk), sp, ids.data(), ds.data());
+        std::unique_ptr<int64_t[]> buf(new int64_t[got ? got : 1]);
         for (uint32_t i = 0; i < got; ++i) buf[i] = static_cast<int64_t>(ids[i]);
-        nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
-        return Int64Out(buf, {static_cast<size_t>(got)}, owner);
+        // the capsule takes ownership first; release() only after it exists, so nothing leaks if a
+        // later step throws
+        nb::capsule owner(buf.get(), [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+        int64_t* raw = buf.release();
+        return Int64Out(raw, {static_cast<size_t>(got)}, owner);
     }
 
     void save(const std::string& dir) const { idx_->save(dir); }
@@ -449,10 +457,8 @@ public:
     size_t size() const { return idx_->size(); }
 
 private:
-    ArcFlare::SetIndexParams params_;
     std::unique_ptr<ArcFlare::SetIndex> idx_;
 };
-
 
 NB_MODULE(arcflare_ext, m) {
     m.doc() = "ArcFlare ANN index — nanobind Python bindings";
@@ -577,7 +583,7 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("sig_bits") = 0, nb::arg("n_landmark") = 64, nb::arg("seed") = 42,
              nb::arg("nnd_iters") = 12, nb::arg("nnd_delta") = 0.001f)
         .def("build", &PySetIndex::build,
-             nb::arg("offsets"), nb::arg("items"), nb::arg("n_threads") = 0,
+             nb::arg("offsets").noconvert(), nb::arg("items").noconvert(), nb::arg("n_threads") = 0,
              "Build from CSR: offsets uint64[n+1], items uint32[nnz].")
         .def("search", &PySetIndex::search,
              nb::arg("q"), nb::arg("k"), nb::arg("ef") = 64, nb::arg("rerank") = 0,

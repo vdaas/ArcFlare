@@ -434,7 +434,6 @@ size_t arcflare_size(const ArcFlare_Index* h) {
 // ─── SetIndex ─────────────────────────────────────────────────────────────────
 
 struct ArcFlare_SetIndex {
-    ArcFlare::SetIndexParams params;
     std::unique_ptr<ArcFlare::SetIndex> impl;
 };
 
@@ -445,15 +444,16 @@ ArcFlare_SetIndex* arcflare_set_new(int R, int nn_k, float alpha, int sig_bits,
         return nullptr;
     }
     try {
-        auto* h = new ArcFlare_SetIndex;
-        h->params.R = static_cast<uint32_t>(R);
-        h->params.nn_k = static_cast<uint32_t>(nn_k);
-        h->params.alpha = alpha;
-        h->params.sig_bits = static_cast<uint32_t>(sig_bits);
-        h->params.n_landmark = static_cast<uint32_t>(n_landmark);
-        h->params.seed = seed;
-        h->impl = std::make_unique<ArcFlare::SetIndex>(h->params);
-        return h;
+        ArcFlare::SetIndexParams p;
+        p.R = static_cast<uint32_t>(R);
+        p.nn_k = static_cast<uint32_t>(nn_k);
+        p.alpha = alpha;
+        p.sig_bits = static_cast<uint32_t>(sig_bits);
+        p.n_landmark = static_cast<uint32_t>(n_landmark);
+        p.seed = seed;
+        auto h = std::make_unique<ArcFlare_SetIndex>();  // no leak if the next line throws
+        h->impl = std::make_unique<ArcFlare::SetIndex>(p);
+        return h.release();
     } catch (const std::exception& e) { set_error(e); return nullptr; }
 }
 
@@ -461,10 +461,9 @@ void arcflare_set_free(ArcFlare_SetIndex* h) { delete h; }
 
 int arcflare_set_build(ArcFlare_SetIndex* h, const uint64_t* offsets, const uint32_t* items,
                        uint32_t n, int n_threads) {
-    if (!h || !offsets || (!items && offsets[n] != 0)) { set_error("null argument"); return -1; }
+    if (!h || !h->impl || !offsets) { set_error("null argument"); return -1; }
     try {
-        h->impl = std::make_unique<ArcFlare::SetIndex>(h->params);
-        h->impl->build(offsets, items, n, n_threads);
+        h->impl->build(offsets, items, n, n_threads);  // strong guarantee: a failed build keeps the old index
         return 0;
     } catch (const std::exception& e) { set_error(e); return -1; }
 }

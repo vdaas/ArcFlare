@@ -45,6 +45,11 @@ struct SetSearchParams {
     uint32_t n_entry = 0;   // landmark seeds per query; 0 = 4
 };
 
+// Thread-safety: search() is safe to call concurrently with other search() calls. build() and
+// load() mutate the index and must NOT run concurrently with search() (or with each other); the
+// caller serializes them. A throwing build()/load() leaves the existing index unchanged.
+// Determinism: the NN-descent graph depends on the thread count (and scheduling), so two builds
+// of the same data can differ slightly in recall; a saved index is reproducible once built.
 class SetIndex {
 public:
     explicit SetIndex(const SetIndexParams& p = {});

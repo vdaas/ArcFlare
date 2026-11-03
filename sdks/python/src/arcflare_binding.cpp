@@ -423,7 +423,8 @@ public:
         idx_->build(offsets.data(), items.data(), static_cast<uint32_t>(n), n_threads);  // strong guarantee
     }
 
-    // q: int64 ids (the dtype ann-benchmarks passes); every id must fit in uint32.
+    // q: int64 ids (the dtype ann-benchmarks passes); every id must fit in uint32. Bound with
+    // .noconvert(): a float/other-int array raises TypeError instead of being silently truncated.
     Int64Out search(I64 q, int k, int ef, int rerank, int n_entry) {
         if (k < 0 || ef < 0 || rerank < 0 || n_entry < 0)
             throw std::invalid_argument("k, ef, rerank, n_entry must be >= 0");
@@ -587,9 +588,9 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("offsets").noconvert(), nb::arg("items").noconvert(), nb::arg("n_threads") = 0,
              "Build from CSR: offsets uint64[n+1], items uint32[nnz].")
         .def("search", &PySetIndex::search,
-             nb::arg("q"), nb::arg("k"), nb::arg("ef") = 64, nb::arg("rerank") = 0,
+             nb::arg("q").noconvert(), nb::arg("k"), nb::arg("ef") = 64, nb::arg("rerank") = 0,
              nb::arg("n_entry") = 0,
-             "Top-k ids (ascending 1-Jaccard). q is an int64 array of set elements.")
+             "Top-k ids (ascending 1-Jaccard). q is a contiguous int64 array of set elements (other dtypes raise TypeError).")
         .def("save", &PySetIndex::save, nb::arg("dir"))
         .def("load", &PySetIndex::load, nb::arg("dir"))
         .def("__len__", &PySetIndex::size);

@@ -267,6 +267,9 @@ std::vector<SearchResult> ArcFlareIndex::search(
         });
     if (static_cast<int>(results.size()) > k)
         results.resize(static_cast<size_t>(k));
+    // Translate permuted internal ids back to external ids (same as the multi-tier path).
+    for (auto& r : results)
+        if (r.id < id_to_external_.size()) r.id = id_to_external_[r.id];
     return results;
 }
 
@@ -390,6 +393,14 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
 //      while preserving graph navigability.
 //   9. Commit pruned neighbour list with SoAGraph::setNeighbors.
 // ---------------------------------------------------------------------------
+// id_to_external_ is created by reorderForLocality() and must then cover every node
+// (empty == identity). Nodes added later get their own internal id as external id, so every
+// path that appends nodes extends the map here, whether or not the index is multi-tier.
+static void extendExternalIdentity(std::vector<uint32_t>& ext, size_t n_nodes) {
+    if (ext.empty()) return;
+    for (size_t i = ext.size(); i < n_nodes; ++i) ext.push_back(static_cast<uint32_t>(i));
+}
+
 uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
     if (static_cast<int>(vec.size()) < prop_.dimension)
         throw std::invalid_argument("ArcFlareIndex::insert: vector dimension mismatch");
@@ -485,6 +496,7 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
         // and searches have a valid traversal start point.
         entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     }
+    extendExternalIdentity(id_to_external_, graph_->size());
     // Encode multi-tier codes for newly inserted node
     if (has_multi_tier_) {
         encodeNewNodeMultiTier(new_id);
@@ -563,6 +575,7 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
                     raw_flat_.push_back(float_to_fp16(v[j]));
             }
         }
+        extendExternalIdentity(id_to_external_, graph_->size());
         graph_->finalizeCSR();
         if (entry_points_.empty() && graph_->size() > 0)
             entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
@@ -638,12 +651,13 @@ void ArcFlareIndex::remove(uint32_t id) {
 // stores (everything except raw_flat_, which is structural and handled explicitly).
 // Row = X(active_flag, container, stride_in_elems, name).
 //
-// This is the ONE place to register a new per-node store. The same list drives BOTH
+// This is the ONE place to register a new per-node store. The same list drives ALL
 // structural mutation paths, so a store can never be maintained on one path but not
 // the other — the exact defect that recurred as task #4 (vrec_flat_), task #6
 // (sq4/sq2 on insert) and task #3 (sq4/sq2/rabitq_x0 on rebuild):
 //   * encodeNewNodeMultiTier (Step 11): asserts active => size == (new_id+1)*stride.
 //   * rebuild(): compacts the store (compact_codes no-ops on an empty store).
+//   * reorderForLocality(): permutes the store (permute_rows no-ops on an empty store).
 // Adding a store = ONE row here, plus its store-specific growth in
 // encodeNewNodeMultiTier and its allocation in buildMultiTier/load. A forgotten
 // growth then aborts in the insert tests; a forgotten compaction is impossible (the
@@ -998,7 +1012,6 @@ void ArcFlareIndex::encodeNewNodeMultiTier(uint32_t new_id) {
     }
 }
 
-#undef AF_INDEX_PER_NODE_STORES
 
 
 // ---------------------------------------------------------------------------
@@ -1390,10 +1403,9 @@ std::pair<double,double> ArcFlareIndex::graphLocalityStats() const {
 //
 // After computing the permutation (o2n), all data stores are reordered to match:
 //   - SoAGraph (sign bits, CSR, VectorRecord) via graph_->applyPermutation
-//   - raw_flat_, routing_pq_codes_, routing_pq_norm_sq_  (raw vector store)
-//   - global_codes_, global_pq_norm_sq_  (global PQ codes, if present)
-//   - sq8_codes_, sq8_max_, sq8_norm_  (SQ8 int8 codes, if present)
-//   - entry_points_ and id_to_external_ mapping
+//   - raw_flat_ and every store in AF_INDEX_PER_NODE_STORES (routing PQ, SQ8/4/2, global PQ,
+//     rabitq_x0_, secondary_cid_, global_sign_codes_, id_to_external_)
+//   - entry_points_
 //   - SoAGraph RoutingPQ contiguous store (rebuilt from reordered codes)
 // ---------------------------------------------------------------------------
 void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
@@ -1498,10 +1510,19 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         }
     }
 
+    // Repair BEFORE permuting anything: permute_rows() below writes N rows, so a short
+    // id_to_external_ (a path that appended nodes without growing it) would be a heap overflow.
+    extendExternalIdentity(id_to_external_, N);
+    if (!id_to_external_.empty() && id_to_external_.size() != N)
+        throw std::logic_error("reorderForLocality: id_to_external_ larger than node count");
+
     graph_->applyPermutation(o2n);
 
     auto permute_rows = [&](auto& vec, size_t stride) {
         if (vec.empty()) return;
+        // A sidecar loaded for an index with trailing tombstones covers only the live prefix;
+        // pad with zero rows (tombstones are never scored) so all N rows can be moved safely.
+        if (vec.size() < N * stride) vec.resize(N * stride);
         using T = typename std::decay_t<decltype(vec)>::value_type;
         std::vector<T> nv(vec.size());
         for (uint32_t i = 0; i < (uint32_t)N; ++i)
@@ -1509,12 +1530,14 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         vec.swap(nv);
     };
     permute_rows(raw_flat_,          (size_t)prop_.dimension);  // stride = original dim, not d_eff_
-    permute_rows(routing_pq_codes_,        (size_t)routingPQM());
-    permute_rows(routing_pq_norm_sq_,      1);
-    if (has_global_pq_) { permute_rows(global_codes_, (size_t)m_pq_); permute_rows(global_pq_norm_sq_, 1); }
-    if (has_sq8_) { permute_rows(sq8_codes_, (size_t)sq8_dim_align_); permute_rows(sq8_max_, 1); permute_rows(sq8_norm_, 1); }
-    if (has_sq4_) { permute_rows(sq4_codes_, (size_t)sq4_stride_); permute_rows(sq4_meta_, 1); }
-    if (has_sq2_) { permute_rows(sq2_codes_, (size_t)sq2_stride_); permute_rows(sq2_meta_, 1); }
+    // Every other per-node store comes from the AF_INDEX_PER_NODE_STORES registry, so a
+    // newly registered store cannot be forgotten here (rabitq_x0_/secondary_cid_/
+    // global_sign_codes_ were, when this was a hand-written list). id_to_external_ is
+    // permuted by the same loop when present; it is (re)built below only when empty.
+    const bool had_external = !id_to_external_.empty();
+#define AF_PERMUTE(active, cont, stride, name) if (active) permute_rows(cont, (stride));
+    AF_INDEX_PER_NODE_STORES(AF_PERMUTE)
+#undef AF_PERMUTE
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
     coarse_entry_points_ = entry_points_;
     cluster_members_.clear();
@@ -1527,13 +1550,13 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     if (has_routing_pq_)
         graph_->buildRoutingPQ(routingPQM(), routing_pq_codes_.data(), routing_pq_norm_sq_.data());
 
-    std::vector<uint32_t> prev_ext = id_to_external_;
-    id_to_external_.assign(N, 0);
-    for (uint32_t old_i = 0; old_i < (uint32_t)N; ++old_i) {
-        uint32_t ext = prev_ext.empty() ? old_i : prev_ext[old_i];
-        id_to_external_[o2n[old_i]] = ext;
+    if (!had_external) {
+        id_to_external_.assign(N, 0);
+        for (uint32_t old_i = 0; old_i < (uint32_t)N; ++old_i) id_to_external_[o2n[old_i]] = old_i;
     }
 }
+
+#undef AF_INDEX_PER_NODE_STORES
 
 // Diagnostic: rotate a raw query through SRHT
 void ArcFlareIndex::rotateForDiag(const float* q, int q_dim, float* out) const {

@@ -36,13 +36,14 @@ struct SetIndexParams {
     float    nnd_delta = 0.001f; // stop when updated fraction < nnd_delta
     uint32_t sig_bits = 0;       // 0 = exact beam (no routing signature); else 256 | 512
     uint32_t n_lsh_entry = 4;    // MinHash-band LSH entry points (needs sig_bits > 0)
+    uint32_t n_landmark = 64;    // farthest-first landmarks; best-by-query ones seed the beam
     uint64_t seed = 42;
 };
 
 struct SetSearchParams {
     uint32_t ef = 64;       // beam width
     uint32_t rerank = 0;    // 0 = rerank the whole pool exactly
-    uint32_t n_entry = 0;   // 0 = build-time n_lsh_entry
+    uint32_t n_entry = 0;   // landmark seeds per query; 0 = 4
 };
 
 class SetIndex {

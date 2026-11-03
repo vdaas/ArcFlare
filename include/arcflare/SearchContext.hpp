@@ -193,6 +193,11 @@ enum class BeamMode : uint8_t {
     SQ8  = 2,  // SQ8 asymmetric beam   — 2× less bandwidth, L2 + Angular
     SQ4  = 3,  // SQ4 4-bit nibble beam — 4× less bandwidth, L2 + Angular
     SQ2  = 4,  // SQ2 2-bit beam        — 8× less bandwidth, routing_pq_m ≥ 32
+    // QCB (quantized-complete beam): traversal uses ONLY RoutingPQ 4-bit neighbor-block distances.
+    // No exact fp16 distance, implicit rerank, or fp16 gate inside the beam; the top
+    // result_expansion×k pool entries are fp16-reranked once after termination. Opt-in only
+    // (never chosen by Auto); needs a RoutingPQ index. Accuracy is tuned via routing_pq_m.
+    RPQ  = 5,
 };
 
 struct SearchParameters {
@@ -324,6 +329,9 @@ struct SearchParameters {
     int   sq2_pfah    = 0;   // SQ2 beam node-ahead                     (constexpr default 48)
     int   scan_pf_dist= 0;   // scan_tier partition block-ahead (po)    (constexpr default 12)
     int   beam_pl     = 0;   // fp16 beam cachelines/vec SW-prefetched  (0 = full vector, default)
+    // beam_mode=RPQ only (never read otherwise): final fp16 rerank pool = result_expansion × k.
+    // 0 = default (10). An explicit rerank_n > 0 takes precedence.
+    int   result_expansion = 0;
 };
 
 // Round-5C: memory-only tuned prefetch depths (NO index-format change; held in a

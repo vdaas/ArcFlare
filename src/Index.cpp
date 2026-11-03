@@ -1760,6 +1760,7 @@ PrefetchTuneResult ArcFlareIndex::optimizePrefetch(
             case BeamMode::SQ8:  ax_sq8  = true; break;
             case BeamMode::SQ4:  ax_sq4  = true; break;
             case BeamMode::SQ2:  ax_sq2  = true; break;
+            case BeamMode::RPQ:  break;                       // QCB: no per-axis prefetch tuning
             case BeamMode::Auto:
             default:
                 // Mirror search()'s Auto preference: fp16 first, then sq8.
@@ -1905,7 +1906,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                                (params.beam_mode == BeamMode::FP16 ||
                                 params.beam_mode == BeamMode::Auto);
     // SQ8 hybrid: tier-2 ADC seeding when SQ8 is the active beam mode.
-    const bool use_sq8_e     = use_batch_e && can_sq8 && !use_fp16_beam;
+    // QCB (RPQ) skips the tier-2/SQ8 residual state like the plain coarse path: it never reads it.
+    const bool use_sq8_e     = use_batch_e && can_sq8 && !use_fp16_beam &&
+                               params.beam_mode != BeamMode::RPQ;
 
     // --- Phase 1: Query setup ---
     // Angular: L2-normalize so inner products equal cosines.
@@ -2190,6 +2193,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_sq2_beam = use_batch && can_sq2 &&
                               (params.beam_mode == BeamMode::SQ2 ||
                                (params.beam_mode == BeamMode::Auto && !use_fp16_beam && !use_sq8 && !use_sq4_beam));
+    // QCB: RoutingPQ-only traversal (see BeamMode::RPQ). The other use_* flags are all false for it
+    // (their beam_mode/Auto conditions exclude RPQ), so the coarse RPQ block-scoring branch runs.
+    const bool use_rpq_beam = use_batch && params.beam_mode == BeamMode::RPQ;
     // q_max_sq8 / q_nsq_sq8 forward-declared before maybe_rebuild_adc (which captures them).
     const bool need_sq8_q = (use_sq8 || use_sq4_beam || use_sq2_beam ||
                               (params.rerank_sq8 > 0 && use_batch)) && hasSQ8();
@@ -2223,8 +2229,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // (SQ4/SQ8/coarse). fp16 batch already stores exact distances (its end-rerank is a no-op),
     // so implicit is redundant there. Requires an fp16 store. Declared at function scope because
     // both the batch beam loop and the post_dabs rerank block read it.
+    // QCB never computes exact distances during traversal, so implicit rerank is off for it.
     const bool implicit_active = params.implicit_rerank && use_batch && !use_fp16_beam
-                                 && !raw_flat_.empty();
+                                 && !use_rpq_beam && !raw_flat_.empty();
 
     AF_ADD(setup);
 
@@ -3186,7 +3193,8 @@ seeds_done:
             ? params.crinn_no_improve_limit
             : std::max(1, lp.ef_ * 2 / 3);  // CRINN-style: 2/3 of ef; uses lp.ef_ to respect adaptive_ef extension
         const float term_eps_fp16 = params.term_eps_fp16;
-        const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !raw_flat_.empty();
+        const bool use_fp16_gate = (term_eps_fp16 >= 0.0f) && use_batch && !use_rpq_beam &&
+                                   !raw_flat_.empty();
         const float term_coeff_fp16 = 1.0f + term_eps_fp16;
         // Compute the visited node's exact fp16 distance once when either the fp16 gate
         // (term_eps_fp16) or implicit rerank (function-scope implicit_active) needs it.
@@ -3194,7 +3202,10 @@ seeds_done:
         std::priority_queue<float> dk_fp16;
         while (lp.has_next()) {
             float dx = lp.data_[lp.cur_].dist;
+            // QCB: pool distances are RoutingPQ estimates (possibly <= 0 in IP-LUT mode, where
+            // (1+eps)*d_k would invert); only apply the eps rule while d_k is positive.
             if (term_eps >= 0.0f && lp.size_ >= k_out &&
+                (!use_rpq_beam || lp.data_[k_out - 1].dist > 0.0f) &&
                 dx > term_coeff_cur * lp.data_[k_out - 1].dist)
                 break;
             uint32_t frontier_id = BeamPool::rawid(lp.data_[lp.cur_].id);
@@ -4514,6 +4525,9 @@ post_dabs:
     }
     const int rerank_n_env = params.rerank_n;
     if (use_batch && rerank_n_env > 0) refine_n = static_cast<size_t>(rerank_n_env);
+    else if (use_rpq_beam)   // QCB: rerank the top result_expansion x k pool entries (default 10)
+        refine_n = static_cast<size_t>(params.result_expansion > 0 ? params.result_expansion : 10) *
+                   static_cast<size_t>(k_out);
     if (results.size() > refine_n) {
         std::nth_element(results.begin(), results.begin() + refine_n, results.end());
         results.resize(refine_n);
@@ -4535,7 +4549,8 @@ post_dabs:
         const size_t default_expand = (lp_ef < 100)
             ? static_cast<size_t>(lp_ef / 2 + 1)
             : 200;
-        const size_t EXPAND_N = is_angular_
+        // QCB skips the angular post-beam expansion (extra coarse traversal) unless explicitly requested.
+        const size_t EXPAND_N = (is_angular_ && !(use_rpq_beam && params.angular_expand_n == 0))
             ? (params.angular_expand_n > 0
                ? static_cast<size_t>(params.angular_expand_n)
                : default_expand)

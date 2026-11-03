@@ -42,6 +42,7 @@ inline int run_search(int argc, char** argv) {
     else if (beam_mode_str == "sq4")  params.beam_mode = ArcFlare::BeamMode::SQ4;
     else if (beam_mode_str == "sq8")  params.beam_mode = ArcFlare::BeamMode::SQ8;
     else if (beam_mode_str == "sq2")  params.beam_mode = ArcFlare::BeamMode::SQ2;
+    else if (beam_mode_str == "rpq")  params.beam_mode = ArcFlare::BeamMode::RPQ;
     // else: Auto (default)
 
     const int D = test_ds.n_cols;

@@ -237,7 +237,7 @@ public:
                     const std::string& beam_mode = "auto",
                     float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f,
                     int sq4_pfah = 0, float finger_gate_factor = -1.0f,
-                    int scan_reorder = -1)
+                    int scan_reorder = -1, int result_expansion = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         int d = static_cast<int>(query.shape(0));
@@ -271,11 +271,13 @@ public:
         else if (beam_mode == "sq8") params.beam_mode = ArcFlare::BeamMode::SQ8;
         else if (beam_mode == "sq4") params.beam_mode = ArcFlare::BeamMode::SQ4;
         else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
+        else if (beam_mode == "rpq") params.beam_mode = ArcFlare::BeamMode::RPQ;
         if (seed_rpq_gate >= 0.0f) params.seed_rpq_gate = seed_rpq_gate;
         if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
         if (sq4_pfah > 0) params.sq4_pfah = sq4_pfah;
         if (finger_gate_factor >= 0.0f) params.finger_gate_factor = finger_gate_factor;
         params.scan_reorder = scan_reorder;
+        params.result_expansion = result_expansion;
 
         // Reused per thread (see arcflare_c.cpp): avoids re-zeroing the visited bitset every query.
         thread_local ArcFlare::SearchContext ctx;
@@ -299,7 +301,7 @@ public:
                            const std::string& beam_mode = "auto",
                            float seed_rpq_gate = -1.0f, float fp16_early_exit_factor = -1.0f,
                            int sq4_pfah = 0, float finger_gate_factor = -1.0f,
-                           int scan_reorder = -1)
+                           int scan_reorder = -1, int result_expansion = 0)
     {
         if (!index_) throw std::runtime_error("index not loaded");
         const int nq = static_cast<int>(queries.shape(0));
@@ -334,11 +336,13 @@ public:
         else if (beam_mode == "sq8") params.beam_mode = ArcFlare::BeamMode::SQ8;
         else if (beam_mode == "sq4") params.beam_mode = ArcFlare::BeamMode::SQ4;
         else if (beam_mode == "sq2") params.beam_mode = ArcFlare::BeamMode::SQ2;
+        else if (beam_mode == "rpq") params.beam_mode = ArcFlare::BeamMode::RPQ;
         if (seed_rpq_gate >= 0.0f) params.seed_rpq_gate = seed_rpq_gate;
         if (fp16_early_exit_factor >= 0.0f) params.fp16_early_exit_factor = fp16_early_exit_factor;
         if (sq4_pfah > 0) params.sq4_pfah = sq4_pfah;
         if (finger_gate_factor >= 0.0f) params.finger_gate_factor = finger_gate_factor;
         params.scan_reorder = scan_reorder;
+        params.result_expansion = result_expansion;
 
         // scantier-partition-major-batch-impl Step 3b: delegate to
         // ArcFlareIndex::searchBatch(queries, params, n_threads) instead of a hand-rolled
@@ -437,7 +441,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("fp16_early_exit_factor") = -1.0f,
              nb::arg("sq4_pfah")             = 0,
              nb::arg("finger_gate_factor")   = -1.0f,
-             nb::arg("scan_reorder")         = -1)
+             nb::arg("scan_reorder")         = -1,
+             nb::arg("result_expansion")     = 0)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -469,7 +474,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("fp16_early_exit_factor") = -1.0f,
              nb::arg("sq4_pfah")             = 0,
              nb::arg("finger_gate_factor")   = -1.0f,
-             nb::arg("scan_reorder")         = -1)
+             nb::arg("scan_reorder")         = -1,
+             nb::arg("result_expansion")     = 0)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

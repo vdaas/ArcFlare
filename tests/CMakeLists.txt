@@ -23,6 +23,7 @@ foreach(TEST_SRC
     test_routing_pq_store
     test_avq_rpq
     test_index
+    test_reorder_stores
     test_prefetch_tune
     test_scantier_batch_order_independence
     gen_sq4sq2

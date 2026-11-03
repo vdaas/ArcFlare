@@ -27,6 +27,7 @@ foreach(TEST_SRC
     test_reorder_stores
     test_insert_batch_encode
     test_rpqless_search
+    test_insert_batch_backlinks
     test_prefetch_tune
     test_scantier_batch_order_independence
     test_search_ctx_reuse

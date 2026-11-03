@@ -1855,6 +1855,14 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
     AF_T0();
 
+    // A SearchContext is reused across queries and indexes: drop per-query state that is
+    // otherwise only (re)written under some paths but read under others (lp is reset only
+    // on the batch path; probe_dists/q_sq8 are gated by .empty()).
+    ctx.lp.size_ = ctx.lp.cur_ = 0;
+    ctx.probe_dists.clear();
+    ctx.probe_clusters.clear();
+    ctx.q_sq8.clear();
+
     int k_beam = (rerank_factor > 1) ? k * rerank_factor : k;
     const int k_out  = k;
 
@@ -2007,8 +2015,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         return (ctx.vis[id >> 6] >> (id & 63)) & 1ULL;
     };
     auto mark_visited = [&](uint32_t id) {
+        ctx.vis_list.push_back(id);  // before the bit: a throwing push_back must not leave an unrecorded set bit
         ctx.vis[id >> 6] |= 1ULL << (id & 63);
-        ctx.vis_list.push_back(id);
     };
     float d_k = std::numeric_limits<float>::infinity();
 

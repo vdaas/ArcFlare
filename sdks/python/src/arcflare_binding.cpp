@@ -277,7 +277,8 @@ public:
         if (finger_gate_factor >= 0.0f) params.finger_gate_factor = finger_gate_factor;
         params.scan_reorder = scan_reorder;
 
-        ArcFlare::SearchContext ctx;
+        // Reused per thread (see arcflare_c.cpp): avoids re-zeroing the visited bitset every query.
+        thread_local ArcFlare::SearchContext ctx;
         auto results = index_->search(qvec, params, ctx);
         return make_int64_1d(results, k);
     }

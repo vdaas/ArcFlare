@@ -145,7 +145,9 @@ int    arcflare_dim(const ArcFlare_Index* idx);
  * SetIndex: Jaccard ANN over sets of uint32 ids (independent of ArcFlare_Index).
  * build() takes CSR input: offsets[n+1] (uint64), items[offsets[n]]; rows may be unsorted /
  * hold duplicates. search() writes min(k, size) results (ascending 1-Jaccard) and returns
- * that count, or -1 on error (arcflare_last_error()). search() is safe to call concurrently.
+ * that count, or -1 on error (arcflare_last_error()). search() is safe to call concurrently with
+ * other search() calls; build() and load() must not overlap search() or each other. load() replaces
+ * the construction params (R, nn_k, sig_bits, alpha, seed, n_landmark) with those stored in the file.
  * sig_bits: 0 = exact beam (default), else a multiple of 64 (1-bit MinHash routing).
  */
 typedef struct ArcFlare_SetIndex ArcFlare_SetIndex;

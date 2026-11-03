@@ -30,7 +30,7 @@ uint32_t sigHamming(const uint64_t* a, const uint64_t* b, uint32_t words);
 // ---- index -----------------------------------------------------------------------------
 struct SetIndexParams {
     uint32_t R = 48;             // max out-degree
-    uint32_t nn_k = 64;          // NN-descent kNN width (>= R)
+    uint32_t nn_k = 64;          // NN-descent kNN width (recommended >= R; not enforced)
     float    alpha = 1.2f;       // AlphaRNGPruner alpha_base (kappa = 0, tau = 0)
     uint32_t nnd_iters = 12;     // NN-descent max iterations
     float    nnd_delta = 0.001f; // stop when updated fraction < nnd_delta
@@ -47,7 +47,9 @@ struct SetSearchParams {
 
 // Thread-safety: search() is safe to call concurrently with other search() calls. build() and
 // load() mutate the index and must NOT run concurrently with search() (or with each other); the
-// caller serializes them. A throwing build()/load() leaves the existing index unchanged.
+// caller serializes them. A throwing build()/load() leaves the existing index unchanged; this covers
+// validation and pre-build allocation errors only (bad_alloc inside the OpenMP build loops calls
+// std::terminate). load() also replaces this object's SetIndexParams with the values stored in the file.
 // Determinism: the NN-descent graph depends on the thread count (and scheduling), so two builds
 // of the same data can differ slightly in recall; a saved index is reproducible once built.
 class SetIndex {

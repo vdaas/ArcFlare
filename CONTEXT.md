@@ -18,6 +18,8 @@
   - データは CSR のソート済み uint32 集合で持つ。exact は AVX2 の交差カウントで計算する。
   - ルーティングには、ノード内に連続格納した 256-bit の 1-bit MinHash を使う。exact は最終 rerank のみ。
   - グラフは NN-descent で作り、α-RNG で prune する。
+  - 実装結果 (2026-11-04, merge a5a0f30): MinHash routing は A/B で負 (docs/superpowers/specs/2026-11-03-set-index-minhash-routing-negative.md) のため opt-in・既定 OFF (`sig_bits=0`、exact beam が既定)。
+    追加要素: farthest-first landmark 64 点から近い 4 点を seed、長さ比の大きい交差は galloping、永続化は SETIDX02 (全体 checksum)。
 
 ## 用語
 

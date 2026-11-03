@@ -7,8 +7,10 @@ Date: 2026-11-03 / 対象: `include/arcflare/SetIndex.hpp` (CONTEXT.md D4)
 kosarak-jaccard / movielens10m-jaccard の両方で、`sig_bits > 0` (256 / 512-bit の 1-bit MinHash を
 ノード内に連続格納した routing) は、同一 recall での QPS が exact beam (`sig_bits=0`) より **低い**。
 signature routing は、ef を 512 まで上げても exact beam の recall に届かない (kosarak: 256-bit で
-0.678、512-bit で 0.842。exact は ef=16 で 0.810)。CONTEXT.md D4 の A/B ゲート条件
+0.678、512-bit で 0.842。exact は ef=16 で 0.810)。実装計画 (scratchpad の t-jaccard-plan.md C3) の A/B ゲート
 (同一 recall で QPS が上がらなければ既定 OFF) に従い、**routing は既定 OFF (`sig_bits=0`) のまま**にする。
+なお sig 行と exact 行は別 build の比較であり、CONTEXT.md 不変条件の「同一 index の A/B」ではない。
+recall 差 (例: ef=64 で 0.39 vs 0.95) がグラフの build 間ばらつき (0.001〜0.005) より桁違いに大きいため結論は変わらない。
 コードは opt-in として残す (impact-A、既存経路への影響なし)。
 
 ## 測定条件
@@ -46,11 +48,12 @@ movielens10m (solo): exact ef=16/64/256 = 0.8756@6800 / 0.9682@3134 / 0.9944@125
 
 - 1-bit MinHash の J の推定標準誤差は sqrt((1-J^2)/bits)。256-bit で約 0.06。kosarak の top-100 GT の J は
   約 0.17〜0.27 (距離 0.73〜0.83) で、その幅は推定誤差と同程度。署名だけの順位付けでは真の近傍を取り分けられない。
-- 単体テストの合成データでも、署名のみの brute-force 順位付けの top-128 recall は 0.71 (256-bit) / 0.90 (512-bit)。
+- 単体テストの合成データに近い分布での参考値として、署名のみの brute-force 順位付けの top-128 recall は 0.71 (256-bit) / 0.90 (512-bit) (開発時の手元計測。テストとしては固定していない)。
 - 集合の平均長が 56 (kosarak) と短く、exact 距離 (AVX2 8x8 merge) が既に十分安く、署名で削れる演算は小さいと推定 (kernel の ns/pair は未計測)。
 - 署名の query 側計算 (256 hash x 平均 56 要素) もクエリ時間に加算されるはず (未計測)。
 
 ## 今後 (やるなら)
 
 署名を routing の主役にするには推定誤差を J の幅より十分小さくする必要があり (bits >> 512)、その場合
-neighbor block のメモリ (R x bits/8 B/ノード) が exact の set 本体 (平均 224 B) を超える。やる価値は低い。
+1 近傍あたりの署名 (bits/8 B) が exact の set 本体 (kosarak 平均 224 B) に近づく (損益分岐は約 1792 bit)。
+なお現行でも R=48・256-bit の neighbor block は 1536 B/ノードで、set 本体の約 7 倍を既に占める。やる価値は低い。

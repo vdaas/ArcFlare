@@ -141,6 +141,27 @@ int    arcflare_compact_tombstones(ArcFlare_Index* idx);
 size_t arcflare_size(const ArcFlare_Index* idx);
 int    arcflare_dim(const ArcFlare_Index* idx);
 
+/*
+ * SetIndex: Jaccard ANN over sets of uint32 ids (independent of ArcFlare_Index).
+ * build() takes CSR input: offsets[n+1] (uint64), items[offsets[n]]; rows may be unsorted /
+ * hold duplicates. search() writes min(k, size) results (ascending 1-Jaccard) and returns
+ * that count, or -1 on error (arcflare_last_error()). search() is safe to call concurrently.
+ * sig_bits: 0 = exact beam (default), else a multiple of 64 (1-bit MinHash routing).
+ */
+typedef struct ArcFlare_SetIndex ArcFlare_SetIndex;
+
+ArcFlare_SetIndex* arcflare_set_new(int R, int nn_k, float alpha, int sig_bits,
+                                    int n_landmark, uint64_t seed);
+void               arcflare_set_free(ArcFlare_SetIndex* idx);
+int                arcflare_set_build(ArcFlare_SetIndex* idx, const uint64_t* offsets,
+                                      const uint32_t* items, uint32_t n, int n_threads);
+int                arcflare_set_search(const ArcFlare_SetIndex* idx, const uint32_t* q, uint32_t qlen,
+                                       int k, int ef, int rerank, int n_entry,
+                                       uint32_t* ids_out, float* dist_out);
+int                arcflare_set_save(const ArcFlare_SetIndex* idx, const char* dir);
+int                arcflare_set_load(ArcFlare_SetIndex* idx, const char* dir);
+size_t             arcflare_set_size(const ArcFlare_SetIndex* idx);
+
 const char* arcflare_last_error(void);
 
 #ifdef __cplusplus

@@ -263,7 +263,8 @@ int arcflare_search(ArcFlare_Index* h, const float* query,
         std::vector<float> qvec(query, query + h->dim_);
         ArcFlare::SearchParameters sp = to_cpp(*params);
         sp.k = k;
-        ArcFlare::SearchContext ctx;
+        // Reused per thread: Index::search resets all per-query state and resizes the visited bitset on size change.
+        thread_local ArcFlare::SearchContext ctx;
         auto res = h->impl_->search(qvec, sp, ctx);
         const float inf = std::numeric_limits<float>::infinity();
         for (int i = 0; i < k; ++i) {

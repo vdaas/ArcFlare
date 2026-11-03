@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -566,6 +568,115 @@ static void test_rerank_below_k() {
     CHECK(diff == 0, "rerank < k must behave like rerank == k, %d/30 queries differ", diff);
 }
 
+// --- 5. hardening round 2: offsets bounds, atomic concurrent save, unbuilt save, landmark count ---
+// n=8 all-empty sets: nnz == 0 so items.data() is null; a patched interior offset used to make
+// load() run is_sorted over (null + off[i], null + off[i+1]) before any bound check (SIGSEGV).
+static Bytes emptyRowsFile() {
+    SetIndexParams p; p.R = 4; p.nn_k = 4;
+    SetIndex idx(p);
+    const uint64_t off[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    idx.build(off, nullptr, 8, 1);
+    char tmpl[] = "/tmp/setindex_emptyrows_XXXXXX";
+    if (!mkdtemp(tmpl)) throw std::runtime_error("mkdtemp");
+    idx.save(tmpl);
+    Bytes b = readFile(std::string(tmpl) + "/setindex.bin");
+    std::filesystem::remove_all(tmpl);
+    return b;
+}
+
+static void test_load_corrupt_offsets() {
+    const Bytes empty = emptyRowsFile();
+    CHECK(loadIsSafe(empty, false), "pristine all-empty-rows file must load and search cleanly");
+    const size_t offp = 64;
+    int bad = 0;
+    auto expectReject = [&](const char* what, Bytes b) {
+        if (!loadIsSafe(b, true)) { ++bad; std::fprintf(stderr, "  corrupt file accepted or crashed: %s\n", what); }
+    };
+    { Bytes b = empty; wr<uint64_t>(b, offp + 8, 2); expectReject("nnz=0, off[1]=2", b); }
+    { Bytes b = empty; wr<uint64_t>(b, offp + 4 * 8, (uint64_t)1 << 40); expectReject("nnz=0, off[4]=2^40", b); }
+    const Bytes good = goodIndexFile(0);
+    const uint32_t n = rd<uint32_t>(good, 48);
+    const uint64_t nnz = rd<uint64_t>(good, 40);
+    for (uint32_t i : {1u, n / 2, n - 1}) {  // an interior offset beyond nnz, not just beyond the buffer
+        Bytes b = good; wr<uint64_t>(b, offp + (size_t)i * 8, (uint64_t)1 << 40);
+        expectReject("middle off[i] >> nnz", b);
+        Bytes c = good; wr<uint64_t>(c, offp + (size_t)i * 8, nnz + 1);
+        expectReject("middle off[i] = nnz+1", c);
+    }
+    // header n_landmark < n_lm_stored would make every search seed O(n) landmarks
+    const uint32_t nlm = rd<uint32_t>(good, 60);
+    CHECK(nlm > 1, "need landmarks");
+    { Bytes b = good; wr<uint32_t>(b, 56, nlm - 1); expectReject("n_lm_stored > n_landmark", b); }
+    CHECK(bad == 0, "%d corrupt-offset cases were not rejected cleanly", bad);
+}
+
+static void test_save_unbuilt_roundtrips() {
+    SetIndex a;  // never built
+    char tmpl[] = "/tmp/setindex_unbuilt_XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+    bool saved = true, loaded = true;
+    uint32_t sz = 99;
+    try { a.save(tmpl); } catch (const std::exception&) { saved = false; }
+    if (saved) {
+        SetIndex b;
+        try { b.load(tmpl); sz = b.size(); } catch (const std::exception&) { loaded = false; }
+    }
+    std::filesystem::remove_all(tmpl);
+    CHECK(saved, "save() of a never-built index must not throw");
+    CHECK(loaded && sz == 0, "unbuilt save must round-trip to an empty index (loaded=%d size=%u)", (int)loaded, sz);
+}
+
+// Several savers (distinct SetIndex objects, different sizes) share one directory while a reader
+// loops on load(): the reader must never see a partial/mixed file and no save() may throw.
+static void test_concurrent_save_atomic() {
+    constexpr int kSavers = 3, kIters = 30;
+    const uint32_t sizes[kSavers] = {60, 130, 200};
+    std::vector<SetIndex> idx;
+    idx.reserve(kSavers);
+    for (int s = 0; s < kSavers; ++s) {
+        std::mt19937_64 rng(100 + s);
+        std::vector<Set> rows; genData(rng, sizes[s], rows);
+        Csr c = toCsr(rows);
+        SetIndexParams p; p.R = 16; p.nn_k = 24;
+        idx.emplace_back(p);
+        idx.back().build(c.off.data(), c.items.data(), c.n, 1);
+    }
+    char tmpl[] = "/tmp/setindex_concsave_XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+    const std::string dir = tmpl;
+    idx[0].save(dir);
+    std::atomic<int> save_err{0}, bad_load{0}, loads{0}, running{kSavers};
+    std::string first_err;
+    std::mutex mu;
+    std::vector<std::thread> th;
+    for (int s = 0; s < kSavers; ++s)
+        th.emplace_back([&, s] {
+            for (int i = 0; i < kIters; ++i) {
+                try { idx[s].save(dir); } catch (const std::exception& e) {
+                    if (!save_err.fetch_add(1)) { std::lock_guard<std::mutex> g(mu); first_err = e.what(); }
+                }
+            }
+            --running;
+        });
+    std::string first_bad;
+    th.emplace_back([&] {
+        while (running.load() > 0) {
+            SetIndex r;
+            try { r.load(dir); } catch (const std::exception& e) {
+                if (!bad_load.fetch_add(1)) { std::lock_guard<std::mutex> g(mu); first_bad = e.what(); }
+            }
+            ++loads;
+        }
+    });
+    for (auto& t : th) t.join();
+    size_t leftovers = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) leftovers += e.path().filename() != "setindex.bin";
+    std::filesystem::remove_all(tmpl);
+    CHECK(save_err == 0, "%d save() calls threw (first: %s)", save_err.load(), first_err.c_str());
+    CHECK(bad_load == 0, "%d/%d loads saw a bad file (first: %s)", bad_load.load(), loads.load(), first_bad.c_str());
+    CHECK(leftovers == 0, "%zu stray files left in the save dir", leftovers);
+}
+
 int main() {
     struct T { const char* name; std::function<void()> fn; };
     const T tests[] = {
@@ -588,6 +699,9 @@ int main() {
         {"build_rejects_bad_csr", test_build_rejects_bad_csr},
         {"tiny_n", test_tiny_n},
         {"rerank_below_k", test_rerank_below_k},
+        {"load_corrupt_offsets", test_load_corrupt_offsets},
+        {"save_unbuilt_roundtrips", test_save_unbuilt_roundtrips},
+        {"concurrent_save_atomic", test_concurrent_save_atomic},
     };
     int failed_tests = 0;
     for (const auto& t : tests) {

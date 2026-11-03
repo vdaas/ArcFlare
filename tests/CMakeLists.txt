@@ -9,6 +9,7 @@ foreach(TEST_SRC
     test_alpha_rng
     test_beam_searcher
     test_vector_record
+    test_fp16_encode
     test_srht
     test_kmeans
     test_pca

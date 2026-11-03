@@ -56,14 +56,12 @@ static void test_fp16_decode_all_patterns() {
     EXPECT_EQ(bad, 0);
 }
 
-// Encoder(decoder(h)) == h for every half the encoder can represent: zero, normals, inf.
-// (Subnormal halves are flushed to zero by float_to_fp16 by design, so they are skipped.)
+// Encoder(decoder(h)) == h for every non-NaN half: zero, subnormals, normals, inf.
 static void test_fp16_encode_decode_roundtrip_exact() {
     int bad = 0;
     for (uint32_t h = 0; h < 65536; ++h) {
         const uint32_t exp16 = (h >> 10) & 0x1F, mant = h & 0x3FF;
         if (exp16 == 31 && mant != 0) continue;   // NaN
-        if (exp16 == 0 && mant != 0) continue;    // subnormal: flushed by the encoder
         if (ArcFlare::float_to_fp16(ArcFlare::fp16_to_float((uint16_t)h)) != (uint16_t)h) ++bad;
     }
     EXPECT_EQ(bad, 0);

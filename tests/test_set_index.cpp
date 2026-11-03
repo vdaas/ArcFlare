@@ -3,6 +3,12 @@
 #include "arcflare/SetIndex.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -366,6 +372,200 @@ static void test_concurrent_search() {
     CHECK(bad[0] + bad[1] + bad[2] + bad[3] == 0, "concurrent results differ from single-thread");
 }
 
+
+// --- 4. hardening: corrupt files, bad CSR input, rerank < k, tiny n -------------------------
+// setindex.bin layout (src/SetIndex.cpp Hdr, 64 bytes): magic[8] R@8 nn_k@12 sig_bits@16 pad@20
+// alpha@24 pad@28 seed@32 nnz@40 n@48 medoid@52 n_landmark@56 n_lm_stored@60; then off[(n+1)*8],
+// items[nnz*4], adj[n*R*4], landmarks[n_lm_stored*4].
+using Bytes = std::vector<char>;
+static Bytes readFile(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return Bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+template <class T> static T rd(const Bytes& b, size_t at) { T v; std::memcpy(&v, b.data() + at, sizeof v); return v; }
+template <class T> static void wr(Bytes& b, size_t at, T v) { std::memcpy(b.data() + at, &v, sizeof v); }
+
+// true iff load() either threw a std::exception, or loaded and a following search was clean.
+// Runs in a forked child so a crash/hang is a test failure instead of killing the test binary.
+static bool loadIsSafe(const Bytes& bytes, bool must_throw) {
+    char tmpl[] = "/tmp/setindex_corrupt_XXXXXX";
+    if (!mkdtemp(tmpl)) return false;
+    { std::ofstream f(std::string(tmpl) + "/setindex.bin", std::ios::binary | std::ios::trunc); f.write(bytes.data(), (std::streamsize)bytes.size()); }
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        try {
+            SetIndex s;
+            s.load(tmpl);
+            if (must_throw) _exit(3);  // accepted a corrupt file
+            Set q{1, 2, 3};
+            uint32_t ids[5]; float ds[5];
+            s.search(q.data(), 3, 5, SetSearchParams{}, ids, ds);
+            _exit(0);
+        } catch (const std::exception&) { _exit(0); }
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    std::filesystem::remove_all(tmpl);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static Bytes goodIndexFile(uint32_t sig_bits) {
+    std::mt19937_64 rng(11);
+    std::vector<Set> rows; genData(rng, 200, rows);
+    Csr c = toCsr(rows);
+    SetIndexParams p; p.R = 16; p.nn_k = 24; p.sig_bits = sig_bits;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 1);
+    char tmpl[] = "/tmp/setindex_good_XXXXXX";
+    if (!mkdtemp(tmpl)) throw std::runtime_error("mkdtemp");
+    idx.save(tmpl);
+    Bytes b = readFile(std::string(tmpl) + "/setindex.bin");
+    std::filesystem::remove_all(tmpl);
+    return b;
+}
+
+static void test_load_corrupt() {
+    const Bytes good = goodIndexFile(0);
+    CHECK(loadIsSafe(good, false), "pristine file must load and search cleanly");
+    const uint32_t R = rd<uint32_t>(good, 8), n = rd<uint32_t>(good, 48), nlm = rd<uint32_t>(good, 60);
+    const uint64_t nnz = rd<uint64_t>(good, 40);
+    const size_t offp = 64, itp = offp + (size_t)(n + 1) * 8, adjp = itp + nnz * 4, lmp = adjp + (size_t)n * R * 4;
+    CHECK(lmp + (size_t)nlm * 4 == good.size(), "test layout assumption");
+    int bad = 0;
+    auto expectReject = [&](const char* what, Bytes b) {
+        if (!loadIsSafe(b, true)) { ++bad; std::fprintf(stderr, "  corrupt file accepted or crashed: %s\n", what); }
+    };
+    for (size_t len : {(size_t)0, (size_t)10, (size_t)63, (size_t)64, offp + 8, itp + 4, adjp + 4, good.size() / 2, good.size() - 1}) {
+        Bytes b(good.begin(), good.begin() + (long)std::min(len, good.size()));
+        expectReject(("truncated to " + std::to_string(len)).c_str(), b);
+    }
+    { Bytes b = good; b.push_back(0); expectReject("trailing byte", b); }
+    { Bytes b = good; b[0] = 'X'; expectReject("magic", b); }
+    for (uint32_t v : {0u, 513u, 5000000u}) { Bytes b = good; wr<uint32_t>(b, 8, v); expectReject("R", b); }
+    for (uint32_t v : {7u, 65u, 2048u}) { Bytes b = good; wr<uint32_t>(b, 16, v); expectReject("sig_bits", b); }
+    for (uint32_t v : {0x7FFFFFFFu, n + 1, 0u}) { Bytes b = good; wr<uint32_t>(b, 48, v); expectReject("n", b); }
+    for (uint64_t v : {(uint64_t)1 << 40, nnz + 1, nnz - 1}) { Bytes b = good; wr<uint64_t>(b, 40, v); expectReject("nnz", b); }
+    for (uint32_t v : {n, 0x00FFFFFFu}) { Bytes b = good; wr<uint32_t>(b, 52, v); expectReject("medoid", b); }
+    { Bytes b = good; wr<uint32_t>(b, 60, 1u << 30); expectReject("n_lm_stored", b); }
+    CHECK(nlm > 0, "need a landmark to corrupt");
+    for (uint32_t v : {n, 0x00FFFFFFu}) { Bytes b = good; wr<uint32_t>(b, lmp, v); expectReject("landmark", b); }
+    for (uint32_t v : {n, 5000000u}) { Bytes b = good; wr<uint32_t>(b, adjp, v); expectReject("adj element", b); }
+    { Bytes b = good; wr<uint64_t>(b, offp, 1); expectReject("off[0] != 0", b); }
+    { Bytes b = good; wr<uint64_t>(b, offp + 8, rd<uint64_t>(b, offp + 16) + 5); expectReject("off non-monotone", b); }
+    { Bytes b = good; wr<uint64_t>(b, offp + (size_t)n * 8, nnz - 1); expectReject("off[n] != nnz", b); }
+    { Bytes b = good; wr<uint32_t>(b, itp + 4, rd<uint32_t>(b, itp)); expectReject("row not strictly ascending", b); }
+    { Bytes b = goodIndexFile(256); wr<uint32_t>(b, 16, 7); expectReject("sig_bits=7 on a sig index", b); }
+    CHECK(bad == 0, "%d corrupt-file cases were not rejected cleanly", bad);
+}
+
+static void test_load_failure_keeps_state() {
+    std::mt19937_64 rng(12);
+    std::vector<Set> rows; genData(rng, 200, rows);
+    Csr c = toCsr(rows);
+    SetIndexParams p; p.R = 16; p.nn_k = 24;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 1);
+    uint32_t i1[5], i2[5]; float d1[5], d2[5];
+    SetSearchParams sp; sp.ef = 32;
+    const uint32_t g1 = idx.search(rows[7].data(), (uint32_t)rows[7].size(), 5, sp, i1, d1);
+    char tmpl[] = "/tmp/setindex_keep_XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+    { std::ofstream f(std::string(tmpl) + "/setindex.bin", std::ios::binary); f << "garbage"; }
+    bool threw = false;
+    try { idx.load(tmpl); } catch (const std::exception&) { threw = true; }
+    std::filesystem::remove_all(tmpl);
+    CHECK(threw, "garbage must be rejected");
+    CHECK(idx.size() == 200, "failed load must leave the index untouched, size=%u", idx.size());
+    const uint32_t g2 = idx.search(rows[7].data(), (uint32_t)rows[7].size(), 5, sp, i2, d2);
+    CHECK(g1 == g2 && std::equal(i1, i1 + g1, i2), "results changed after a failed load");
+}
+
+static void test_build_rejects_bad_csr() {
+    SetIndexParams p; p.R = 4; p.nn_k = 4;
+    auto expectInvalid = [&](const char* what, const std::vector<uint64_t>& off, const std::vector<uint32_t>& it, uint32_t n,
+                             const uint64_t* offp, const uint32_t* itp) {
+        SetIndex idx(p);
+        try { idx.build(offp, itp, n, 1); } catch (const std::invalid_argument&) { return true; } catch (...) {}
+        (void)off; (void)it;
+        std::fprintf(stderr, "  build accepted / wrong exception: %s\n", what);
+        return false;
+    };
+    const std::vector<uint32_t> it{1, 2, 3, 4, 5, 6};
+    const std::vector<uint64_t> o0{1, 3, 6}, o1{0, 5, 3, 6}, o2{0, 3, 2};
+    bool ok = true;
+    ok &= expectInvalid("offsets[0] != 0", o0, it, 2, o0.data(), it.data());
+    ok &= expectInvalid("non-monotone offsets", o1, it, 3, o1.data(), it.data());
+    ok &= expectInvalid("last row shrinks", o2, it, 2, o2.data(), it.data());
+    ok &= expectInvalid("null offsets", o0, it, 2, nullptr, it.data());
+    ok &= expectInvalid("null items with nnz > 0", o0, it, 2, std::vector<uint64_t>{0, 3, 6}.data(), nullptr);
+    CHECK(ok, "bad CSR must throw std::invalid_argument");
+    // a rejected build must not clobber an existing index
+    std::mt19937_64 rng(13);
+    std::vector<Set> rows; genData(rng, 100, rows);
+    Csr c = toCsr(rows);
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 1);
+    try { idx.build(o1.data(), it.data(), 3, 1); } catch (const std::invalid_argument&) {}
+    CHECK(idx.size() == 100, "failed build must leave the previous index, size=%u", idx.size());
+}
+
+static void test_tiny_n() {
+    SetIndexParams p; p.R = 4; p.nn_k = 4;
+    uint32_t ids[4]; float ds[4];
+    Set q{1, 2};
+    {  // n == 0
+        SetIndex idx(p);
+        const uint64_t off[1] = {0};
+        idx.build(off, nullptr, 0, 1);
+        CHECK(idx.size() == 0, "n==0 size");
+        CHECK(idx.search(q.data(), 2, 3, SetSearchParams{}, ids, ds) == 0, "n==0 search returns 0");
+        char tmpl[] = "/tmp/setindex_n0_XXXXXX";
+        CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp");
+        idx.save(tmpl);
+        SetIndex b(p);
+        b.load(tmpl);
+        std::filesystem::remove_all(tmpl);
+        CHECK(b.size() == 0 && b.search(q.data(), 2, 3, SetSearchParams{}, ids, ds) == 0, "n==0 save/load");
+    }
+    {  // n == 1, with and without signatures
+        for (uint32_t sig : {0u, 256u}) {
+            SetIndexParams p1 = p; p1.sig_bits = sig;
+            SetIndex idx(p1);
+            const uint64_t off[2] = {0, 3};
+            const uint32_t it[3] = {9, 4, 4};
+            idx.build(off, it, 1, 1);
+            CHECK(idx.size() == 1, "n==1 size");
+            Set qq{4, 9};
+            CHECK(idx.search(qq.data(), 2, 3, SetSearchParams{}, ids, ds) == 1, "n==1 returns 1 (k>n)");
+            CHECK(ids[0] == 0 && ds[0] == 0.0f, "n==1 exact hit, sig=%u", sig);
+        }
+    }
+}
+
+static void test_rerank_below_k() {
+    std::mt19937_64 rng(14);
+    std::vector<Set> rows; genData(rng, 2000, rows);
+    Csr c = toCsr(rows);
+    SetIndexParams p; p.R = 32; p.nn_k = 48; p.sig_bits = 512;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 2);
+    int diff = 0;
+    for (int qi = 0; qi < 30; ++qi) {
+        const Set& q = rows[qi * 37];
+        SetSearchParams a, b; a.ef = b.ef = 64; a.rerank = 3; b.rerank = 10;
+        uint32_t ia[10], ib[10]; float da[10], db[10];
+        const uint32_t ga = idx.search(q.data(), (uint32_t)q.size(), 10, a, ia, da);
+        const uint32_t gb = idx.search(q.data(), (uint32_t)q.size(), 10, b, ib, db);
+        CHECK(ga == 10 && gb == 10, "k results expected");
+        for (uint32_t i = 1; i < ga; ++i) CHECK(da[i - 1] <= da[i], "ascending");
+        for (uint32_t i = 0; i < ga; ++i) CHECK(std::fabs(da[i] - oracleDist(q, rows[ia[i]])) < 1e-6, "exact distances");
+        diff += !std::equal(ia, ia + ga, ib);
+    }
+    CHECK(diff == 0, "rerank < k must behave like rerank == k, %d/30 queries differ", diff);
+}
+
 int main() {
     struct T { const char* name; std::function<void()> fn; };
     const T tests[] = {
@@ -383,6 +583,11 @@ int main() {
         {"recall_sig512", test_recall_sig512},
         {"save_load_roundtrip", test_save_load_roundtrip},
         {"concurrent_search", test_concurrent_search},
+        {"load_corrupt", test_load_corrupt},
+        {"load_failure_keeps_state", test_load_failure_keeps_state},
+        {"build_rejects_bad_csr", test_build_rejects_bad_csr},
+        {"tiny_n", test_tiny_n},
+        {"rerank_below_k", test_rerank_below_k},
     };
     int failed_tests = 0;
     for (const auto& t : tests) {

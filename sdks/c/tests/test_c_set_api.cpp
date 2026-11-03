@@ -55,6 +55,26 @@ int main() {
     REQUIRE(arcflare_set_load(idx2, "/nonexistent/af_set") == -1);
     REQUIRE(arcflare_set_search(idx, q, qlen, -1, 64, 0, 0, ids, ds) == -1);
 
+    // a failed build must leave the previously built index intact
+    const uint64_t bad_off[4] = {0, 5, 3, 6};
+    const uint32_t bad_items[6] = {1, 2, 3, 4, 5, 6};
+    REQUIRE(arcflare_set_build(idx, bad_off, bad_items, 3, 1) == -1);
+    REQUIRE(arcflare_set_size(idx) == n);
+    uint32_t ids3[10];
+    float ds3[10];
+    REQUIRE(arcflare_set_search(idx, q, qlen, 10, 64, 0, 0, ids3, ds3) == 10);
+    for (int i = 0; i < 10; ++i) REQUIRE(ids[i] == ids3[i] && ds[i] == ds3[i]);
+    const uint64_t first_nonzero[3] = {1, 3, 6};
+    REQUIRE(arcflare_set_build(idx, first_nonzero, bad_items, 2, 1) == -1);
+    REQUIRE(arcflare_set_size(idx) == n);
+    // invalid sig_bits: build fails, no half-built state, search still safe
+    ArcFlare_SetIndex* idx3 = arcflare_set_new(16, 24, 1.2f, 7, 16, 42);
+    REQUIRE(idx3 != nullptr);
+    REQUIRE(arcflare_set_build(idx3, off.data(), items.data(), n, 1) == -1);
+    REQUIRE(arcflare_set_size(idx3) == 0);
+    REQUIRE(arcflare_set_search(idx3, q, qlen, 10, 64, 0, 0, ids3, ds3) == 0);
+    arcflare_set_free(idx3);
+
     arcflare_set_free(idx);
     arcflare_set_free(idx2);
     std::puts("test_c_set_api OK");

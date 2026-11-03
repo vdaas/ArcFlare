@@ -4,6 +4,7 @@
 #include "arcflare/AnisoPQ.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -58,8 +59,10 @@ namespace ArcFlare {
 
 // Exact-distance accounting for SearchContext::stats (used by the QCB tests to prove "no exact fp16 distance
 // during traversal; the final rerank scores exactly N vectors"). Every exact fp16 kernel call in this file is
-// routed through these counting wrappers by the macros below (kernel name -> wrapper), so a call site cannot
-// be added or moved without being counted. Cost: one thread_local increment per call; results are untouched.
+// routed through these counting wrappers by the macros below (kernel name -> wrapper), so these call sites are
+// counted wherever they move. Only the five kernels wrapped here are covered: a call to any other exact kernel
+// (e.g. ip_f32_fp16_4x/_8x, l2_sq_f32_fp16_8x_thresh) must be added to the wrapper set. Cost: one thread_local
+// increment per call; results are untouched.
 namespace {
 thread_local uint64_t g_exact_n = 0;   // vectors scored by exact fp16 kernels on this thread
 template <class... A> inline float cnt_l2_fp16(A... a)        { ++g_exact_n;     return l2_sq_f32_fp16(a...); }

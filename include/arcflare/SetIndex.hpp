@@ -34,15 +34,14 @@ struct SetIndexParams {
     float    alpha = 1.2f;       // AlphaRNGPruner alpha_base (kappa = 0, tau = 0)
     uint32_t nnd_iters = 12;     // NN-descent max iterations
     float    nnd_delta = 0.001f; // stop when updated fraction < nnd_delta
-    uint32_t sig_bits = 0;       // 0 = exact beam (no routing signature); else 256 | 512
-    uint32_t n_lsh_entry = 4;    // MinHash-band LSH entry points (needs sig_bits > 0)
+    uint32_t sig_bits = 0;       // 0 = exact beam (no routing signature); else a multiple of 64 (256 | 512)
     uint32_t n_landmark = 64;    // farthest-first landmarks; best-by-query ones seed the beam
     uint64_t seed = 42;
 };
 
 struct SetSearchParams {
     uint32_t ef = 64;       // beam width
-    uint32_t rerank = 0;    // 0 = rerank the whole pool exactly
+    uint32_t rerank = 0;    // sig mode: exact-rerank the best `rerank` pool entries; 0 = whole pool
     uint32_t n_entry = 0;   // landmark seeds per query; 0 = 4
 };
 

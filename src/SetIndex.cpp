@@ -210,6 +210,9 @@ struct SetData {
     uint32_t n = 0;
     uint32_t medoid = 0;
     std::vector<uint32_t> landmarks;
+    uint32_t W = 0;                                       // sig words per node (0 = no signatures)
+    std::vector<uint64_t, Aligned64<uint64_t>> sig;       // n*W
+    std::vector<uint64_t, Aligned64<uint64_t>> nsig;      // n*R*W: signatures of adj[u][j], inline per node
     std::vector<uint64_t> off;                           // n+1
     std::vector<uint32_t, Aligned64<uint32_t>> items;    // CSR, rows strictly ascending
     std::vector<uint32_t, Aligned64<uint32_t>> adj;      // n*R, kNone padded
@@ -234,6 +237,16 @@ struct Scratch {
     struct C { float d; uint32_t id; bool done; };
     std::vector<C> pool;
     std::vector<std::pair<float, uint32_t>> lm;
+    std::vector<uint64_t> qsig;
+    // Insert into the ascending bounded pool; returns the insert position or SIZE_MAX if rejected.
+    size_t add(size_t ef, uint32_t id, float d) {
+        if (pool.size() >= ef && d >= pool.back().d) return SIZE_MAX;
+        size_t pos = pool.size();
+        while (pos > 0 && pool[pos - 1].d > d) --pos;
+        pool.insert(pool.begin() + pos, {d, id, false});
+        if (pool.size() > ef) pool.pop_back();
+        return pos;
+    }
 };
 thread_local Scratch tls;
 
@@ -399,6 +412,24 @@ void nnDescent(const SetData& I, uint32_t K, int nt, std::vector<uint32_t>& nid,
     }
 }
 
+// Node signatures and the per-node inline copy of each neighbor's signature (zero for padding).
+void buildSigs(SetData& I, int nt) {
+    I.W = I.p.sig_bits / 64;
+    const uint32_t n = I.n, R = I.p.R, W = I.W;
+    I.sig.assign((size_t)n * W, 0);
+    I.nsig.assign((size_t)n * R * W, 0);
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t v = 0; v < (int64_t)n; ++v)
+        minhashSig(I.row((uint32_t)v), I.len((uint32_t)v), I.p.sig_bits, I.p.seed, &I.sig[(size_t)v * W]);
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t v = 0; v < (int64_t)n; ++v)
+        for (uint32_t j = 0; j < R; ++j) {
+            const uint32_t u = I.adj[(size_t)v * R + j];
+            if (u == kNone) break;
+            std::memcpy(&I.nsig[((size_t)v * R + j) * W], &I.sig[(size_t)u * W], (size_t)W * 8);
+        }
+}
+
 void buildGraph(SetData& I, int nt) {
     const uint32_t n = I.n, R = I.p.R;
     I.adj.assign((size_t)n * R, kNone);
@@ -440,7 +471,8 @@ uint32_t SetIndex::size() const { return impl_->n; }
 
 void SetIndex::build(const uint64_t* offsets, const uint32_t* items, uint32_t n, int n_threads) {
     Impl& I = *impl_;
-    if (I.p.sig_bits != 0) throw std::invalid_argument("SetIndex: sig_bits > 0 not implemented yet");
+    if (I.p.sig_bits != 0 && (I.p.sig_bits % 64 != 0 || I.p.sig_bits > 1024))
+        throw std::invalid_argument("SetIndex: sig_bits must be 0 or a multiple of 64 (<= 1024)");
     if (I.p.R == 0 || I.p.R > 512 || I.p.nn_k == 0)
         throw std::invalid_argument("SetIndex: need 0 < R <= 512 and nn_k > 0");
     const int nt = resolveThreads(n_threads);
@@ -448,13 +480,14 @@ void SetIndex::build(const uint64_t* offsets, const uint32_t* items, uint32_t n,
     buildGraph(I, nt);
     I.medoid = pickMedoid(I);
     pickLandmarks(I);
+    if (I.p.sig_bits) buildSigs(I, nt);
 }
 
 uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const SetSearchParams& sp,
                           uint32_t* out_ids, float* out_dist) const {
     const Impl& I = *impl_;
     if (k == 0 || I.n == 0) return 0;
-    const uint32_t kk = std::min(k, I.n), R = I.p.R;
+    const uint32_t kk = std::min(k, I.n), R = I.p.R, W = I.W;
     Scratch& S = tls;
     // normalize the query: strictly ascending, unique
     S.q.assign(q, q + qlen);
@@ -468,32 +501,33 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
     if (S.vis.size() < I.n) S.vis.resize(I.n, 0);
     if (++S.epoch == 0) { std::fill(S.vis.begin(), S.vis.end(), 0u); S.epoch = 1; }
     const uint32_t ep = S.epoch;
-    const uint32_t ef = std::max(sp.ef, kk);
+    const size_t ef = std::max(sp.ef, kk);
     auto& pool = S.pool;
     pool.clear();
     pool.reserve(ef + 1);
 
-    auto tryAdd = [&](uint32_t id, float d) -> size_t {  // returns insert pos or SIZE_MAX
-        if (pool.size() >= ef && d >= pool.back().d) return SIZE_MAX;
-        size_t pos = pool.size();
-        while (pos > 0 && pool[pos - 1].d > d) --pos;
-        pool.insert(pool.begin() + pos, {d, id, false});
-        if (pool.size() > ef) pool.pop_back();
-        return pos;
+    auto exactTo = [&](uint32_t id) { return setJaccardDist(qp, ql, I.row(id), I.len(id)); };
+    // Beam score: exact 1-J when there are no signatures, else Hamming distance of the signatures
+    // (monotone in the estimated distance; the exact set is touched only in the final rerank).
+    if (W) {
+        S.qsig.resize(W);
+        minhashSig(qp, ql, I.p.sig_bits, I.p.seed, S.qsig.data());
+    }
+    auto seedTo = [&](uint32_t id) -> float {
+        return W ? (float)sigHamming(S.qsig.data(), &I.sig[(size_t)id * W], W) : exactTo(id);
     };
-    auto distTo = [&](uint32_t id) { return setJaccardDist(qp, ql, I.row(id), I.len(id)); };
 
     S.vis[I.medoid] = ep;
-    tryAdd(I.medoid, distTo(I.medoid));
+    S.add(ef, I.medoid, seedTo(I.medoid));
     {
         const uint32_t ne = sp.n_entry ? sp.n_entry : 4;
-        std::vector<std::pair<float, uint32_t>>& lm = S.lm;
+        auto& lm = S.lm;
         lm.clear();
-        for (uint32_t id : I.landmarks) lm.push_back({distTo(id), id});
+        for (uint32_t id : I.landmarks) lm.push_back({seedTo(id), id});
         const size_t take = std::min<size_t>(ne, lm.size());
         std::partial_sort(lm.begin(), lm.begin() + take, lm.end());
         for (size_t i = 0; i < take; ++i)
-            if (S.vis[lm[i].second] != ep) { S.vis[lm[i].second] = ep; tryAdd(lm[i].second, lm[i].first); }
+            if (S.vis[lm[i].second] != ep) { S.vis[lm[i].second] = ep; S.add(ef, lm[i].second, lm[i].first); }
     }
 
     uint32_t nb[512];
@@ -504,27 +538,47 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         pool[cur].done = true;
         const uint32_t u = pool[cur].id;
         const uint32_t* a = I.adj.data() + (size_t)u * R;
-        uint32_t cnt = 0;
-        for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
-            const uint32_t v = a[j];
-            if (S.vis[v] == ep) continue;
-            S.vis[v] = ep;
-            __builtin_prefetch(I.row(v));
-            nb[cnt++] = v;  // R <= 512 is enforced in build()/load()
-        }
         size_t minpos = cur;
-        for (uint32_t j = 0; j < cnt; ++j) {
-            const size_t pos = tryAdd(nb[j], distTo(nb[j]));
-            if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+        if (W) {
+            // neighbor signatures of u are one contiguous block: no set data is touched here
+            const uint64_t* ns = &I.nsig[(size_t)u * R * W];
+            for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                const uint32_t v = a[j];
+                if (S.vis[v] == ep) continue;
+                S.vis[v] = ep;
+                const float h = (float)sigHamming(S.qsig.data(), ns + (size_t)j * W, W);
+                const size_t pos = S.add(ef, v, h);
+                if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+            }
+        } else {
+            uint32_t cnt = 0;
+            for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                const uint32_t v = a[j];
+                if (S.vis[v] == ep) continue;
+                S.vis[v] = ep;
+                __builtin_prefetch(I.row(v));
+                nb[cnt++] = v;  // R <= 512 is enforced in build()/load()
+            }
+            for (uint32_t j = 0; j < cnt; ++j) {
+                const size_t pos = S.add(ef, nb[j], exactTo(nb[j]));
+                if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+            }
         }
         cur = minpos;
     }
 
-    // Contract: min(k, n) results. A disconnected graph can leave the pool short; top up exactly.
+    if (W) {  // exact rerank of the best `rr` pool entries
+        const size_t rr = sp.rerank ? std::min<size_t>(sp.rerank, pool.size()) : pool.size();
+        pool.resize(rr);
+        for (auto& c : pool) c.d = exactTo(c.id);
+        std::stable_sort(pool.begin(), pool.end(), [](const Scratch::C& x, const Scratch::C& y) { return x.d < y.d; });
+    }
+    // Contract: min(k, n) results. A disconnected graph (or a small rerank) can leave the pool
+    // short; top up with an exact scan of the unvisited nodes.
     if (pool.size() < kk) {
         std::vector<std::pair<float, uint32_t>> extra;
         for (uint32_t id = 0; id < I.n; ++id)
-            if (S.vis[id] != ep) extra.push_back({distTo(id), id});
+            if (S.vis[id] != ep) extra.push_back({exactTo(id), id});
         std::sort(extra.begin(), extra.end());
         for (size_t i = 0; pool.size() < kk && i < extra.size(); ++i) pool.push_back({extra[i].first, extra[i].second, true});
         std::stable_sort(pool.begin(), pool.end(), [](const Scratch::C& x, const Scratch::C& y) { return x.d < y.d; });
@@ -536,7 +590,7 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
 namespace {
 struct Hdr {
     char magic[8] = {'S', 'E', 'T', 'I', 'D', 'X', '0', '1'};
-    uint32_t R, nn_k, sig_bits, n_lsh;
+    uint32_t R, nn_k, sig_bits, pad32;
     float alpha; uint32_t pad = 0;
     uint64_t seed, nnz;
     uint32_t n, medoid;
@@ -550,7 +604,7 @@ void SetIndex::save(const std::string& dir) const {
     std::ofstream f(std::filesystem::path(dir) / "setindex.bin", std::ios::binary | std::ios::trunc);
     if (!f) throw std::runtime_error("SetIndex::save: cannot open file in " + dir);
     Hdr h;
-    h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.n_lsh = I.p.n_lsh_entry;
+    h.R = I.p.R; h.nn_k = I.p.nn_k; h.sig_bits = I.p.sig_bits; h.pad32 = 0;
     h.alpha = I.p.alpha; h.seed = I.p.seed; h.nnz = I.n ? I.off[I.n] : 0; h.n = I.n; h.medoid = I.medoid;
     h.n_landmark = I.p.n_landmark; h.n_lm_stored = (uint32_t)I.landmarks.size();
     f.write((const char*)&h, sizeof h);
@@ -569,7 +623,7 @@ void SetIndex::load(const std::string& dir) {
     f.read((char*)&h, sizeof h);
     if (!f || std::memcmp(h.magic, "SETIDX01", 8) != 0) throw std::runtime_error("SetIndex::load: bad magic/version");
     if (h.R == 0 || h.R > 512) throw std::runtime_error("SetIndex::load: bad R");
-    I.p.R = h.R; I.p.nn_k = h.nn_k; I.p.sig_bits = h.sig_bits; I.p.n_lsh_entry = h.n_lsh;
+    I.p.R = h.R; I.p.nn_k = h.nn_k; I.p.sig_bits = h.sig_bits;
     I.p.alpha = h.alpha; I.p.seed = h.seed;
     I.p.n_landmark = h.n_landmark;
     I.n = h.n; I.medoid = h.medoid;
@@ -582,6 +636,9 @@ void SetIndex::load(const std::string& dir) {
     f.read((char*)I.adj.data(), (std::streamsize)(I.adj.size() * 4));
     f.read((char*)I.landmarks.data(), (std::streamsize)(I.landmarks.size() * 4));
     if (!f || I.off[h.n] != h.nnz) throw std::runtime_error("SetIndex::load: truncated or inconsistent file");
+    I.W = 0;
+    I.sig.clear(); I.nsig.clear();
+    if (I.p.sig_bits) buildSigs(I, resolveThreads(0));  // deterministic from items + seed
 }
 
 }  // namespace ArcFlare

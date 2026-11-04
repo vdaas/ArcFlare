@@ -8,6 +8,7 @@
 //       never <= 0, so the guard cannot be exercised through search(). A call site that passes rpq=false would
 //       therefore NOT be caught here (it is only observable in an AF_DIST_LUT=OFF build).
 //   (5) the non-rpq angular post-beam expansion stays alive; rpq skips it by default.
+//   (6) angular ef < max_edges: the ef->max_edges clamp is lifted for rpq (ef is honored) and kept for the others.
 // Counters are verified non-vacuous: the fp16 beam shows traversal exact calls > 0.
 #include "qcb_test_common.hpp"
 
@@ -145,6 +146,27 @@ int main() {
         r.angular_expand_n = 200;
         idxG.search(qg[0], r, c);
         CHECK(statsOf(c).exact_rerank > 5u * K, "rpq on angular: explicit angular_expand_n re-enables the expansion");
+    }
+    // ---- (6) angular ef < max_edges: rpq honors ef; non-rpq keeps the max_edges clamp --------------------------
+    // buildMT uses max_edges=32. rpq: ef=16 must expand fewer nodes than ef=32. fp16/sq4: ef=16 is clamped to 32,
+    // so the result is identical to ef=32.
+    {
+        constexpr int M = 32;
+        const auto rp = [&](int ef) { SearchParameters p = rpq(ef, 10); p.term_eps = -1.0f; return p; };
+        Stats lo = sum(idxAng, qs, rp(16), NQ), hi = sum(idxAng, qs, rp(M), NQ);
+        std::printf("[6] angular rpq visits ef=16: %llu  ef=%d: %llu\n", (unsigned long long)lo.visits, M, (unsigned long long)hi.visits);
+        CHECK(lo.visits < hi.visits, "rpq on angular: ef < max_edges is honored (fewer expansions than ef=max_edges)");
+        auto hash = [&](SearchParameters p) {
+            SearchContext c; uint64_t h = 1469598103934665603ull;
+            for (auto& q : qs) for (auto& r : idxAng.search(q, p, c)) h = (h ^ r.id) * 1099511628211ull;
+            return h;
+        };
+        for (BeamMode m : {BeamMode::FP16, BeamMode::SQ4}) {
+            SearchParameters p; p.k = K; p.n_cluster_probe = 8; p.beam_mode = m;
+            SearchParameters p1 = p, p2 = p; p1.ef = 16; p2.ef = M;
+            std::printf("[6] angular beam_mode=%d ef=16 vs ef=%d %s\n", (int)m, M, hash(p1) == hash(p2) ? "identical" : "DIFFER");
+            CHECK(hash(p1) == hash(p2), "non-rpq angular: ef < max_edges is clamped to max_edges (results identical)");
+        }
     }
     if (g_fail == 0) { std::printf("ALL QCB STATS TESTS PASSED\n"); return 0; }
     std::printf("QCB STATS TESTS FAILED: %d\n", g_fail);

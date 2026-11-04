@@ -3845,10 +3845,12 @@ seeds_done:
                 if (sq4_cnt == 0) continue;
                 const int SQ4_PFAH = af_resolve_pfah(params.sq4_pfah, prefetch_tune_.sq4_pfah,
                                                      prefetch_tune_.active, 32);
-                const int sq4_cl = (int)((sq4_stride_ + sizeof(SQ4Meta) + 63) / 64);  // record = codes + meta
+                const size_t sq4_rec_bytes = (size_t)sq4_stride_ + sizeof(SQ4Meta);  // codes + meta
                 auto prefetch_sq4 = [&](uint32_t id) __attribute__((always_inline)) {
                     if (id < N) {
                         const uint8_t* p = sq4CodesAt(id);
+                        // Records are only 16B-aligned: count lines from the actual address.
+                        const int sq4_cl = (int)((((uintptr_t)p & 63) + sq4_rec_bytes + 63) / 64);
                         for (int cl = 0; cl < sq4_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
                     }

@@ -2,14 +2,14 @@
 
 base 29c7f0b、sift-1M champion (`...-l2-sq4-hnswgraft`、np1 ef32 ncs16 teps0.4、recall_annb 0.9469)。
 TR 3990X (Zen2, AVX2)、solo 1T `taskset -c 3`、`flock -x /tmp/dig5_bench.lock`、busy cores(0-31) <= 1 の run のみ採用。
-生データ: scratchpad の `sweep-sift.jsonl` (90 run = 3 variant x 6 config x n=5)。
+生データ: `/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/setup/sweep-sift.jsonl` (90 run = base/cap128/cap256 x 6 config x n=5、sift のみ)。§1・§2 末尾の cap 掃引・§3・§4 の数値はこの jsonl に含まれない単発/別 run の記録 (生データ未保存) である。
 
 ## 結論
 
 - **ライブラリ (src/ include/) は無変更**。champion 経路は構成上 bit-identical。
 - 近似レバーは既存の `SearchParameters::cap_cluster_members` (C API `arcflare_c.h` にも既存)。bench に
   `--cap-members=N` を公開しただけ。新 SearchParams フィールドは不要だったので作っていない。
-- sift (L2) で等 recall QPS は recall 0.94〜0.997 で +5〜10% (base 曲線への線形補間による推定、cap128/256)。recall 0.887 の +12% は base 下端からの外挿。recall ≈0.985 (np1 ef64) では cap128 +4.4% / cap256 +3.1% で ±5% のノイズ帯内。**angular (glove-100) では効果なし** (下記)。
+- sift (L2) で等 recall QPS は recall 0.94〜0.997 の範囲で **+3.1〜9.7%** (base 曲線への線形補間による推定、cap128/256 の全 10 点)。うち recall ≈0.985 の 2 点 (+4.4% / +3.1%) は ±5% のノイズ帯内。recall 0.887〜0.889 の +11.5〜12.1% は base 下端からの**外挿**。**angular (glove-100) では効果なし** (下記)。
 - 既定 (cap=0) は従来どおり。opt-in のまま。
 
 ## 1. 時間の出どころ (測定)
@@ -28,23 +28,28 @@ AF_PROFILE build、solo の段階別 (us/query)。setup のうち `srht=0.2`、`
 固定 config の QPS 差は recall が下がった分を含むので、**base 曲線 (各 config の中央値) を cap 版の recall に線形補間**して
 等 recall 比較にした。補間は推定であり実測ではない。
 
-| config (np,ef,ncs) | cap | recall_annb | cap QPS | base@同 recall | 差 |
+| config (np,ef,ncs) | cap | recall_annb | cap QPS | base@同 recall (補間) | 差 |
 |---|---|---|---|---|---|
 | 1,20,16 | 128 | 0.8874 | 20228 | 18039 (**外挿**) | +12.1% |
+| 1,20,16 | 256 | 0.8885 | 20016 | 17957 (**外挿**) | +11.5% |
 | 1,32,16 | 128 | 0.9456 | 15070 | 13738 | +9.7% |
 | 1,32,16 | 256 | 0.9460 | 14989 | 13709 | +9.3% |
 | 1,48,16 | 128 | 0.9735 | 11448 | 10638 | +7.6% |
-| 1,64,16 | 128 | 0.9852 | 9141 | 8754 | +4.4% (閾値内、利得としない) |
+| 1,48,16 | 256 | 0.9736 | 11198 | 10627 | +5.4% |
+| 1,64,16 | 128 | 0.9852 | 9141 | 8754 | +4.4% (±5% 内) |
+| 1,64,16 | 256 | 0.9851 | 9046 | 8771 | +3.1% (±5% 内) |
 | 2,96,32 | 128 | 0.9938 | 6296 | 5909 | +6.6% |
-| 2,128,32 | 256 | 0.9970 | 5436 | 4989 | +9.0% (cap128 は +5.5%、run 間 min/max が広い) |
+| 2,96,32 | 256 | 0.9939 | 6312 | 5875 | +7.4% |
+| 2,128,32 | 128 | 0.9968 | 5321 | 5045 | +5.5% (run 間 min/max が広い) |
+| 2,128,32 | 256 | 0.9970 | 5436 | 4989 | +9.0% |
 
 - 0.887 の点は base 曲線の下端 (0.8909) より低く、最初の区間で外挿している。0.90 帯の厳密値は別途 base 側 ef を下げた測定が必要。
 - 1,64,16 の cap128 は min/max が 6856〜9320 と 1 run だけ外れている。中央値は影響を受けないが、ばらつきは大きい。
 - 固定 config での recall 低下 (cap128): ef20 -0.0035、ef32 -0.0013 (0.9469 -> 0.9456)、ef48 -0.0007、ef64 -0.0003、
   np2 ef96 -0.0004、np2 ef128 -0.0002。ef が小さいほど (シード品質が効く低 recall 帯ほど) 低下が大きい。
-- cap を 128 まで下げると QPS は頭打ち (cap=128: 14973, 96: 14768, 64: 14874, 32: 14765、単発)。膝は 128〜256。
+- (単発・生データ未保存) cap=128: 14973, 96: 14768, 64: 14874, 32: 14765 QPS (np1 ef32)。cap を 128 未満にしても QPS は伸びなかった。n=1 なので参考値。
 
-## 3. bit-identical の確認
+## 3. bit-identical の確認 (別 run、生データは AF_DUMP_IDS の ids.bin のみで jsonl 外)
 
 全 10k クエリの id (`AF_DUMP_IDS`、int32 x k):
 
@@ -57,7 +62,7 @@ AF_PROFILE build、solo の段階別 (us/query)。setup のうち `srht=0.2`、`
 既定経路が base バイナリと一致することは、`git diff --numstat -- src include sdks` が空であること (= ライブラリ無変更) で担保。
 base バイナリ自体には id ダンプが無いので、base と新バイナリの id 直接比較はしていない。
 
-## 4. glove-100 (angular): 効果なし
+## 4. glove-100 (angular): 効果なし (単発 run、生データ未保存)
 
 np4 ef256 ncs64 sq4、annbfix hdf5。既定と `--cap-members=128` で id が全クエリ一致 (`cmp`)、QPS 1487 vs 1489 (ノイズ)、
 recall_annb 0.9573 (既存 baseline と同値)。`Index.cpp` の `take` は angular では `members.size()` 固定で cap を読まない (L2467 付近)。

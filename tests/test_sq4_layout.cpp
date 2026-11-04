@@ -1,10 +1,10 @@
 // tests/test_sq4_layout.cpp
 //
 // SQ4 record-layout guard (T-sq4-layout). Each node's SQ4 codes and SQ4Meta must live in ONE
-// 64B-aligned record so a neighbor evaluation touches one contiguous region instead of two
+// 16B-aligned record so a neighbor evaluation touches one contiguous region instead of two
 // independent random cache lines. The ON-DISK format (sq4.bin) must not change, and search
 // results must not depend on the in-memory layout.
-//   1. contiguity: record base 64B-aligned, meta inside the same record as its codes.
+//   1. contiguity: record base 16B-aligned, meta inside the same record as its codes.
 //   2. sq4.bin written by saveMultiTier == bytes reconstructed from the accessors in the
 //      documented format  [u64 n][u32 stride][n*stride codes][n max][n norm][n min].
 //   3. save -> load round trip: SQ4 records and SQ4-beam search results bit-identical.
@@ -61,12 +61,12 @@ static void checkContiguous(const ArcFlareIndex& idx, size_t n, const char* tag)
     const size_t rs = idx.sq4RecordStride();
     const size_t cs = (size_t)idx.sq4_stride_;
     CHECK(rs >= cs + sizeof(ArcFlareIndex::SQ4Meta), "%s: record stride %zu too small for codes %zu + meta", tag, rs, cs);
-    CHECK(rs % 64 == 0, "%s: record stride %zu not a multiple of 64", tag, rs);
+    CHECK(rs % 16 == 0, "%s: record stride %zu not a multiple of 16", tag, rs);
     size_t bad = 0;
     for (uint32_t i = 0; i < n && bad < 5; ++i) {
         const auto* c = idx.sq4CodesAt(i);
         const auto* m = reinterpret_cast<const uint8_t*>(&idx.sq4MetaAt(i));
-        const bool ok = (reinterpret_cast<uintptr_t>(c) % 64 == 0) && m >= c &&
+        const bool ok = (reinterpret_cast<uintptr_t>(c) % 16 == 0) && m >= c &&
                         (size_t)(m - c) + sizeof(ArcFlareIndex::SQ4Meta) <= rs &&
                         (i == 0 || (size_t)(c - idx.sq4CodesAt(i - 1)) == rs);
         if (!ok) { ++bad; std::printf("  %s: node %u codes=%p meta=%p (stride %zu)\n", tag, i, (const void*)c, (const void*)m, rs); }

@@ -707,8 +707,7 @@ void ArcFlareIndex::remove(uint32_t id) {
     X(has_soar_,                   secondary_cid_,      (size_t)1,             "secondary_cid_")      \
     X(has_global_sign_,            global_sign_codes_,  (size_t)bq_stride_,    "global_sign_codes_")  \
     X(!id_to_external_.empty(),    id_to_external_,     (size_t)1,             "id_to_external_")     \
-    X(has_sq4_ && sq4_stride_ > 0, sq4_codes_,          (size_t)sq4_stride_,   "sq4_codes_")          \
-    X(has_sq4_ && sq4_stride_ > 0, sq4_meta_,           (size_t)1,             "sq4_meta_")           \
+    X(has_sq4_ && sq4_stride_ > 0, sq4_rec_,            sq4_rstride_,          "sq4_rec_")            \
     X(has_sq2_ && sq2_stride_ > 0, sq2_codes_,          (size_t)sq2_stride_,   "sq2_codes_")          \
     X(has_sq2_ && sq2_stride_ > 0, sq2_meta_,           (size_t)1,             "sq2_meta_")           \
     X(has_rabitq_x0_,              rabitq_x0_,          (size_t)1,             "rabitq_x0_")
@@ -755,7 +754,7 @@ void ArcFlareIndex::rebuild() {
     auto compact_codes = [&](auto& vec, size_t stride) {
         if (vec.empty()) return;
         using T = typename std::decay_t<decltype(vec)>::value_type;
-        std::vector<T> new_vec((size_t)next_id * stride);
+        std::decay_t<decltype(vec)> new_vec((size_t)next_id * stride);
         for (uint32_t i = 0; i < (uint32_t)N; ++i) {
             if (old_to_new[i] == static_cast<uint32_t>(-1)) continue;
             std::memcpy(&new_vec[(size_t)old_to_new[i] * stride],
@@ -935,13 +934,11 @@ void ArcFlareIndex::encodeNewNodeMultiTier(uint32_t new_id) {
     // NOTE: these stores exist only in AF_SQ4=ON / AF_SQ2=ON builds, so this path is exercised
     // solely by those build configs (the verification-matrix hole that hid this until now).
     if (has_sq4_ && sq4_stride_ > 0) {
-        const size_t needed = (idx + 1) * static_cast<size_t>(sq4_stride_);
-        if (sq4_codes_.size() < needed) sq4_codes_.resize(needed, uint8_t(0));
-        if (sq4_meta_.size() <= idx)    sq4_meta_.resize(idx + 1, {0.f, 0.f, 0.f, 0.f});
-        auto [mn, rng, sum_sq] = sq4_encode_asym(xrot.data(),
-                                                 sq4_codes_.data() + idx * sq4_stride_, d_eff_);
-        sq4_meta_[idx].min = mn; sq4_meta_[idx].max = rng;
-        sq4_meta_[idx].norm = sum_sq; sq4_meta_[idx].inv15 = rng / 15.f;
+        const size_t needed = (idx + 1) * sq4_rstride_;
+        if (sq4_rec_.size() < needed) sq4_rec_.resize(needed, uint8_t(0));
+        auto [mn, rng, sum_sq] = sq4_encode_asym(xrot.data(), sq4CodesAt((uint32_t)idx), d_eff_);
+        SQ4Meta& sm = sq4MetaAt((uint32_t)idx);
+        sm.min = mn; sm.max = rng; sm.norm = sum_sq; sm.inv15 = rng / 15.f;
     }
     if (has_sq2_ && sq2_stride_ > 0) {
         const size_t needed = (idx + 1) * static_cast<size_t>(sq2_stride_);
@@ -1554,7 +1551,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         // pad with zero rows (tombstones are never scored) so all N rows can be moved safely.
         if (vec.size() < N * stride) vec.resize(N * stride);
         using T = typename std::decay_t<decltype(vec)>::value_type;
-        std::vector<T> nv(vec.size());
+        std::decay_t<decltype(vec)> nv(vec.size());
         for (uint32_t i = 0; i < (uint32_t)N; ++i)
             std::memcpy(&nv[(size_t)o2n[i] * stride], &vec[(size_t)i * stride], stride * sizeof(T));
         vec.swap(nv);
@@ -3847,13 +3844,12 @@ seeds_done:
                 if (sq4_cnt == 0) continue;
                 const int SQ4_PFAH = af_resolve_pfah(params.sq4_pfah, prefetch_tune_.sq4_pfah,
                                                      prefetch_tune_.active, 32);
-                const int sq4_cl = (sq4_stride_ + 63) / 64;
+                const int sq4_cl = (int)((sq4_stride_ + sizeof(SQ4Meta) + 63) / 64);  // record = codes + meta
                 auto prefetch_sq4 = [&](uint32_t id) __attribute__((always_inline)) {
                     if (id < N) {
-                        const uint8_t* p = sq4_codes_.data() + (size_t)id * sq4_stride_;
+                        const uint8_t* p = sq4CodesAt(id);
                         for (int cl = 0; cl < sq4_cl; ++cl)
                             __builtin_prefetch(p + 64 * cl, 0, 1);
-                        __builtin_prefetch(&sq4_meta_[id], 0, 1);
                     }
                 };
                 uint32_t sq4_batch[32]; int sq4_bcnt = 0;
@@ -5895,9 +5891,7 @@ void ArcFlareIndex::buildMultiTier() {
     sq8_norm_.assign(N, 0.f);
     if (sq4_routing_build) {
         const int raw4 = (d_eff_ + 1) / 2;
-        sq4_stride_ = (raw4 + 15) & ~15;
-        sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
-        sq4_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
+        sq4Alloc((size_t)N, (raw4 + 15) & ~15);
     }
     if (sq2_routing_build) {
         const int raw2 = (d_eff_ + 3) / 4;
@@ -6023,11 +6017,9 @@ void ArcFlareIndex::buildMultiTier() {
         sq8_max_[i]  = sq8_encode_sym(xrot, sq8_codes_.data() + i * sq8_dim, d_eff_);
 
         if (sq4_routing_build) {
-            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot, sq4_codes_.data() + i * sq4_stride_, d_eff_);
-            sq4_meta_[i].min   = mn;
-            sq4_meta_[i].max   = rng;
-            sq4_meta_[i].norm  = sum_sq;
-            sq4_meta_[i].inv15 = rng / 15.f;
+            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot, sq4CodesAt((uint32_t)i), d_eff_);
+            SQ4Meta& sm = sq4MetaAt((uint32_t)i);
+            sm.min = mn; sm.max = rng; sm.norm = sum_sq; sm.inv15 = rng / 15.f;
         }
         if (sq2_routing_build) {
             auto [mn2, rng2, sum_sq2] = sq2_encode_asym(xrot, sq2_codes_.data() + i * sq2_stride_, d_eff_);
@@ -6047,7 +6039,7 @@ void ArcFlareIndex::buildMultiTier() {
     }
     has_global_pq_  = false;
     has_sq8_        = !sq8_codes_.empty();
-    has_sq4_        = sq4_routing_build && !sq4_codes_.empty();
+    has_sq4_        = sq4_routing_build && !sq4_rec_.empty();
     has_sq2_        = sq2_routing_build && !sq2_codes_.empty();
     // Step 10: Reset lazy cluster structures
     cluster_members_once_ = std::make_unique<std::once_flag>();
@@ -6255,9 +6247,7 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
 
     if (sq4_routing_build) {
         const int raw4 = (d_eff_ + 1) / 2;
-        sq4_stride_ = (raw4 + 15) & ~15;
-        sq4_codes_.assign((size_t)N * sq4_stride_, uint8_t(0));
-        sq4_meta_.assign(N, {0.f, 0.f, 0.f, 0.f});
+        sq4Alloc((size_t)N, (raw4 + 15) & ~15);
     }
     if (sq2_routing_build) {
         const int raw2 = (d_eff_ + 3) / 4;
@@ -6277,11 +6267,9 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
             xrot[d] = (float)src[d] * inv127;
 
         if (sq4_routing_build) {
-            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot.data(), sq4_codes_.data() + i * sq4_stride_, d_eff_);
-            sq4_meta_[i].min   = mn;
-            sq4_meta_[i].max   = rng;
-            sq4_meta_[i].norm  = sum_sq;
-            sq4_meta_[i].inv15 = rng / 15.f;
+            auto [mn, rng, sum_sq] = sq4_encode_asym(xrot.data(), sq4CodesAt((uint32_t)i), d_eff_);
+            SQ4Meta& sm = sq4MetaAt((uint32_t)i);
+            sm.min = mn; sm.max = rng; sm.norm = sum_sq; sm.inv15 = rng / 15.f;
         }
         if (sq2_routing_build) {
             auto [mn2, rng2, sum_sq2] = sq2_encode_asym(xrot.data(), sq2_codes_.data() + i * sq2_stride_, d_eff_);
@@ -6289,7 +6277,7 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
         }
     }
 
-    has_sq4_ = sq4_routing_build && !sq4_codes_.empty();
+    has_sq4_ = sq4_routing_build && !sq4_rec_.empty();
     has_sq2_ = sq2_routing_build && !sq2_codes_.empty();
     fprintf(stderr, "[buildSQ4SQ2Only] sq4=%s sq2=%s  N=%zu\n",
             has_sq4_ ? "OK" : "SKIP", has_sq2_ ? "OK" : "SKIP", N);
@@ -6405,16 +6393,19 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(sq8_max_.data()),   sq8_max_.size()   * sizeof(float));
         f.write(reinterpret_cast<const char*>(sq8_norm_.data()),  sq8_norm_.size()  * sizeof(float));
     }
-    if (has_sq4_ && !sq4_codes_.empty()) {
+    if (has_sq4_ && !sq4_rec_.empty()) {
+        // On-disk format is unchanged: [n][stride][n*stride codes][n max][n norm][n min]
+        // (in memory each node's codes+meta share one record; see sq4_rec_).
         std::ofstream f(dir + "/sq4.bin", std::ios::binary);
-        uint64_t n  = (uint64_t)sq4_meta_.size();
+        const size_t nn = sq4NodeCount();
+        uint64_t n  = (uint64_t)nn;
         uint32_t st = (uint32_t)sq4_stride_;
         f.write(reinterpret_cast<const char*>(&n),  sizeof(n));
         f.write(reinterpret_cast<const char*>(&st), sizeof(st));
-        f.write(reinterpret_cast<const char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
-        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.max),  sizeof(float));
-        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.norm), sizeof(float));
-        for (const auto& m : sq4_meta_) f.write(reinterpret_cast<const char*>(&m.min),  sizeof(float));
+        for (uint32_t i = 0; i < nn; ++i) f.write(reinterpret_cast<const char*>(sq4CodesAt(i)), sq4_stride_);
+        for (uint32_t i = 0; i < nn; ++i) f.write(reinterpret_cast<const char*>(&sq4MetaAt(i).max),  sizeof(float));
+        for (uint32_t i = 0; i < nn; ++i) f.write(reinterpret_cast<const char*>(&sq4MetaAt(i).norm), sizeof(float));
+        for (uint32_t i = 0; i < nn; ++i) f.write(reinterpret_cast<const char*>(&sq4MetaAt(i).min),  sizeof(float));
     }
     if (has_sq2_ && !sq2_codes_.empty()) {
         std::ofstream f(dir + "/sq2.bin", std::ios::binary);
@@ -6626,17 +6617,16 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             f.read(reinterpret_cast<char*>(&n),  sizeof(n));
             f.read(reinterpret_cast<char*>(&st), sizeof(st));
             if (f && n > 0 && st > 0) {
-                sq4_stride_ = (int)st;
-                sq4_codes_.resize((size_t)n * st);
-                f.read(reinterpret_cast<char*>(sq4_codes_.data()), sq4_codes_.size() * sizeof(uint8_t));
+                sq4Alloc((size_t)n, (int)st);
+                for (uint32_t j = 0; j < n; ++j)
+                    f.read(reinterpret_cast<char*>(sq4CodesAt(j)), st);
                 std::vector<float> tmp_max(n), tmp_norm(n), tmp_min(n, 0.f);
                 f.read(reinterpret_cast<char*>(tmp_max.data()),  n * sizeof(float));
                 f.read(reinterpret_cast<char*>(tmp_norm.data()), n * sizeof(float));
                 // sq4_min_ appended in asymmetric format; old files lack it → default 0 (symmetric).
                 f.read(reinterpret_cast<char*>(tmp_min.data()),  n * sizeof(float));
-                sq4_meta_.resize(n);
-                for (size_t j = 0; j < n; ++j)
-                    sq4_meta_[j] = {tmp_max[j], tmp_norm[j], tmp_min[j], tmp_max[j] / 15.f};
+                for (uint32_t j = 0; j < n; ++j)
+                    sq4MetaAt(j) = {tmp_max[j], tmp_norm[j], tmp_min[j], tmp_max[j] / 15.f};
                 has_sq4_ = (f.good() || f.eof());
             }
         }
@@ -6718,17 +6708,18 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 has_sq8_ = false; sq8_codes_.clear(); sq8_max_.clear(); sq8_norm_.clear();
             }
         }
-        if (has_sq4_ && sq4_meta_.size() < need) {
-            if (coverage_ok(sq4_meta_.size())) {
+        if (has_sq4_ && sq4NodeCount() < need) {
+            const size_t have4 = sq4NodeCount();
+            if (coverage_ok(have4)) {
                 fprintf(stderr, "[loadMultiTier] sq4.bin n=%zu < %zu — padding %zu far rows\n",
-                        sq4_meta_.size(), need, need - sq4_meta_.size());
-                if (!sq4_meta_.empty())
-                    sq4_codes_.resize(gn * (sq4_codes_.size() / sq4_meta_.size()), 0);
-                sq4_meta_.resize(gn, {0.f, SQ_PAD_FAR, 0.f, 0.f});
+                        have4, need, need - have4);
+                sq4_rec_.resize(gn * sq4_rstride_, 0);
+                for (size_t j = have4; j < gn; ++j)
+                    sq4MetaAt((uint32_t)j) = {0.f, SQ_PAD_FAR, 0.f, 0.f};
             } else {
                 fprintf(stderr, "[loadMultiTier] sq4.bin n=%zu < required %zu (graph %zu) — disabling SQ4 beam\n",
-                        sq4_meta_.size(), need, gn);
-                has_sq4_ = false; sq4_codes_.clear(); sq4_meta_.clear();
+                        have4, need, gn);
+                has_sq4_ = false; sq4_rec_.clear();
             }
         }
         if (has_sq2_ && sq2_meta_.size() < need) {

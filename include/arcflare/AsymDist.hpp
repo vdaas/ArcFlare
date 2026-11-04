@@ -789,7 +789,7 @@ inline float sq4_encode_sym(const float* __restrict__ v, uint8_t* __restrict__ o
 // Returns {min_v, range = max_v - min_v, ||x_decoded||²}.
 // norm_sq uses decoded (quantized) values for consistency with the distance kernel:
 //   dist = q_norm_sq + ||x_dec||² - 2*<q, x_dec>*scale = ||q - x_dec||²
-// sq4_meta_.max stores range (not abs-max as in symmetric encoding).
+// SQ4Meta.max stores range (not abs-max as in symmetric encoding).
 inline std::tuple<float,float,float> sq4_encode_asym(const float* __restrict__ v,
                                                       uint8_t* __restrict__ out, int D) {
     float mn = v[0], mx = v[0];

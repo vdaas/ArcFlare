@@ -65,6 +65,21 @@ namespace ArcFlare {
 //   AF_USE_GLOBAL_ROUTING, AF_BATCH_ROUTING (default ON), AF_DIST_LUT (default ON),
 //   AF_SQ8, AF_GRAPH_ENTRY, AF_VERSIONED_VIS, AF_BQ_BEAM, AF_FP16_BEAM, AF_PACKED.
 // Struct retained as an empty placeholder for binary-compatibility (cfg_ member still exists).
+// Minimal 64B-aligned allocator for the SQ4 record store (codes+meta share one cache-line-aligned record).
+template <class T, size_t Align>
+struct AlignedAlloc {
+    using value_type = T;
+    template <class U> struct rebind { using other = AlignedAlloc<U, Align>; };
+    AlignedAlloc() = default;
+    template <class U> AlignedAlloc(const AlignedAlloc<U, Align>&) {}
+    T* allocate(size_t n) {
+        void* p = ::operator new(n * sizeof(T), std::align_val_t(Align));
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(Align)); }
+    template <class U> bool operator==(const AlignedAlloc<U, Align>&) const { return true; }
+};
+
 struct IndexConfig {};
 
 class ArcFlareIndex {
@@ -637,17 +652,42 @@ private:
     // sq4_stride_ = ((d_eff_+1)/2 + 15) & ~15  (16-byte aligned).
     // Built at buildMultiTier when AF_SQ4=1; persisted in sq4.bin.
     bool                 has_sq4_ = false;
-    int                  sq4_stride_ = 0;
-    std::vector<uint8_t> sq4_codes_;
+    int                  sq4_stride_ = 0;   // code bytes per node (16B multiple)
     // max=range, norm=||x_dec||², min=offset, inv15=max/15 (precomputed; 16 bytes/node, SIMD-aligned)
     struct SQ4Meta { float max, norm, min, inv15; };
-    std::vector<SQ4Meta> sq4_meta_;
-    bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
-    // Per-node SQ4 accessors (the storage layout is private to these + the build/save/load code).
-    const uint8_t* sq4CodesAt(uint32_t id) const { return sq4_codes_.data() + (size_t)id * sq4_stride_; }
-    const SQ4Meta& sq4MetaAt(uint32_t id) const { return sq4_meta_[id]; }
-    size_t         sq4RecordStride() const { return (size_t)sq4_stride_; }
-    size_t         sq4NodeCount() const { return sq4_meta_.size(); }
+    // One record per node: [codes: sq4_stride_ B][SQ4Meta: 16 B][pad], record stride a multiple of 64
+    // and the buffer 64B-aligned, so a neighbor evaluation touches one contiguous region instead of
+    // two independent random cache lines. Only the in-memory layout; sq4.bin is unchanged.
+    size_t               sq4_rstride_ = 0;
+    std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4_rec_;
+    static size_t sq4RecStrideFor(int code_stride) {
+        return ((size_t)code_stride + sizeof(SQ4Meta) + 63) & ~(size_t)63;
+    }
+    bool hasSQ4() const { return has_sq4_ && !sq4_rec_.empty(); }
+    const uint8_t* sq4CodesAt(uint32_t id) const { return sq4_rec_.data() + (size_t)id * sq4_rstride_; }
+    uint8_t*       sq4CodesAt(uint32_t id)       { return sq4_rec_.data() + (size_t)id * sq4_rstride_; }
+    const SQ4Meta& sq4MetaAt(uint32_t id) const {
+        return *reinterpret_cast<const SQ4Meta*>(sq4CodesAt(id) + sq4_stride_);
+    }
+    SQ4Meta&       sq4MetaAt(uint32_t id) {
+        return *reinterpret_cast<SQ4Meta*>(sq4CodesAt(id) + sq4_stride_);
+    }
+    size_t         sq4RecordStride() const { return sq4_rstride_; }
+    size_t         sq4NodeCount() const { return sq4_rstride_ ? sq4_rec_.size() / sq4_rstride_ : 0; }
+    // Allocate n zeroed records for code stride `code_stride`.
+    void sq4Alloc(size_t n, int code_stride) {
+        sq4_stride_ = code_stride;
+        sq4_rstride_ = sq4RecStrideFor(code_stride);
+        sq4_rec_.assign(n * sq4_rstride_, uint8_t(0));
+    }
+    // Gather W nodes' meta fields (same values the old SoA gather read; scalar loads from the records).
+    template <int W>
+    void sq4GatherMeta(const uint32_t* ids, float (&inv15)[W], float (&norm)[W], float (&mn)[W]) const {
+        for (int k = 0; k < W; ++k) {
+            const SQ4Meta& m = sq4MetaAt(ids[k]);
+            inv15[k] = m.inv15; norm[k] = m.norm; mn[k] = m.min;
+        }
+    }
 
     // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
     // byte[i] = code[4i]|(code[4i+1]<<2)|(code[4i+2]<<4)|(code[4i+3]<<6).
@@ -768,8 +808,8 @@ private:
     // q_sum = Σ q_i8[d] (precomputed); sq4_min_[node_id] and sq4_max_[node_id]=range used.
     float sq4Dist(uint32_t node_id, const int8_t* q_i8, float max_q, float q_norm_sq,
                   int32_t q_sum) const {
-        const uint8_t* xc = sq4_codes_.data() + (size_t)node_id * sq4_stride_;
-        const SQ4Meta& m = sq4_meta_[node_id];
+        const uint8_t* xc = sq4CodesAt(node_id);
+        const SQ4Meta& m = sq4MetaAt(node_id);
         int32_t dot_u = dot_q_sq4_asym(q_i8, xc, d_eff_);
         float scale = max_q / 127.f;
         float x_contrib = m.inv15 * (float)dot_u + m.min * (float)q_sum;
@@ -793,18 +833,17 @@ private:
                    float max_q, float q_norm_sq, int32_t q_sum, float dists[8]) const {
         const uint8_t* xcs[8];
         for (int k = 0; k < 8; ++k)
-            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+            xcs[k] = sq4CodesAt(ids[k]);
         int32_t dots[8] = {};
         dot_q_sq4_asym_8x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
 #if defined(__AVX2__) && defined(__FMA__)
         {
-            const float* mf = (const float*)sq4_meta_.data();
-            __m256i vid     = _mm256_loadu_si256((const __m256i*)ids);
-            __m256i vstr    = _mm256_mullo_epi32(vid, _mm256_set1_epi32(4));
-            __m256 vinv15   = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr, _mm256_set1_epi32(3)), 4);
-            __m256 vnorm    = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr, _mm256_set1_epi32(1)), 4);
-            __m256 vmin     = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr, _mm256_set1_epi32(2)), 4);
+            float g_inv[8], g_nrm[8], g_min[8];
+            sq4GatherMeta<8>(ids, g_inv, g_nrm, g_min);
+            __m256 vinv15 = _mm256_loadu_ps(g_inv);
+            __m256 vnorm  = _mm256_loadu_ps(g_nrm);
+            __m256 vmin   = _mm256_loadu_ps(g_min);
             __m256 vdots    = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)dots));
             __m256 xc       = _mm256_fmadd_ps(vinv15, vdots, _mm256_mul_ps(vmin, _mm256_set1_ps((float)q_sum)));
             __m256 base     = _mm256_add_ps(_mm256_set1_ps(q_norm_sq), vnorm);
@@ -812,7 +851,7 @@ private:
         }
 #else
         for (int k = 0; k < 8; ++k) {
-            const SQ4Meta& m = sq4_meta_[ids[k]];
+            const SQ4Meta& m = sq4MetaAt(ids[k]);
             float x_contrib = m.inv15 * (float)dots[k] + m.min * (float)q_sum;
             dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
@@ -899,18 +938,17 @@ private:
                     float max_q, float q_norm_sq, int32_t q_sum, float dists[16]) const {
         const uint8_t* xcs[16];
         for (int k = 0; k < 16; ++k)
-            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+            xcs[k] = sq4CodesAt(ids[k]);
         int32_t dots[16] = {};
         dot_q_sq4_asym_16x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
 #if defined(__AVX512F__)
         {
-            const float* mf = (const float*)sq4_meta_.data();
-            __m512i vid     = _mm512_loadu_si512(ids);
-            __m512i vstr    = _mm512_mullo_epi32(vid, _mm512_set1_epi32(4));
-            __m512 vinv15   = _mm512_i32gather_ps(_mm512_add_epi32(vstr, _mm512_set1_epi32(3)), mf, 4);
-            __m512 vnorm    = _mm512_i32gather_ps(_mm512_add_epi32(vstr, _mm512_set1_epi32(1)), mf, 4);
-            __m512 vmin     = _mm512_i32gather_ps(_mm512_add_epi32(vstr, _mm512_set1_epi32(2)), mf, 4);
+            float g_inv[16], g_nrm[16], g_min[16];
+            sq4GatherMeta<16>(ids, g_inv, g_nrm, g_min);
+            __m512 vinv15 = _mm512_loadu_ps(g_inv);
+            __m512 vnorm  = _mm512_loadu_ps(g_nrm);
+            __m512 vmin   = _mm512_loadu_ps(g_min);
             __m512 vdots    = _mm512_cvtepi32_ps(_mm512_loadu_si512(dots));
             __m512 xc       = _mm512_fmadd_ps(vinv15, vdots, _mm512_mul_ps(vmin, _mm512_set1_ps((float)q_sum)));
             __m512 base     = _mm512_add_ps(_mm512_set1_ps(q_norm_sq), vnorm);
@@ -918,12 +956,11 @@ private:
         }
 #elif defined(__AVX2__) && defined(__FMA__)
         for (int b = 0; b < 2; ++b) {
-            const float* mf = (const float*)sq4_meta_.data();
-            __m256i vid     = _mm256_loadu_si256((const __m256i*)(ids  + b*8));
-            __m256i vstr    = _mm256_mullo_epi32(vid, _mm256_set1_epi32(4));
-            __m256 vinv15   = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr, _mm256_set1_epi32(3)), 4);
-            __m256 vnorm    = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr, _mm256_set1_epi32(1)), 4);
-            __m256 vmin     = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr, _mm256_set1_epi32(2)), 4);
+            float g_inv[8], g_nrm[8], g_min[8];
+            sq4GatherMeta<8>(ids + b*8, g_inv, g_nrm, g_min);
+            __m256 vinv15 = _mm256_loadu_ps(g_inv);
+            __m256 vnorm  = _mm256_loadu_ps(g_nrm);
+            __m256 vmin   = _mm256_loadu_ps(g_min);
             __m256 vdots    = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(dots + b*8)));
             __m256 xc       = _mm256_fmadd_ps(vinv15, vdots, _mm256_mul_ps(vmin, _mm256_set1_ps((float)q_sum)));
             __m256 base     = _mm256_add_ps(_mm256_set1_ps(q_norm_sq), vnorm);
@@ -931,7 +968,7 @@ private:
         }
 #else
         for (int k = 0; k < 16; ++k) {
-            const SQ4Meta& m = sq4_meta_[ids[k]];
+            const SQ4Meta& m = sq4MetaAt(ids[k]);
             float x_contrib = m.inv15 * (float)dots[k] + m.min * (float)q_sum;
             dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }
@@ -943,22 +980,21 @@ private:
                     float max_q, float q_norm_sq, int32_t q_sum, float dists[32]) const {
         const uint8_t* xcs[32];
         for (int k = 0; k < 32; ++k)
-            xcs[k] = sq4_codes_.data() + (size_t)ids[k] * sq4_stride_;
+            xcs[k] = sq4CodesAt(ids[k]);
         int32_t dots[32] = {};
         dot_q_sq4_asym_32x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
 #if defined(__AVX512F__)
         {
-            const float* mf  = (const float*)sq4_meta_.data();
             const __m512 vs2 = _mm512_set1_ps(2.f * scale);
             const __m512 vns = _mm512_set1_ps(q_norm_sq);
             const __m512 vqs = _mm512_set1_ps((float)q_sum);
             for (int b = 0; b < 2; ++b) {
-                __m512i vid   = _mm512_loadu_si512(ids  + b*16);
-                __m512i vstr  = _mm512_mullo_epi32(vid, _mm512_set1_epi32(4));
-                __m512 vinv15 = _mm512_i32gather_ps(_mm512_add_epi32(vstr,_mm512_set1_epi32(3)), mf, 4);
-                __m512 vnorm  = _mm512_i32gather_ps(_mm512_add_epi32(vstr,_mm512_set1_epi32(1)), mf, 4);
-                __m512 vmin   = _mm512_i32gather_ps(_mm512_add_epi32(vstr,_mm512_set1_epi32(2)), mf, 4);
+                float g_inv[16], g_nrm[16], g_min[16];
+                sq4GatherMeta<16>(ids + b*16, g_inv, g_nrm, g_min);
+                __m512 vinv15 = _mm512_loadu_ps(g_inv);
+                __m512 vnorm  = _mm512_loadu_ps(g_nrm);
+                __m512 vmin   = _mm512_loadu_ps(g_min);
                 __m512 vdots  = _mm512_cvtepi32_ps(_mm512_loadu_si512(dots + b*16));
                 __m512 xc     = _mm512_fmadd_ps(vinv15, vdots, _mm512_mul_ps(vmin, vqs));
                 _mm512_storeu_ps(dists + b*16, _mm512_fnmadd_ps(vs2, xc, _mm512_add_ps(vns, vnorm)));
@@ -966,12 +1002,11 @@ private:
         }
 #elif defined(__AVX2__) && defined(__FMA__)
         for (int b = 0; b < 4; ++b) {
-            const float* mf  = (const float*)sq4_meta_.data();
-            __m256i vid      = _mm256_loadu_si256((const __m256i*)(ids  + b*8));
-            __m256i vstr     = _mm256_mullo_epi32(vid, _mm256_set1_epi32(4));
-            __m256 vinv15    = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr,_mm256_set1_epi32(3)), 4);
-            __m256 vnorm     = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr,_mm256_set1_epi32(1)), 4);
-            __m256 vmin      = _mm256_i32gather_ps(mf, _mm256_add_epi32(vstr,_mm256_set1_epi32(2)), 4);
+            float g_inv[8], g_nrm[8], g_min[8];
+            sq4GatherMeta<8>(ids + b*8, g_inv, g_nrm, g_min);
+            __m256 vinv15 = _mm256_loadu_ps(g_inv);
+            __m256 vnorm  = _mm256_loadu_ps(g_nrm);
+            __m256 vmin   = _mm256_loadu_ps(g_min);
             __m256 vdots     = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(dots + b*8)));
             __m256 xc        = _mm256_fmadd_ps(vinv15, vdots, _mm256_mul_ps(vmin, _mm256_set1_ps((float)q_sum)));
             __m256 base      = _mm256_add_ps(_mm256_set1_ps(q_norm_sq), vnorm);
@@ -979,7 +1014,7 @@ private:
         }
 #else
         for (int k = 0; k < 32; ++k) {
-            const SQ4Meta& m = sq4_meta_[ids[k]];
+            const SQ4Meta& m = sq4MetaAt(ids[k]);
             float x_contrib = m.inv15 * (float)dots[k] + m.min * (float)q_sum;
             dists[k] = q_norm_sq + m.norm - 2.f * x_contrib * scale;
         }

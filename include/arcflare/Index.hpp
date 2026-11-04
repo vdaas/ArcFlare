@@ -47,6 +47,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 #if defined(__AVX512F__) || defined(__AVX2__)
@@ -55,17 +56,7 @@
 
 namespace ArcFlare {
 
-// Structural search-topology flags, resolved once at index construction from the AF_*
-// environment variables via searchConfig(). Unlike the per-query budget knobs in
-// SearchConfig (ef, gamma, rerank_factor), these describe WHICH routing pipeline to
-// run and never vary between queries. Stored as a member to avoid re-reading the
-// process-global singleton on every search call.
-// IndexConfig: formerly held runtime-resolved bool flags from SearchConfig.
-// All code-path routing flags are now compile-time preprocessor macros:
-//   AF_USE_GLOBAL_ROUTING, AF_BATCH_ROUTING (default ON), AF_DIST_LUT (default ON),
-//   AF_SQ8, AF_GRAPH_ENTRY, AF_VERSIONED_VIS, AF_BQ_BEAM, AF_FP16_BEAM, AF_PACKED.
-// Struct retained as an empty placeholder for binary-compatibility (cfg_ member still exists).
-// Minimal 64B-aligned allocator for the SQ4 record store (codes+meta share one cache-line-aligned record).
+// Minimal over-aligned allocator for the SQ4 record store (sq4_rec_, 64B-aligned buffer).
 template <class T, size_t Align>
 struct AlignedAlloc {
     using value_type = T;
@@ -80,6 +71,16 @@ struct AlignedAlloc {
     template <class U> bool operator==(const AlignedAlloc<U, Align>&) const { return true; }
 };
 
+// Structural search-topology flags, resolved once at index construction from the AF_*
+// environment variables via searchConfig(). Unlike the per-query budget knobs in
+// SearchConfig (ef, gamma, rerank_factor), these describe WHICH routing pipeline to
+// run and never vary between queries. Stored as a member to avoid re-reading the
+// process-global singleton on every search call.
+// IndexConfig: formerly held runtime-resolved bool flags from SearchConfig.
+// All code-path routing flags are now compile-time preprocessor macros:
+//   AF_USE_GLOBAL_ROUTING, AF_BATCH_ROUTING (default ON), AF_DIST_LUT (default ON),
+//   AF_SQ8, AF_GRAPH_ENTRY, AF_VERSIONED_VIS, AF_BQ_BEAM, AF_FP16_BEAM, AF_PACKED.
+// Struct retained as an empty placeholder for binary-compatibility (cfg_ member still exists).
 struct IndexConfig {};
 
 class ArcFlareIndex {

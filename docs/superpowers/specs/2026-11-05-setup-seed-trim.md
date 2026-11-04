@@ -9,7 +9,7 @@ TR 3990X (Zen2, AVX2)、solo 1T `taskset -c 3`、`flock -x /tmp/dig5_bench.lock`
 - **ライブラリ (src/ include/) は無変更**。champion 経路は構成上 bit-identical。
 - 近似レバーは既存の `SearchParameters::cap_cluster_members` (C API `arcflare_c.h` にも既存)。bench に
   `--cap-members=N` を公開しただけ。新 SearchParams フィールドは不要だったので作っていない。
-- sift (L2) で等 recall QPS が +5〜12%。**angular (glove-100) では効果なし** (下記)。
+- sift (L2) で等 recall QPS は recall 0.94〜0.997 で +5〜10% (base 曲線への線形補間による推定、cap128/256)。recall 0.887 の +12% は base 下端からの外挿。recall ≈0.985 (np1 ef64) では cap128 +4.4% / cap256 +3.1% で ±5% のノイズ帯内。**angular (glove-100) では効果なし** (下記)。
 - 既定 (cap=0) は従来どおり。opt-in のまま。
 
 ## 1. 時間の出どころ (測定)

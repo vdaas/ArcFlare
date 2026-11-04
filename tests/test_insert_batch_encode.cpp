@@ -120,8 +120,8 @@ static void expectAllStoresEqual(const ArcFlareIndex& A, const ArcFlareIndex& B,
     expectStoreEqual("sq8_codes_",          A.sq8_codes_,          B.sq8_codes_,          n0, std::max<size_t>(1, A.sq8_dim_align_));
     expectStoreEqual("sq8_max_",            A.sq8_max_,            B.sq8_max_,            n0, 1);
     expectStoreEqual("sq8_norm_",           A.sq8_norm_,           B.sq8_norm_,           n0, 1);
-    expectStoreEqual("sq4_codes_",          A.sq4_codes_,          B.sq4_codes_,          n0, std::max<size_t>(1, A.sq4_stride_));
-    expectStoreEqual("sq4_meta_",           A.sq4_meta_,           B.sq4_meta_,           n0, 1);
+    // codes + meta now share one record per node (same bytes as the former two stores, interleaved).
+    expectStoreEqual("sq4_rec_",            A.sq4_rec_,            B.sq4_rec_,            n0, std::max<size_t>(1, A.sq4_rstride_));
     expectStoreEqual("sq2_codes_",          A.sq2_codes_,          B.sq2_codes_,          n0, std::max<size_t>(1, A.sq2_stride_));
     expectStoreEqual("sq2_meta_",           A.sq2_meta_,           B.sq2_meta_,           n0, 1);
     expectStoreEqual("global_codes_",       A.global_codes_,       B.global_codes_,       n0, std::max<size_t>(1, A.m_pq_));

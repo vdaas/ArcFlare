@@ -38,6 +38,7 @@ foreach(TEST_SRC
     test_qcb_stats
     test_qcb_rpq
     test_sq4_layout
+    test_seed_cap
     gen_sq4sq2
     graft_hnsw_graph
 )

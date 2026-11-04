@@ -28,7 +28,7 @@ inline int run_bench(int argc, char** argv) {
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, contend = 0;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, contend = 0;
     {
         bool arg_err = false;
         // Parse a `--key=<int>` flag. Any arg that *starts* with `--key` is claimed by this
@@ -63,6 +63,7 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--seed-pfah", cli_seed_pfah)) continue;
             else if (parse_int_flag(a, "--beam-pl",   cli_beam_pl))   continue;
             else if (parse_int_flag(a, "--sq4-pfah",  cli_sq4_pfah))  continue;
+            else if (parse_int_flag(a, "--cap-members", cli_cap_members)) continue;
             else if (parse_int_flag(a, "--contend",   contend))       continue;
             argv[w++] = argv[r];
         }
@@ -194,6 +195,7 @@ inline int run_bench(int argc, char** argv) {
     if (cli_beam_pfah > 0) params.beam_pfah = cli_beam_pfah;
     if (cli_seed_pfah > 0) params.seed_pfah = cli_seed_pfah;
     if (cli_beam_pl   > 0) params.beam_pl   = cli_beam_pl;
+    if (cli_cap_members > 0) { params.cap_cluster_members = cli_cap_members; fprintf(stderr, "[Seed] cap_cluster_members=%d\n", cli_cap_members); }
     if (cli_sq4_pfah  > 0) { params.sq4_pfah = cli_sq4_pfah; fprintf(stderr, "[Pfah] forced sq4_pfah=%d\n", cli_sq4_pfah); }
     if (cli_beam_pfah > 0 || cli_seed_pfah > 0 || cli_beam_pl > 0)
         fprintf(stderr, "[Pfah] forced per-query: beam_pfah=%d seed_pfah=%d beam_pl=%d\n",
@@ -332,6 +334,19 @@ inline int run_bench(int argc, char** argv) {
     printf("P50(us)   = %.1f\n", p50);
     printf("P99(us)   = %.1f\n", p99);
     printf("recall_id = %.4f  recall_annb = %.4f\n", recall, recall_annb);
+
+    // AF_DUMP_IDS=PATH: write every query's result ids (int32, k per query, -1 padded) so two
+    // builds can be compared bit-for-bit with cmp. Off by default.
+    if (const char* dump_path = getenv("AF_DUMP_IDS")) {
+        FILE* f = fopen(dump_path, "wb");
+        if (!f) { fprintf(stderr, "[error] AF_DUMP_IDS: cannot open %s\n", dump_path); return 1; }
+        for (int qi = 0; qi < nq; ++qi)
+            for (int i = 0; i < k; ++i) {
+                const int32_t id = (i < (int)results[qi].size()) ? (int32_t)results[qi][i] : -1;
+                if (fwrite(&id, sizeof id, 1, f) != 1) { fprintf(stderr, "[error] AF_DUMP_IDS: write failed\n"); fclose(f); return 1; }
+            }
+        if (fclose(f) != 0) { fprintf(stderr, "[error] AF_DUMP_IDS: close failed\n"); return 1; }
+    }
 
     return (recall >= 0.99) ? 0 : 1;
 }

@@ -655,13 +655,13 @@ private:
     int                  sq4_stride_ = 0;   // code bytes per node (16B multiple)
     // max=range, norm=||x_dec||², min=offset, inv15=max/15 (precomputed; 16 bytes/node, SIMD-aligned)
     struct SQ4Meta { float max, norm, min, inv15; };
-    // One record per node: [codes: sq4_stride_ B][SQ4Meta: 16 B][pad], record stride a multiple of 64
-    // and the buffer 64B-aligned, so a neighbor evaluation touches one contiguous region instead of
+    // One record per node: [codes: sq4_stride_ B][SQ4Meta: 16 B], record stride the 16B-aligned minimum
+    // (sift: 80 B; 64B rounding to 128 B measured slower contended: footprint) in a 64B-aligned buffer, so a neighbor evaluation touches one contiguous region instead of
     // two independent random cache lines. Only the in-memory layout; sq4.bin is unchanged.
     size_t               sq4_rstride_ = 0;
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4_rec_;
     static size_t sq4RecStrideFor(int code_stride) {
-        return ((size_t)code_stride + sizeof(SQ4Meta) + 63) & ~(size_t)63;
+        return ((size_t)code_stride + sizeof(SQ4Meta) + 15) & ~(size_t)15;
     }
     bool hasSQ4() const { return has_sq4_ && !sq4_rec_.empty(); }
     const uint8_t* sq4CodesAt(uint32_t id) const { return sq4_rec_.data() + (size_t)id * sq4_rstride_; }

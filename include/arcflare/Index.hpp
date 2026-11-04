@@ -643,6 +643,11 @@ private:
     struct SQ4Meta { float max, norm, min, inv15; };
     std::vector<SQ4Meta> sq4_meta_;
     bool hasSQ4() const { return has_sq4_ && !sq4_codes_.empty(); }
+    // Per-node SQ4 accessors (the storage layout is private to these + the build/save/load code).
+    const uint8_t* sq4CodesAt(uint32_t id) const { return sq4_codes_.data() + (size_t)id * sq4_stride_; }
+    const SQ4Meta& sq4MetaAt(uint32_t id) const { return sq4_meta_[id]; }
+    size_t         sq4RecordStride() const { return (size_t)sq4_stride_; }
+    size_t         sq4NodeCount() const { return sq4_meta_.size(); }
 
     // SQ2: 2-bit nibble-packed quantisation (4 codes per byte, LSB-first layout).
     // byte[i] = code[4i]|(code[4i+1]<<2)|(code[4i+2]<<4)|(code[4i+3]<<6).

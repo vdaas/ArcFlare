@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -6616,7 +6617,17 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
             uint64_t n = 0; uint32_t st = 0;
             f.read(reinterpret_cast<char*>(&n),  sizeof(n));
             f.read(reinterpret_cast<char*>(&st), sizeof(st));
-            if (f && n > 0 && st > 0) {
+            // Header sanity: the record cast needs a 16B-multiple stride equal to the SQ4 code size for
+            // d_eff_, and n must fit in the file (codes + max/norm[/min]); otherwise leave SQ4 disabled.
+            const uint32_t st_expect = (uint32_t)(((d_eff_ + 1) / 2 + 15) & ~15);
+            std::error_code fec;
+            const uint64_t fsz = std::filesystem::file_size(dir + "/sq4.bin", fec);
+            const bool hdr_ok = f && n > 0 && st > 0 && st % 16 == 0 && st == st_expect && !fec &&
+                                n <= fsz && n * (uint64_t)(st + 8) + 12 <= fsz;
+            if (f && n > 0 && st > 0 && !hdr_ok)
+                fprintf(stderr, "[loadMultiTier] sq4.bin header invalid (n=%llu stride=%u expected stride=%u, file %llu B) — SQ4 disabled\n",
+                        (unsigned long long)n, st, st_expect, (unsigned long long)fsz);
+            if (hdr_ok) {
                 sq4Alloc((size_t)n, (int)st);
                 for (uint32_t j = 0; j < n; ++j)
                     f.read(reinterpret_cast<char*>(sq4CodesAt(j)), st);

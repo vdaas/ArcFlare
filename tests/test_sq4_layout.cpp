@@ -9,6 +9,8 @@
 //      documented format  [u64 n][u32 stride][n*stride codes][n max][n norm][n min].
 //   3. save -> load round trip: SQ4 records and SQ4-beam search results bit-identical.
 //   4. insert() growth keeps the invariant for new nodes.
+//   5. a corrupt sq4.bin (stride not 16B-multiple / not the expected code size / n larger than the
+//      file) disables SQ4 on load instead of misaligning the record cast or over-allocating.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -147,6 +149,25 @@ int main() {
         if (std::memcmp(idx.sq4CodesAt(i), want.data() + 12 + (size_t)i * idx.sq4_stride_, idx.sq4_stride_) != 0) {
             CHECK(false, "node %u codes changed by growth", i); break;
         }
+
+    // Corrupt sq4.bin header: load must not crash and must leave SQ4 disabled.
+    struct Bad { const char* name; uint64_t n; uint32_t st; };
+    const uint32_t okst = (uint32_t)idx.sq4_stride_;
+    for (const Bad& bd : {Bad{"stride%16!=0", (uint64_t)N, okst + 8}, Bad{"stride!=expected", (uint64_t)N, okst + 16},
+                          Bad{"n>file", (uint64_t)1 << 40, okst}}) {
+        const fs::path d2 = dir.string() + "_bad";  // sibling: copying into a subdir of itself recurses
+        fs::remove_all(d2);
+        fs::copy(dir, d2, fs::copy_options::recursive);
+        {
+            std::fstream f(d2 / "sq4.bin", std::ios::in | std::ios::out | std::ios::binary);
+            f.write(reinterpret_cast<const char*>(&bd.n), 8);
+            f.write(reinterpret_cast<const char*>(&bd.st), 4);
+        }
+        ArcFlareIndex L = ArcFlareIndex::load((d2 / "index.bin").string());
+        L.loadMultiTier(d2.string());
+        CHECK(!L.hasSQ4(), "corrupt sq4.bin (%s) still enabled SQ4", bd.name);
+        fs::remove_all(d2);
+    }
 
     fs::remove_all(dir);
     std::printf(g_fail ? "FAILED (%d)\n" : "OK\n", g_fail);

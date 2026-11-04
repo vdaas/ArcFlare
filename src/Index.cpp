@@ -2093,7 +2093,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // the bridge node at rank max_edges-1 is never expanded and the true NN is
     // unreachable.  Clamp lp_ef to max_edges so the bridge is always expanded.
     // L2 is unaffected; only the angular (inner-product) path hits this cliff.
-    if (is_angular_ && lp_ef < (int)prop_.max_edges)
+    // RPQ (QCB) is exempt: measured on glove-100 M96, no cliff under QCB (recall is
+    // monotone down to ef=16) because the result_expansion*k rerank pool is
+    // independent of ef; the clamp only blocked the lower-recall end of the Pareto front.
+    if (is_angular_ && params.beam_mode != BeamMode::RPQ && lp_ef < (int)prop_.max_edges)
         lp_ef = (int)prop_.max_edges;
     if (use_batch_e) lp.reset(lp_ef, params.pool_extra);
     // Non-batch (cand_q) beam: the enqueue bound must track the lp_ef-th best

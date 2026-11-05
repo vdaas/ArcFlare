@@ -39,6 +39,7 @@ foreach(TEST_SRC
     test_qcb_rpq
     test_sq4_layout
     test_seed_cap
+    test_hnsw_upper
     gen_sq4sq2
     graft_hnsw_graph
 )
@@ -55,6 +56,9 @@ foreach(TEST_SRC
             # Release adds -DNDEBUG globally, which would turn every assert() in a test into a no-op.
             # Per-target so it never reaches the arcflare library; test_assert_active enforces it.
             target_compile_options(${TEST_SRC} PRIVATE -UNDEBUG)
+        endif()
+        if(TEST_SRC STREQUAL "test_hnsw_upper")
+            target_compile_definitions(${TEST_SRC} PRIVATE AF_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
         endif()
         if(TEST_SRC STREQUAL "test_qcb_regression")
             # Golden path is compiled in (not argv): the CI SDE runner executes `.command[0]` only.

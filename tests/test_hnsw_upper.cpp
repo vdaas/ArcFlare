@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -41,6 +42,7 @@ using namespace ArcFlare;
 using namespace qcbtest;
 
 static int g_fail = 0;
+static bool g_skipped_sq4 = false;   // SQ4-dependent parts skipped (AF_SQ4=OFF build): exit 77 if nothing else failed
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
 
 #ifndef AF_TEST_DATA_DIR
@@ -192,6 +194,8 @@ static ArcFlareIndex build(const std::vector<std::vector<float>>& ds, int D) {
     return idx;
 }
 
+static void removeDir(const std::string& d) { std::error_code ec; std::filesystem::remove_all(d, ec); }
+
 static std::string tmpdir() {
     char t[] = "/tmp/af_hnsw_upper_XXXXXX";
     char* d = mkdtemp(t);
@@ -234,7 +238,6 @@ static double recall(const std::vector<uint32_t>& res, const std::vector<std::ve
 // ---------- P3: persistence ----------
 static void testPersistence(const std::vector<std::vector<float>>& ds, int D) {
     ArcFlareIndex idx = build(ds, D);
-    if (!idx.hasSQ4()) { CHECK(false, "SQ4 store not built (AF_SQ4=OFF?)"); return; }
     const std::string dir = tmpdir();
     CHECK(!dir.empty(), "mkdtemp");
     if (dir.empty()) return;
@@ -277,7 +280,7 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, int D) {
     { std::string b = good; b[0] ^= 0x5A; put(b); loads_ignored("magic"); }
     { std::string b = good; b[8] ^= 0x01; put(b); loads_ignored("N mismatch"); }   // u64 N at offset 8
     put(good);
-    std::string rm = "rm -rf " + dir; (void)!system(rm.c_str());
+    removeDir(dir);
 }
 
 // ---------- P5: search flag ----------
@@ -298,7 +301,7 @@ static int count_stderr_warns(const ArcFlareIndex& idx, const std::vector<std::v
 
 static void testSearchFlag(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
     ArcFlareIndex bare = build(ds, D);
-    if (!bare.hasSQ4()) { CHECK(false, "SQ4 store not built"); return; }
+    if (!bare.hasSQ4()) { g_skipped_sq4 = true; return; }
 
     // (a) flag on, no section => ONE warning (process-wide), legacy results.
     const int warns = count_stderr_warns(bare, qs);
@@ -331,7 +334,7 @@ static void testSearchFlag(const std::vector<std::vector<float>>& ds, const std:
 // ---------- P6: mutation safety ----------
 static void testMutation(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
     ArcFlareIndex idx = build(ds, D);
-    if (!idx.hasSQ4()) { CHECK(false, "SQ4 store not built"); return; }
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
     idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
     // tombstone the entry and a level-1 node: search must neither crash nor return them.
     idx.remove(0); idx.remove(8);
@@ -348,6 +351,67 @@ static void testMutation(const std::vector<std::vector<float>>& ds, const std::v
     CHECK(recall(res2, qs, ds) >= 0.90, "recall after reorder %.3f", recall(res2, qs, ds));
 }
 
+// ---------- P7: rebuild() (tombstone compaction) ----------
+static void testRebuild(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    // entry (0, level 2), another level-2 node (64), level-1 nodes (8, 16), plain nodes (3, 5, 7).
+    for (uint32_t id : {0u, 64u, 8u, 16u, 3u, 5u, 7u}) idx.remove(id);
+    idx.rebuild();
+    const size_t N = idx.nodeCount();
+    CHECK(N == ds.size() - 7, "N after rebuild = %zu", N);
+    CHECK(idx.hasHnswUpper(), "rebuild dropped a hierarchy that still has live nodes");
+    if (!idx.hasHnswUpper()) return;
+    {
+        const HnswUpper& u = idx.hnswUpper();
+        CHECK(u.off.size() == N, "off.size()=%zu != N=%zu (stale id space)", u.off.size(), N);
+        CHECK(u.entry < N && !idx.graph_->isTombstone(u.entry), "entry %u invalid after rebuild", u.entry);
+        CHECK(u.maxlevel >= 1 && u.entry < u.off.size() && u.off[u.entry] != HnswUpper::kNone &&
+              (int32_t)u.pool[u.off[u.entry]] == u.maxlevel, "entry level != maxlevel");
+        for (uint32_t id = 0; id < u.off.size(); ++id)
+            for (int l = 1; l <= u.maxlevel; ++l) {
+                const uint32_t* p = nullptr; uint16_t n = 0;
+                if (!u.nbrs(id, l, p, n)) continue;
+                for (uint16_t i = 0; i < n; ++i) CHECK(p[i] < N, "stale neighbor %u >= N=%zu", p[i], N);
+            }
+        auto r = u.descend([&](uint32_t id) { return (float)(id % 97); },
+                           [&](uint32_t id) { return id < N && !idx.graph_->isTombstone(id); });
+        CHECK(r.id < N, "descent result %u not a live node", r.id);
+    }
+    // save/load keeps the section (not rejected as N-mismatch / out-of-range).
+    const std::string dir = tmpdir();
+    if (!dir.empty()) {
+        idx.save(dir + "/aqindex");
+        idx.saveMultiTier(dir);
+        auto a = ArcFlareIndex::load(dir + "/aqindex");
+        a.loadMultiTier(dir);
+        CHECK(a.hasHnswUpper(), "section rejected on load after rebuild");
+        removeDir(dir);
+    }
+    // flag-on search: valid results (needs the SQ4 store).
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; }
+    else {
+        SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4; setSeed(p, true);
+        SearchContext ctx;
+        for (const auto& q : qs) {
+            auto res = idx.search(q, p, ctx);
+            CHECK(res.size() == 10, "flag-on search after rebuild returned %zu results", res.size());
+            for (const auto& x : res) CHECK(x.id < N, "result id %u out of range", x.id);
+        }
+    }
+    // every upper node removed => hierarchy cleared, flag-on search still works (legacy fallback).
+    ArcFlareIndex idx2 = build(ds, D);
+    idx2.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    for (uint32_t id = 0; id < ds.size(); id += 8) idx2.remove(id);
+    idx2.rebuild();
+    CHECK(!idx2.hasHnswUpper(), "hierarchy with no surviving node must be cleared");
+    if (idx2.hasSQ4()) {
+        SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4; setSeed(p, true);
+        SearchContext ctx;
+        CHECK(idx2.search(qs[0], p, ctx).size() == 10, "search after clear");
+    }
+}
+
 int main() {
     testParseReal();
     testMapping();
@@ -358,7 +422,9 @@ int main() {
     testPersistence(ds, D);
     testSearchFlag(ds, qs, D);
     testMutation(ds, qs, D);
+    testRebuild(ds, qs, D);
     if (g_fail) { std::printf("test_hnsw_upper: %d failure(s)\n", g_fail); return 1; }
+    if (g_skipped_sq4) { std::printf("test_hnsw_upper: SKIP (SQ4-dependent parts need AF_SQ4=ON; the rest passed)\n"); return 77; }
     std::printf("test_hnsw_upper: OK\n");
     return 0;
 }

@@ -10,6 +10,8 @@
 //   P4  descent: ends at a per-level local minimum with far fewer evals than N.
 //   P5  search flag: opt-in (off == identical with/without a section), eligible config actually takes the
 //       hnsw path (stats), non-eligible config / missing section => legacy results + ONE warning.
+//   P7  pf2hop (D6/B2 stage 1): prefetch-only flag. flag on == flag off bit-for-bit (ids + distance bits) on the
+//       hnsw_seed path; inert (no hops counted, identical results) when hnsw_seed is off or ineligible.
 //   P6  mutation safety: tombstoned nodes are never returned/entered; reorder remaps ids.
 #include <algorithm>
 #include <cstdint>
@@ -50,6 +52,8 @@ static bool g_skipped_sq4 = false;   // SQ4-dependent parts skipped (AF_SQ4=OFF 
 #endif
 
 template <class P> static void setSeed(P& p, bool v) { if constexpr (requires { p.hnsw_seed; }) p.hnsw_seed = v; }
+template <class P> static void setPf2(P& p, bool v) { if constexpr (requires { p.pf2hop; }) p.pf2hop = v; }
+template <class S> static uint64_t pf2Hops(const S& s) { if constexpr (requires { s.pf2hop_hops; }) return s.pf2hop_hops; else return 0; }
 template <class S> static uint64_t seedEvals(const S& s) { if constexpr (requires { s.hnsw_seed_evals; }) return s.hnsw_seed_evals; else return 0; }
 
 // ---------- P1: real hnswlib file ----------
@@ -331,6 +335,43 @@ static void testSearchFlag(const std::vector<std::vector<float>>& ds, const std:
     CHECK(ev_auto == 0, "non-eligible config recorded hnsw evals");
 }
 
+// ---------- P7: pf2hop is timing-only ----------
+static void testPf2hop(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    auto runp = [&](bool seed, bool pf2, BeamMode bm, int ef, uint64_t* hops) {
+        std::vector<uint32_t> out;
+        SearchParameters p;
+        p.k = 10; p.ef = ef; p.beam_mode = bm;
+        setSeed(p, seed); setPf2(p, pf2);
+        SearchContext ctx;
+        for (const auto& q : qs) {
+            auto r = idx.search(q, p, ctx);
+            if (hops) *hops += pf2Hops(ctx.stats);
+            for (int j = 0; j < 10; ++j) {
+                uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
+                if (j < (int)r.size()) { id = r[j].id; std::memcpy(&db, &r[j].distance, 4); }
+                out.push_back(id); out.push_back(db);
+            }
+        }
+        return out;
+    };
+    for (int ef : {32, 128}) {
+        uint64_t h_on = 0, h_off = 0;
+        const auto off = runp(true, false, BeamMode::SQ4, ef, &h_off);
+        const auto on  = runp(true, true,  BeamMode::SQ4, ef, &h_on);
+        CHECK(on == off, "pf2hop on/off differ on the hnsw_seed path (ef=%d)", ef);
+        CHECK(h_off == 0, "pf2hop off counted hops");
+        CHECK(h_on > 0, "pf2hop on never prefetched (ef=%d; stats counter missing or path not taken)", ef);
+    }
+    // inert: hnsw_seed off (legacy seeding) and ineligible beam mode.
+    uint64_t h1 = 0, h2 = 0;
+    CHECK(runp(false, true, BeamMode::SQ4, 64, &h1) == runp(false, false, BeamMode::SQ4, 64, nullptr), "pf2hop changed legacy-seed results");
+    CHECK(runp(true, true, BeamMode::Auto, 64, &h2) == runp(true, false, BeamMode::Auto, 64, nullptr), "pf2hop changed non-eligible results");
+    CHECK(h1 == 0 && h2 == 0, "pf2hop acted without an active hnsw_seed (%llu, %llu)", (unsigned long long)h1, (unsigned long long)h2);
+}
+
 // ---------- P6: mutation safety ----------
 static void testMutation(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
     ArcFlareIndex idx = build(ds, D);
@@ -422,6 +463,7 @@ int main() {
     testPersistence(ds, D);
     testSearchFlag(ds, qs, D);
     testMutation(ds, qs, D);
+    testPf2hop(ds, qs, D);
     testRebuild(ds, qs, D);
     if (g_fail) { std::printf("test_hnsw_upper: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_hnsw_upper: SKIP (SQ4-dependent parts need AF_SQ4=ON; the rest passed)\n"); return 77; }

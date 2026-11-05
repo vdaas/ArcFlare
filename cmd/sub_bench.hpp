@@ -29,7 +29,7 @@ inline int run_bench(int argc, char** argv) {
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, contend = 0;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, contend = 0;
     {
         bool arg_err = false;
         // Parse a `--key=<int>` flag. Any arg that *starts* with `--key` is claimed by this
@@ -66,6 +66,7 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--sq4-pfah",  cli_sq4_pfah))  continue;
             else if (parse_int_flag(a, "--cap-members", cli_cap_members)) continue;
             else if (parse_int_flag(a, "--hnsw-seed", cli_hnsw_seed)) continue;
+            else if (parse_int_flag(a, "--pf2hop", cli_pf2hop)) continue;
             else if (parse_int_flag(a, "--contend",   contend))       continue;
             argv[w++] = argv[r];
         }
@@ -199,6 +200,7 @@ inline int run_bench(int argc, char** argv) {
     if (cli_beam_pl   > 0) params.beam_pl   = cli_beam_pl;
     if (cli_cap_members > 0) { params.cap_cluster_members = cli_cap_members; fprintf(stderr, "[Seed] cap_cluster_members=%d\n", cli_cap_members); }
     if (cli_hnsw_seed > 0) { params.hnsw_seed = true; fprintf(stderr, "[Seed] hnsw_seed=1 (upper-layer descent seeding)\n"); }
+    if (cli_pf2hop > 0) { params.pf2hop = true; fprintf(stderr, "[Pf2hop] pf2hop=1 (acts only with hnsw_seed active)\n"); }
     if (cli_sq4_pfah  > 0) { params.sq4_pfah = cli_sq4_pfah; fprintf(stderr, "[Pfah] forced sq4_pfah=%d\n", cli_sq4_pfah); }
     if (cli_beam_pfah > 0 || cli_seed_pfah > 0 || cli_beam_pl > 0)
         fprintf(stderr, "[Pfah] forced per-query: beam_pfah=%d seed_pfah=%d beam_pl=%d\n",

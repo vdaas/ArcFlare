@@ -1944,6 +1944,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool hnsw_seed_active = params.hnsw_seed && hasHnswUpper() && !is_angular_ && use_batch_e &&
                                   sq4_routing_build && hasSQ4() && hasSQ8() && !use_fp16_beam &&
                                   params.beam_mode == BeamMode::SQ4;
+    const bool pf2hop_active = params.pf2hop && hnsw_seed_active;
+    uint64_t n_pf2hop = 0;
     if (params.hnsw_seed && !hnsw_seed_active) {
         static std::atomic<bool> hnsw_warned{false};
         if (!hnsw_warned.exchange(true))
@@ -3298,8 +3300,10 @@ seeds_done:
             }
             uint32_t x = lp.pop();
             uint32_t nxt_prefetched = UINT32_MAX; // track which fp16 vector was prefetched for next frontier
+            uint32_t pf2_pred = UINT32_MAX;       // pf2hop: frontier whose adjacency was prefetched at hop start
             if (lp.cur_ < lp.size_) {
                 uint32_t nxt = BeamPool::rawid(lp.data_[lp.cur_].id);
+                pf2_pred = nxt;
                 if (use_fp16_beam) nxt_prefetched = nxt;
                 if (use_fp16_beam) {
                     if ((size_t)nxt * Draw + Draw <= raw_flat_.size()) {
@@ -4014,6 +4018,26 @@ seeds_done:
                     if (sq4_bcnt == 32) flush_sq4();
                 }
                 sq4_tail();
+                // pf2hop (prefetch only, results unchanged): the beam pool is final for this hop, so lp.cur_ is
+                // the real next frontier. Re-prefetch its adjacency if the hop-start prediction missed, then
+                // prefetch the SQ4 records of its neighbours and of the 2nd-best unchecked candidate.
+                if (pf2hop_active && lp.cur_ < lp.size_) {
+                    ++n_pf2hop;
+                    auto pf_records = [&](uint32_t f) {
+                        if (f >= N) return;
+                        const SoAGraph::NeighborView v = graph_->getNeighbors(f);
+                        for (size_t i = 0; i < v.size(); ++i) prefetch_sq4(v.data[i]);
+                    };
+                    const uint32_t nf = BeamPool::rawid(lp.data_[lp.cur_].id);
+                    if (nf != pf2_pred) graph_->prefetchNeighborsFull(nf);
+                    pf_records(nf);
+                    for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                        if (!BeamPool::checked(lp.data_[p].id)) {
+                            pf_records(BeamPool::rawid(lp.data_[p].id));
+                            break;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -4562,6 +4586,7 @@ seeds_done:
 post_dabs:
     ctx.stats.exact_trav = g_exact_n - exact_n0;   // exact fp16 vectors scored before the final rerank
     ctx.stats.visits     = n_visits;
+    ctx.stats.pf2hop_hops = n_pf2hop;
 
     if (rerank_factor < 0) {
         const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());

@@ -20,6 +20,7 @@
 // function only mutates the in-memory graph via replaceGraphEdges().
 #pragma once
 
+#include "arcflare/HnswUpper.hpp"
 #include "arcflare/Index.hpp"
 
 #include <chrono>
@@ -46,6 +47,11 @@ struct HnswGraph {
     uint64_t maxM0 = 0;
     std::vector<uint32_t> labels;                 // [cur]: label of hnsw internal id
     std::vector<std::vector<uint32_t>> level0;    // [cur]: level-0 neighbor internal ids
+    // Upper layers (B1). upper[h][l-1] = level-l links of hnsw internal id h (empty vector = level 0 only).
+    int32_t  maxlevel = 0;
+    uint32_t enterpoint = 0;
+    std::vector<std::vector<std::vector<uint32_t>>> upper;
+    bool upper_ok = false;                        // block parsed to exactly EOF with consistent sizes
 };
 
 inline HnswGraph read_hnsw(const std::string& path) {
@@ -103,7 +109,75 @@ inline HnswGraph read_hnsw(const std::string& path) {
         uint64_t lbl = *reinterpret_cast<const uint64_t*>(base + label_offset);
         g.labels[i] = (uint32_t)lbl;
     }
+
+    // Upper layers: per element `u32 linkListSize` then linkListSize bytes = levels x size_links_per_element
+    // (each: u32 count-in-low-16-bits + maxM x u32 ids). Never throws: failure only clears upper_ok so the
+    // level-0 graft is unaffected.
+    g.maxlevel = maxlevel;
+    g.enterpoint = enterpoint;
+    g.upper.assign(cur, {});
+    const size_t sle = (size_t)maxM * 4 + LINK_SIZE_FIELD;
+    bool ok = maxM > 0;
+    std::vector<char> lb;
+    for (uint64_t i = 0; i < cur && ok; ++i) {
+        uint32_t sz = 0;
+        rdI(&sz);
+        if (!is || sz % sle != 0) { ok = false; break; }
+        if (sz == 0) continue;
+        lb.resize(sz);
+        is.read(lb.data(), (std::streamsize)sz);
+        if (!is) { ok = false; break; }
+        const size_t levels = sz / sle;
+        g.upper[i].resize(levels);
+        for (size_t l = 0; l < levels; ++l) {
+            const char* lp = lb.data() + l * sle;
+            const uint16_t cnt = *reinterpret_cast<const uint16_t*>(lp);
+            if (cnt > maxM) { ok = false; break; }
+            const uint32_t* links = reinterpret_cast<const uint32_t*>(lp + LINK_SIZE_FIELD);
+            g.upper[i][l].assign(links, links + cnt);
+        }
+    }
+    g.upper_ok = ok && is.peek() == std::ifstream::traits_type::eof();
+    if (!g.upper_ok) { g.upper.clear(); g.maxlevel = 0; }
     return g;
+}
+
+// hnsw internal id -> ArcFlare internal id (UINT32_MAX = no counterpart) so the upper layers can be
+// re-keyed. Links to unmapped nodes are dropped; if the hnsw entry has no counterpart, the highest-level
+// mapped node (lowest id on ties) becomes the entry.
+inline HnswUpper makeHnswUpper(const HnswGraph& g, const std::vector<uint32_t>& h2af, size_t N) {
+    HnswUpper u;
+    if (!g.upper_ok || g.upper.size() != g.cur_element_count || h2af.size() != g.cur_element_count) return u;
+    u.off.assign(N, HnswUpper::kNone);
+    for (uint32_t h = 0; h < g.cur_element_count; ++h) {
+        const auto& lv = g.upper[h];
+        const uint32_t id = h2af[h];
+        if (lv.empty() || id >= N) continue;
+        u.off[id] = (uint32_t)u.pool.size();
+        u.pool.push_back((uint32_t)lv.size());
+        for (const auto& links : lv) {
+            const size_t dpos = u.pool.size();
+            u.pool.push_back(0);
+            uint32_t kept = 0;
+            for (uint32_t nb : links) {
+                if (nb >= g.cur_element_count || h2af[nb] >= N) continue;
+                u.pool.push_back(h2af[nb]); ++kept;
+            }
+            u.pool[dpos] = kept;
+        }
+    }
+    auto level_of = [&](uint32_t id) { return u.off[id] == HnswUpper::kNone ? 0u : u.pool[u.off[id]]; };
+    uint32_t entry = (g.enterpoint < g.cur_element_count) ? h2af[g.enterpoint] : HnswUpper::kNone;
+    if (entry >= N || level_of(entry) == 0) {
+        entry = HnswUpper::kNone;
+        uint32_t best = 0;
+        for (uint32_t id = 0; id < N; ++id)
+            if (level_of(id) > best) { best = level_of(id); entry = id; }
+    }
+    if (entry == HnswUpper::kNone) { u.clear(); return u; }
+    u.entry = entry;
+    u.maxlevel = (int32_t)level_of(entry);
+    return u;
 }
 
 }  // namespace detail
@@ -208,6 +282,23 @@ inline void graftHnswGraph(ArcFlare::ArcFlareIndex& idx, const std::string& hnsw
     fprintf(stderr, "[graft] replaceGraphEdges...\n");
     idx.replaceGraphEdges(adj);
     fprintf(stderr, "  replaceGraphEdges done in %.2fs\n", hnsw_graft_now_sec() - t0);
+
+    // B1: keep the hnswlib upper layers (re-keyed to ArcFlare ids) as the optional seeding hierarchy.
+    // Must come after replaceGraphEdges(), which drops any previously attached hierarchy.
+    if (g.upper_ok) {
+        std::vector<uint32_t> h2af(g.cur_element_count, UINT32_MAX);
+        for (uint64_t h = 0; h < g.cur_element_count; ++h)
+            h2af[h] = ext_to_af[g.labels[h]];
+        HnswUpper up = makeHnswUpper(g, h2af, N);
+        if (!up.empty()) {
+            fprintf(stderr, "[graft] upper layers: maxlevel=%d entry=%u\n", up.maxlevel, up.entry);
+            idx.setHnswUpper(std::move(up));
+        } else {
+            fprintf(stderr, "[graft][warn] hnsw has no usable upper layers; index keeps legacy seeding only\n");
+        }
+    } else {
+        fprintf(stderr, "[graft][warn] hnsw upper-layer block did not parse; index keeps legacy seeding only\n");
+    }
 }
 
 // Graft a generic adjacency file onto an ArcFlare index. File format

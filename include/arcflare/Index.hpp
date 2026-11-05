@@ -33,6 +33,7 @@
 #pragma once
 
 #include "arcflare/AlphaRNGPruner.hpp"
+#include "arcflare/HnswUpper.hpp"
 #include "arcflare/SignQuantizer.hpp"
 #include "arcflare/BeamSearcher.hpp"
 #include "arcflare/SoAGraph.hpp"
@@ -440,6 +441,14 @@ public:
     // Requires has_multi_tier_ == true so the RPQ overlay can be rebuilt.
     void replaceGraphEdges(const std::vector<std::vector<uint32_t>>& adj);
 
+    // B1: optional HNSW upper layers in ArcFlare internal ids (see HnswUpper.hpp). Attach AFTER the
+    // final graph/id layout (graft_hnsw sets it right after replaceGraphEdges). Persisted by
+    // saveMultiTier() as the optional sidecar mt_hnsw_upper.bin; replaceGraphEdges/rebuildGraph* drop it,
+    // reorderForLocality remaps it. Used only when SearchParameters::hnsw_seed is set.
+    bool hasHnswUpper() const { return !hnsw_upper_.empty(); }
+    const HnswUpper& hnswUpper() const { return hnsw_upper_; }
+    void setHnswUpper(HnswUpper&& u) { hnsw_upper_ = std::move(u); }
+
     // WS-A SOAR coverage (lightweight, no full rebuild): assign every live node a SECONDARY
     // cluster and enable has_soar_ so scan_tier/seeding also scan a node's secondary partition
     // (≈2× coverage per probe). orthogonal=false → plain 2nd-nearest centroid to the SRHT-rotated
@@ -708,6 +717,8 @@ private:
     // constant √(π/2) path (old-index bit-identical). Node-indexed (NOT centroid-indexed).
     bool                 has_rabitq_x0_ = false;
     std::vector<float>   rabitq_x0_;
+
+    HnswUpper            hnsw_upper_;   // B1 optional seeding hierarchy (empty = absent)
 
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
     // requires a residual-trained codebook. Called after buildMultiTier and loadMultiTier.

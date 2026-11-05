@@ -1567,6 +1567,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     AF_INDEX_PER_NODE_STORES(AF_PERMUTE)
 #undef AF_PERMUTE
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
+    hnsw_upper_.remap(o2n);
     coarse_entry_points_ = entry_points_;
     cluster_members_.clear();
     cluster_neighbors_.clear();
@@ -1935,6 +1936,20 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     const bool use_fp16_beam = can_fp16 &&
                                (params.beam_mode == BeamMode::FP16 ||
                                 params.beam_mode == BeamMode::Auto);
+    // B1 hnsw_seed: only for the L2 SQ4 batch beam (beam_mode=SQ4 explicitly: Auto resolves to SQ8 when an
+    // SQ8 store exists). In that config the residual/tier-2 ADC state (active_cid, q_res, t2_lut) is dead —
+    // every reader sits behind !use_coarse (legacy cand_q beam) — so the centroid probe is skipped too.
+    // Mirrors use_sq4_beam below (use_batch == use_batch_e); asserted there.
+    const bool hnsw_seed_active = params.hnsw_seed && hasHnswUpper() && !is_angular_ && use_batch_e &&
+                                  sq4_routing_build && hasSQ4() && hasSQ8() && !use_fp16_beam &&
+                                  params.beam_mode == BeamMode::SQ4;
+    if (params.hnsw_seed && !hnsw_seed_active) {
+        static std::atomic<bool> hnsw_warned{false};
+        if (!hnsw_warned.exchange(true))
+            std::fprintf(stderr, "[arcflare] hnsw_seed requested but not applicable (%s); using legacy seeding\n",
+                         !hasHnswUpper() ? "index has no mt_hnsw_upper.bin section"
+                                         : "needs L2 + beam_mode=sq4 + SQ4/SQ8 stores + RoutingPQ batch path");
+    }
     // SQ8 hybrid: tier-2 ADC seeding when SQ8 is the active beam mode.
     // QCB (RPQ) skips the tier-2/SQ8 residual state like the plain coarse path: it never reads it.
     const bool use_sq8_e     = use_batch_e && can_sq8 && !use_fp16_beam &&
@@ -2000,7 +2015,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         const int S = static_cast<int>(std::lround(std::sqrt(static_cast<double>(K))));
         return std::min(S, 32);   // clamp to nearest_2level's MAXP=32
     }();
-    uint32_t active_cid = use_coarse_e ? kmeans_->nearest_2level(ctx.q_rot.data(), n_cluster_probe)
+    uint32_t active_cid = hnsw_seed_active ? 0u
+                        : use_coarse_e ? kmeans_->nearest_2level(ctx.q_rot.data(), n_cluster_probe)
                                        : kmeans_->nearest_public(ctx.q_rot.data());
     AF_SUB(s2lv);
     ctx.q_res.resize(static_cast<size_t>(D));
@@ -2015,7 +2031,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     AsymDistQueryState& adc = ctx.adc;
     adc.q_norm_sq = 0.f; adc.q_norm = 0.f; adc.q_sum = 0;
     float q_norm_sq = 0.f;
-    if (!use_coarse_e || use_sq8_e) {
+    const bool need_adc_state = (!use_coarse_e || use_sq8_e) && !hnsw_seed_active;
+    if (need_adc_state) {
         compute_residual_and_tier1(
             ctx.q_rot.data(), kmeans_->centroid(active_cid), D,
             ctx.q_res.data(), adc.q_norm_sq, adc.q_int8.data(), adc.q_sum);
@@ -2026,7 +2043,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
     AF_SUB(senc);
     const uint32_t initial_cid = active_cid;
-    if (!use_coarse_e || use_sq8_e)
+    if (need_adc_state)
         ctx.q_res_init.assign(ctx.q_res.begin(), ctx.q_res.end());
     const float q_norm_sq_initial = q_norm_sq;
 
@@ -2104,7 +2121,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     if (!use_batch_e && lp_ef > k_beam) k_beam = lp_ef;
 
     int adc_cache_hand = 1;
-    if (!use_coarse_e || use_sq8_e) {
+    if (need_adc_state) {
         ctx.adc_int8.resize(static_cast<size_t>(ASYMDIST_SLOTS) * static_cast<size_t>(D));
         for (auto& m : ctx.adc_meta) m.cid = UINT32_MAX;
         ctx.adc_meta[0] = {active_cid, adc.q_norm_sq, adc.q_norm, adc.q_sum};
@@ -2172,7 +2189,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                     adc.q_int8.data(), static_cast<size_t>(D));
     };
 
-    if (!use_coarse_e || use_sq8_e) {
+    if (need_adc_state) {
         ctx.t2_lut.resize(static_cast<size_t>(M_PQ) * 256);
         build_tier2_lut_fast_m(ctx.q_res_init.data(), M_PQ,
                                tier2_codebook_T_.data(),
@@ -2313,6 +2330,28 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     // loadMultiTier), so without RoutingPQ fall back to the standard cluster seeding
     // below (n_probe < 0 then resolves to the default probe count, like n_probe == 0).
     const bool graph_entry = (params.n_probe < 0) && hasRoutingPQ();
+    assert(!hnsw_seed_active || (use_sq4_beam && !ctx.q_sq8.empty()));
+    if (hnsw_seed_active) {
+        // B1: hnswlib upper-layer phase on the existing SQ4 ADC, then ONE level-0 beam entry.
+        auto alive = [&](uint32_t id) { return id < N && !graph_->isTombstone(id); };
+        auto r = hnsw_upper_.descend([&](uint32_t id) { return sq4_dist1(id); }, alive);
+        ctx.stats.hnsw_seed_evals = r.evals;
+        if (r.id == HnswUpper::kNone) {      // every upper node is tombstoned: best live global entry point
+            float bd = std::numeric_limits<float>::infinity();
+            for (uint32_t ep : entry_points_) {
+                if (!alive(ep)) continue;
+                const float d = sq4_dist1(ep);
+                if (d < bd) { bd = d; r.id = ep; r.dist = d; }
+            }
+            for (uint32_t id = 0; r.id == HnswUpper::kNone && id < N; ++id)
+                if (alive(id)) { r.id = id; r.dist = sq4_dist1(id); }
+        }
+        if (r.id != HnswUpper::kNone) {
+            mark_visited(r.id);
+            lp.insert(r.id, r.dist);
+        }
+        goto seeds_done;
+    }
     if (graph_entry) {
         auto& scored = ctx.scored;
         scored.clear();
@@ -5029,6 +5068,7 @@ void ArcFlareIndex::replaceGraphEdges(const std::vector<std::vector<uint32_t>>& 
     if (!graph_) throw std::runtime_error("replaceGraphEdges: no graph loaded");
     if (adj.size() != graph_->size())
         throw std::runtime_error("replaceGraphEdges: adj.size() != graph size");
+    hnsw_upper_.clear();   // B1: graft_hnsw re-attaches the matching hierarchy after this call
 
     graph_->resetEdges(adj);   // clears edge_lens_, invalidates rpq/packed overlays
     graph_->finalizeCSR();
@@ -5064,6 +5104,7 @@ void ArcFlareIndex::rebuildGraphSelf(int   k_search,
                                    float new_alpha,
                                    int   new_max_edges)
 {
+    hnsw_upper_.clear();   // B1 hierarchy was built for the old graph
     if (new_alpha    > 0.0f) prop_.alpha     = new_alpha;
     if (new_max_edges > 0)   prop_.max_edges = new_max_edges;
 
@@ -5240,6 +5281,7 @@ void ArcFlareIndex::rebuildGraphBruteForce(int   k_neighbors,
     if (!has_multi_tier_) {
         throw std::runtime_error("rebuildGraphBruteForce requires has_multi_tier_ (call buildMultiTier first)");
     }
+    hnsw_upper_.clear();   // B1 hierarchy was built for the old graph
     if (new_alpha    > 0.0f) prop_.alpha     = new_alpha;
     if (new_max_edges > 0)   prop_.max_edges = new_max_edges;
 
@@ -6453,6 +6495,11 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
         f.write(reinterpret_cast<const char*>(id_to_external_.data()), n * sizeof(uint32_t));
     }
+    // B1: optional HNSW upper layers. Additive sidecar (no meta_version bump): absent => legacy seeding only.
+    if (graph_ && hasHnswUpper()) {
+        std::ofstream f(dir + "/mt_hnsw_upper.bin", std::ios::binary);
+        hnsw_upper_.write(f, (uint64_t)graph_->size());
+    }
     // Save edge_lens (FINGER gate sidecar)
     if (graph_ && graph_->hasEdgeLens()) {
         std::string el_path = dir + "/edge_lens.bin";
@@ -6837,6 +6884,15 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 if (el_os) graph_->saveEdgeLens(el_os);
                 fprintf(stderr, "[ArcFlare] edge_lens saved to %s\n", el_path.c_str());
             }
+        }
+    }
+    // B1: optional HNSW upper layers; any inconsistency => ignored (legacy seeding), never fatal.
+    hnsw_upper_.clear();
+    {
+        std::ifstream f(dir + "/mt_hnsw_upper.bin", std::ios::binary);
+        if (f && !HnswUpper::read(f, (uint64_t)graph_->size(), hnsw_upper_)) {
+            hnsw_upper_.clear();
+            fprintf(stderr, "[loadMultiTier] mt_hnsw_upper.bin invalid or N mismatch — ignored (hnsw_seed falls back to legacy seeding)\n");
         }
     }
     rebuildCentroidRPQSpace();

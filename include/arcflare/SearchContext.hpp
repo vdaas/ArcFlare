@@ -337,6 +337,11 @@ struct SearchParameters {
     // beam_mode=RPQ only (never read otherwise): final fp16 rerank pool = result_expansion × k.
     // 0 = default (10). An explicit rerank_n > 0 takes precedence.
     int   result_expansion = 0;
+    // B1 (CONTEXT.md D6): seed the beam from the HNSW upper layers instead of centroid probe + cluster scan.
+    // Greedy descent from the hnswlib entry point (SQ4 ADC distances), then a level-0 beam from that one
+    // node. Active only for an L2 SQ4 batch beam (beam_mode=SQ4) on an index carrying mt_hnsw_upper.bin;
+    // otherwise the legacy seeding runs and one warning is printed. n_probe/seeds/cap_* are ignored when on.
+    bool  hnsw_seed        = false;
 };
 
 // Round-5C: memory-only tuned prefetch depths (NO index-format change; held in a
@@ -400,6 +405,7 @@ struct SearchStats {
     uint64_t exact_rerank = 0;   // exact fp16 vectors scored by the final rerank / expansion stage
     uint64_t visits       = 0;   // nodes expanded by the beam
     uint64_t pool         = 0;   // candidates in `results` when the final rerank pool was selected
+    uint64_t hnsw_seed_evals = 0; // B1: SQ4 distances evaluated by the upper-layer descent (0 = path not taken)
 };
 
 struct SearchContext {

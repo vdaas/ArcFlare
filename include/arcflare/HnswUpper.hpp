@@ -1,0 +1,169 @@
+// include/arcflare/HnswUpper.hpp
+// HNSW upper layers (level >= 1) in ArcFlare internal ids, used by the opt-in B1 search path
+// (SearchParameters::hnsw_seed): greedy descent from the hnswlib entry point replaces centroid
+// probe + cluster scan as the beam seed. Persisted as the OPTIONAL sidecar mt_hnsw_upper.bin.
+//
+// Memory: off[id] -> offset into pool (UINT32_MAX = node is level 0 only);
+//         pool segment per node: [nlev][deg_1, nbr...][deg_2, nbr...]...   (level l = 1..nlev)
+// Disk (little-endian): u32 magic 'HNSU' | u32 version=1 | u64 N | i32 maxlevel | u32 entry |
+//         u32 n_upper | n_upper x { u32 id, pool segment }
+#pragma once
+
+#include <cstdint>
+#include <istream>
+#include <ostream>
+#include <utility>
+#include <vector>
+
+namespace ArcFlare {
+
+struct HnswUpper {
+    static constexpr uint32_t kNone  = UINT32_MAX;
+    static constexpr uint32_t kMagic = 0x55534E48u;  // "HNSU"
+    static constexpr uint32_t kVersion = 1;
+
+    int32_t  maxlevel = 0;
+    uint32_t entry    = kNone;
+    std::vector<uint32_t> off;
+    std::vector<uint32_t> pool;
+
+    bool empty() const { return maxlevel < 1 || entry == kNone; }
+    void clear() { maxlevel = 0; entry = kNone; off.clear(); pool.clear(); }
+
+    // Neighbours of `id` at level l >= 1. False if the node has no such level.
+    bool nbrs(uint32_t id, int l, const uint32_t*& p, uint16_t& n) const {
+        if (l < 1 || id >= off.size() || off[id] == kNone) return false;
+        uint32_t o = off[id];
+        if ((int)pool[o] < l) return false;
+        uint32_t q = o + 1;
+        for (int i = 1; i < l; ++i) q += 1 + pool[q];
+        n = (uint16_t)pool[q];
+        p = pool.data() + q + 1;
+        return true;
+    }
+
+    struct DescendResult { uint32_t id; float dist; uint32_t evals; };
+
+    // hnswlib searchKnn upper-layer phase: greedy ef=1 walk, levels maxlevel..1.
+    // dist(id)->float, alive(id)->bool. id == kNone iff no live upper node exists.
+    template <class Dist, class Alive>
+    DescendResult descend(Dist&& dist, Alive&& alive) const {
+        uint32_t evals = 0;
+        uint32_t cur = entry;
+        if (cur == kNone) return {kNone, 0.f, 0};
+        if (!alive(cur)) {                     // entry removed: restart from any live upper node
+            cur = kNone;
+            for (uint32_t id = 0; id < off.size(); ++id)
+                if (off[id] != kNone && alive(id)) { cur = id; break; }
+            if (cur == kNone) return {kNone, 0.f, 0};
+        }
+        float d = dist(cur); ++evals;
+        for (int l = maxlevel; l >= 1; --l) {
+            for (bool changed = true; changed;) {
+                changed = false;
+                const uint32_t* p; uint16_t n;
+                if (!nbrs(cur, l, p, n)) break;
+                for (uint16_t i = 0; i < n; ++i) {
+                    const uint32_t nb = p[i];
+                    if (!alive(nb)) continue;
+                    const float dn = dist(nb); ++evals;
+                    if (dn < d) { d = dn; cur = nb; changed = true; }
+                }
+            }
+        }
+        return {cur, d, evals};
+    }
+
+    // Re-key ids after a permutation (old -> new). Drops nodes/links mapped outside [0, o2n.size()).
+    void remap(const std::vector<uint32_t>& o2n) {
+        if (empty()) return;
+        const size_t N = o2n.size();
+        auto m = [&](uint32_t x) { return x < N ? o2n[x] : kNone; };
+        HnswUpper r;
+        r.maxlevel = maxlevel;
+        r.entry = m(entry);
+        r.off.assign(N, kNone);
+        r.pool.reserve(pool.size());
+        for (uint32_t id = 0; id < off.size(); ++id) {
+            if (off[id] == kNone) continue;
+            const uint32_t nid = m(id);
+            if (nid >= N) continue;
+            uint32_t q = off[id];
+            const uint32_t nlev = pool[q++];
+            r.off[nid] = (uint32_t)r.pool.size();
+            r.pool.push_back(nlev);
+            for (uint32_t l = 0; l < nlev; ++l) {
+                const uint32_t deg = pool[q++];
+                const size_t dpos = r.pool.size();
+                r.pool.push_back(0);
+                uint32_t kept = 0;
+                for (uint32_t i = 0; i < deg; ++i) {
+                    const uint32_t nb = m(pool[q + i]);
+                    if (nb < N) { r.pool.push_back(nb); ++kept; }
+                }
+                r.pool[dpos] = kept;
+                q += deg;
+            }
+        }
+        if (r.entry >= N || r.off[r.entry] == kNone) { clear(); return; }
+        *this = std::move(r);
+    }
+
+    void write(std::ostream& os, uint64_t N) const {
+        auto w32 = [&](uint32_t v) { os.write(reinterpret_cast<const char*>(&v), 4); };
+        uint32_t n_upper = 0;
+        for (uint32_t o : off) if (o != kNone) ++n_upper;
+        w32(kMagic); w32(kVersion);
+        os.write(reinterpret_cast<const char*>(&N), 8);
+        w32((uint32_t)maxlevel); w32(entry); w32(n_upper);
+        for (uint32_t id = 0; id < off.size(); ++id) {
+            if (off[id] == kNone) continue;
+            w32(id);
+            uint32_t q = off[id];
+            const uint32_t nlev = pool[q++];
+            w32(nlev);
+            for (uint32_t l = 0; l < nlev; ++l) {
+                const uint32_t deg = pool[q++];
+                w32(deg);
+                os.write(reinterpret_cast<const char*>(pool.data() + q), (std::streamsize)deg * 4);
+                q += deg;
+            }
+        }
+    }
+
+    // False (out untouched) on any inconsistency: caller falls back to legacy seeding.
+    static bool read(std::istream& is, uint64_t N, HnswUpper& out) {
+        auto r32 = [&](uint32_t& v) { is.read(reinterpret_cast<char*>(&v), 4); return (bool)is; };
+        uint32_t magic = 0, ver = 0, ml = 0, entry = 0, n_upper = 0;
+        uint64_t fileN = 0;
+        if (!r32(magic) || !r32(ver) || magic != kMagic || ver != kVersion) return false;
+        is.read(reinterpret_cast<char*>(&fileN), 8);
+        if (!is || fileN != N) return false;
+        if (!r32(ml) || !r32(entry) || !r32(n_upper)) return false;
+        if ((int32_t)ml < 1 || (int32_t)ml > 64 || entry >= N || n_upper == 0 || n_upper > N) return false;
+        HnswUpper u;
+        u.maxlevel = (int32_t)ml; u.entry = entry;
+        u.off.assign((size_t)N, kNone);
+        for (uint32_t k = 0; k < n_upper; ++k) {
+            uint32_t id, nlev;
+            if (!r32(id) || !r32(nlev) || id >= N || u.off[id] != kNone || nlev < 1 || nlev > ml) return false;
+            u.off[id] = (uint32_t)u.pool.size();
+            u.pool.push_back(nlev);
+            for (uint32_t l = 0; l < nlev; ++l) {
+                uint32_t deg;
+                if (!r32(deg) || deg > 4096) return false;
+                const size_t at = u.pool.size();
+                u.pool.resize(at + 1 + deg);
+                u.pool[at] = deg;
+                if (deg) is.read(reinterpret_cast<char*>(u.pool.data() + at + 1), (std::streamsize)deg * 4);
+                if (!is) return false;
+                for (uint32_t i = 0; i < deg; ++i) if (u.pool[at + 1 + i] >= N) return false;
+            }
+        }
+        if (u.off[entry] == kNone) return false;
+        out = std::move(u);
+        return true;
+    }
+};
+
+}  // namespace ArcFlare

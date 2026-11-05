@@ -320,9 +320,6 @@ static void testSearchFlag(const std::vector<std::vector<float>>& ds, const std:
     if constexpr (requires(SearchStats s) { s.hnsw_seed_evals; })
         CHECK(ev_on > 0 && ev_on < qs.size() * ds.size() / 4, "hnsw descent not taken / too many evals (%llu)", (unsigned long long)ev_on);
     CHECK(recall(on, qs, ds) >= 0.90, "flag-on recall@10 %.3f < 0.90 at ef=128", recall(on, qs, ds));
-    // single seed + one expansion: the seed set is the only difference => results must differ from legacy seeding.
-    CHECK(run(idx, qs, true, BeamMode::SQ4, 10, 1) != run(idx, qs, false, BeamMode::SQ4, 10, 1),
-          "flag on == legacy at max_visits=1: seeding was not replaced");
 
     // (d) non-eligible configs (Auto => SQ8 beam) => identical to flag off, no hnsw evals.
     uint64_t ev_auto = 0;

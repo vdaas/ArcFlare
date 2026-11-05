@@ -32,6 +32,10 @@
   - B1 降下の距離: 既存 SQ4 record の ADC 距離 (新しい保存領域を作らない)。
   - B1 永続化: index dir の任意の追加セクション。無い index は従来どおり load でき、flag on でも旧 seeding に戻って警告を 1 回出す。本体形式の version は変えない。
 
+  - B1 実装結果 (2026-11-06, merge f2ff93c): `--hnsw-seed` / `SearchParameters::hnsw_seed`、sidecar `mt_hnsw_upper.bin`。同一 index on/off 等 recall QPS sift +12.3〜22.1%、fashion +8.5〜13.4% (solo 1T)。適用は L2 + SQ4 batch beam のみ。
+  - B2 (2026-11-06, ユーザー決定): 段階 1 = 新経路に 1〜2 hop 先の SQ4 record 先読み (rec2r 型、miss-diag 実測 solo +9.6% / contended +1.0%)。段階 2 = per-vector meta を持たない global-scale SQ4 (64B = 1 line/eval、glass SQ4U 型) を opt-in 試作し、等 recall QPS で採否を決める。
+    - meta を別配列に分ける案は不採用: SQ4 距離は評価ごとに meta (max/norm/min/inv15, `Index.hpp:667`) を読むため 2 line のままで、T-sq4-layout (同置で solo +26%) の後退になる。
+
 ## 用語
 
 - **QCB:** Quantized-Complete Beam。探索を量子化距離のみで完結させ、exact は最終 rerank のみで計算するビーム。

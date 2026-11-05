@@ -1,6 +1,6 @@
 # B1: HNSW 上位層 seeding (opt-in) — 実装と結果 (2026-11-06)
 
-base 968efb7 (CONTEXT.md D6 / B1)。commit: RED `cb2b73d` → GREEN `70928fd`。
+base 968efb7 (CONTEXT.md D6 / B1)。commit: RED `15a3e56` → GREEN `1c98eb7`。その後の指摘修正 (rebuild() 追従、SQ4 無し config での test skip): RED + GREEN の 2 commit を追加 (git log 参照)。
 sift-1M と fashion-mnist (どちらも L2、SQ4 beam)、solo 1T `taskset -c <idle core>`、`flock -x /tmp/dig5_bench.lock`、
 各 run で busy cores(>50%) <= 4 を確認 (全 350 run で最大 4)、n=5 中央値、recall は `recall_annb`。
 **測定は 1 台 (Zen2, AVX2) のみ。angular・他 dataset (glove / nytimes / gist 等) は未測定**。
@@ -21,7 +21,7 @@ sift-1M と fashion-mnist (どちらも L2、SQ4 beam)、solo 1T `taskset -c <id
 | 永続化 | 任意 sidecar `mt_hnsw_upper.bin` (magic `HNSU` / version 1 / N / maxlevel / entry / ノード列)。`meta_version` は上げない。無い・不正・N 不一致は warn して無視 (load は成功) |
 | 探索 | flag on かつ L2 + `beam_mode=sq4` + SQ4/SQ8 store + RoutingPQ batch path のとき、centroid probe (`nearest_2level`) と cluster 走査を省き、既存 SQ4 ADC (`sq4_dist1`) で entry から level maxlevel..1 を greedy 降下、得た 1 点から level-0 beam を開始 (`Index.cpp` の `graph_entry` 直前、既存の `goto seeds_done`) |
 | fallback | 上記を満たさない / section 無し: 従来 seeding + stderr に warn を **プロセスで 1 回** |
-| 無効化 | `replaceGraphEdges` / `rebuildGraph*` は階層を破棄。`reorderForLocality` は id 写像で remap。tombstone は降下で踏まない (entry が死んでいれば生存 upper node、それも無ければ生存 entry_points へ) |
+| 無効化 | `replaceGraphEdges` / `rebuildGraph*` は階層を破棄。`reorderForLocality` は id 写像で remap。`rebuild()` (tombstone compaction) は `old_to_new` (死んだ node は -1) で remap し、死んだ node とそこへの link を落とす。entry が死んだら残存 node の最高 level (同 level は最小 id) を新 entry にして maxlevel を再計算、level>=1 に生存 node が無ければ階層を clear。tombstone は降下で踏まない (entry が死んでいれば生存 upper node、それも無ければ生存 entry_points へ) |
 
 **CONTEXT.md D6 / チーム指示との差**: 指示は「`nearest_2level` を省くのは `use_coarse_e && !use_sq8_e` のときのみ」だった。
 SQ4 beam は q の SQ8 encode のため SQ8 store を必須とする (`need_sq8_q ... && hasSQ8()`) ので、SQ4 config では

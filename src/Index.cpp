@@ -737,6 +737,7 @@ void ArcFlareIndex::rebuild() {
     for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
         if (!graph_->isTombstone(i)) old_to_new[i] = next_id++;
     }
+    hnsw_upper_.remap(old_to_new, next_id);   // B1: drop compacted-away nodes, re-key survivors
 
     std::vector<uint16_t> new_flat(static_cast<size_t>(next_id) * D);
     for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
@@ -1567,7 +1568,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     AF_INDEX_PER_NODE_STORES(AF_PERMUTE)
 #undef AF_PERMUTE
     for (auto& ep : entry_points_) if (ep < N) ep = o2n[ep];
-    hnsw_upper_.remap(o2n);
+    hnsw_upper_.remap(o2n, o2n.size());
     coarse_entry_points_ = entry_points_;
     cluster_members_.clear();
     cluster_neighbors_.clear();

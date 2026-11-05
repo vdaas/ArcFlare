@@ -74,11 +74,14 @@ struct HnswUpper {
         return {cur, d, evals};
     }
 
-    // Re-key ids after a permutation (old -> new). Drops nodes/links mapped outside [0, o2n.size()).
-    void remap(const std::vector<uint32_t>& o2n) {
+    // Re-key ids (old -> new) into a node space of new_n ids. o2n[old] >= new_n (e.g. UINT32_MAX for a
+    // compacted-away tombstone) drops that node and every link to it. If the entry is dropped the
+    // highest-level surviving node (lowest id on ties) becomes the entry and maxlevel is recomputed;
+    // if nothing survives at level >= 1 the hierarchy is cleared.
+    void remap(const std::vector<uint32_t>& o2n, size_t new_n) {
         if (empty()) return;
-        const size_t N = o2n.size();
-        auto m = [&](uint32_t x) { return x < N ? o2n[x] : kNone; };
+        const size_t N = new_n;
+        auto m = [&](uint32_t x) { return x < o2n.size() ? o2n[x] : kNone; };
         HnswUpper r;
         r.maxlevel = maxlevel;
         r.entry = m(entry);
@@ -105,7 +108,14 @@ struct HnswUpper {
                 q += deg;
             }
         }
-        if (r.entry >= N || r.off[r.entry] == kNone) { clear(); return; }
+        if (r.entry >= N || r.off[r.entry] == kNone) {
+            r.entry = kNone;
+            uint32_t best = 0;
+            for (uint32_t id = 0; id < N; ++id)
+                if (r.off[id] != kNone && r.pool[r.off[id]] > best) { best = r.pool[r.off[id]]; r.entry = id; }
+            if (r.entry == kNone) { clear(); return; }
+            r.maxlevel = (int32_t)best;
+        }
         *this = std::move(r);
     }
 

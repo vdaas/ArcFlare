@@ -25,6 +25,13 @@
   - 根拠: backlink 無しでは build 後の増分 insertBatch で追加点がほぼ到達不能 (fashion-mnist +6000 点で newGT recall_annb 0.85 vs insert() 0.996)。
   - 初回 build のグラフも変わり得るため、ann-benchmarks の build 経路 (insertBatch → rebuild_brute_force) の recall/QPS 不変を計測で確認する。O(N)/batch の addBacklinksForBatch は使わない。
 
+- **D6 — 探索経路の再設計 (案 B, 2026-11-06, ユーザー決定):** glass 型の新探索経路を opt-in で段階投入する (B1 seeding → B3 fp16 参照の最終 rerank 集約 → B2 record 1 line 化 + 先読み)。既定経路は不変。
+  - 根拠: sift champion 77 µs/q = setup 9.4 + seed 12.3 + beam 52.0 + rerank 3.0。beam は line あたり時間が glass より 27% 悪く MLP が約半分 (scratchpad/miss/miss-diag.md)。小改善の積み上げ (案 A) では最良競合比 0.58〜0.77 の差が埋まらない見込み。
+  - B1 上位層の入手: まず hnswlib 保存ファイルの level≥1 を graft して利得を実測し、効いた場合のみ ArcFlare 自前の上位層 build を作る。
+  - B1 seeding: flag on では centroid probe と cluster 走査を丸ごと省き、上位層の greedy 降下で得た入口 1 点から beam を始める (完全置換、併用はしない)。
+  - B1 降下の距離: 既存 SQ4 record の ADC 距離 (新しい保存領域を作らない)。
+  - B1 永続化: index dir の任意の追加セクション。無い index は従来どおり load でき、flag on でも旧 seeding に戻って警告を 1 回出す。本体形式の version は変えない。
+
 ## 用語
 
 - **QCB:** Quantized-Complete Beam。探索を量子化距離のみで完結させ、exact は最終 rerank のみで計算するビーム。

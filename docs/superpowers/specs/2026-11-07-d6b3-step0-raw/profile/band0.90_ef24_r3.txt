@@ -1,0 +1,23 @@
+[Load] ArcFlareIndex from: /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3/idx/sift-b1
+[fixHoleTombstones] tombstoned 0 zero-norm (hole) nodes
+[Seed] hnsw_seed=1 (upper-layer descent seeding)
+[Pf2hop] pf2hop=1 (acts only with hnsw_seed active)
+[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=avx2)
+[Load] HDF5 from: /home/kpango/go/src/github.com/vdaas/ann-benchmarks/data/sift-128-euclidean.hdf5
+  nq=10000  D=128  D_eff=128  k=10  n_probe=1  ef=24  ncs=128  psm=8  crinn=-1  rpqgm=-1.00  eps=-1.00  teps=-1.00  beam=sq4  apr=0.00  srg=-1.00  feef=-1.00  fgf=-1.00  nbrchunk=-1  scan_reorder=-1  aeft=-1.00  aefx=0  re=0  threads=1
+[Sq4u] probe: sq4u_evals=94773 sq4u_beam_evals=78154 over 100 queries  has_store=1  isa=avx2
+[AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather removed)
+[AF_PROFILE] n=10000 setup=1.6 (srht=0.1 2lv=0.0 enc=0.0 lut=0.6) seed=4.0 (scan=0.0 topk=0.0 resc=0.0) dabs=27.9 refine=0.0 expand=0.0 rerank=1.9 us/query | hops=25.9 npops=26.1 ns/hop=1078.3
+[AF_STAB] stabilization-hop mean=18.6 p50=18 p90=25 p99=30  (vs hops=25.9) => wasted-frac mean=0.28
+[AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather removed)
+[AF_PROFILE] n=300 setup=1626.2 (srht=0.1 2lv=0.1 enc=0.0 lut=0.6) seed=3.9 (scan=0.0 topk=0.0 resc=0.0) dabs=26.5 refine=0.0 expand=0.0 rerank=1.5 us/query | hops=25.7 npops=25.8 ns/hop=1028.9
+[AF_STAB] stabilization-hop mean=18.0 p50=18 p90=24 p99=29  (vs hops=25.7) => wasted-frac mean=0.30
+=== ANN-Benchmarks Result ===
+Index   : /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3/idx/sift-b1
+Dataset : /home/kpango/go/src/github.com/vdaas/ann-benchmarks/data/sift-128-euclidean.hdf5  nq=10000  D=128  D_eff=128
+Config  : k=10  n_probe=1  ef=24  ncs=128  psm=8  crinn=-1  rpqgm=-1.00  eps=-1.00  teps=-1.00  nbrchunk=-1  threads=1
+recall@10  = 0.9170
+agg_QPS   = 28079
+P50(us)   = 35.4
+P99(us)   = 51.9
+recall_id = 0.9170  recall_annb = 0.9179

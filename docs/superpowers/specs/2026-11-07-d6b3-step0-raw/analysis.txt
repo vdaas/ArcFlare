@@ -1,0 +1,145 @@
+== run census
+total runs 320  result_block false: 0  beam_not_taken: 0  rc counts: {1: 230, 0: 90}
+
+== per (var, ef): n, median QPS, [min..max], recall_annb(min..max), recall_id
+T0R16  ef=24  n=5 qps=   31383 [ 31001.. 31750] (spread  2.4%) recall_annb=0.8984 (0.8984..0.8984) recall_id=0.8975
+T0R16  ef=32  n=5 qps=   26038 [ 25768.. 26094] (spread  1.3%) recall_annb=0.9217 (0.9217..0.9217) recall_id=0.9209
+T0R16  ef=40  n=5 qps=   22288 [ 22104.. 22352] (spread  1.1%) recall_annb=0.9341 (0.9341..0.9341) recall_id=0.9332
+T0R16  ef=48  n=5 qps=   19372 [ 16721.. 19462] (spread 14.1%) recall_annb=0.9415 (0.9415..0.9415) recall_id=0.9407
+T0R16  ef=64  n=5 qps=   15551 [  4125.. 15832] (spread 75.3%) recall_annb=0.9492 (0.9492..0.9492) recall_id=0.9485
+T0R16  ef=96  n=5 qps=   11305 [ 10622.. 11407] (spread  6.9%) recall_annb=0.9556 (0.9556..0.9556) recall_id=0.9549
+T0R16  ef=128 n=5 qps=    9033 [  9031..  9172] (spread  1.6%) recall_annb=0.9576 (0.9576..0.9576) recall_id=0.9569
+T0R16  ef=192 n=5 qps=    6562 [  4298..  6655] (spread 35.9%) recall_annb=0.9587 (0.9587..0.9587) recall_id=0.9581
+T0R32  ef=24  n=5 qps=   30745 [ 30389.. 31021] (spread  2.1%) recall_annb=0.9179 (0.9179..0.9179) recall_id=0.9170
+T0R32  ef=32  n=5 qps=   25290 [ 24897.. 25337] (spread  1.7%) recall_annb=0.9476 (0.9476..0.9476) recall_id=0.9468
+T0R32  ef=40  n=5 qps=   21628 [ 21445.. 21799] (spread  1.6%) recall_annb=0.9632 (0.9632..0.9632) recall_id=0.9624
+T0R32  ef=48  n=5 qps=   18827 [ 18534.. 19086] (spread  2.9%) recall_annb=0.9733 (0.9733..0.9733) recall_id=0.9725
+T0R32  ef=64  n=5 qps=   15316 [ 15041.. 15402] (spread  2.4%) recall_annb=0.9836 (0.9836..0.9836) recall_id=0.9829
+T0R32  ef=96  n=5 qps=   11193 [ 11074.. 11215] (spread  1.3%) recall_annb=0.9924 (0.9924..0.9924) recall_id=0.9917
+T0R32  ef=128 n=5 qps=    8966 [  7307..  9102] (spread 20.0%) recall_annb=0.9952 (0.9952..0.9952) recall_id=0.9945
+T0R32  ef=192 n=5 qps=    6539 [  6445..  6595] (spread  2.3%) recall_annb=0.9970 (0.9970..0.9970) recall_id=0.9964
+T0R48  ef=24  n=5 qps=   30554 [ 30428.. 30841] (spread  1.4%) recall_annb=0.9179 (0.9179..0.9179) recall_id=0.9170
+T0R48  ef=32  n=5 qps=   25213 [ 24599.. 25345] (spread  3.0%) recall_annb=0.9477 (0.9477..0.9477) recall_id=0.9469
+T0R48  ef=40  n=5 qps=   21392 [ 21150.. 21483] (spread  1.6%) recall_annb=0.9640 (0.9640..0.9640) recall_id=0.9631
+T0R48  ef=48  n=5 qps=   18447 [ 16182.. 18636] (spread 13.3%) recall_annb=0.9743 (0.9743..0.9743) recall_id=0.9735
+T0R48  ef=64  n=5 qps=   15011 [ 14776.. 15137] (spread  2.4%) recall_annb=0.9847 (0.9847..0.9847) recall_id=0.9839
+T0R48  ef=96  n=5 qps=   11026 [ 10388.. 11073] (spread  6.2%) recall_annb=0.9937 (0.9937..0.9937) recall_id=0.9930
+T0R48  ef=128 n=5 qps=    8887 [  8725..  8970] (spread  2.8%) recall_annb=0.9967 (0.9967..0.9967) recall_id=0.9959
+T0R48  ef=192 n=5 qps=    6473 [  6425..  6530] (spread  1.6%) recall_annb=0.9985 (0.9985..0.9985) recall_id=0.9978
+T0R64  ef=24  n=5 qps=   30600 [ 30445.. 30685] (spread  0.8%) recall_annb=0.9179 (0.9179..0.9179) recall_id=0.9170
+T0R64  ef=32  n=5 qps=   25175 [ 24888.. 25372] (spread  1.9%) recall_annb=0.9477 (0.9477..0.9477) recall_id=0.9469
+T0R64  ef=40  n=5 qps=   21416 [ 21114.. 21496] (spread  1.8%) recall_annb=0.9640 (0.9640..0.9640) recall_id=0.9631
+T0R64  ef=48  n=5 qps=   18508 [ 18266.. 18649] (spread  2.1%) recall_annb=0.9743 (0.9743..0.9743) recall_id=0.9735
+T0R64  ef=64  n=5 qps=   14778 [ 14538.. 14956] (spread  2.8%) recall_annb=0.9848 (0.9848..0.9848) recall_id=0.9840
+T0R64  ef=96  n=5 qps=   10899 [ 10744.. 10977] (spread  2.1%) recall_annb=0.9939 (0.9939..0.9939) recall_id=0.9931
+T0R64  ef=128 n=5 qps=    8772 [  8545..  8851] (spread  3.5%) recall_annb=0.9968 (0.9968..0.9968) recall_id=0.9961
+T0R64  ef=192 n=5 qps=    6430 [  6368..  6473] (spread  1.6%) recall_annb=0.9987 (0.9987..0.9987) recall_id=0.9979
+T0R96  ef=24  n=5 qps=   30649 [ 30385.. 30827] (spread  1.4%) recall_annb=0.9179 (0.9179..0.9179) recall_id=0.9170
+T0R96  ef=32  n=5 qps=   25062 [ 24934.. 25333] (spread  1.6%) recall_annb=0.9477 (0.9477..0.9477) recall_id=0.9469
+T0R96  ef=40  n=5 qps=   21340 [ 19114.. 21583] (spread 11.6%) recall_annb=0.9640 (0.9640..0.9640) recall_id=0.9631
+T0R96  ef=48  n=5 qps=   18409 [ 17936.. 18601] (spread  3.6%) recall_annb=0.9743 (0.9743..0.9743) recall_id=0.9735
+T0R96  ef=64  n=5 qps=   14789 [ 14645.. 14947] (spread  2.0%) recall_annb=0.9848 (0.9848..0.9848) recall_id=0.9840
+T0R96  ef=96  n=5 qps=   10703 [ 10455.. 10763] (spread  2.9%) recall_annb=0.9939 (0.9939..0.9939) recall_id=0.9931
+T0R96  ef=128 n=5 qps=    8593 [  7641..  8667] (spread 11.9%) recall_annb=0.9969 (0.9969..0.9969) recall_id=0.9961
+T0R96  ef=192 n=5 qps=    6314 [  6278..  6369] (spread  1.4%) recall_annb=0.9987 (0.9987..0.9987) recall_id=0.9980
+T0g    ef=24  n=5 qps=   30702 [ 30393.. 30956] (spread  1.8%) recall_annb=0.9179 (0.9179..0.9179) recall_id=0.9170
+T0g    ef=32  n=5 qps=   25140 [ 23192.. 25273] (spread  8.3%) recall_annb=0.9477 (0.9477..0.9477) recall_id=0.9469
+T0g    ef=40  n=5 qps=   21211 [ 20984.. 21530] (spread  2.6%) recall_annb=0.9640 (0.9640..0.9640) recall_id=0.9631
+T0g    ef=48  n=5 qps=   18602 [ 18382.. 18624] (spread  1.3%) recall_annb=0.9743 (0.9743..0.9743) recall_id=0.9735
+T0g    ef=64  n=5 qps=   14813 [ 12941.. 14889] (spread 13.2%) recall_annb=0.9848 (0.9848..0.9848) recall_id=0.9840
+T0g    ef=96  n=5 qps=   10665 [ 10332.. 10759] (spread  4.0%) recall_annb=0.9939 (0.9939..0.9939) recall_id=0.9931
+T0g    ef=128 n=5 qps=    8451 [  8438..  8570] (spread  1.6%) recall_annb=0.9969 (0.9969..0.9969) recall_id=0.9961
+T0g    ef=192 n=5 qps=    6079 [  5719..  6143] (spread  7.0%) recall_annb=0.9987 (0.9987..0.9987) recall_id=0.9980
+T0n    ef=24  n=5 qps=   32901 [ 32596.. 33098] (spread  1.5%) recall_annb=0.7956 (0.7956..0.7956) recall_id=0.7950
+T0n    ef=32  n=5 qps=   27026 [ 26867.. 27323] (spread  1.7%) recall_annb=0.8087 (0.8087..0.8087) recall_id=0.8081
+T0n    ef=40  n=5 qps=   23064 [ 22829.. 23237] (spread  1.8%) recall_annb=0.8157 (0.8157..0.8157) recall_id=0.8151
+T0n    ef=48  n=5 qps=   19943 [ 19874.. 20147] (spread  1.4%) recall_annb=0.8194 (0.8194..0.8194) recall_id=0.8189
+T0n    ef=64  n=5 qps=   16020 [ 15649.. 16052] (spread  2.5%) recall_annb=0.8233 (0.8233..0.8233) recall_id=0.8228
+T0n    ef=96  n=5 qps=   11573 [ 11027.. 11745] (spread  6.2%) recall_annb=0.8262 (0.8262..0.8262) recall_id=0.8256
+T0n    ef=128 n=5 qps=    9224 [  9194..  9332] (spread  1.5%) recall_annb=0.8271 (0.8271..0.8271) recall_id=0.8265
+T0n    ef=192 n=5 qps=    6659 [  6628..  6725] (spread  1.5%) recall_annb=0.8277 (0.8277..0.8277) recall_id=0.8272
+T1     ef=24  n=5 qps=   29495 [ 29071.. 29609] (spread  1.8%) recall_annb=0.9179 (0.9179..0.9179) recall_id=0.9170
+T1     ef=32  n=5 qps=   24013 [ 23795.. 24115] (spread  1.3%) recall_annb=0.9477 (0.9477..0.9477) recall_id=0.9469
+T1     ef=40  n=5 qps=   20378 [ 20176.. 20624] (spread  2.2%) recall_annb=0.9640 (0.9640..0.9640) recall_id=0.9631
+T1     ef=48  n=5 qps=   17626 [ 16480.. 17775] (spread  7.3%) recall_annb=0.9743 (0.9743..0.9743) recall_id=0.9735
+T1     ef=64  n=5 qps=   14026 [ 13545.. 14104] (spread  4.0%) recall_annb=0.9848 (0.9848..0.9848) recall_id=0.9840
+T1     ef=96  n=5 qps=   10052 [  9558.. 10195] (spread  6.3%) recall_annb=0.9939 (0.9939..0.9939) recall_id=0.9931
+T1     ef=128 n=5 qps=    7981 [  7940..  8089] (spread  1.9%) recall_annb=0.9969 (0.9969..0.9969) recall_id=0.9961
+T1     ef=192 n=5 qps=    5706 [  5683..  5790] (spread  1.9%) recall_annb=0.9987 (0.9987..0.9987) recall_id=0.9980
+
+== T1 band efs (ef_u of phase2-pairs.json, hs_u_pf2 shares hs_u ids)
+{'0.90': 24, '0.95': 40, '0.97': 48, '0.99': 128}
+
+== F(band) = (T1_time - T0n_time)/T1_time at same ef (time bound, NOT equal recall)
+band 0.90 ef=24  T1  29495 qps (33.90 us/q, recall 0.9179) | T0n  32901 qps (30.39 us/q, recall 0.7956) | T0g  30702 qps | F= 10.4%  (T1-T0g)/T1=  3.9%
+band 0.95 ef=40  T1  20378 qps (49.07 us/q, recall 0.9640) | T0n  23064 qps (43.36 us/q, recall 0.8157) | T0g  21211 qps | F= 11.6%  (T1-T0g)/T1=  3.9%
+band 0.97 ef=48  T1  17626 qps (56.73 us/q, recall 0.9743) | T0n  19943 qps (50.14 us/q, recall 0.8194) | T0g  18602 qps | F= 11.6%  (T1-T0g)/T1=  5.2%
+band 0.99 ef=128 T1   7981 qps (125.30 us/q, recall 0.9969) | T0n   9224 qps (108.41 us/q, recall 0.8271) | T0g   8451 qps | F= 13.5%  (T1-T0g)/T1=  5.6%
+G0: F<8% in 0 of 4 bands => PASS (not killed)
+
+== G0': equal-recall envelope of T0 configs (T0g, T0R16..96) vs T1 at the band recall (interp ln(QPS) vs recall_annb over the ef sweep)
+band 0.90 target recall_annb=0.9179  T1 qps=29495
+   T0g       30702 qps ( +4.1%)  lowest-ef pt (recall 0.9179>=target, no interpolation)
+   T0R16     26843 qps ( -9.0%)  interp ef 24..32
+   T0R32     30745 qps ( +4.2%)  lowest-ef pt (recall 0.9179>=target, no interpolation)
+   T0R48     30554 qps ( +3.6%)  lowest-ef pt (recall 0.9179>=target, no interpolation)
+   T0R64     30600 qps ( +3.7%)  lowest-ef pt (recall 0.9179>=target, no interpolation)
+   T0R96     30649 qps ( +3.9%)  lowest-ef pt (recall 0.9179>=target, no interpolation)
+   envelope best=T0R32  gain=+4.2%
+band 0.95 target recall_annb=0.9640  T1 qps=20378
+   T0g       21211 qps ( +4.1%)  interp ef 32..40
+   T0R16     n/a              NA(max recall 0.9587<target)
+   T0R32     21392 qps ( +5.0%)  interp ef 40..48
+   T0R48     21392 qps ( +5.0%)  interp ef 32..40
+   T0R64     21416 qps ( +5.1%)  interp ef 32..40
+   T0R96     21340 qps ( +4.7%)  interp ef 32..40
+   envelope best=T0R64  gain=+5.1%
+band 0.97 target recall_annb=0.9743  T1 qps=17626
+   T0g       18602 qps ( +5.5%)  interp ef 40..48
+   T0R16     n/a              NA(max recall 0.9587<target)
+   T0R32     18453 qps ( +4.7%)  interp ef 48..64
+   T0R48     18447 qps ( +4.7%)  interp ef 40..48
+   T0R64     18508 qps ( +5.0%)  interp ef 40..48
+   T0R96     18409 qps ( +4.4%)  interp ef 40..48
+   envelope best=T0g  gain=+5.5%
+band 0.99 target recall_annb=0.9969  T1 qps=7981
+   T0g        8451 qps ( +5.9%)  interp ef 96..128
+   T0R16     n/a              NA(max recall 0.9587<target)
+   T0R32      6655 qps (-16.6%)  interp ef 128..192
+   T0R48      8579 qps ( +7.5%)  interp ef 128..192
+   T0R64      8630 qps ( +8.1%)  interp ef 128..192
+   T0R96      8593 qps ( +7.7%)  interp ef 96..128
+   envelope best=T0R64  gain=+8.1%
+G0': envelope gain <= +2% in ALL bands => PASS (案2 not killed)
+
+== paired per-round ratio (same round, same core): QPS(variant)/QPS(T1) at band ef, min / median / max over 5 rounds
+band 0.90 ef=24  T0g    ratio min=1.034 med=1.041 max=1.045  (rounds with ratio>1: 5/5)
+band 0.90 ef=24  T0n    ratio min=1.111 med=1.118 max=1.121  (rounds with ratio>1: 5/5)
+band 0.90 ef=24  T0R32  ratio min=1.030 med=1.043 max=1.054  (rounds with ratio>1: 5/5)
+band 0.90 ef=24  T0R64  ratio min=1.035 med=1.037 max=1.047  (rounds with ratio>1: 5/5)
+band 0.95 ef=40  T0g    ratio min=1.035 med=1.040 max=1.052  (rounds with ratio>1: 5/5)
+band 0.95 ef=40  T0n    ratio min=1.122 med=1.128 max=1.134  (rounds with ratio>1: 5/5)
+band 0.95 ef=40  T0R32  ratio min=1.057 med=1.063 max=1.064  (rounds with ratio>1: 5/5)
+band 0.95 ef=40  T0R64  ratio min=1.042 med=1.049 max=1.051  (rounds with ratio>1: 5/5)
+band 0.97 ef=48  T0g    ratio min=1.047 med=1.050 max=1.129  (rounds with ratio>1: 5/5)
+band 0.97 ef=48  T0n    ratio min=1.122 med=1.132 max=1.223  (rounds with ratio>1: 5/5)
+band 0.97 ef=48  T0R32  ratio min=1.062 med=1.076 max=1.125  (rounds with ratio>1: 5/5)
+band 0.97 ef=48  T0R64  ratio min=1.041 med=1.052 max=1.108  (rounds with ratio>1: 5/5)
+band 0.99 ef=128 T0g    ratio min=1.050 med=1.059 max=1.063  (rounds with ratio>1: 5/5)
+band 0.99 ef=128 T0n    ratio min=1.147 med=1.155 max=1.158  (rounds with ratio>1: 5/5)
+band 0.99 ef=128 T0R32  ratio min=0.916 med=1.120 max=1.125  (rounds with ratio>1: 4/5)
+band 0.99 ef=128 T0R64  ratio min=1.071 med=1.094 max=1.101  (rounds with ratio>1: 5/5)
+
+== G1: AF_PROFILE setup breakdown (us/query), T1 variant, profile build
+band0.90_ef24_r1.txt   n=10000 setup=1.60 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=3.90 dabs=27.90 refine=0.00 expand=0.00 rerank=1.80 | sum=35.20 us | (enc+lut)/sum=1.7%  agg_QPS(prof build)=28154  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.90_ef24_r2.txt   n=10000 setup=1.60 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.00 dabs=28.00 refine=0.00 expand=0.00 rerank=1.90 | sum=35.50 us | (enc+lut)/sum=1.7%  agg_QPS(prof build)=27974  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.90_ef24_r3.txt   n=10000 setup=1.60 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.00 dabs=27.90 refine=0.00 expand=0.00 rerank=1.90 | sum=35.40 us | (enc+lut)/sum=1.7%  agg_QPS(prof build)=28079  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.95_ef40_r1.txt   n=10000 setup=1.70 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.30 dabs=42.50 refine=0.00 expand=0.00 rerank=2.50 | sum=51.00 us | (enc+lut)/sum=1.2%  agg_QPS(prof build)=19441  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.95_ef40_r2.txt   n=10000 setup=1.80 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.30 dabs=42.40 refine=0.00 expand=0.00 rerank=2.50 | sum=51.00 us | (enc+lut)/sum=1.2%  agg_QPS(prof build)=19495  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.95_ef40_r3.txt   n=10000 setup=1.80 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.30 dabs=42.50 refine=0.00 expand=0.00 rerank=2.50 | sum=51.10 us | (enc+lut)/sum=1.2%  agg_QPS(prof build)=19474  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.97_ef48_r1.txt   n=10000 setup=1.80 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.40 dabs=49.70 refine=0.00 expand=0.00 rerank=2.80 | sum=58.70 us | (enc+lut)/sum=1.0%  agg_QPS(prof build)=16941  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.97_ef48_r2.txt   n=10000 setup=1.80 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.40 dabs=49.70 refine=0.00 expand=0.00 rerank=2.80 | sum=58.70 us | (enc+lut)/sum=1.0%  agg_QPS(prof build)=16942  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.97_ef48_r3.txt   n=10000 setup=1.80 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=4.40 dabs=49.90 refine=0.00 expand=0.00 rerank=2.80 | sum=58.90 us | (enc+lut)/sum=1.0%  agg_QPS(prof build)=16842  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.99_ef128_r1.txt  n=10000 setup=2.50 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=5.10 dabs=114.60 refine=0.00 expand=0.00 rerank=6.10 | sum=128.30 us | (enc+lut)/sum=0.5%  agg_QPS(prof build)=7771  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.99_ef128_r2.txt  n=10000 setup=2.50 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=5.20 dabs=115.10 refine=0.00 expand=0.00 rerank=6.20 | sum=129.00 us | (enc+lut)/sum=0.5%  agg_QPS(prof build)=7736  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove
+band0.99_ef128_r3.txt  n=10000 setup=2.50 (srht=0.10 2lv=0.00 enc=0.00 lut=0.60) seed=5.20 dabs=114.70 refine=0.00 expand=0.00 rerank=6.10 | sum=128.50 us | (enc+lut)/sum=0.5%  agg_QPS(prof build)=7761  [AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather remove

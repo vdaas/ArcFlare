@@ -27,8 +27,8 @@ M = {
  "build_nolock": [(IDX, "    std::unique_lock<std::shared_mutex> lock(graph_->mutex());\n    const size_t N = graph_->size();\n    const int d = d_eff_;",
                         "    const size_t N = graph_->size();\n    const int d = d_eff_;")],
  # sidecar header: d_eff and stride written swapped
- "save_swap_de_st": [(IDX, "f.write(reinterpret_cast<const char*>(&de), 4);\n        f.write(reinterpret_cast<const char*>(&st), 4);",
-                           "f.write(reinterpret_cast<const char*>(&st), 4);\n        f.write(reinterpret_cast<const char*>(&de), 4);")],
+ "save_swap_de_st": [(IDX, "std::memcpy(hdr + 16, &de, 4);", "std::memcpy(hdr + 16, &st, 4);"),
+                           (IDX, "std::memcpy(hdr + 20, &st, 4);", "std::memcpy(hdr + 20, &de, 4);")],
  # sidecar load: no stride check
  "load_nostride": [(IDX, "else if ((int)de != d_eff_ || (int)st != sq4u::stride_for(d_eff_)) bad(", "else if ((int)de != d_eff_) bad(")],
  # sidecar load: trailing bytes accepted

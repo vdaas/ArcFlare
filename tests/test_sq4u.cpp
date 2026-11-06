@@ -299,6 +299,7 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
     // The step is not covered by the fingerprint: a corrupt step (0, negative, NaN, Inf) must be rejected by its own check.
     for (float bad : {0.f, -0.363163f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
         std::string b = good; std::memcpy(&b[24], &bad, 4); put(b); disabled(("corrupt step " + std::to_string(bad)).c_str());   // f32 step at 24
+        put(forgePayloadHash(b, (size_t)idx.d_eff_)); disabled(("corrupt step " + std::to_string(bad) + ", valid hash").c_str());     // only the step check can reject
     }
     { std::string b = good; b[28] ^= 0x01; put(b); disabled("fingerprint (u64 at 28)"); }
     { std::string b = good; b[36] ^= 0x01; put(b); disabled("payload hash (u64 at 36)"); }

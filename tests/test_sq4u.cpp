@@ -1,0 +1,315 @@
+// tests/test_sq4u.cpp
+//
+// D6/B2 stage 2 (T-sq4u): index integration of the opt-in meta-less global-scale SQ4 store.
+//   U1  buildSQ4U() from the SQ8 store; every record == encode(xrot recovered from SQ8) (self-consistent, R8).
+//   U2  flag off is bit-identical (ids + distance bits) with and without the store; sq4u inert unless
+//       hnsw_seed is active (hnsw_seed off / Auto beam / FINGER gate / RPQ filter => same as flag off).
+//   U3  path taken: sq4u_evals > 0 only for the eligible config; ONE process-wide warning when requested but
+//       not applicable (no sidecar); flag-on recall smoke.
+//   U4  sidecar mt_sq4u.bin: save/load round trip (bytes + search results); absent / truncated / bad magic /
+//       N / d_eff / stride mismatch => warning + store disabled, load still succeeds.
+//   U5  EVERY id-renumbering / store-mutating path (enumerated in the comment above testRenumbering).
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <unistd.h>
+#include <vector>
+#include "arcflare/SoAGraph.hpp"
+#include "arcflare/SignQuantizer.hpp"
+#include "arcflare/KMeansCentering.hpp"
+#include "arcflare/RoutingPQ.hpp"
+#include "arcflare/BeamSearcher.hpp"
+#define private public
+#include "arcflare/Index.hpp"
+#undef private
+#include "qcb_test_common.hpp"
+#include "arcflare/HnswUpper.hpp"
+
+#if !defined(AF_SQ4U_INDEX)
+// RED stage: the feature does not exist yet; fail at run time (repo convention: RED compiles).
+int main() { std::printf("FAIL test_sq4u: Index has no sq4u support (AF_SQ4U_INDEX undefined: feature not implemented)\n"); return 1; }
+#else
+#include "arcflare/Sq4u.hpp"
+using namespace ArcFlare;
+using namespace qcbtest;
+
+static int g_fail = 0;
+static bool g_skipped_sq4 = false;
+#define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
+
+static void removeDir(const std::string& d) { std::error_code ec; std::filesystem::remove_all(d, ec); }
+static std::string tmpdir() { char t[] = "/tmp/af_sq4u_XXXXXX"; char* d = mkdtemp(t); return d ? std::string(d) : std::string(); }
+
+// Same synthetic 3-level hierarchy as test_hnsw_upper (id == row: no reorder).
+static HnswUpper makeHierarchy(const std::vector<std::vector<float>>& ds, uint32_t step1, uint32_t step2, uint32_t entry) {
+    const size_t N = ds.size();
+    HnswUpper u; u.maxlevel = 2; u.entry = entry; u.off.assign(N, UINT32_MAX);
+    auto lvl = [&](uint32_t id) { return id % step2 == 0 ? 2 : (id % step1 == 0 ? 1 : 0); };
+    auto nearest = [&](uint32_t id, int level, int m) {
+        std::vector<std::pair<float, uint32_t>> c;
+        for (uint32_t j = 0; j < N; ++j) {
+            if (j == id || lvl(j) < level) continue;
+            float s = 0; for (size_t d = 0; d < ds[id].size(); ++d) { float t = ds[id][d] - ds[j][d]; s += t * t; }
+            c.push_back({s, j});
+        }
+        std::sort(c.begin(), c.end());
+        std::vector<uint32_t> r; for (int i = 0; i < m && i < (int)c.size(); ++i) r.push_back(c[i].second);
+        return r;
+    };
+    for (uint32_t id = 0; id < N; ++id) {
+        const int L = lvl(id); if (!L) continue;
+        u.off[id] = (uint32_t)u.pool.size(); u.pool.push_back((uint32_t)L);
+        for (int l = 1; l <= L; ++l) { auto nb = nearest(id, l, 6); u.pool.push_back((uint32_t)nb.size()); for (uint32_t x : nb) u.pool.push_back(x); }
+    }
+    return u;
+}
+
+struct Run { std::vector<uint32_t> ids; uint64_t evals = 0; };
+static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& qs, bool seed, bool u,
+               BeamMode bm = BeamMode::SQ4, int ef = 64, float finger = -1.f, int rpqk = 0) {
+    Run r; SearchParameters p; p.k = 10; p.ef = ef; p.beam_mode = bm; p.hnsw_seed = seed; p.sq4u = u;
+    p.finger_gate_factor = finger; p.beam_rpq_filter_k = rpqk;
+    SearchContext ctx;
+    for (const auto& q : qs) {
+        auto res = idx.search(q, p, ctx);
+        r.evals += ctx.stats.sq4u_evals;
+        for (int j = 0; j < 10; ++j) {
+            uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
+            if (j < (int)res.size()) { id = res[j].id; std::memcpy(&db, &res[j].distance, 4); }
+            r.ids.push_back(id); r.ids.push_back(db);
+        }
+    }
+    return r;
+}
+static double recall(const std::vector<uint32_t>& res, const std::vector<std::vector<float>>& qs, const std::vector<std::vector<float>>& ds) {
+    size_t hit = 0, tot = 0;
+    for (size_t i = 0; i < qs.size(); ++i) {
+        auto gt = bruteKNN(qs[i], ds, 10);
+        for (int j = 0; j < 10; ++j) { if (std::find(gt.begin(), gt.end(), res[(i * 10 + j) * 2]) != gt.end()) ++hit; ++tot; }
+    }
+    return (double)hit / (double)tot;
+}
+static std::string capture_stderr(const std::function<void()>& fn) {
+    fflush(stderr);
+    const std::string f = tmpdir() + "/err.txt";
+    int saved = dup(2);
+    FILE* fp = freopen(f.c_str(), "w", stderr); (void)fp;
+    fn();
+    fflush(stderr); dup2(saved, 2); close(saved);
+    std::ifstream in(f); return std::string((std::istreambuf_iterator<char>(in)), {});
+}
+static int count_of(const std::string& s, const char* needle) { int n = 0; for (size_t p = s.find(needle); p != std::string::npos; p = s.find(needle, p + 1)) ++n; return n; }
+
+static ArcFlareIndex build(const std::vector<std::vector<float>>& ds, int D) { return buildMT(ds, D); }
+static std::vector<uint8_t> rec(const ArcFlareIndex& i, size_t id) { return std::vector<uint8_t>(i.sq4u_rec_.data() + id * i.sq4u_stride_, i.sq4u_rec_.data() + (id + 1) * i.sq4u_stride_); }
+// xrot recovered from SQ8 (the only source buildSQ4U has on an existing index), then encoded with the index codebook.
+static std::vector<uint8_t> expected_rec(const ArcFlareIndex& i, size_t id) {
+    std::vector<float> x(i.d_eff_); const float inv = i.sq8_max_[id] * (1.f / 127.f);
+    for (int d = 0; d < i.d_eff_; ++d) x[d] = (float)i.sq8_codes_[id * i.sq8_dim_align_ + d] * inv;
+    sq4u::Codebook cb; cb.step = i.sq4u_step_; cb.lo = i.sq4u_lo_;
+    std::vector<uint8_t> out((size_t)i.sq4u_stride_); sq4u::encode(x.data(), cb, out.data(), i.sq4u_stride_); return out;
+}
+
+// ---------- U1 ----------
+static void testBuild(const std::vector<std::vector<float>>& ds, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    CHECK(!idx.hasSQ4U(), "store present before buildSQ4U()");
+    idx.buildSQ4U();
+    CHECK(idx.hasSQ4U(), "buildSQ4U did not produce a store");
+    CHECK(idx.sq4u_stride_ == sq4u::stride_for(idx.d_eff_), "stride %d", idx.sq4u_stride_);
+    CHECK(idx.sq4u_rec_.size() == ds.size() * (size_t)idx.sq4u_stride_, "size %zu", idx.sq4u_rec_.size());
+    CHECK(((uintptr_t)idx.sq4u_rec_.data() & 63) == 0, "record base not 64B aligned");
+    CHECK(idx.sq4u_step_ > 0.f && (int)idx.sq4u_lo_.size() == idx.d_eff_, "codebook");
+    for (size_t i = 0; i < ds.size(); i += 7) CHECK(rec(idx, i) == expected_rec(idx, i), "record %zu != encode(SQ8-recovered xrot)", i);
+    // the new store is registered in the per-node registry (rebuild/reorder/insert follow it automatically).
+    bool registered = false;
+#define AF_FIND(active, cont, stride, name) if (std::strcmp(name, "sq4u_rec_") == 0) registered = true;
+    AF_INDEX_PER_NODE_STORES(AF_FIND)
+#undef AF_FIND
+    CHECK(registered, "sq4u_rec_ missing from AF_INDEX_PER_NODE_STORES");
+}
+
+// ---------- U2/U3 ----------
+static void testSearch(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex bare = build(ds, D);
+    if (!bare.hasSQ4()) { g_skipped_sq4 = true; return; }
+    bare.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    // (a) requested but not applicable (no store): exactly ONE warning for the whole process, results == flag off.
+    Run off_bare, on_bare;
+    const std::string err = capture_stderr([&] { on_bare = run(bare, qs, true, true, BeamMode::SQ4, 64); });
+    off_bare = run(bare, qs, true, false, BeamMode::SQ4, 64);
+    CHECK(count_of(err, "sq4u requested but not applicable") == 1, "expected 1 'sq4u requested but not applicable' warning, got %d", count_of(err, "sq4u requested but not applicable"));
+    CHECK(on_bare.ids == off_bare.ids && on_bare.evals == 0, "no store: flag on must equal flag off with no sq4u evals");
+
+    ArcFlareIndex idx = build(ds, D);
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    // (b) flag off: bit-identical with / without the store, nothing counted.
+    for (int ef : {32, 128}) {
+        Run a = run(bare, qs, true, false, BeamMode::SQ4, ef), b = run(idx, qs, true, false, BeamMode::SQ4, ef);
+        CHECK(a.ids == b.ids, "flag off differs with/without store (ef=%d)", ef);
+        CHECK(b.evals == 0, "flag off counted sq4u evals");
+        Run c = run(bare, qs, false, false, BeamMode::SQ4, ef), d = run(idx, qs, false, false, BeamMode::SQ4, ef);
+        CHECK(c.ids == d.ids, "legacy seeding differs with/without store (ef=%d)", ef);
+    }
+    // (c) eligible config takes the path; recall smoke vs flag off.
+    const Run on = run(idx, qs, true, true, BeamMode::SQ4, 128);
+    const Run off = run(idx, qs, true, false, BeamMode::SQ4, 128);
+    CHECK(on.evals > 0 && on.evals < qs.size() * ds.size() * 2, "sq4u path not taken / too many evals (%llu)", (unsigned long long)on.evals);
+    CHECK(on.ids != off.ids, "sq4u on returned bit-identical results to off (distances come from another quantizer; path not taken?)");
+    CHECK(recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03,
+          "sq4u recall %.3f vs off %.3f at ef=128", recall(on.ids, qs, ds), recall(off.ids, qs, ds));
+    // (d) inert when ineligible: result equals flag off, no sq4u evals.
+    struct Cfg { const char* name; bool seed; BeamMode bm; float finger; int rpqk; };
+    for (const Cfg& c : {Cfg{"hnsw_seed off", false, BeamMode::SQ4, -1.f, 0}, Cfg{"beam_mode=auto", true, BeamMode::Auto, -1.f, 0},
+                         Cfg{"finger gate", true, BeamMode::SQ4, 1.0f, 0}, Cfg{"rpq filter", true, BeamMode::SQ4, -1.f, 8}}) {
+        Run x = run(idx, qs, c.seed, true, c.bm, 64, c.finger, c.rpqk), y = run(idx, qs, c.seed, false, c.bm, 64, c.finger, c.rpqk);
+        CHECK(x.ids == y.ids, "%s: sq4u changed results of an ineligible config", c.name);
+        CHECK(x.evals == 0, "%s: sq4u evals counted (%llu)", c.name, (unsigned long long)x.evals);
+    }
+    // tombstoned nodes are never returned (descent + beam skip them).
+    idx.remove(0); idx.remove(8);
+    const Run rm = run(idx, qs, true, true, BeamMode::SQ4, 128);
+    for (size_t i = 0; i < rm.ids.size(); i += 2) CHECK(rm.ids[i] != 0 && rm.ids[i] != 8, "tombstoned id returned");
+}
+
+// ---------- U4 ----------
+static void testPersistence(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    const std::string dir = tmpdir(); CHECK(!dir.empty(), "mkdtemp"); if (dir.empty()) return;
+    const std::string sec = dir + "/mt_sq4u.bin";
+    idx.save(dir + "/aqindex"); idx.saveMultiTier(dir);
+    CHECK(access(sec.c_str(), F_OK) != 0, "sidecar written without a store");
+    { auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir); CHECK(!a.hasSQ4U(), "phantom store"); }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0)); idx.buildSQ4U(); idx.saveMultiTier(dir);
+    CHECK(access(sec.c_str(), F_OK) == 0, "sidecar not written");
+    {
+        auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+        CHECK(a.hasSQ4U(), "sidecar not loaded");
+        CHECK(a.sq4u_rec_ == idx.sq4u_rec_ && a.sq4u_lo_ == idx.sq4u_lo_ && a.sq4u_step_ == idx.sq4u_step_, "round trip bytes differ");
+        a.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+        CHECK(run(a, qs, true, true).ids == run(idx, qs, true, true).ids, "search differs after reload");
+    }
+    auto slurp = [&]() { std::ifstream f(sec, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {}); };
+    const std::string good = slurp();
+    auto put = [&](const std::string& s) { std::ofstream f(sec, std::ios::binary | std::ios::trunc); f.write(s.data(), (std::streamsize)s.size()); };
+    auto disabled = [&](const char* what) {
+        try {
+            std::string e = capture_stderr([&] { auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+                                                  if (a.hasSQ4U()) std::fputs("PHANTOM-ACCEPTED\n", stderr); });
+            CHECK(e.find("PHANTOM-ACCEPTED") == std::string::npos, "%s: bad sidecar accepted", what);
+            CHECK(e.find("mt_sq4u.bin") != std::string::npos, "%s: no warning naming mt_sq4u.bin", what);
+        } catch (const std::exception& ex) { CHECK(false, "%s: load threw %s", what, ex.what()); }
+    };
+    put(good.substr(0, good.size() / 2)); disabled("truncated");
+    put(good.substr(0, 20));              disabled("short header");
+    { std::string b = good; b[0] ^= 0x5A; put(b); disabled("magic"); }
+    { std::string b = good; b[4] ^= 0x01; put(b); disabled("version"); }
+    { std::string b = good; b[8] ^= 0x01; put(b); disabled("N mismatch"); }       // u64 N at 8
+    { std::string b = good; b[16] ^= 0x01; put(b); disabled("d_eff mismatch"); }  // u32 d_eff at 16
+    { std::string b = good; b[20] ^= 0x10; put(b); disabled("stride mismatch"); } // u32 stride at 20
+    put(good + "x"); disabled("trailing bytes");
+    put(good);
+    removeDir(dir);
+}
+
+// ---------- U5 ----------
+// Every id-renumbering / store-mutating path of ArcFlareIndex (enumerated by grep over src/Index.cpp, bb52ea7):
+//   id-renumbering (the sq4u store must move with its node):
+//     1. rebuild()               compaction by AF_INDEX_PER_NODE_STORES            -> tested (rebuild)
+//     2. reorderForLocality()    AF_PERMUTE over the same registry                 -> tested (reorder)
+//   store growth (the always-on Step-11 invariant aborts if a registered store is not grown):
+//     3. insert() / insertBatch() both end in encodeNewNodeMultiTier()             -> tested (insert, insertBatch)
+//   store (re)creation / invalidation:
+//     4. buildMultiTier()        re-encodes xrot from raw: old codebook is stale   -> invalidated (tested)
+//     5. buildSQ4SQ2Only()       re-derives sq4/sq2 from SQ8 only: sq4u untouched  -> tested (still valid)
+//     6. loadMultiTier()         short/invalid sidecar => disabled (no far-pad row exists for a meta-less store) -> testPersistence
+//   id-stable edits (store must be untouched):
+//     7. replaceGraphEdges(), rebuildGraphBruteForce()                             -> tested (records identical)
+//     8. remove()                tombstone only                                    -> tested in testSearch / below
+static void testRenumbering(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    auto fresh = [&] { ArcFlareIndex i = build(ds, D); if (i.hasSQ4()) i.buildSQ4U(); return i; };
+    { ArcFlareIndex t = build(ds, D); if (!t.hasSQ4()) { g_skipped_sq4 = true; return; } }
+    const size_t N = ds.size();
+    // 1. rebuild()
+    {
+        ArcFlareIndex idx = fresh();
+        std::vector<std::vector<uint8_t>> old; for (size_t i = 0; i < N; ++i) old.push_back(rec(idx, i));
+        std::vector<bool> dead(N, false);
+        for (uint32_t id : {0u, 3u, 5u, 64u, 100u, (uint32_t)N - 1}) { idx.remove(id); dead[id] = true; }
+        idx.rebuild();
+        CHECK(idx.hasSQ4U() && idx.sq4u_rec_.size() == idx.nodeCount() * (size_t)idx.sq4u_stride_, "rebuild: store size %zu", idx.sq4u_rec_.size());
+        size_t n = 0; for (size_t i = 0; i < N; ++i) if (!dead[i]) { CHECK(rec(idx, n) == old[i], "rebuild: record of old id %zu not at new id %zu", i, n); ++n; }
+    }
+    // 2. reorderForLocality(): internal i now holds external idToExternal()[i].
+    {
+        ArcFlareIndex idx = fresh();
+        std::vector<std::vector<uint8_t>> old; for (size_t i = 0; i < N; ++i) old.push_back(rec(idx, i));
+        idx.reorderForLocality(ArcFlareIndex::ReorderMode::BFS);
+        CHECK(idx.hasSQ4U() && idx.sq4u_rec_.size() == N * (size_t)idx.sq4u_stride_, "reorder: store size");
+        const auto& ext = idx.idToExternal(); size_t moved = 0;
+        for (size_t i = 0; i < N; ++i) { CHECK(rec(idx, i) == old[ext[i]], "reorder: record at %zu is not that of external %u", i, ext[i]); moved += (ext[i] != i); }
+        CHECK(moved > N / 4, "reorder did not permute (moved %zu): test is vacuous", moved);
+    }
+    // 3. insert / insertBatch: new node's record == encode(SQ8-recovered xrot) up to the SQ8 round-off (+-1 code, >=90% exact).
+    for (int batch = 0; batch < 2; ++batch) {
+        ArcFlareIndex idx = fresh();
+        auto nv = clusteredVecs(5, D, 555 + batch);
+        if (batch == 0) for (const auto& v : nv) idx.insert(v);
+        else { std::vector<float> flat; for (const auto& v : nv) flat.insert(flat.end(), v.begin(), v.end()); idx.insertBatch(flat.data(), (int)nv.size(), 1); }
+        CHECK(idx.hasSQ4U() && idx.sq4u_rec_.size() == (N + 5) * (size_t)idx.sq4u_stride_, "%s: store not grown (%zu)", batch ? "insertBatch" : "insert", idx.sq4u_rec_.size());
+        size_t tot = 0, same = 0;
+        for (size_t id = N; id < N + 5; ++id) {
+            auto got = rec(idx, id), want = expected_rec(idx, id);
+            for (int d = 0; d < idx.d_eff_; ++d) {
+                int g = (d & 1) ? got[d / 2] >> 4 : got[d / 2] & 15, w = (d & 1) ? want[d / 2] >> 4 : want[d / 2] & 15;
+                CHECK(std::abs(g - w) <= 1, "%s: new node %zu dim %d code %d vs %d", batch ? "insertBatch" : "insert", id, d, g, w);
+                ++tot; same += (g == w);
+            }
+        }
+        CHECK(same * 10 >= tot * 9, "%s: only %zu/%zu codes exact", batch ? "insertBatch" : "insert", same, tot);
+    }
+    // 4. buildMultiTier() invalidates (codebook was trained on the previous xrot encoding).
+    { ArcFlareIndex idx = fresh(); idx.buildMultiTier(); CHECK(!idx.hasSQ4U() && idx.sq4u_rec_.empty(), "buildMultiTier left a stale sq4u store"); }
+    // 5. buildSQ4SQ2Only() keeps it.
+    { ArcFlareIndex idx = fresh(); std::vector<uint8_t> a = std::vector<uint8_t>(idx.sq4u_rec_.begin(), idx.sq4u_rec_.end()); idx.buildSQ4SQ2Only();
+      CHECK(idx.hasSQ4U() && std::equal(a.begin(), a.end(), idx.sq4u_rec_.begin()), "buildSQ4SQ2Only touched the sq4u store"); }
+    // 7. id-stable edits.
+    {
+        ArcFlareIndex idx = fresh(); idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+        std::vector<uint8_t> a(idx.sq4u_rec_.begin(), idx.sq4u_rec_.end());
+        std::vector<std::vector<uint32_t>> adj(idx.nodeCount());
+        for (size_t i = 0; i < adj.size(); ++i) for (uint32_t k = 1; k <= 8; ++k) adj[i].push_back((uint32_t)((i + k) % adj.size()));
+        idx.replaceGraphEdges(adj);
+        CHECK(idx.hasSQ4U() && std::equal(a.begin(), a.end(), idx.sq4u_rec_.begin()), "replaceGraphEdges touched/dropped the sq4u store");
+        idx.rebuildGraphBruteForce(16);
+        CHECK(idx.hasSQ4U() && std::equal(a.begin(), a.end(), idx.sq4u_rec_.begin()), "rebuildGraphBruteForce touched/dropped the sq4u store");
+        // the hierarchy is dropped by those edits => flag-on search falls back to legacy seeding, never reads sq4u.
+        CHECK(run(idx, qs, true, true).evals == 0, "sq4u evals without a hierarchy");
+    }
+    // 8. remove(): record untouched.
+    { ArcFlareIndex idx = fresh(); auto r5 = rec(idx, 5); idx.remove(5); CHECK(rec(idx, 5) == r5, "remove() changed a record"); }
+}
+
+int main() {
+    constexpr int D = 128, N = 600;
+    auto ds = clusteredVecs(N, D, 42);
+    auto qs = clusteredVecs(40, D, 99);
+    testSearch(ds, qs, D);        // first: owns the process-wide 'not applicable' warning count
+    testBuild(ds, D);
+    testPersistence(ds, qs, D);
+    testRenumbering(ds, qs, D);
+    if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
+    if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
+    std::printf("test_sq4u: OK\n");
+    return 0;
+}
+#endif

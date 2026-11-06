@@ -40,6 +40,8 @@ foreach(TEST_SRC
     test_sq4_layout
     test_seed_cap
     test_hnsw_upper
+    test_sq4u_kernel
+    test_sq4u
     gen_sq4sq2
     graft_hnsw_graph
 )

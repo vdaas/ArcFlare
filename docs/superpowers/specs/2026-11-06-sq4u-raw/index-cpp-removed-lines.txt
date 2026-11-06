@@ -1,3 +1,0 @@
--        auto r = hnsw_upper_.descend([&](uint32_t id) { return sq4_dist1(id); }, alive);
--                const float d = sq4_dist1(ep);
--                if (alive(id)) { r.id = id; r.dist = sq4_dist1(id); }

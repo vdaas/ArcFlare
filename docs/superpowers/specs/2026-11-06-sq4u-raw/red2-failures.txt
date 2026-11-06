@@ -1,0 +1,9 @@
+# test_sq4u at commit 893c7ec (RED, before the fixes): FAIL lines (paths shortened)
+FAIL tests/test_sq4u.cpp:174 on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2: sq4u BEAM block not taken (beam evals 0 of 24772 total)
+FAIL tests/test_sq4u.cpp:221 e.find("PHANTOM-ACCEPTED") == std::string::npos: fingerprint (u64 at 28): bad sidecar accepted
+FAIL tests/test_sq4u.cpp:222 e.find("mt_sq4u.bin") != std::string::npos: fingerprint (u64 at 28): no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:244 access(sec.c_str(), F_OK) != 0: save without a store left the stale mt_sq4u.bin in place
+FAIL tests/test_sq4u.cpp:254 e.find("PHANTOM-ACCEPTED") == std::string::npos: stale sidecar (different id order) accepted
+FAIL tests/test_sq4u.cpp:255 e.find("mt_sq4u.bin") != std::string::npos: stale sidecar: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:277 ctx.stats.sq4u_evals == 0: search used the sq4u path on a store cleared while it waited for the lock (evals=603)
+test_sq4u: 7 failure(s)

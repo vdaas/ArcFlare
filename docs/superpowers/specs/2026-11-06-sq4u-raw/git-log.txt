@@ -1,0 +1,7 @@
+e11cf8a G fix(sq4u): stale sidecar detection, beam counter, lock-ordered decision
+893c7ec G test(sq4u): RED for stale sidecar, beam-block counter and lock-ordered decision
+b071b29 G docs(spec): sq4u phase 1 result (G0/G1 pass, default path unchanged)
+5a61dae G feat(sq4u): opt-in sq4u search path, --sq4u flag and sq4u-build CLI
+4e01f0f G feat(sq4u): store, buildSQ4U, sidecar and G0/G1 gate harness
+dea0d4e G feat(sq4u): Sq4u.hpp kernel, training and encode (GREEN for test_sq4u_kernel)
+d9a73d6 G test(sq4u): RED tests for meta-less global-scale SQ4 (D6/B2 stage 2)

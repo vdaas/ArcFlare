@@ -1,0 +1,44 @@
+== sift-b1 ef=64 --hnsw-seed=1
+agg_QPS   = 8417
+recall_id = 0.9846  recall_annb = 0.9853
+== sift-b1 ef=64 --hnsw-seed=1 --sq4u=1
+[Sq4u] probe: sq4u_evals=180703 sq4u_beam_evals=164084 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 13845
+recall_id = 0.9840  recall_annb = 0.9848
+== sift-b1 ef=64 --hnsw-seed=1 --sq4u=1 --pf2hop=1
+[Sq4u] probe: sq4u_evals=180703 sq4u_beam_evals=164084 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 13378
+recall_id = 0.9840  recall_annb = 0.9848
+== sift-b1 ef=256 --hnsw-seed=1
+agg_QPS   = 2991
+recall_id = 0.9987  recall_annb = 0.9994
+== sift-b1 ef=256 --hnsw-seed=1 --sq4u=1
+[Sq4u] probe: sq4u_evals=458953 sq4u_beam_evals=442334 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 4552
+recall_id = 0.9988  recall_annb = 0.9995
+== sift-b1 ef=256 --hnsw-seed=1 --sq4u=1 --pf2hop=1
+[Sq4u] probe: sq4u_evals=458953 sq4u_beam_evals=442334 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 4555
+recall_id = 0.9988  recall_annb = 0.9995
+== fashion-b1 ef=32 --hnsw-seed=1
+agg_QPS   = 11056
+recall_id = 0.9952  recall_annb = 0.9952
+== fashion-b1 ef=32 --hnsw-seed=1 --sq4u=1
+[Sq4u] probe: sq4u_evals=49314 sq4u_beam_evals=40603 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 13806
+recall_id = 0.9954  recall_annb = 0.9954
+== fashion-b1 ef=32 --hnsw-seed=1 --sq4u=1 --pf2hop=1
+[Sq4u] probe: sq4u_evals=49314 sq4u_beam_evals=40603 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 14607
+recall_id = 0.9954  recall_annb = 0.9954
+== fashion-b1 ef=128 --hnsw-seed=1
+agg_QPS   = 5299
+recall_id = 0.9995  recall_annb = 0.9995
+== fashion-b1 ef=128 --hnsw-seed=1 --sq4u=1
+[Sq4u] probe: sq4u_evals=100316 sq4u_beam_evals=91605 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 5486
+recall_id = 0.9997  recall_annb = 0.9997
+== fashion-b1 ef=128 --hnsw-seed=1 --sq4u=1 --pf2hop=1
+[Sq4u] probe: sq4u_evals=100316 sq4u_beam_evals=91605 over 100 queries  has_store=1  isa=avx2
+agg_QPS   = 5750
+recall_id = 0.9997  recall_annb = 0.9997

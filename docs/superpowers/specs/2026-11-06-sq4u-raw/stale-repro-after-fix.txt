@@ -1,0 +1,4 @@
+step1: hasSQ4U=1 mismatches=0
+step2: in-memory hasSQ4U after buildMultiTier=0
+step3: reloaded hasSQ4U=0 (1 = stale sidecar accepted) N=600 mismatching records=0
+step4: recall@10 ef=32  sq4u off 1.000 | sq4u on with STALE sidecar 1.000 (evals 0) | sq4u on after fresh buildSQ4U 1.000 (evals 19670)

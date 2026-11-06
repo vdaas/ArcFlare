@@ -1,0 +1,10 @@
+g0: sq8Fingerprint over 132000000 bytes: median 24.6 ms (n=5, xor=f0b860952b7f29cd)
+g0: idx=/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare--claude-worktrees-mission-arcflare-annb-top-20261103-110228/3f50d711-90d6-40b8-9085-6fa1c225bd3a/scratchpad/idx/sift-b1 N=1000000 d_eff=128 sample=50000 nq=1000 step=11.4043 lo[0..2]=-75.5965,-45.1115,-87.6927 isa=avx2
+  [supplementary] recall@10  current 0.84520  (i) 0.86660  (ii) 0.85990
+  [supplementary] recall@16  current 0.97080  (i) 0.98220  (ii) 0.97900
+  [supplementary] recall@32  current 0.99930  (i) 0.99990  (ii) 0.99970
+  [supplementary] recall@64  current 1.00000  (i) 1.00000  (ii) 1.00000
+g0 recall@64 of exact top-10 (sample=50000, nq=1000):
+  current SQ4                       1.00000
+  sq4u (i)  data rounding only      1.00000  delta(cur-var)=+0.00000  PASS
+  sq4u (ii) data+query half-step    1.00000  delta(cur-var)=+0.00000  PASS

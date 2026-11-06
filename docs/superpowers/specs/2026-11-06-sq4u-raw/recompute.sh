@@ -63,5 +63,23 @@ c55() { grep -E '^(load_nohash|load_nofinite|hash_nolo|hash_norec|save_nohash|lo
 c57() { echo "FAIL lines: $(grep -c "FAIL /\|FAIL tests/" $R/red-sidecar-fullhash.txt)"; grep -o ': [^:]*: bad sidecar accepted' $R/red-sidecar-fullhash.txt | sed 's/^: //; s/: bad sidecar accepted//' | sed -E 's/hdr byte ([0-9]+) bit [0-9]+/hdr byte \1/' | sort -u | tr '\n' ';'; echo; }
 c58() { grep -E '^(hash_nostep|hash_nohdr|hash_nohdrtail|load_ver3)' $R/mutants-final.tsv | cut -f1-3; }
 c56() { tail -1 $R/cmpdump.result; echo "IDENTICAL lines: $(grep -c "^IDENTICAL" $R/cmpdump.result)"; }
-all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51 c52 c53 c54 c55 c56 c57 c58"
+c59() { python3 -I $R/phase2-analyze_sq4u.py solo $R/phase2-sift-solo.jsonl; }
+c60() { python3 -I $R/phase2-analyze_sq4u.py solo $R/phase2-fashion-solo.jsonl; }
+c61() { python3 -I $R/phase2-analyze_sq4u.py pairs $R/phase2-sift-solo.jsonl /dev/null; echo "committed pairs file:"; tr -d '\n ' < $R/phase2-pairs.json; echo; }
+c62() { python3 -I $R/phase2-analyze_sq4u.py cont $R/phase2-sift-cont.jsonl; }
+c63() { python3 -I $R/phase2-analyze_sq4u.py rc $R/phase2-sift-solo.jsonl $R/phase2-fashion-solo.jsonl $R/phase2-sift-cont.jsonl; }
+c64() { grep -n 'return (recall >= 0.99) ? 0 : 1;' cmd/sub_bench.hpp; python3 -I -c "
+import json,collections
+for f in ('sift-solo','fashion-solo','sift-cont'):
+    rows=[json.loads(l) for l in open('$R/phase2-'+f+'.jsonl')]
+    print(f, 'rc=1 with recall_annb>=0.99:', sum(1 for r in rows if r['rc']==1 and r['recall_id']>=0.99), ' rc=0 with recall_id<0.99:', sum(1 for r in rows if r['rc']==0 and r['recall_id']<0.99), ' rc=1 total', sum(1 for r in rows if r['rc']==1))
+"; }
+c65() { sed -n 1,20p $R/phase2-contended-calibration.md; }
+c66() { cat $R/phase2-smoke-probe.txt; python3 -I -c "
+import json
+for f in ('sift-solo','fashion-solo','sift-cont'):
+    rows=[json.loads(l) for l in open('$R/phase2-'+f+'.jsonl') if '--sq4u=1' in l]
+    print(f, 'sq4u runs', len(rows), 'min sq4u_beam_evals', min(r['sq4u_beam_evals'] for r in rows))
+"; }
+all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51 c52 c53 c54 c55 c56 c57 c58 c59 c60 c61 c62 c63 c64 c65 c66"
 for id in ${*:-$all}; do echo "### $id"; $id; done

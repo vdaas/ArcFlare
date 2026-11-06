@@ -1,0 +1,26 @@
+{
+ "0.90": {
+  "ef_cur": 24,
+  "ef_u": 24,
+  "recall_cur": 0.9143,
+  "recall_u": 0.9179
+ },
+ "0.95": {
+  "ef_cur": 40,
+  "ef_u": 40,
+  "recall_cur": 0.9635,
+  "recall_u": 0.964
+ },
+ "0.97": {
+  "ef_cur": 48,
+  "ef_u": 48,
+  "recall_cur": 0.974,
+  "recall_u": 0.9743
+ },
+ "0.99": {
+  "ef_cur": 96,
+  "ef_u": 128,
+  "recall_cur": 0.9941,
+  "recall_u": 0.9969
+ }
+}

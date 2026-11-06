@@ -1,0 +1,23 @@
+[Load] ArcFlareIndex from: /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3/idx/sift-b1
+[fixHoleTombstones] tombstoned 0 zero-norm (hole) nodes
+[Seed] hnsw_seed=1 (upper-layer descent seeding)
+[Pf2hop] pf2hop=1 (acts only with hnsw_seed active)
+[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=avx2)
+[Load] HDF5 from: /home/kpango/go/src/github.com/vdaas/ann-benchmarks/data/sift-128-euclidean.hdf5
+  nq=10000  D=128  D_eff=128  k=10  n_probe=1  ef=128  ncs=128  psm=8  crinn=-1  rpqgm=-1.00  eps=-1.00  teps=-1.00  beam=sq4  apr=0.00  srg=-1.00  feef=-1.00  fgf=-1.00  nbrchunk=-1  scan_reorder=-1  aeft=-1.00  aefx=0  re=0  threads=1
+[Sq4u] probe: sq4u_evals=289394 sq4u_beam_evals=272775 over 100 queries  has_store=1  isa=avx2
+[AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather removed)
+[AF_PROFILE] n=10000 setup=2.5 (srht=0.1 2lv=0.0 enc=0.0 lut=0.6) seed=5.1 (scan=0.0 topk=0.0 resc=0.0) dabs=114.6 refine=0.0 expand=0.0 rerank=6.1 us/query | hops=110.6 npops=128.5 ns/hop=1036.9
+[AF_STAB] stabilization-hop mean=31.7 p50=24 p90=63 p99=110  (vs hops=110.6) => wasted-frac mean=0.71
+[AF_GATHER] fp16-rerank rescored/query=0.0 (0 ⇒ implicit gather removed)
+[AF_PROFILE] n=300 setup=1626.3 (srht=0.1 2lv=0.1 enc=0.0 lut=0.7) seed=5.3 (scan=0.0 topk=0.0 resc=0.0) dabs=114.0 refine=0.0 expand=0.0 rerank=5.3 us/query | hops=110.0 npops=128.5 ns/hop=1036.1
+[AF_STAB] stabilization-hop mean=28.3 p50=23 p90=51 p99=95  (vs hops=110.0) => wasted-frac mean=0.74
+=== ANN-Benchmarks Result ===
+Index   : /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3/idx/sift-b1
+Dataset : /home/kpango/go/src/github.com/vdaas/ann-benchmarks/data/sift-128-euclidean.hdf5  nq=10000  D=128  D_eff=128
+Config  : k=10  n_probe=1  ef=128  ncs=128  psm=8  crinn=-1  rpqgm=-1.00  eps=-1.00  teps=-1.00  nbrchunk=-1  threads=1
+recall@10  = 0.9961  *** >=0.99 ***
+agg_QPS   = 7771
+P50(us)   = 129.6
+P99(us)   = 178.6
+recall_id = 0.9961  recall_annb = 0.9969

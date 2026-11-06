@@ -53,8 +53,8 @@ using namespace qcbtest;
 
 static int g_fail = 0;
 static bool g_skipped_sq4 = false;
-// mt_sq4u.bin header bytes before lo[]: magic ver N d_eff stride step fp (+ payload hash since v3).
-static constexpr size_t SQ4U_HDR = 36;
+// mt_sq4u.bin header bytes before lo[]: magic ver N d_eff stride step fp payloadhash.
+static constexpr size_t SQ4U_HDR = 44;
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
 
 // beam-only counter (RED compiles before the field exists)
@@ -263,6 +263,10 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
         std::string b = good; std::memcpy(&b[24], &bad, 4); put(b); disabled(("corrupt step " + std::to_string(bad)).c_str());   // f32 step at 24
     }
     { std::string b = good; b[28] ^= 0x01; put(b); disabled("fingerprint (u64 at 28)"); }
+    { std::string b = good; b[36] ^= 0x01; put(b); disabled("payload hash (u64 at 36)"); }
+    {   // v2 layout (no payload hash) is rejected: version 2 header + the same body minus the 8 hash bytes.
+        std::string b = good; b.erase(36, 8); const uint32_t v2 = 2; std::memcpy(&b[4], &v2, 4); put(b); disabled("v2 sidecar");
+    }
     {   // The SQ8 fingerprint binds the sidecar to the SQ8 content, not the sidecar's own bytes: lo[] and the records
         // must be protected by their own payload hash (and lo[] must be finite).
         const size_t D_ = (size_t)idx.d_eff_, st0 = (size_t)idx.sq4u_stride_, loOff = SQ4U_HDR, recOff = loOff + 4 * D_;
@@ -275,6 +279,20 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
         { std::string b = good; for (size_t i = 0; i < 200 && recOff + i * 7 < b.size(); ++i) b[recOff + i * 7] ^= 0xFF; put(b); disabled("200 flipped record bytes"); }
         { std::string b = good; b[recOff + st0 * ds.size() - 1] ^= 0x01; put(b); disabled("last record byte flipped"); }
         { std::string b = good; b[recOff] ^= 0x01; put(b); disabled("first record byte flipped"); }
+        // Forged payload hash (independent re-implementation of the documented v3 hash): only the finite-lo[] check can reject.
+        auto forge = [&](std::string b) {
+            uint64_t h = 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)D_ << 32) ^ (uint64_t)(b.size() - recOff);
+            auto run = [&](size_t off, size_t n) {
+                size_t i = 0; uint64_t v;
+                for (; i + 8 <= n; i += 8) { std::memcpy(&v, &b[off + i], 8); h ^= v; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+                if (i < n) { v = 0; std::memcpy(&v, &b[off + i], n - i); h ^= v ^ ((uint64_t)(n - i) << 56); h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+            };
+            run(loOff, 4 * D_); run(recOff, b.size() - recOff);
+            std::memcpy(&b[36], &h, 8); return b;
+        };
+        { std::string b = forge(good); put(b); CHECK(b == good, "forge self-check: re-implemented hash != stored hash"); }
+        put(forge(setLo(0, 1, nan))); disabled("lo[0] NaN, valid hash");
+        put(forge(setLo(D_ - 1, 1, inf))); disabled("lo[last] Inf, valid hash");
     }
     put(good);
 

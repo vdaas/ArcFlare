@@ -49,6 +49,12 @@ static bool g_skipped_sq4 = false;
 
 // beam-only counter (RED compiles before the field exists)
 template <class S> static uint64_t beamEvals(const S& s) { if constexpr (requires { s.sq4u_beam_evals; }) return s.sq4u_beam_evals; else return 0; }
+// tombstoned ids the sq4u BEAM evaluated (must stay 0); descent end node + its distance (for the descent-quantizer check)
+template <class S> static uint64_t beamTomb(const S& s) { if constexpr (requires { s.sq4u_beam_tomb_evals; }) return s.sq4u_beam_tomb_evals; else return 0; }
+template <class S> static constexpr bool kHasTomb = requires(const S& s) { s.sq4u_beam_tomb_evals; };
+template <class S> static constexpr bool kHasSeedFields = requires(const S& s) { s.hnsw_seed_dist; s.hnsw_seed_id; };
+template <class S> static float seedDist(const S& s) { if constexpr (requires { s.hnsw_seed_dist; }) return s.hnsw_seed_dist; else return 0.f; }
+template <class S> static uint32_t seedId(const S& s) { if constexpr (requires { s.hnsw_seed_id; }) return s.hnsw_seed_id; else return 0u; }
 
 static void removeDir(const std::string& d) { std::error_code ec; std::filesystem::remove_all(d, ec); }
 static std::string tmpdir() { char t[] = "/tmp/af_sq4u_XXXXXX"; char* d = mkdtemp(t); return d ? std::string(d) : std::string(); }
@@ -77,7 +83,7 @@ static HnswUpper makeHierarchy(const std::vector<std::vector<float>>& ds, uint32
     return u;
 }
 
-struct Run { std::vector<uint32_t> ids; uint64_t evals = 0, beam = 0, visits = 0; };
+struct Run { std::vector<uint32_t> ids; uint64_t evals = 0, beam = 0, tomb = 0, visits = 0; };
 static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& qs, bool seed, bool u,
                BeamMode bm = BeamMode::SQ4, int ef = 64, float finger = -1.f, int rpqk = 0) {
     Run r; SearchParameters p; p.k = 10; p.ef = ef; p.beam_mode = bm; p.hnsw_seed = seed; p.sq4u = u;
@@ -87,6 +93,7 @@ static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& 
         auto res = idx.search(q, p, ctx);
         r.evals += ctx.stats.sq4u_evals;
         r.beam += beamEvals(ctx.stats);
+        r.tomb += beamTomb(ctx.stats);
         r.visits += ctx.stats.visits;
         for (int j = 0; j < 10; ++j) {
             uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
@@ -257,6 +264,83 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
     removeDir(dir);
 }
 
+// ---------- U7: the descent must rank with the sq4u quantizer ----------
+// The descent's result distance is exposed in stats (hnsw_seed_dist/id). Recompute it from the stored record with the
+// reference query preparation: it must match bit-for-bit, and differ from the SQ4 distance of the same node (else the
+// check could not tell the quantizers apart).
+static void testDescentQuantizer(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    CHECK(kHasSeedFields<SearchStats>, "SearchStats lacks hnsw_seed_dist/hnsw_seed_id (descent quantizer not observable)");
+    SearchParameters p; p.k = 10; p.ef = 32; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
+    SearchContext ctx;
+    const int stride = idx.sq4u_stride_;
+    size_t differ = 0, n = 0;
+    for (const auto& q : qs) {
+        (void)idx.search(q, p, ctx);
+        std::vector<float> qrot((size_t)D);
+        idx.srht_->apply(q.data(), qrot.data());
+        std::vector<int8_t> qperm((size_t)2 * stride + D); int32_t qq2 = 0;
+        sq4u::prepare_query(qrot.data(), D, idx.sq4u_lo_.data(), idx.sq4u_step_, stride, qperm.data() + 2 * stride, qperm.data(), &qq2);
+        const uint32_t id = seedId(ctx.stats);
+        CHECK(id < ds.size(), "descent end id %u", id);
+        if (id >= ds.size()) continue;
+        const float ref = idx.sq4uDist1(id, qperm.data(), qq2);
+        uint32_t a, b; const float got = seedDist(ctx.stats); std::memcpy(&a, &ref, 4); std::memcpy(&b, &got, 4);
+        CHECK(a == b, "descent distance %g != sq4u reference %g for node %u (descent used another quantizer?)", got, ref, id);
+        std::vector<int8_t> q8((size_t)idx.sq8_dim_align_, 0);
+        const float qmax = sq8_encode_sym(qrot.data(), q8.data(), D);
+        float qn = 0.f; int32_t qsum = 0;
+        for (int d = 0; d < D; ++d) { qn += qrot[d] * qrot[d]; qsum += (int32_t)q8[d]; }
+        const float d4 = idx.sq4Dist(id, q8.data(), qmax, qn, qsum);
+        uint32_t c; std::memcpy(&c, &d4, 4); differ += (a != c); ++n;
+    }
+    CHECK(differ * 4 >= n * 3, "sq4u and SQ4 distances coincide for %zu/%zu queries: descent check is vacuous", n - differ, n);
+}
+
+// ---------- U8: the sq4u beam must not evaluate tombstoned nodes ----------
+// Final output drops tombstones anyway, so a missing skip is invisible there; the beam counts the tombstoned ids it evaluates.
+static void testBeamTombstones(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    size_t removed = 0;
+    for (uint32_t id = 1; id < ds.size(); id += 4) { idx.remove(id); ++removed; }   // not in the hierarchy (levels are multiples of 8)
+    CHECK(removed > 100, "setup");
+    CHECK(kHasTomb<SearchStats>, "SearchStats lacks sq4u_beam_tomb_evals (beam tombstone skip not observable)");
+    const Run on = run(idx, qs, true, true, BeamMode::SQ4, 64);
+    CHECK(on.beam > 0, "sq4u beam did not run");
+    CHECK(on.tomb == 0, "sq4u beam evaluated %llu tombstoned nodes", (unsigned long long)on.tomb);
+    for (size_t i = 0; i < on.ids.size(); i += 2) CHECK(on.ids[i] % 4 != 1 || on.ids[i] == 0xFFFFFFFFu, "tombstoned id %u returned", on.ids[i]);
+}
+
+// ---------- U9: a sidecar saved from a live store is accepted after every id-changing operation ----------
+// The fingerprint written at save must describe the SQ8 store AS SAVED (not the one at buildSQ4U time).
+static void testSaveAfterMutation(const std::vector<std::vector<float>>& ds, int D) {
+    { ArcFlareIndex t = build(ds, D); if (!t.hasSQ4()) { g_skipped_sq4 = true; return; } }
+    auto roundtrip = [&](ArcFlareIndex& idx, const char* what) {
+        const std::string dir = tmpdir(); CHECK(!dir.empty(), "mkdtemp"); if (dir.empty()) return;
+        idx.save(dir + "/aqindex"); idx.saveMultiTier(dir);
+        CHECK(access((dir + "/mt_sq4u.bin").c_str(), F_OK) == 0, "%s: no sidecar written for a live store", what);
+        const std::string e = capture_stderr([&] {
+            auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+            if (!a.hasSQ4U()) std::fputs("DISCARDED\n", stderr);
+            else if (a.sq4u_rec_ != idx.sq4u_rec_ || a.sq4u_lo_ != idx.sq4u_lo_ || a.sq4u_step_ != idx.sq4u_step_) std::fputs("DIFFERENT\n", stderr);
+        });
+        CHECK(e.find("DISCARDED") == std::string::npos, "%s: a valid sidecar was discarded on load (%s)", what, e.substr(0, 160).c_str());
+        CHECK(e.find("DIFFERENT") == std::string::npos, "%s: sidecar round trip changed the store", what);
+        removeDir(dir);
+    };
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U(); roundtrip(idx, "plain"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U(); idx.reorderForLocality(ArcFlareIndex::ReorderMode::BFS); roundtrip(idx, "after reorderForLocality"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U(); for (uint32_t id : {3u, 5u, 7u, 64u, 100u}) idx.remove(id); idx.rebuild(); roundtrip(idx, "after remove + rebuild"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U();
+      auto nv = clusteredVecs(5, D, 777); for (const auto& v : nv) idx.insert(v); roundtrip(idx, "after insert x5"); }
+}
+
 // ---------- U6: build/clear racing searches (sq4u_active must be decided under the graph lock) ----------
 static void testConcurrentBuild(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
     ArcFlareIndex idx = build(ds, D);
@@ -382,6 +466,9 @@ int main() {
     testPersistence(ds, qs, D);
     testRenumbering(ds, qs, D);
     testConcurrentBuild(ds, qs, D);
+    testDescentQuantizer(ds, qs, D);
+    testBeamTombstones(ds, qs, D);
+    testSaveAfterMutation(ds, D);
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

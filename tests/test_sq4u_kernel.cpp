@@ -58,6 +58,49 @@ static void testKernelExact() {
     }
 }
 
+// K5: queries FAR outside the learned box go through prepare_query's clamp. The raw-qq tests in K1 never exercise the
+// clamp itself; with a +-127 clamp the AVX2 int8 (c - qq) wraps (c=15, qq=-127 -> 142) and S diverges from the reference.
+static void testClampBoundary() {
+    std::mt19937 rng(21);
+    for (int d : {16, 32, 64, 128, 256, 1024}) {
+        const int B = sq4u::stride_for(d);
+        std::vector<float> lo((size_t)d), q((size_t)d);
+        for (auto& v : lo) v = (float)((int)(rng() % 200) - 100) * 0.1f;
+        const float step = 0.05f;
+        std::vector<uint8_t> rec((size_t)B);
+        std::vector<int8_t> qq((size_t)d), qperm((size_t)2 * B);
+        for (int it = 0; it < 300; ++it) {
+            for (int j = 0; j < d; ++j) {
+                const int kind = (int)(rng() % 5);
+                const float t = kind == 0 ? -1000.f : kind == 1 ? 1000.f : kind == 2 ? -60.f : kind == 3 ? 60.f
+                              : ((float)(rng() % 6001) - 3000.f) * 0.01f;   // t in steps from lo; |2t| > 112 for the first four
+                q[j] = lo[j] + step * t;
+            }
+            std::fill(rec.begin(), rec.end(), uint8_t(0));
+            for (int i = 0; i < d / 2; ++i) {
+                int c0 = (int)(rng() % 16), c1 = (int)(rng() % 16);
+                if (it % 3 == 0) { c0 = 15; c1 = 15; }      // max codes: c - qq is largest in magnitude
+                if (it % 3 == 1) { c0 = 0; c1 = 0; }
+                rec[i] = (uint8_t)(c0 | (c1 << 4));
+            }
+            int32_t qq2 = 0;
+            sq4u::prepare_query(q.data(), d, lo.data(), step, B, qq.data(), qperm.data(), &qq2);
+            int32_t want_qq2 = 0;
+            for (int j = 0; j < d; ++j) {
+                CHECK(qq[j] >= -112 && qq[j] <= 112, "d=%d it=%d dim %d qq=%d outside the +-112 clamp", d, it, j, (int)qq[j]);
+                const float raw = 2.f * (q[j] - lo[j]) / step;
+                if (raw > 113.f) CHECK(qq[j] == 112, "d=%d dim %d raw %g must clamp to +112, got %d", d, j, raw, (int)qq[j]);
+                if (raw < -113.f) CHECK(qq[j] == -112, "d=%d dim %d raw %g must clamp to -112, got %d", d, j, raw, (int)qq[j]);
+                want_qq2 += (int32_t)qq[j] * qq[j];
+            }
+            CHECK(qq2 == want_qq2, "d=%d it=%d qq2 %d != %d", d, it, qq2, want_qq2);
+            const int32_t Sr = sq4u::S_ref(rec.data(), qq.data(), d), Sk = sq4u::S_kernel(rec.data(), qperm.data(), B);
+            CHECK(Sr == Sk, "d=%d it=%d far-out-of-box query: S_ref=%d S_kernel=%d (int8 wrap in the kernel?)", d, it, Sr, Sk);
+            CHECK(sq4u::dist_from_S(Sk, qq2, step) >= 0.f, "d=%d it=%d negative distance", d, it);
+        }
+    }
+}
+
 static void testTrainEncode() {
     const int d = 128; const size_t n = 3000;
     std::mt19937 rng(3); std::normal_distribution<float> g(0.f, 1.f);
@@ -120,6 +163,7 @@ static void testDispatcher() {
 
 int main() {
     testKernelExact();
+    testClampBoundary();
     testTrainEncode();
     testMathEquivalence();
     testDispatcher();

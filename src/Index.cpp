@@ -1955,7 +1955,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     uint64_t n_pf2hop = 0;
     // D6/B2 stage 2: SQ4U (meta-less global-scale SQ4) ranking for descent + beam. The FINGER gate and the RPQ
     // top-K filter are not ported to the sq4u block (they stay on the SQ4 path), hence the exclusions.
-    uint64_t n_sq4u = 0, n_sq4u_beam = 0;   // sq4u_active itself is decided below, under the graph lock
+    uint64_t n_sq4u = 0, n_sq4u_beam = 0, n_sq4u_tomb = 0;   // sq4u_active itself is decided below, under the graph lock
     if (params.hnsw_seed && !hnsw_seed_active) {
         static std::atomic<bool> hnsw_warned{false};
         if (!hnsw_warned.exchange(true))
@@ -2388,6 +2388,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             for (uint32_t id = 0; r.id == HnswUpper::kNone && id < N; ++id)
                 if (alive(id)) { r.id = id; r.dist = seed_d1(id); }
         }
+        ctx.stats.hnsw_seed_id = r.id;
+        ctx.stats.hnsw_seed_dist = r.dist;
         if (r.id != HnswUpper::kNone) {
             mark_visited(r.id);
             lp.insert(r.id, r.dist);
@@ -3941,7 +3943,12 @@ seeds_done:
                 };
                 uint32_t u_batch[32]; int u_bcnt = 0;
                 float u_d32[32];
+                // Observation only: tombstoned ids that reached the evaluation (the skip above must prevent it).
+                auto count_tomb = [&](int n) {
+                    if (has_tomb) for (int k = 0; k < n; ++k) n_sq4u_tomb += graph_->isTombstone(u_batch[k]) ? 1u : 0u;
+                };
                 auto flush_u = [&]() __attribute__((always_inline)) {
+                    count_tomb(32);
                     sq4uDistN(u_batch, 32, uq, q_sq4u_qq2, u_d32);
                     lp.insert8(u_batch,      u_d32);
                     lp.insert8(u_batch + 8,  u_d32 + 8);
@@ -3951,6 +3958,7 @@ seeds_done:
                     u_bcnt = 0;
                 };
                 auto tail_u = [&]() __attribute__((always_inline)) {
+                    count_tomb(u_bcnt);
                     sq4uDistN(u_batch, u_bcnt, uq, q_sq4u_qq2, u_d32);
                     int k = 0;
                     for (; k + 8 <= u_bcnt; k += 8) lp.insert8(u_batch + k, u_d32 + k);
@@ -4701,6 +4709,7 @@ post_dabs:
     ctx.stats.pf2hop_hops = n_pf2hop;
     ctx.stats.sq4u_evals  = n_sq4u;
     ctx.stats.sq4u_beam_evals = n_sq4u_beam;
+    ctx.stats.sq4u_beam_tomb_evals = n_sq4u_tomb;
 
     if (rerank_factor < 0) {
         const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());

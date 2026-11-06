@@ -417,6 +417,9 @@ struct SearchStats {
     uint64_t pf2hop_hops     = 0; // B2: hops that issued the pf2hop prefetch (0 = flag off / not active)
     uint64_t sq4u_evals      = 0; // B2 stage 2: SQ4U distances evaluated (descent + beam + fallback; 0 = path not taken)
     uint64_t sq4u_beam_evals = 0; // ... of which in the sq4u BEAM block (0 = the beam block did not run)
+    uint64_t sq4u_beam_tomb_evals = 0; // tombstoned ids the sq4u beam evaluated (must be 0; only counted when the graph has tombstones)
+    uint32_t hnsw_seed_id    = 0;     // B1: node the upper-layer descent ended on (the one level-0 entry); valid when hnsw_seed_evals > 0
+    float    hnsw_seed_dist  = 0.f;   // ... and its distance in the active quantizer (SQ4 or SQ4U): lets tests tell which one ranked it
 };
 
 struct SearchContext {

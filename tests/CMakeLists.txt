@@ -71,8 +71,8 @@ foreach(TEST_SRC
             set_tests_properties(${TEST_SRC} PROPERTIES SKIP_RETURN_CODE 77)
         elseif(TEST_SRC MATCHES "^test_")
             add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
-            if(TEST_SRC STREQUAL "test_hnsw_upper")
-                # exit 77 = SQ4-dependent parts skipped (AF_SQ4=OFF); the parse/remap/persistence parts still ran.
+            if(TEST_SRC STREQUAL "test_hnsw_upper" OR TEST_SRC STREQUAL "test_sq4u")
+                # exit 77 = SQ4-dependent parts skipped (AF_SQ4=OFF); for test_hnsw_upper the parse/remap/persistence parts still ran.
                 set_tests_properties(${TEST_SRC} PROPERTIES SKIP_RETURN_CODE 77)
             endif()
         endif()

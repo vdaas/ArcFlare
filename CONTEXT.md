@@ -35,6 +35,12 @@
   - B1 実装結果 (2026-11-06, merge f2ff93c): `--hnsw-seed` / `SearchParameters::hnsw_seed`、sidecar `mt_hnsw_upper.bin`。同一 index on/off 等 recall QPS sift +12.3〜22.1%、fashion +8.5〜13.4% (solo 1T)。適用は L2 + SQ4 batch beam のみ。
   - B2 (2026-11-06, ユーザー決定): 段階 1 = 新経路に 1〜2 hop 先の SQ4 record 先読み (rec2r 型、miss-diag 実測 solo +9.6% / contended +1.0%)。段階 2 = per-vector meta を持たない global-scale SQ4 (64B = 1 line/eval、glass SQ4U 型) を opt-in 試作し、等 recall QPS で採否を決める。
     - meta を別配列に分ける案は不採用: SQ4 距離は評価ごとに meta (max/norm/min/inv15, `Index.hpp:667`) を読むため 2 line のままで、T-sq4-layout (同置で solo +26%) の後退になる。
+    - 段階 1 結果 (merge f837e07, T-pf2hop): は既定 off の opt-in `SearchParameters::pf2hop`。sift solo 等 recall +12.1〜17.2%、contended は全 ef で min-max が重なり有意差なし。
+    - 段階 2 (T-sq4u) の設計 (2026-11-06, 計画 + Fable 計画レビュー): 量子化は per-dim offset `lo_d` + global step `s`、query は半 step 整数 `qq` (±112 clamp)、距離 `(s/2)²(Σqq²+4·Σc(c−qq))` を同じ 64B code から計算 (per-vector meta 不要)。1 line/eval になるのは `d_eff_ ≤ 128` (sift) のみで、fashion (d_eff_=1024) は退行なし確認だけに使う。store は `AF_INDEX_PER_NODE_STORES` に登録 (rebuild/reorder/insert に自動追従、専用 `sq4u_stride_`)、`buildMultiTier()` 再実行で失効させる。任意 sidecar `mt_sq4u.bin`、load 時自動 build なし。探索は `hnsw_seed_active` 必須の独立 block (既定経路不変)。
+    - 段階 2 の採否条件 (2026-11-06, ユーザー決定, 測定前に固定):
+      - solo 1T: 4 帯 (recall 0.90/0.95/0.97/0.99) 中 3 帯以上で等 recall QPS +7% 以上。主比較は pf2hop on 同士 (`hs_pf2` vs `hs_u_pf2`)。
+      - contended (`--contend=30`): +5% 必須。測り方は対にした測定 — solo sweep から帯ごとに recall が一致する ef 対 (ef_cur(b), ef_u(b)) を決め、contended でその対を同一 core・交互に帯ごと 10 対 (計 40 対) 走らせ、対ごとの QPS 比を取る。合格 = 40 対 pool の比の中央値 ≥ 1.05 かつ各帯の中央値 ≥ 1.00。比較は pf2hop off 同士 (`hs` vs `hs_u`)。測定前に pf2hop の既存 raw を off-vs-off に割って同ルールの偶然合格率を較正する。
+      - kill: G0 = sift 標本で recall@64 が現行 SQ4 比 0.01 超悪化 (data のみ / data+query 丸めの 2 系統で原因切り分け)、G1 = kernel micro (先読み付き) 1.25× 未満。
 
 ## 用語
 

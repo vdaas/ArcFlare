@@ -1,0 +1,13 @@
+IDENTICAL  sift ef=24 flags=''  base_md5=c0aca684ff06 new_md5=c0aca684ff06
+IDENTICAL  sift ef=24 flags='--hnsw-seed=1'  base_md5=024f7a19afa1 new_md5=024f7a19afa1
+IDENTICAL  sift ef=24 flags='--hnsw-seed=1 --sq4u=1'  base_md5=cabce0e1075c new_md5=cabce0e1075c
+IDENTICAL  sift ef=24 flags='--hnsw-seed=1 --sq4u=1 --pf2hop=1'  base_md5=cabce0e1075c new_md5=cabce0e1075c
+IDENTICAL  sift ef=64 flags=''  base_md5=de492e9f24f2 new_md5=de492e9f24f2
+IDENTICAL  sift ef=64 flags='--hnsw-seed=1'  base_md5=84250899200e new_md5=84250899200e
+IDENTICAL  sift ef=64 flags='--hnsw-seed=1 --sq4u=1'  base_md5=231c9cb7c460 new_md5=231c9cb7c460
+IDENTICAL  sift ef=64 flags='--hnsw-seed=1 --sq4u=1 --pf2hop=1'  base_md5=231c9cb7c460 new_md5=231c9cb7c460
+IDENTICAL  sift ef=256 flags=''  base_md5=312d8d3a7781 new_md5=312d8d3a7781
+IDENTICAL  sift ef=256 flags='--hnsw-seed=1'  base_md5=37683fc6fb03 new_md5=37683fc6fb03
+IDENTICAL  sift ef=256 flags='--hnsw-seed=1 --sq4u=1'  base_md5=cad157452545 new_md5=cad157452545
+IDENTICAL  sift ef=256 flags='--hnsw-seed=1 --sq4u=1 --pf2hop=1'  base_md5=cad157452545 new_md5=cad157452545
+SUMMARY IDENTICAL=12 DIFFERENT=0 INVALID=0

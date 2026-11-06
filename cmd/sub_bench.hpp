@@ -23,13 +23,17 @@ inline int run_bench(int argc, char** argv) {
     //   --beam-pl=N            force fp16 beam cachelines/vec prefetched (0=full)
     //   --sq4-pfah=N           force SQ4 beam prefetch-ahead depth (per-query param)
     //   --hnsw-seed=1          B1: seed the SQ4 beam from the HNSW upper layers (index needs mt_hnsw_upper.bin)
+    //   --rerank-factor=N      D6/B3 step0: SearchParameters::rerank_factor (int; <0 = no fp16 rerank, approx
+    //                          distances returned; 0 = default/no-op)
+    //   --rerank-n=N           D6/B3 step0: SearchParameters::rerank_n (explicit fp16 rerank pool size; only
+    //                          effective with AF_IMPLICIT_RERANK=0 on the batch path; 0 = default/no-op)
     //   --contend=N            1T pinned measured run + N pinned background threads running the
     //                          same search workload on other cores (emulates ann-benchmarks
     //                          --parallelism); forces n_threads=1. Absent = unchanged behavior.
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, contend = 0;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, contend = 0;
     {
         bool arg_err = false;
         // Parse a `--key=<int>` flag. Any arg that *starts* with `--key` is claimed by this
@@ -68,6 +72,8 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--hnsw-seed", cli_hnsw_seed)) continue;
             else if (parse_int_flag(a, "--pf2hop", cli_pf2hop)) continue;
             else if (parse_int_flag(a, "--sq4u", cli_sq4u)) continue;
+            else if (parse_int_flag(a, "--rerank-factor", cli_rerank_factor)) continue;
+            else if (parse_int_flag(a, "--rerank-n", cli_rerank_n)) continue;
             else if (parse_int_flag(a, "--contend",   contend))       continue;
             argv[w++] = argv[r];
         }
@@ -189,6 +195,8 @@ inline int run_bench(int argc, char** argv) {
     params.adaptive_ef_extended    = adaptive_ef_extended;
     // B3 Phase 2: implicit rerank. DEFAULT ON (params default true); AF_IMPLICIT_RERANK=0 rolls back.
     if (const char* e = getenv("AF_IMPLICIT_RERANK")) params.implicit_rerank = (atoi(e) != 0);
+    if (cli_rerank_factor != 0) params.rerank_factor = cli_rerank_factor;
+    if (cli_rerank_n != 0)      params.rerank_n      = cli_rerank_n;
     if      (beam_mode_str == "fp16") params.beam_mode = ArcFlare::BeamMode::FP16;
     else if (beam_mode_str == "sq8")  params.beam_mode = ArcFlare::BeamMode::SQ8;
     else if (beam_mode_str == "sq4")  params.beam_mode = ArcFlare::BeamMode::SQ4;

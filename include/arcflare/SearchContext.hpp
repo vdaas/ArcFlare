@@ -456,6 +456,8 @@ struct SearchContext {
     // SQ8 routing
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
     std::vector<int8_t> q_sq4u;             // SQ4U half-step query: [2*sq4u_stride_ permuted][d_eff natural]
+    // Test hook (nullptr in production): when set, every distance the sq4u BEAM computes is appended as (id, dist).
+    std::vector<std::pair<uint32_t, float>>* sq4u_trace = nullptr;
 
     // BQ beam routing
     std::vector<uint64_t> q_global_sign;    // packed SRHT full-vector sign bits (D/64 words)

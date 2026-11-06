@@ -3950,6 +3950,7 @@ seeds_done:
                 auto flush_u = [&]() __attribute__((always_inline)) {
                     count_tomb(32);
                     sq4uDistN(u_batch, 32, uq, q_sq4u_qq2, u_d32);
+                    if (ctx.sq4u_trace) for (int k = 0; k < 32; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
                     lp.insert8(u_batch,      u_d32);
                     lp.insert8(u_batch + 8,  u_d32 + 8);
                     lp.insert8(u_batch + 16, u_d32 + 16);
@@ -3960,6 +3961,7 @@ seeds_done:
                 auto tail_u = [&]() __attribute__((always_inline)) {
                     count_tomb(u_bcnt);
                     sq4uDistN(u_batch, u_bcnt, uq, q_sq4u_qq2, u_d32);
+                    if (ctx.sq4u_trace) for (int k = 0; k < u_bcnt; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
                     int k = 0;
                     for (; k + 8 <= u_bcnt; k += 8) lp.insert8(u_batch + k, u_d32 + k);
                     for (; k < u_bcnt; ++k) lp.insert(u_batch[k], u_d32[k]);

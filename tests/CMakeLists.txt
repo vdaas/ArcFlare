@@ -79,6 +79,18 @@ foreach(TEST_SRC
     endif()
 endforeach()
 
+# The SIMD kernel is selected by __AVX2__ in Sq4u.hpp; no ctest otherwise compiles the scalar fallback. Same source, built
+# with -mno-avx2 (appended after the directory-wide -march=native, so it wins) and AF_EXPECT_SCALAR_ISA (asserts "scalar").
+# Header-only dependency: do not link `arcflare` (its interface flags must not re-enable AVX2).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_sq4u_kernel.cpp")
+    add_executable(test_sq4u_kernel_scalar test_sq4u_kernel.cpp)
+    target_include_directories(test_sq4u_kernel_scalar PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_compile_features(test_sq4u_kernel_scalar PRIVATE cxx_std_20)
+    target_compile_options(test_sq4u_kernel_scalar PRIVATE -UNDEBUG -mno-avx2)
+    target_compile_definitions(test_sq4u_kernel_scalar PRIVATE AF_EXPECT_SCALAR_ISA)
+    add_test(NAME test_sq4u_kernel_scalar COMMAND test_sq4u_kernel_scalar)
+endif()
+
 # HDF5-dependent targets
 find_package(HDF5 QUIET COMPONENTS C)
 if(NOT HDF5_FOUND)

@@ -1,0 +1,8 @@
+# BEFORE the CMake fix (HEAD 8f708cb, test_sq4u registered without SKIP_RETURN_CODE), default configuration: ctest -R sq4u
+    Start 38: test_sq4u_kernel
+1/2 Test #38: test_sq4u_kernel .................   Passed    0.05 sec
+    Start 39: test_sq4u
+2/2 Test #39: test_sq4u ........................***Failed    0.95 sec
+50% tests passed, 1 tests failed out of 2
+The following tests FAILED:
+	 39 - test_sq4u (Failed)

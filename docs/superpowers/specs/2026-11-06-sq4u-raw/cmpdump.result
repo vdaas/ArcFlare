@@ -15,6 +15,7 @@ RUN FAILED rc=1 /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare--
 IDENTICAL  sift ef=64 flags='--sq4u=1 --hnsw-seed=1'  bytes=400000  base_md5=84250899200e new_md5=84250899200e
 IDENTICAL  sift ef=256 flags=''  bytes=400000  base_md5=312d8d3a7781 new_md5=312d8d3a7781
 IDENTICAL  sift ef=256 flags='--hnsw-seed=1'  bytes=400000  base_md5=37683fc6fb03 new_md5=37683fc6fb03
+RUN FAILED rc=134 /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare--claude-worktrees-mission-arcflare-annb-top-20261103-110228/f011a180-da48-4934-8410-98aae2db28f1/scratchpad/build/tests/ann_bench --hnsw-seed=1 --pf2hop=1
 IDENTICAL  sift ef=256 flags='--hnsw-seed=1 --pf2hop=1'  bytes=400000  base_md5=37683fc6fb03 new_md5=37683fc6fb03
 IDENTICAL  sift ef=256 flags='--sq4u=1'  bytes=400000  base_md5=312d8d3a7781 new_md5=312d8d3a7781
 IDENTICAL  sift ef=256 flags='--sq4u=1 --hnsw-seed=1'  bytes=400000  base_md5=37683fc6fb03 new_md5=37683fc6fb03

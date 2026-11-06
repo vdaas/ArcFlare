@@ -1,0 +1,18 @@
+# default configuration (no AF_SQ4/AF_SQ8), HEAD af9d450: ctest -j2 --output-on-failure tail
+
+95% tests passed, 2 tests failed out of 41
+
+Total Test time (real) =  78.49 sec
+
+The following tests did not run:
+	 31 - test_qcb_regression (Skipped)
+	 37 - test_hnsw_upper (Skipped)
+	 39 - test_sq4u (Skipped)
+
+The following tests FAILED:
+	 35 - test_sq4_layout (Failed)
+	 36 - test_seed_cap (Failed)
+Errors while running CTest
+# the two Failed tests assert idx.hasSQ4() (needs AF_SQ4=ON); their sources are untouched by this branch:
+tests/test_sq4_layout.cpp:117 idx.hasSQ4(): SQ4 store not built (AF_SQ4=OFF?)
+tests/test_seed_cap.cpp:55 idx.hasSQ4(): SQ4 store not built (AF_SQ4=OFF?)

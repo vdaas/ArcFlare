@@ -1,5 +1,5 @@
 diff --git c/src/Index.cpp w/src/Index.cpp
-index a25360e..fba00ac 100644
+index a25360e..b9ec3d5 100644
 --- c/src/Index.cpp
 +++ w/src/Index.cpp
 @@ -709,6 +709,7 @@ void ArcFlareIndex::remove(uint32_t id) {
@@ -29,7 +29,7 @@ index a25360e..fba00ac 100644
      uint64_t n_pf2hop = 0;
 +    // D6/B2 stage 2: SQ4U (meta-less global-scale SQ4) ranking for descent + beam. The FINGER gate and the RPQ
 +    // top-K filter are not ported to the sq4u block (they stay on the SQ4 path), hence the exclusions.
-+    uint64_t n_sq4u = 0, n_sq4u_beam = 0;   // sq4u_active itself is decided below, under the graph lock
++    uint64_t n_sq4u = 0, n_sq4u_beam = 0, n_sq4u_tomb = 0;   // sq4u_active itself is decided below, under the graph lock
      if (params.hnsw_seed && !hnsw_seed_active) {
          static std::atomic<bool> hnsw_warned{false};
          if (!hnsw_warned.exchange(true))
@@ -68,7 +68,7 @@ index a25360e..fba00ac 100644
      auto batch_dist1 = [&](uint32_t id) -> float {
          if (use_sq8 && !use_fp16_beam) return sq8_dist1(id);
          if (use_dist_lut) return routingPQDistL2(id, ctx.batch_ip.data());
-@@ -2337,17 +2368,25 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
+@@ -2337,18 +2368,28 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
      if (hnsw_seed_active) {
          // B1: hnswlib upper-layer phase on the existing SQ4 ADC, then ONE level-0 beam entry.
          auto alive = [&](uint32_t id) { return id < N && !graph_->isTombstone(id); };
@@ -95,9 +95,12 @@ index a25360e..fba00ac 100644
 -                if (alive(id)) { r.id = id; r.dist = sq4_dist1(id); }
 +                if (alive(id)) { r.id = id; r.dist = seed_d1(id); }
          }
++        ctx.stats.hnsw_seed_id = r.id;
++        ctx.stats.hnsw_seed_dist = r.dist;
          if (r.id != HnswUpper::kNone) {
              mark_visited(r.id);
-@@ -3881,6 +3920,79 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
+             lp.insert(r.id, r.dist);
+@@ -3881,6 +3922,85 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                  continue;
              }
  
@@ -122,7 +125,12 @@ index a25360e..fba00ac 100644
 +                };
 +                uint32_t u_batch[32]; int u_bcnt = 0;
 +                float u_d32[32];
++                // Observation only: tombstoned ids that reached the evaluation (the skip above must prevent it).
++                auto count_tomb = [&](int n) {
++                    if (has_tomb) for (int k = 0; k < n; ++k) n_sq4u_tomb += graph_->isTombstone(u_batch[k]) ? 1u : 0u;
++                };
 +                auto flush_u = [&]() __attribute__((always_inline)) {
++                    count_tomb(32);
 +                    sq4uDistN(u_batch, 32, uq, q_sq4u_qq2, u_d32);
 +                    lp.insert8(u_batch,      u_d32);
 +                    lp.insert8(u_batch + 8,  u_d32 + 8);
@@ -132,6 +140,7 @@ index a25360e..fba00ac 100644
 +                    u_bcnt = 0;
 +                };
 +                auto tail_u = [&]() __attribute__((always_inline)) {
++                    count_tomb(u_bcnt);
 +                    sq4uDistN(u_batch, u_bcnt, uq, q_sq4u_qq2, u_d32);
 +                    int k = 0;
 +                    for (; k + 8 <= u_bcnt; k += 8) lp.insert8(u_batch + k, u_d32 + k);
@@ -177,16 +186,17 @@ index a25360e..fba00ac 100644
              // SQ4 beam: 4-bit nibble codes (~4× less DRAM than fp16).
              if (use_sq4_beam) {
                  SoAGraph::NeighborView sq4_csr = graph_->getNeighbors(x);
-@@ -4587,6 +4699,8 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
+@@ -4587,6 +4707,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
      ctx.stats.exact_trav = g_exact_n - exact_n0;   // exact fp16 vectors scored before the final rerank
      ctx.stats.visits     = n_visits;
      ctx.stats.pf2hop_hops = n_pf2hop;
 +    ctx.stats.sq4u_evals  = n_sq4u;
 +    ctx.stats.sq4u_beam_evals = n_sq4u_beam;
++    ctx.stats.sq4u_beam_tomb_evals = n_sq4u_tomb;
  
      if (rerank_factor < 0) {
          const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());
-@@ -6112,6 +6226,7 @@ void ArcFlareIndex::buildMultiTier() {
+@@ -6112,6 +6235,7 @@ void ArcFlareIndex::buildMultiTier() {
      has_sq8_        = !sq8_codes_.empty();
      has_sq4_        = sq4_routing_build && !sq4_rec_.empty();
      has_sq2_        = sq2_routing_build && !sq2_codes_.empty();
@@ -194,7 +204,7 @@ index a25360e..fba00ac 100644
      // Step 10: Reset lazy cluster structures
      cluster_members_once_ = std::make_unique<std::once_flag>();
      cluster_members_.clear();
-@@ -6354,6 +6469,92 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
+@@ -6354,6 +6478,92 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
              has_sq4_ ? "OK" : "SKIP", has_sq2_ ? "OK" : "SKIP", N);
  }
  
@@ -287,7 +297,7 @@ index a25360e..fba00ac 100644
  // ---------------------------------------------------------------------------
  // saveMultiTier / loadMultiTier
  //
-@@ -6526,6 +6727,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
+@@ -6526,6 +6736,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
          std::ofstream f(dir + "/mt_hnsw_upper.bin", std::ios::binary);
          hnsw_upper_.write(f, (uint64_t)graph_->size());
      }
@@ -295,7 +305,7 @@ index a25360e..fba00ac 100644
      // Save edge_lens (FINGER gate sidecar)
      if (graph_ && graph_->hasEdgeLens()) {
          std::string el_path = dir + "/edge_lens.bin";
-@@ -6921,6 +7123,39 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
+@@ -6921,6 +7132,39 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
              fprintf(stderr, "[loadMultiTier] mt_hnsw_upper.bin invalid or N mismatch — ignored (hnsw_seed falls back to legacy seeding)\n");
          }
      }

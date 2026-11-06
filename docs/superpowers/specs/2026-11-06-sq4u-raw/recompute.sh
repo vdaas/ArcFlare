@@ -19,14 +19,14 @@ c11() { grep -o "N=[0-9]* d_eff=[0-9]* sample=[0-9]* nq=[0-9]*" $R/g0-sift.txt $
 c12() { grep -h "median" $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt | sed 's/ *runs:.*//'; }
 c13() { grep -h "g1 speedup" $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt | sed 's/ (threshold.*//'; }
 c14() { grep -h -o "PFAH=[0-9]*" $R/g1-run1.txt; grep -h -o "N=[0-9]* evals=[0-9]* reps=[0-9]*" $R/g1-run1.txt; }
-c15() { grep -h "cpu (start" $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt | sed 's/(start.*samples,/samples,/'; }
+c15() { grep -h "cpu (start" $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt; }
 c16() { for t in 1 2 3; do echo "run$t before: $(cat $R/g1-run$t.busy-before)  after: $(cat $R/g1-run$t.busy-after)"; done; }
 c17() { echo "IDENTICAL=$(grep -c '^IDENTICAL' $R/cmpdump.result) DIFFERENT=$(grep -c '^DIFFERENT' $R/cmpdump.result)"; }
 c18() { grep "sift ef=64" $R/cmpdump.result | awk '{print $NF, $(NF-1)}' | sed 's/new_md5=//;s/base_md5=//' | sort -u | wc -l; }
 c19() { tail -4 $R/ctest.full | head -3; grep -E "test_sq4u" $R/ctest.full | sed 's/^ *//'; echo "Passed=$(grep -c Passed $R/ctest.full) non-Passed Test lines=$(grep -E 'Test +#' $R/ctest.full | grep -vc Passed)"; }
 c20() { grep '^-' $R/index-cpp.diff | grep -vc '^---'; grep '^-' $R/index-cpp.diff | grep -v '^---'; }
 c21() { awk '{a+=$1; d+=$2} END {print "added=" a " deleted=" d}' $R/numstat.txt; }
-c22() { awk 'NR<=6225 && /^void ArcFlareIndex::[A-Za-z0-9_]+\(/ {l=$0; n=NR} END{print "clearSQ4U at 6225 is inside line " n ": " l}' src/Index.cpp; grep -n '"sq4u_rec_"' src/Index.cpp; grep -n "clearSQ4U();" src/Index.cpp | head -3; grep -c "std::function" $R/index-cpp.diff; }
+c22() { L=$(grep -n 'clearSQ4U();   //' src/Index.cpp | head -1 | cut -d: -f1); awk -v L=$L 'NR<=L && /^void ArcFlareIndex::[A-Za-z0-9_]+\(/ {l=$0; n=NR} END{print "first clearSQ4U() call at line " L " is inside the function starting at line " n ": " l}' src/Index.cpp; grep -n '"sq4u_rec_"' src/Index.cpp; grep -n "clearSQ4U();" src/Index.cpp | head -3; grep -c "std::function" $R/index-cpp.diff; }
 c23() { grep -n "const bool sq4u_active" -A1 src/Index.cpp; grep -n "if (sq4u_active) r = hnsw_upper_" src/Index.cpp; }
 c24() { for n in sift-b1 fashion-b1; do if [ -d $IDX/$n ]; then find $IDX/$n -type f -printf '%p %s %T@\n' | sort | md5sum; else echo "n/a (index dir gone)"; fi; cat $R/idx-$n.md5; done; }
 c25() { grep -E "^==|recall_id|probe" $R/sanity-uncontrolled.txt | sed 's/ over [0-9]* queries.*//'; }
@@ -42,5 +42,9 @@ c34() { cat $R/ids-differ.txt; }
 c35() { cat $R/red2-failures.txt; }
 c36() { awk 'NR>2000 && /shared_lock<std::shared_mutex> lock\(graph_->mutex\(\)\)/ {print NR": "$0; exit}' src/Index.cpp; grep -n "const bool sq4u_active" src/Index.cpp; grep -n "sq4u_active is read under the shared lock" src/Index.cpp; }
 c37() { echo "files in raw dir: $(ls $R | wc -l)  *.out files: $(ls $R | grep -c '\.out$')"; if git rev-parse >/dev/null 2>&1; then echo "git-ignored raw files: $(git check-ignore $R/* | wc -l)"; else echo "git-ignored raw files: n/a (no .git; verified in the working tree)"; fi; }
-all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37"
+c38() { cat $R/mutants3.txt; }
+c39() { cat $R/ctest-default.txt; }
+c40() { cat $R/ctest-default-red.txt; }
+c41() { cat $R/mutant-kill-table.txt; }
+all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41"
 for id in ${*:-$all}; do echo "### $id"; $id; done

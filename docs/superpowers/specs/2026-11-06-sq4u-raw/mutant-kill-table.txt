@@ -1,0 +1,8 @@
+mutant | killed by (test line) | raw (first FAIL line, paths shortened; full counts in mutants3.txt)
+control (unmutated) | none: test_sq4u rc=0, kernel rc=0 | -
+fp_cached | test_sq4u.cpp:333 (U9, 3 FAILs: after reorderForLocality / after remove + rebuild / after insert x5) | a valid sidecar was discarded on load
+clamp127 | test_sq4u_kernel.cpp:90,92,93 (K5; 731815 FAIL lines) | d=16 it=0 dim 0 qq=120 outside the +-112 clamp
+desc_sq4 | test_sq4u.cpp:292 (U7, 40 FAILs, one per query) | descent distance 230.379 != sq4u reference 226.483 for node 576 (descent used another quantizer?)
+beam_notomb | test_sq4u.cpp:316 (U8) | sq4u beam evaluated 5641 tombstoned nodes
+beam_off | test_sq4u.cpp:181 (U3c), :315 (U8) | sq4u BEAM block not taken (beam evals 0 of 970 total)
+lock_pre | test_sq4u.cpp:361 (U6) | search used the sq4u path on a store cleared while it waited for the lock (evals=603)

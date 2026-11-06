@@ -1,3 +1,6 @@
+af9d450 G fix(sq4u): observable descent quantizer and beam tombstones; ctest skip for test_sq4u
+1c8b47b G test(sq4u): RED for four surviving mutants (descent quantizer, beam tombstones, clamp, fingerprint cache)
+8f708cb G docs(spec): sq4u phase 1 attempt 2 (raw tracked, stale sidecar, beam counter)
 e11cf8a G fix(sq4u): stale sidecar detection, beam counter, lock-ordered decision
 893c7ec G test(sq4u): RED for stale sidecar, beam-block counter and lock-ordered decision
 b071b29 G docs(spec): sq4u phase 1 result (G0/G1 pass, default path unchanged)

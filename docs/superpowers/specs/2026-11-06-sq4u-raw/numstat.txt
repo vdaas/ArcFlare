@@ -2,10 +2,10 @@
 13	1	cmd/sub_bench.hpp
 32	0	cmd/sub_sq4u_build.hpp
 34	0	include/arcflare/Index.hpp
-8	0	include/arcflare/SearchContext.hpp
+11	0	include/arcflare/SearchContext.hpp
 195	0	include/arcflare/Sq4u.hpp
-238	3	src/Index.cpp
-3	0	tests/CMakeLists.txt
+247	3	src/Index.cpp
+5	2	tests/CMakeLists.txt
 251	0	tests/bench_sq4u_gates.cpp
-390	0	tests/test_sq4u.cpp
-130	0	tests/test_sq4u_kernel.cpp
+477	0	tests/test_sq4u.cpp
+174	0	tests/test_sq4u_kernel.cpp

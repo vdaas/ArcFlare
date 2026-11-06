@@ -42,6 +42,11 @@
       - contended (`--contend=30`): +5% 必須。測り方は対にした測定 — solo sweep から帯ごとに recall が一致する ef 対 (ef_cur(b), ef_u(b)) を決め、contended でその対を同一 core・交互に帯ごと 10 対 (計 40 対) 走らせ、対ごとの QPS 比を取る。合格 = 40 対 pool の比の中央値 ≥ 1.05 かつ各帯の中央値 ≥ 1.00。比較は pf2hop off 同士 (`hs` vs `hs_u`)。測定前に pf2hop の既存 raw を off-vs-off に割って同ルールの偶然合格率を較正する。
       - kill: G0 = sift 標本で recall@64 が現行 SQ4 比 0.01 超悪化 (data のみ / data+query 丸めの 2 系統で原因切り分け)、G1 = kernel micro (先読み付き) 1.25× 未満。
     - 段階 2 結果 (merge 2e2f887, T-sq4u): 採否条件を両方満たし採用 (opt-in `--sq4u=1`、既定 off、sidecar `mt_sq4u.bin` v4)。sift solo 等 recall hs_u_pf2/hs_pf2 = 1.396/1.360/1.327/1.269、contended 40 対 pooled median 1.6875 (帯 1.68/1.71/1.72/1.33)、fashion solo 1.12〜1.13 (退行なし)。contended の背景負荷は各 arm と同じ workload (ann-benchmarks `--parallelism` 同型)。angular・AVX-512 は未測定。
+  - B3 (2026-11-07, ユーザー決定, 計画 scratchpad/plan-b3.md): hs_u 経路では fp16 exact が visit ごとに先読みなしで 1 本ずつ計算され (Index.cpp:3336-3337)、末尾の gather は no-op。B3 = 「集約」= implicit を落とし SQ4U 近似の上位 R 件を fp16 8 本バッチで 1 パス rerank (全 line 先読み)。spec/test 名は `d6b3-*` (2026-07 の B3 Phase1/2 と区別)。
+    - 進め方: Step 0 (lib 無変更、bench に --rerank-factor/--rerank-n を追加) で上限 F=(T1−T0n)/T1 を測る → G0 通過なら案2 (集約) を主、案1 (先読みのみ、bit 一致) を対照。案3 (sq4u 下の setup 削減) は G1 (dead setup ≥3%) 通過時のみ別タスク。
+    - kill: G0 = F<8% が 4 帯中 3 帯以上 → 案1/2 中止。G0' = T0R の等 recall 包絡が T1 比で全帯 ≤+2% → 案2 中止。
+    - 採用: solo sift 1T hs_u_pf2 vs hs_u_pf2+d6b3 で 4 帯中 3 帯以上 等 recall QPS +5%。contended は段階 2 と同じ対測定 40 対、pooled median ≥1.03 かつ各帯 ≥1.00 (測定前に偶然合格率を較正)。fashion は退行確認のみ。
+    - 全 line 先読みは新フラグ下のみ (既定経路は timing も不変)。R は {16,32,48,64,96} を ef と掃引し、等 recall 包絡で帯ごとに (ef,R) を固定。
 
 ## 用語
 

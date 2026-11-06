@@ -21,7 +21,7 @@ c13() { grep -h "g1 speedup" $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt | sed 
 c14() { grep -h -o "PFAH=[0-9]*" $R/g1-run1.txt; grep -h -o "N=[0-9]* evals=[0-9]* reps=[0-9]*" $R/g1-run1.txt; }
 c15() { grep -h "cpu (start" $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt; }
 c16() { for t in 1 2 3; do echo "run$t before: $(cat $R/g1-run$t.busy-before)  after: $(cat $R/g1-run$t.busy-after)"; done; }
-c17() { echo "IDENTICAL=$(grep -c '^IDENTICAL' $R/cmpdump.result) DIFFERENT=$(grep -c '^DIFFERENT' $R/cmpdump.result)"; }
+c17() { echo "IDENTICAL=$(grep -c '^IDENTICAL' $R/cmpdump.result) DIFFERENT=$(grep -c '^DIFFERENT' $R/cmpdump.result) INVALID=$(grep -c '^INVALID' $R/cmpdump.result)"; grep SUMMARY $R/cmpdump.result; }
 c18() { grep "sift ef=64" $R/cmpdump.result | awk '{print $NF, $(NF-1)}' | sed 's/new_md5=//;s/base_md5=//' | sort -u | wc -l; }
 c19() { tail -4 $R/ctest.full | head -3; grep -E "test_sq4u" $R/ctest.full | sed 's/^ *//'; echo "Passed=$(grep -c Passed $R/ctest.full) non-Passed Test lines=$(grep -E 'Test +#' $R/ctest.full | grep -vc Passed)"; }
 c20() { grep '^-' $R/index-cpp.diff | grep -vc '^---'; grep '^-' $R/index-cpp.diff | grep -v '^---'; }
@@ -46,5 +46,11 @@ c38() { cat $R/mutants3.txt; }
 c39() { cat $R/ctest-default.txt; }
 c40() { cat $R/ctest-default-red.txt; }
 c41() { cat $R/mutant-kill-table.txt; }
-all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41"
+c42() { cat $R/e-repro.txt | sed 's/^.*e-repro.sh: 14 行: [0-9]* 中止.*$/(shell abort notice)/'; }
+c43() { echo "rows=$(wc -l < $R/mutants-final.tsv)"; cut -f2 $R/mutants-final.tsv | sort | uniq -c; grep -E '^(PRISTINE|save_hdr_n|tomb_count_side)' $R/mutants-final.tsv | cut -f1-2; }
+c44() { cut -f1-3 $R/mutants-final.tsv; }
+c45() { cat $R/kernel-scalar.txt; grep -E "kernel_scalar" $R/ctest.full | sed 's/^ *//'; }
+c46() { cat $R/red3-failures.txt; }
+c47() { grep -E "tests passed|test_sq4u" $R/ctest-default.txt | sed 's/^ *//'; }
+all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47"
 for id in ${*:-$all}; do echo "### $id"; $id; done

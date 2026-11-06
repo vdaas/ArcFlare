@@ -1,0 +1,14 @@
+overcommit_memory=2 overcommit_ratio=99 ulimit -v=unlimited
+CommitLimit: 328220300 kB Committed_AS: 246159140 kB 
+run 1 rc=0 dump_bytes=400000 before[free_gb=19 committed_kB=246377164] after[free_gb=24 committed_kB=236389560]
+run 2 rc=0 dump_bytes=400000 before[free_gb=24 committed_kB=236389560] after[free_gb=24 committed_kB=231742540]
+run 3 rc=0 dump_bytes=400000 before[free_gb=24 committed_kB=231742540] after[free_gb=25 committed_kB=231731320]
+run 4 rc=0 dump_bytes=400000 before[free_gb=25 committed_kB=231148988] after[free_gb=25 committed_kB=236419680]
+run 5 rc=0 dump_bytes=400000 before[free_gb=25 committed_kB=236419824] after[free_gb=25 committed_kB=236421364]
+run 6 rc=0 dump_bytes=400000 before[free_gb=25 committed_kB=236421364] after[free_gb=34 committed_kB=225632168]
+h5 reader (the code that runs right after '[Load] HDF5'): ok 500 iters
+h5 reader, 200 separate processes: failures=0
+docs/superpowers/specs/2026-11-06-sq4u-raw/e-repro.sh: 14 行: 3126174 中止                     (コアダンプ) AF_DUMP_IDS=$W/u.bin "$BIN" "$IDX" "$H5" 10 1 256 128 8 -1 -1.0 -1.0 1 sq4 --hnsw-seed=1 --pf2hop=1 > /dev/null 2> $W/u.err
+ulimit -v 1500000: rc=134 last stderr line:   what():  std::bad_alloc
+docs/superpowers/specs/2026-11-06-sq4u-raw/e-repro.sh: 14 行: 3126584 中止                     (コアダンプ) AF_DUMP_IDS=$W/u.bin "$BIN" "$IDX" "$H5" 10 1 256 128 8 -1 -1.0 -1.0 1 sq4 --hnsw-seed=1 --pf2hop=1 > /dev/null 2> $W/u.err
+ulimit -v 2850000: rc=134 last stderr line:   what():  std::bad_alloc

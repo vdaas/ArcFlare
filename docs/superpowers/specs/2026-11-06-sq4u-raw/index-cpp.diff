@@ -1,5 +1,5 @@
 diff --git c/src/Index.cpp w/src/Index.cpp
-index a25360e..b9ec3d5 100644
+index a25360e..f7d6301 100644
 --- c/src/Index.cpp
 +++ w/src/Index.cpp
 @@ -709,6 +709,7 @@ void ArcFlareIndex::remove(uint32_t id) {
@@ -100,7 +100,7 @@ index a25360e..b9ec3d5 100644
          if (r.id != HnswUpper::kNone) {
              mark_visited(r.id);
              lp.insert(r.id, r.dist);
-@@ -3881,6 +3922,85 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
+@@ -3881,6 +3922,87 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
                  continue;
              }
  
@@ -132,6 +132,7 @@ index a25360e..b9ec3d5 100644
 +                auto flush_u = [&]() __attribute__((always_inline)) {
 +                    count_tomb(32);
 +                    sq4uDistN(u_batch, 32, uq, q_sq4u_qq2, u_d32);
++                    if (ctx.sq4u_trace) for (int k = 0; k < 32; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
 +                    lp.insert8(u_batch,      u_d32);
 +                    lp.insert8(u_batch + 8,  u_d32 + 8);
 +                    lp.insert8(u_batch + 16, u_d32 + 16);
@@ -142,6 +143,7 @@ index a25360e..b9ec3d5 100644
 +                auto tail_u = [&]() __attribute__((always_inline)) {
 +                    count_tomb(u_bcnt);
 +                    sq4uDistN(u_batch, u_bcnt, uq, q_sq4u_qq2, u_d32);
++                    if (ctx.sq4u_trace) for (int k = 0; k < u_bcnt; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
 +                    int k = 0;
 +                    for (; k + 8 <= u_bcnt; k += 8) lp.insert8(u_batch + k, u_d32 + k);
 +                    for (; k < u_bcnt; ++k) lp.insert(u_batch[k], u_d32[k]);
@@ -186,7 +188,7 @@ index a25360e..b9ec3d5 100644
              // SQ4 beam: 4-bit nibble codes (~4× less DRAM than fp16).
              if (use_sq4_beam) {
                  SoAGraph::NeighborView sq4_csr = graph_->getNeighbors(x);
-@@ -4587,6 +4707,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
+@@ -4587,6 +4709,9 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
      ctx.stats.exact_trav = g_exact_n - exact_n0;   // exact fp16 vectors scored before the final rerank
      ctx.stats.visits     = n_visits;
      ctx.stats.pf2hop_hops = n_pf2hop;
@@ -196,7 +198,7 @@ index a25360e..b9ec3d5 100644
  
      if (rerank_factor < 0) {
          const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());
-@@ -6112,6 +6235,7 @@ void ArcFlareIndex::buildMultiTier() {
+@@ -6112,6 +6237,7 @@ void ArcFlareIndex::buildMultiTier() {
      has_sq8_        = !sq8_codes_.empty();
      has_sq4_        = sq4_routing_build && !sq4_rec_.empty();
      has_sq2_        = sq2_routing_build && !sq2_codes_.empty();
@@ -204,7 +206,7 @@ index a25360e..b9ec3d5 100644
      // Step 10: Reset lazy cluster structures
      cluster_members_once_ = std::make_unique<std::once_flag>();
      cluster_members_.clear();
-@@ -6354,6 +6478,92 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
+@@ -6354,6 +6480,92 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
              has_sq4_ ? "OK" : "SKIP", has_sq2_ ? "OK" : "SKIP", N);
  }
  
@@ -297,7 +299,7 @@ index a25360e..b9ec3d5 100644
  // ---------------------------------------------------------------------------
  // saveMultiTier / loadMultiTier
  //
-@@ -6526,6 +6736,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
+@@ -6526,6 +6738,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
          std::ofstream f(dir + "/mt_hnsw_upper.bin", std::ios::binary);
          hnsw_upper_.write(f, (uint64_t)graph_->size());
      }
@@ -305,7 +307,7 @@ index a25360e..b9ec3d5 100644
      // Save edge_lens (FINGER gate sidecar)
      if (graph_ && graph_->hasEdgeLens()) {
          std::string el_path = dir + "/edge_lens.bin";
-@@ -6921,6 +7132,39 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
+@@ -6921,6 +7134,39 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
              fprintf(stderr, "[loadMultiTier] mt_hnsw_upper.bin invalid or N mismatch — ignored (hnsw_seed falls back to legacy seeding)\n");
          }
      }

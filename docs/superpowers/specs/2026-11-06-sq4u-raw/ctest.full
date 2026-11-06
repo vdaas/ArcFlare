@@ -1,87 +1,89 @@
 Test project /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare--claude-worktrees-mission-arcflare-annb-top-20261103-110228/f011a180-da48-4934-8410-98aae2db28f1/scratchpad/build
       Start 29: test_set_index
       Start 14: test_rabitq_ext
- 1/41 Test #14: test_rabitq_ext ..........................   Passed   18.87 sec
+ 1/42 Test #14: test_rabitq_ext ..........................   Passed   17.69 sec
       Start 34: test_qcb_rpq
- 2/41 Test #29: test_set_index ...........................   Passed   22.75 sec
+ 2/42 Test #29: test_set_index ...........................   Passed   22.25 sec
       Start 33: test_qcb_stats
- 3/41 Test #34: test_qcb_rpq .............................   Passed    8.53 sec
+ 3/42 Test #34: test_qcb_rpq .............................   Passed    8.72 sec
       Start 13: test_rabitq_x0
- 4/41 Test #33: test_qcb_stats ...........................   Passed    8.62 sec
-      Start 32: test_qcb_invariance
- 5/41 Test #32: test_qcb_invariance ......................   Passed    6.15 sec
+ 4/42 Test #33: test_qcb_stats ...........................   Passed    9.30 sec
       Start 31: test_qcb_regression
- 6/41 Test #13: test_rabitq_x0 ...........................   Passed   10.24 sec
+ 5/42 Test #13: test_rabitq_x0 ...........................   Passed    9.74 sec
+      Start 32: test_qcb_invariance
+ 6/42 Test #31: test_qcb_regression ......................   Passed    7.22 sec
       Start 27: test_scantier_batch_order_independence
- 7/41 Test #27: test_scantier_batch_order_independence ...   Passed    7.87 sec
-      Start 26: test_prefetch_tune
- 8/41 Test #31: test_qcb_regression ......................   Passed    8.31 sec
-      Start 23: test_insert_batch_encode
- 9/41 Test #23: test_insert_batch_encode .................   Passed    3.89 sec
+ 7/42 Test #32: test_qcb_invariance ......................   Passed    5.96 sec
       Start 21: test_index
-10/41 Test #26: test_prefetch_tune .......................   Passed    4.90 sec
+ 8/42 Test #27: test_scantier_batch_order_independence ...   Passed    5.98 sec
+      Start 26: test_prefetch_tune
+ 9/42 Test #21: test_index ...............................   Passed    4.40 sec
+      Start 23: test_insert_batch_encode
+10/42 Test #26: test_prefetch_tune .......................   Passed    4.93 sec
       Start 37: test_hnsw_upper
-11/41 Test #37: test_hnsw_upper ..........................   Passed   17.40 sec
+11/42 Test #23: test_insert_batch_encode .................   Passed    5.92 sec
       Start 15: test_implicit_rerank
-12/41 Test #21: test_index ...............................   Passed   19.23 sec
+12/42 Test #37: test_hnsw_upper ..........................   Passed    3.30 sec
       Start 22: test_reorder_stores
-13/41 Test #15: test_implicit_rerank .....................   Passed    3.41 sec
-      Start 28: test_search_ctx_reuse
-14/41 Test #22: test_reorder_stores ......................   Passed    4.34 sec
-      Start 25: test_insert_batch_backlinks
-15/41 Test #28: test_search_ctx_reuse ....................   Passed    2.27 sec
+13/42 Test #15: test_implicit_rerank .....................   Passed    2.38 sec
       Start 39: test_sq4u
-16/41 Test #25: test_insert_batch_backlinks ..............   Passed    2.97 sec
+14/42 Test #22: test_reorder_stores ......................   Passed    2.20 sec
+      Start 28: test_search_ctx_reuse
+15/42 Test #28: test_search_ctx_reuse ....................   Passed    2.51 sec
+      Start 25: test_insert_batch_backlinks
+16/42 Test #25: test_insert_batch_backlinks ..............   Passed    3.00 sec
       Start 24: test_rpqless_search
-17/41 Test #24: test_rpqless_search ......................   Passed    2.60 sec
+17/42 Test #24: test_rpqless_search ......................   Passed    2.41 sec
       Start 36: test_seed_cap
-18/41 Test #36: test_seed_cap ............................   Passed    0.70 sec
-      Start 18: test_routing_pq_deferred_maskshift
-19/41 Test #18: test_routing_pq_deferred_maskshift .......   Passed    0.80 sec
+18/42 Test #36: test_seed_cap ............................   Passed    0.44 sec
       Start 35: test_sq4_layout
-20/41 Test #35: test_sq4_layout ..........................   Passed    1.77 sec
+19/42 Test #35: test_sq4_layout ..........................   Passed    0.54 sec
+      Start 18: test_routing_pq_deferred_maskshift
+20/42 Test #18: test_routing_pq_deferred_maskshift .......   Passed    0.61 sec
       Start 20: test_avq_rpq
-21/41 Test #39: test_sq4u ................................   Passed    8.64 sec
+21/42 Test #20: test_avq_rpq .............................   Passed    0.66 sec
       Start 17: test_routing_pq_kernel
-22/41 Test #17: test_routing_pq_kernel ...................   Passed    0.10 sec
+22/42 Test #17: test_routing_pq_kernel ...................   Passed    0.07 sec
       Start 10: test_kmeans
-23/41 Test #10: test_kmeans ..............................   Passed    0.11 sec
+23/42 Test #10: test_kmeans ..............................   Passed    0.09 sec
       Start 30: test_assert_active
-24/41 Test #30: test_assert_active .......................   Passed    0.06 sec
-      Start 11: test_pca
-25/41 Test #11: test_pca .................................   Passed    0.03 sec
+24/42 Test #30: test_assert_active .......................   Passed    0.07 sec
       Start 38: test_sq4u_kernel
-26/41 Test #38: test_sq4u_kernel .........................   Passed    0.08 sec
+25/42 Test #38: test_sq4u_kernel .........................   Passed    0.60 sec
+      Start 11: test_pca
+26/42 Test #11: test_pca .................................   Passed    0.04 sec
       Start  2: test_sign_quantizer
-27/41 Test  #2: test_sign_quantizer ......................   Passed    0.02 sec
+27/42 Test  #2: test_sign_quantizer ......................   Passed    0.02 sec
       Start  8: test_fp16_encode
-28/41 Test  #8: test_fp16_encode .........................   Passed    0.01 sec
+28/42 Test  #8: test_fp16_encode .........................   Passed    0.01 sec
       Start 12: test_asym_dist
-29/41 Test #12: test_asym_dist ...........................   Passed    0.01 sec
+29/42 Test #12: test_asym_dist ...........................   Passed    0.01 sec
       Start 19: test_routing_pq_store
-30/41 Test #19: test_routing_pq_store ....................   Passed    0.00 sec
+30/42 Test #19: test_routing_pq_store ....................   Passed    0.00 sec
       Start  9: test_srht
-31/41 Test  #9: test_srht ................................   Passed    0.00 sec
-      Start 40: test_fvecs_io
-32/41 Test #40: test_fvecs_io ............................   Passed    0.00 sec
-      Start  1: test_sign_distance
-33/41 Test  #1: test_sign_distance .......................   Passed    0.00 sec
-      Start  6: test_beam_searcher
-34/41 Test  #6: test_beam_searcher .......................   Passed    0.00 sec
+31/42 Test  #9: test_srht ................................   Passed    0.00 sec
+      Start 41: test_fvecs_io
+32/42 Test #41: test_fvecs_io ............................   Passed    0.00 sec
       Start 16: test_l2_fp16
-35/41 Test #16: test_l2_fp16 .............................   Passed    0.00 sec
-      Start 41: test_recall_annb
-36/41 Test #41: test_recall_annb .........................   Passed    0.00 sec
+33/42 Test #16: test_l2_fp16 .............................   Passed    0.00 sec
+      Start  1: test_sign_distance
+34/42 Test  #1: test_sign_distance .......................   Passed    0.00 sec
+      Start  6: test_beam_searcher
+35/42 Test  #6: test_beam_searcher .......................   Passed    0.00 sec
+      Start 42: test_recall_annb
+36/42 Test #42: test_recall_annb .........................   Passed    0.00 sec
       Start  4: test_overflow_edges
-37/41 Test  #4: test_overflow_edges ......................   Passed    0.00 sec
+37/42 Test  #4: test_overflow_edges ......................   Passed    0.00 sec
       Start  3: test_soa_graph
-38/41 Test  #3: test_soa_graph ...........................   Passed    0.00 sec
+38/42 Test  #3: test_soa_graph ...........................   Passed    0.00 sec
       Start  5: test_alpha_rng
-39/41 Test  #5: test_alpha_rng ...........................   Passed    0.00 sec
+39/42 Test  #5: test_alpha_rng ...........................   Passed    0.00 sec
       Start  7: test_vector_record
-40/41 Test  #7: test_vector_record .......................   Passed    0.00 sec
-41/41 Test #20: test_avq_rpq .............................   Passed    0.61 sec
+40/42 Test  #7: test_vector_record .......................   Passed    0.00 sec
+      Start 40: test_sq4u_kernel_scalar
+41/42 Test #39: test_sq4u ................................   Passed   12.01 sec
+42/42 Test #40: test_sq4u_kernel_scalar ..................   Passed    0.73 sec
 
-100% tests passed, 0 tests failed out of 41
+100% tests passed, 0 tests failed out of 42
 
-Total Test time (real) =  82.74 sec
+Total Test time (real) =  67.01 sec

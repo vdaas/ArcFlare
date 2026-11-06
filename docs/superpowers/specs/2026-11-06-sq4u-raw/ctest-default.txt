@@ -1,8 +1,122 @@
-# default configuration (no AF_SQ4/AF_SQ8), HEAD af9d450: ctest -j2 --output-on-failure tail
+Test project /tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare--claude-worktrees-mission-arcflare-annb-top-20261103-110228/f011a180-da48-4934-8410-98aae2db28f1/scratchpad/build-default
+      Start 35: test_sq4_layout
+      Start 36: test_seed_cap
+ 1/42 Test #36: test_seed_cap ............................***Failed    0.34 sec
+[buildMultiTier] N=600 D=128 d_eff=128 m_pq=16 D_sub_t2=8 routing_pq_m=16 D_sub_rpq=8
+[buildMultiTier] SRHT rotation done
+[buildMultiTier] Training KMeans K=32 on 600 vectors...
+[buildMultiTier] KMeans done
+[buildMultiTier] Training tier-2 PQ (M=16 K=256 D_sub=8)...
+[buildMultiTier] Tier-2 PQ done
+[buildMultiTier] BAPQ: variance-sorted 128 dims for RoutingPQ
+[buildMultiTier] Training RoutingPQ (M=16 K=16 D_sub=8)...
+[buildMultiTier] SAQ: per-subspace PCA rotation done (M=16 D_sub=8)
+[buildMultiTier] RoutingPQ done
+[buildMultiTier] Encoding 600 vectors...
+[buildMultiTier] Encoding done
+[buildMultiTier] Done. has_routing_pq=1 has_sq8=1
+FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/mission-arcflare-annb-top-20261103-110228/.claude/worktrees/t-sq4u-20261106-020954/tests/test_seed_cap.cpp:55 idx.hasSQ4(): SQ4 store not built (AF_SQ4=OFF?)
 
-95% tests passed, 2 tests failed out of 41
+      Start 29: test_set_index
+ 2/42 Test #35: test_sq4_layout ..........................***Failed    0.40 sec
+[buildMultiTier] N=600 D=128 d_eff=128 m_pq=16 D_sub_t2=8 routing_pq_m=16 D_sub_rpq=8
+[buildMultiTier] SRHT rotation done
+[buildMultiTier] Training KMeans K=32 on 600 vectors...
+[buildMultiTier] KMeans done
+[buildMultiTier] Training tier-2 PQ (M=16 K=256 D_sub=8)...
+[buildMultiTier] Tier-2 PQ done
+[buildMultiTier] BAPQ: variance-sorted 128 dims for RoutingPQ
+[buildMultiTier] Training RoutingPQ (M=16 K=16 D_sub=8)...
+[buildMultiTier] SAQ: per-subspace PCA rotation done (M=16 D_sub=8)
+[buildMultiTier] RoutingPQ done
+[buildMultiTier] Encoding 600 vectors...
+[buildMultiTier] Encoding done
+[buildMultiTier] Done. has_routing_pq=1 has_sq8=1
+FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/mission-arcflare-annb-top-20261103-110228/.claude/worktrees/t-sq4u-20261106-020954/tests/test_sq4_layout.cpp:117 idx.hasSQ4(): SQ4 store not built (AF_SQ4=OFF?)
 
-Total Test time (real) =  78.49 sec
+      Start 34: test_qcb_rpq
+ 3/42 Test #34: test_qcb_rpq .............................   Passed   24.69 sec
+      Start 14: test_rabitq_ext
+ 4/42 Test #29: test_set_index ...........................   Passed   32.18 sec
+      Start 33: test_qcb_stats
+ 5/42 Test #33: test_qcb_stats ...........................   Passed    7.56 sec
+      Start 13: test_rabitq_x0
+ 6/42 Test #14: test_rabitq_ext ..........................   Passed   18.45 sec
+      Start 27: test_scantier_batch_order_independence
+ 7/42 Test #27: test_scantier_batch_order_independence ...   Passed    6.10 sec
+      Start 32: test_qcb_invariance
+ 8/42 Test #13: test_rabitq_x0 ...........................   Passed   10.11 sec
+      Start 23: test_insert_batch_encode
+ 9/42 Test #23: test_insert_batch_encode .................   Passed    4.09 sec
+      Start 26: test_prefetch_tune
+10/42 Test #32: test_qcb_invariance ......................   Passed    5.60 sec
+      Start 21: test_index
+11/42 Test #26: test_prefetch_tune .......................   Passed    3.67 sec
+      Start 22: test_reorder_stores
+12/42 Test #21: test_index ...............................   Passed    4.51 sec
+      Start 28: test_search_ctx_reuse
+13/42 Test #22: test_reorder_stores ......................   Passed    2.71 sec
+      Start 25: test_insert_batch_backlinks
+14/42 Test #28: test_search_ctx_reuse ....................   Passed    1.91 sec
+      Start 24: test_rpqless_search
+15/42 Test #25: test_insert_batch_backlinks ..............   Passed    1.59 sec
+      Start 18: test_routing_pq_deferred_maskshift
+16/42 Test #18: test_routing_pq_deferred_maskshift .......   Passed    0.65 sec
+      Start 20: test_avq_rpq
+17/42 Test #24: test_rpqless_search ......................   Passed    1.43 sec
+      Start 30: test_assert_active
+18/42 Test #30: test_assert_active .......................   Passed    0.06 sec
+      Start 10: test_kmeans
+19/42 Test #20: test_avq_rpq .............................   Passed    0.33 sec
+      Start 17: test_routing_pq_kernel
+20/42 Test #10: test_kmeans ..............................   Passed    0.08 sec
+      Start 38: test_sq4u_kernel
+21/42 Test #17: test_routing_pq_kernel ...................   Passed    0.07 sec
+      Start 11: test_pca
+22/42 Test #11: test_pca .................................   Passed    0.03 sec
+      Start  2: test_sign_quantizer
+23/42 Test  #2: test_sign_quantizer ......................   Passed    0.01 sec
+      Start  8: test_fp16_encode
+24/42 Test  #8: test_fp16_encode .........................   Passed    0.01 sec
+      Start 12: test_asym_dist
+25/42 Test #12: test_asym_dist ...........................   Passed    0.00 sec
+      Start 41: test_fvecs_io
+26/42 Test #41: test_fvecs_io ............................   Passed    0.00 sec
+      Start 16: test_l2_fp16
+27/42 Test #16: test_l2_fp16 .............................   Passed    0.00 sec
+      Start  9: test_srht
+28/42 Test  #9: test_srht ................................   Passed    0.00 sec
+      Start 42: test_recall_annb
+29/42 Test #42: test_recall_annb .........................   Passed    0.00 sec
+      Start  1: test_sign_distance
+30/42 Test  #1: test_sign_distance .......................   Passed    0.00 sec
+      Start  3: test_soa_graph
+31/42 Test  #3: test_soa_graph ...........................   Passed    0.00 sec
+      Start 19: test_routing_pq_store
+32/42 Test #19: test_routing_pq_store ....................   Passed    0.00 sec
+      Start 15: test_implicit_rerank
+33/42 Test #15: test_implicit_rerank .....................   Passed    0.00 sec
+      Start  5: test_alpha_rng
+34/42 Test  #5: test_alpha_rng ...........................   Passed    0.00 sec
+      Start  4: test_overflow_edges
+35/42 Test  #4: test_overflow_edges ......................   Passed    0.00 sec
+      Start  6: test_beam_searcher
+36/42 Test  #6: test_beam_searcher .......................   Passed    0.00 sec
+      Start  7: test_vector_record
+37/42 Test  #7: test_vector_record .......................   Passed    0.00 sec
+      Start 31: test_qcb_regression
+38/42 Test #31: test_qcb_regression ......................***Skipped   0.00 sec
+      Start 37: test_hnsw_upper
+39/42 Test #38: test_sq4u_kernel .........................   Passed    0.55 sec
+      Start 39: test_sq4u
+40/42 Test #37: test_hnsw_upper ..........................***Skipped   1.85 sec
+      Start 40: test_sq4u_kernel_scalar
+41/42 Test #40: test_sq4u_kernel_scalar ..................   Passed    0.63 sec
+42/42 Test #39: test_sq4u ................................***Skipped   3.56 sec
+
+95% tests passed, 2 tests failed out of 42
+
+Total Test time (real) =  67.35 sec
 
 The following tests did not run:
 	 31 - test_qcb_regression (Skipped)
@@ -13,6 +127,3 @@ The following tests FAILED:
 	 35 - test_sq4_layout (Failed)
 	 36 - test_seed_cap (Failed)
 Errors while running CTest
-# the two Failed tests assert idx.hasSQ4() (needs AF_SQ4=ON); their sources are untouched by this branch:
-tests/test_sq4_layout.cpp:117 idx.hasSQ4(): SQ4 store not built (AF_SQ4=OFF?)
-tests/test_seed_cap.cpp:55 idx.hasSQ4(): SQ4 store not built (AF_SQ4=OFF?)

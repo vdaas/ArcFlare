@@ -245,6 +245,13 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
     { std::string b = good; b[8] ^= 0x01; put(b); disabled("N mismatch"); }       // u64 N at 8
     { std::string b = good; b[16] ^= 0x01; put(b); disabled("d_eff mismatch"); }  // u32 d_eff at 16
     { std::string b = good; b[20] ^= 0x10; put(b); disabled("stride mismatch"); } // u32 stride at 20
+    {   // Length-consistent sidecar with another stride (every record padded by 16 B): the stride check is the only thing
+        // that rejects it (header 36 B = magic ver N d_eff stride step fp, then lo[d_eff], then N records).
+        const size_t N = ds.size(), st0 = (size_t)idx.sq4u_stride_, hdr = 36 + 4 * (size_t)idx.d_eff_;
+        std::string b = good.substr(0, hdr); const uint32_t st1 = (uint32_t)st0 + 16; std::memcpy(&b[20], &st1, 4);
+        for (size_t i = 0; i < N; ++i) { b += good.substr(hdr + i * st0, st0); b.append(16, '\0'); }
+        put(b); disabled("stride mismatch, consistent length");
+    }
     put(good + "x"); disabled("trailing bytes");
     { std::string b = good; b[28] ^= 0x01; put(b); disabled("fingerprint (u64 at 28)"); }
     put(good);

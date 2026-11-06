@@ -70,7 +70,7 @@ static HnswUpper makeHierarchy(const std::vector<std::vector<float>>& ds, uint32
     return u;
 }
 
-struct Run { std::vector<uint32_t> ids; uint64_t evals = 0; };
+struct Run { std::vector<uint32_t> ids; uint64_t evals = 0, visits = 0; };
 static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& qs, bool seed, bool u,
                BeamMode bm = BeamMode::SQ4, int ef = 64, float finger = -1.f, int rpqk = 0) {
     Run r; SearchParameters p; p.k = 10; p.ef = ef; p.beam_mode = bm; p.hnsw_seed = seed; p.sq4u = u;
@@ -79,6 +79,7 @@ static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& 
     for (const auto& q : qs) {
         auto res = idx.search(q, p, ctx);
         r.evals += ctx.stats.sq4u_evals;
+        r.visits += ctx.stats.visits;
         for (int j = 0; j < 10; ++j) {
             uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
             if (j < (int)res.size()) { id = res[j].id; std::memcpy(&db, &res[j].distance, 4); }
@@ -128,12 +129,8 @@ static void testBuild(const std::vector<std::vector<float>>& ds, int D) {
     CHECK(((uintptr_t)idx.sq4u_rec_.data() & 63) == 0, "record base not 64B aligned");
     CHECK(idx.sq4u_step_ > 0.f && (int)idx.sq4u_lo_.size() == idx.d_eff_, "codebook");
     for (size_t i = 0; i < ds.size(); i += 7) CHECK(rec(idx, i) == expected_rec(idx, i), "record %zu != encode(SQ8-recovered xrot)", i);
-    // the new store is registered in the per-node registry (rebuild/reorder/insert follow it automatically).
-    bool registered = false;
-#define AF_FIND(active, cont, stride, name) if (std::strcmp(name, "sq4u_rec_") == 0) registered = true;
-    AF_INDEX_PER_NODE_STORES(AF_FIND)
-#undef AF_FIND
-    CHECK(registered, "sq4u_rec_ missing from AF_INDEX_PER_NODE_STORES");
+    // Registration in AF_INDEX_PER_NODE_STORES (Index.cpp-local macro) is proven behaviourally: testRenumbering
+    // (rebuild / reorder / insert / insertBatch) fails if the store is not in the registry.
 }
 
 // ---------- U2/U3 ----------
@@ -163,7 +160,10 @@ static void testSearch(const std::vector<std::vector<float>>& ds, const std::vec
     const Run on = run(idx, qs, true, true, BeamMode::SQ4, 128);
     const Run off = run(idx, qs, true, false, BeamMode::SQ4, 128);
     CHECK(on.evals > 0 && on.evals < qs.size() * ds.size() * 2, "sq4u path not taken / too many evals (%llu)", (unsigned long long)on.evals);
-    CHECK(on.ids != off.ids, "sq4u on returned bit-identical results to off (distances come from another quantizer; path not taken?)");
+    // Returned distances are exact (implicit rerank), so ids can legitimately coincide on a small set; the beam's
+    // traversal (pool order from a different quantizer) must still differ: compare expanded-node totals at a low ef.
+    { const Run a = run(idx, qs, true, true, BeamMode::SQ4, 24), b = run(idx, qs, true, false, BeamMode::SQ4, 24);
+      CHECK(a.visits != b.visits || a.ids != b.ids, "sq4u on traversed identically to off (visits %llu): path not taken?", (unsigned long long)a.visits); }
     CHECK(recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03,
           "sq4u recall %.3f vs off %.3f at ef=128", recall(on.ids, qs, ds), recall(off.ids, qs, ds));
     // (d) inert when ineligible: result equals flag off, no sq4u evals.

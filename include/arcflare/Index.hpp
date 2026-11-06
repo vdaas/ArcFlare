@@ -42,6 +42,7 @@
 #include "arcflare/PCAProjector.hpp"
 #include "arcflare/AsymDist.hpp"
 #include "arcflare/Sq4u.hpp"
+#define AF_SQ4U_INDEX 1   // feature marker for tests (RED/GREEN gating)
 #include "arcflare/RoutingPQ.hpp"
 #include "arcflare/SearchContext.hpp"
 #include "arcflare/MetricType.hpp"
@@ -285,6 +286,8 @@ public:
     // (recovered from the SQ8 store, so it also works on an existing index) and encode every live row.
     // Takes the graph unique lock. Throws if SQ8 is absent. buildMultiTier() invalidates the result.
     void buildSQ4U();
+    // Writes ONLY the optional sidecar <dir>/mt_sq4u.bin (also called by saveMultiTier()). No-op without a store.
+    void saveSQ4U(const std::string& dir) const;
 
     // Persist all multi-tier state to dir/ as mt_*.bin files.
     // Must be called after buildMultiTier(); may be called after reorderForLocality().
@@ -452,6 +455,8 @@ public:
     // saveMultiTier() as the optional sidecar mt_hnsw_upper.bin; replaceGraphEdges/rebuildGraph* drop it,
     // reorderForLocality remaps it. Used only when SearchParameters::hnsw_seed is set.
     bool hasHnswUpper() const { return !hnsw_upper_.empty(); }
+    // SQ4U store present (opt-in; buildSQ4U() / mt_sq4u.bin). Used by SearchParameters::sq4u.
+    bool hasSQ4U() const { return has_sq4u_ && sq4u_stride_ > 0 && !sq4u_rec_.empty(); }
     const HnswUpper& hnswUpper() const { return hnsw_upper_; }
     void setHnswUpper(HnswUpper&& u) { hnsw_upper_ = std::move(u); }
 
@@ -736,7 +741,6 @@ private:
     float                sq4u_step_ = 0.f;
     std::vector<float>   sq4u_lo_;
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4u_rec_;
-    bool hasSQ4U() const { return has_sq4u_ && sq4u_stride_ > 0 && !sq4u_rec_.empty(); }
     const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
     void clearSQ4U() { has_sq4u_ = false; sq4u_stride_ = 0; sq4u_step_ = 0.f; sq4u_lo_.clear(); sq4u_rec_.clear(); }
     float sq4uDist1(uint32_t id, const int8_t* qperm, int32_t qq2) const {

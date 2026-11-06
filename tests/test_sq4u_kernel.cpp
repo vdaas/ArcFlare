@@ -8,6 +8,7 @@
 //       sum (s/4)(2|b_d| + s/4) (only the half-step query rounding differs) + float slack.
 //   K4  dispatcher: with __AVX2__ the kernel reports "avx2" (a scalar fallback would silently void timings);
 //       built with AF_EXPECT_SCALAR_ISA (ctest test_sq4u_kernel_scalar, -mno-avx2) it must report "scalar".
+//   K8  query rounding vs an independent reference (round-half-up, clamp).
 //   K6  trained lo / step values (per-dim offset, MSE-minimal clip); K7 recall floor of the trained codebook.
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #if !__has_include("arcflare/Sq4u.hpp")
@@ -202,6 +204,45 @@ static void testTrainRecall() {
     CHECK(r >= 0.97, "sq4u recall10@64 = %.3f on zero-mean gaussian data (shipped codebook 1.000; lo=0 0.49, step*4 0.80)", r);
 }
 
+// K8: the query rounding, pinned by an independent reference (K1/K3 and the index tests all use prepare_query itself as
+// their reference, so a wrong rounding is self-consistent there). Contract: qq = clamp(floor(2 q'/step + 0.5), -112, 112),
+// i.e. round-half-UP (ties toward +inf; differs from half-away only on exact negative ties). Truncation (floor without the
+// +0.5) is off by one on every value with fraction >= 0.5. t = (q - lo) * (2/step) is built exactly: step is a power of
+// two, t a multiple of 0.25, magnitudes small, so every float product below is exact.
+static void testQueryRounding() {
+    struct Case { float lo, step; };
+    const int d = 32, B = sq4u::stride_for(d);
+    // literal expectations (not computed by any formula): t -> qq
+    static const std::pair<double, int> lit[] = {{0.25, 0}, {0.5, 1}, {0.75, 1}, {1.5, 2}, {2.5, 3}, {-0.25, 0}, {-0.5, 0}, {-0.75, -1},
+                                                  {-1.5, -1}, {-2.5, -2}, {111.5, 112}, {112.25, 112}, {-112.5, -112}, {300.0, 112}, {-300.0, -112}};
+    for (const Case& cs : {Case{0.f, 2.f}, Case{1.25f, 0.5f}, Case{-3.f, 0.25f}}) {
+        const float k = 2.f / cs.step;
+        std::vector<double> ts;
+        for (int m = -560; m <= 560; ++m) ts.push_back((double)m * 0.25);          // -140 .. 140: ties, near ties, both clamps
+        for (const auto& l : lit) ts.push_back(l.first);
+        std::vector<float> lo((size_t)d, cs.lo), q((size_t)d);
+        for (size_t base = 0; base < ts.size(); base += (size_t)d) {
+            double t[32];
+            for (int j = 0; j < d; ++j) { t[j] = ts[(base + (size_t)j) % ts.size()]; q[j] = cs.lo + (float)(t[j] / (double)k); }
+            std::vector<int8_t> qq((size_t)d), qperm((size_t)2 * B); int32_t qq2 = 0, want2 = 0;
+            sq4u::prepare_query(q.data(), d, lo.data(), cs.step, B, qq.data(), qperm.data(), &qq2);
+            for (int j = 0; j < d; ++j) {
+                CHECK((double)((q[j] - cs.lo) * k) == t[j], "setup: t=%g not exact (lo=%g step=%g)", t[j], (double)cs.lo, (double)cs.step);
+                const int want = (int)std::min(112.0, std::max(-112.0, std::floor(t[j] + 0.5)));
+                CHECK((int)qq[j] == want, "lo=%g step=%g t=%g: qq=%d, want %d", (double)cs.lo, (double)cs.step, t[j], (int)qq[j], want);
+                want2 += want * want;
+            }
+            CHECK(qq2 == want2, "qq2 %d != %d", qq2, want2);
+        }
+        for (const auto& [t, w] : lit) {
+            std::vector<float> one((size_t)d, cs.lo + (float)(t / (double)k));
+            std::vector<int8_t> qq((size_t)d), qperm((size_t)2 * B); int32_t qq2 = 0;
+            sq4u::prepare_query(one.data(), d, lo.data(), cs.step, B, qq.data(), qperm.data(), &qq2);
+            CHECK((int)qq[0] == w, "lo=%g step=%g t=%g: qq=%d, literal expectation %d", (double)cs.lo, (double)cs.step, t, (int)qq[0], w);
+        }
+    }
+}
+
 static void testMathEquivalence() {
     const int d = 128; const size_t n = 2000;
     std::mt19937 rng(11); std::normal_distribution<float> g(0.f, 1.f);
@@ -245,6 +286,7 @@ int main() {
     testTrainEncode();
     testTrainValues();
     testTrainRecall();
+    testQueryRounding();
     testMathEquivalence();
     testDispatcher();
     if (g_fail) { std::printf("test_sq4u_kernel: %d failure(s)\n", g_fail); return 1; }

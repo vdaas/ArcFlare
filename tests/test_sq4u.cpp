@@ -13,6 +13,7 @@
 //       recomputed bit-for-bit (SearchContext::sq4u_trace test hook) and is distinguishable from the SQ4 distance.
 //   U11 descent fallback (all upper nodes tombstoned) uses the sq4u quantizer in both fallback loops.
 //   U12 pf2hop acts in the sq4u block (pf2hop_hops > 0) and is prefetch-only (results unchanged).
+//   U14 the trained codebook equals one recomputed from all live SQ8-recovered rows (sample size/order, tombstones).
 //   U13 buildSQ4U takes the graph unique lock (deterministic: blocked while a reader holds the shared lock).
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <atomic>
+#include <limits>
 #include <utility>
 #include <chrono>
 #include <functional>
@@ -58,6 +60,7 @@ template <class S> static uint64_t beamEvals(const S& s) { if constexpr (require
 // tombstoned ids the sq4u BEAM evaluated (must stay 0); descent end node + its distance (for the descent-quantizer check)
 template <class S> static uint64_t beamTomb(const S& s) { if constexpr (requires { s.sq4u_beam_tomb_evals; }) return s.sq4u_beam_tomb_evals; else return 0; }
 template <class S> static constexpr bool kHasTomb = requires(const S& s) { s.sq4u_beam_tomb_evals; };
+static uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 template <class C> static constexpr bool kHasTrace = requires(C& c) { c.sq4u_trace; };
 template <class C, class V> static void setTrace(C& c, V* v) { if constexpr (requires { c.sq4u_trace; }) c.sq4u_trace = v; }
 template <class S> static constexpr bool kHasSeedFields = requires(const S& s) { s.hnsw_seed_dist; s.hnsw_seed_id; };
@@ -253,6 +256,10 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
         put(b); disabled("stride mismatch, consistent length");
     }
     put(good + "x"); disabled("trailing bytes");
+    // The step is not covered by the fingerprint: a corrupt step (0, negative, NaN, Inf) must be rejected by its own check.
+    for (float bad : {0.f, -0.363163f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        std::string b = good; std::memcpy(&b[24], &bad, 4); put(b); disabled(("corrupt step " + std::to_string(bad)).c_str());   // f32 step at 24
+    }
     { std::string b = good; b[28] ^= 0x01; put(b); disabled("fingerprint (u64 at 28)"); }
     put(good);
 
@@ -301,7 +308,47 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
                   std::swap(r.sq8_max_[0], r.sq8_max_[last]); }),
               "stale: rows 0 and N-1 swapped, sidecar accepted");
     }
+    // load into an index that ALREADY holds a store, from a dir without a sidecar: the old store must not survive
+    // (loadMultiTier clears it first; only the "sidecar present but invalid" branches clear it themselves).
+    {
+        ArcFlareIndex b = build(ds, D); b.save(dir + "/aqindex"); b.saveMultiTier(dir);     // no store => no sidecar
+        CHECK(access(sec.c_str(), F_OK) != 0, "setup: sidecar must be absent");
+        ArcFlareIndex a = build(ds, D); a.buildSQ4U();
+        CHECK(a.hasSQ4U(), "setup: store");
+        a.loadMultiTier(dir);
+        CHECK(!a.hasSQ4U() && a.sq4u_rec_.empty() && a.sq4u_lo_.empty(), "loadMultiTier kept the previous sq4u store (no sidecar in the dir)");
+    }
     removeDir(dir);
+}
+
+// ---------- U14: the trained codebook comes from the specified sample ----------
+// Spec: a deterministic stride sample of <= 100000 LIVE rows (all live rows, in order, when N <= 100000), xrot recovered
+// from SQ8. Recompute the codebook independently from the SQ8 store and require bit equality.
+static void testTrainingSample(const std::vector<std::vector<float>>& ds, int D) {
+    { ArcFlareIndex t = build(ds, D); if (!t.hasSQ4()) { g_skipped_sq4 = true; return; } }
+    for (int variant = 0; variant < 2; ++variant) {
+        ArcFlareIndex idx = build(ds, D);
+        if (variant) for (uint32_t id : {3u, 5u, 64u, 300u, 599u}) idx.remove(id);
+        idx.buildSQ4U();
+        auto rows = [&](size_t count) {
+            std::vector<float> out; size_t c = 0;
+            for (uint32_t id = 0; id < ds.size() && c < count; ++id) {
+                if (idx.graph_->isTombstone(id)) continue;
+                const float inv = idx.sq8_max_[id] * (1.f / 127.f);
+                for (int d = 0; d < idx.d_eff_; ++d) out.push_back((float)idx.sq8_codes_[(size_t)id * idx.sq8_dim_align_ + d] * inv);
+                ++c;
+            }
+            return std::pair<std::vector<float>, size_t>(out, c);
+        };
+        auto [all, nall] = rows(ds.size());
+        CHECK(nall == (variant ? ds.size() - 5 : ds.size()), "live rows %zu", nall);
+        const sq4u::Codebook want = sq4u::train(all.data(), nall, idx.d_eff_);
+        CHECK(fbits(want.step) == fbits(idx.sq4u_step_), "variant %d: step %g != %g trained on all %zu live rows", variant, idx.sq4u_step_, want.step, nall);
+        CHECK(want.lo == idx.sq4u_lo_, "variant %d: lo differs from the codebook trained on all %zu live rows", variant, nall);
+        auto [few, nfew] = rows(64);
+        const sq4u::Codebook small = sq4u::train(few.data(), nfew, idx.d_eff_);
+        CHECK(fbits(small.step) != fbits(want.step) || small.lo != want.lo, "variant %d: a 64-row codebook equals the full one: check is vacuous", variant);
+    }
 }
 
 // ---------- U7: the descent must rank with the sq4u quantizer ----------
@@ -454,7 +501,6 @@ static QRef prepRef(const ArcFlareIndex& idx, const std::vector<float>& q, int D
     for (int d = 0; d < D; ++d) { r.qn += qrot[d] * qrot[d]; r.qsum += (int32_t)r.q8[d]; }
     return r;
 }
-static uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 
 // ---------- U10: the beam ranks with the sq4u distance (flush AND tail batches) ----------
 static void testBeamQuantizer(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
@@ -633,6 +679,7 @@ int main() {
     testBeamQuantizer(ds, qs, D);
     testDescentFallback(ds, qs, D);
     testPf2hop(ds, qs, D);
+    testTrainingSample(ds, D);
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

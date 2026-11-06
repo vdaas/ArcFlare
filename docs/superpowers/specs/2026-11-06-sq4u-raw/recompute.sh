@@ -51,6 +51,10 @@ c43() { echo "rows=$(wc -l < $R/mutants-final.tsv)"; cut -f2 $R/mutants-final.ts
 c44() { cut -f1-3 $R/mutants-final.tsv; }
 c45() { cat $R/kernel-scalar.txt; grep -E "kernel_scalar" $R/ctest.full | sed 's/^ *//'; }
 c46() { cat $R/red3-failures.txt; }
+c48() { grep -E "^# |^Committed_AS" $R/abort-repro.txt | sed 's/BIN=[^ ]* //'; grep -E "^[a-z]+-[AB] run" $R/abort-repro.txt | sed -E 's/^([a-z]+-[AB]) run=[0-9]+ rc=([0-9]+) .*ubsan_errors=([0-9]+) result_block=([0-9]+).*/\1 rc=\2 ubsan_errors=\3 result_block=\4/' | sort | uniq -c; }
+c49() { cat $R/attempt3-abort-mtimes.txt; cut -c1-200 $R/attempt3-abort-new.err.txt | sed 's#/tmp/[^ ]*/idx#<idx>#'; }
+c50() { grep -E "ReserveShadow|asan_static|valgrind" $R/asan-impossible.txt; }
+c51() { cat $R/abort-repro-sq4u-probe.txt | sed 's/over [0-9]* queries//'; }
 c47() { grep -E "tests passed|test_sq4u" $R/ctest-default.txt | sed 's/^ *//'; }
-all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47"
+all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51"
 for id in ${*:-$all}; do echo "### $id"; $id; done

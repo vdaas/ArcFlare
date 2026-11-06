@@ -1,49 +1,64 @@
-beam_both_sq4	KILLED	test_sq4u:test_sq4u.cpp:479	FAIL tests/test_sq4u.cpp:479 fbits(ref) == fbits(got): beam distance 240.772 != sq4u reference 241.914 for node 298 (beam used another quantizer?)
-beam_notomb	KILLED	test_sq4u:test_sq4u.cpp:356	FAIL tests/test_sq4u.cpp:356 on.tomb == 0: sq4u beam evaluated 5641 tombstoned nodes
-beam_off	KILLED	test_sq4u:test_sq4u.cpp:189	FAIL tests/test_sq4u.cpp:189 on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2: sq4u BEAM block not taken (beam evals 0 of 970 total)
-beam_sq4dist	KILLED	test_sq4u:test_sq4u.cpp:479	FAIL tests/test_sq4u.cpp:479 fbits(ref) == fbits(got): beam distance 240.772 != sq4u reference 241.914 for node 298 (beam used another quantizer?)
-bmt_noclear	KILLED	test_sq4u:test_sq4u.cpp:265	FAIL tests/test_sq4u.cpp:265 !a.hasSQ4U(): buildMultiTier must invalidate
-build_nolock	KILLED	test_sq4u:test_sq4u.cpp:422	FAIL tests/test_sq4u.cpp:422 !finished.load(): buildSQ4U completed while a reader held the shared graph lock (no unique lock)
-build_untrained_lo	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:160 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:160	FAIL tests/test_sq4u_kernel.cpp:160 std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5: variant 0 dim 0: lo=2.68616, expected mean-7.5*step=2.51978 (per-dim offset)
-clamp127	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:93 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:93	FAIL tests/test_sq4u_kernel.cpp:93 qq[j] >= -112 && qq[j] <= 112: d=16 it=0 dim 0 qq=120 outside the +-112 clamp
-desc_fallback_sq4	KILLED	test_sq4u:test_sq4u.cpp:513	FAIL tests/test_sq4u.cpp:513 fbits(ref) == fbits(got): scenario 0: fallback distance 245.908 != sq4u reference 246.662 for node 215 (fallback used SQ4?)
-desc_sq4	KILLED	test_sq4u:test_sq4u.cpp:332	FAIL tests/test_sq4u.cpp:332 a == b: descent distance 230.379 != sq4u reference 226.483 for node 576 (descent used another quantizer?)
-dist_noqq2	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:59 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:59	FAIL tests/test_sq4u_kernel.cpp:59 sq4u::dist_from_S(Sk, qq2, step) >= 0.f: negative distance d=16 it=6
-finger_le0	KILLED	test_sq4u:test_sq4u.cpp:204	FAIL tests/test_sq4u.cpp:204 x.evals == 0 && x.beam == 0: finger gate == 0 (gate on): sq4u evals counted (23437 / beam 22467)
-flush_garbage	KILLED	test_sq4u:test_sq4u.cpp:196	FAIL tests/test_sq4u.cpp:196 recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03: sq4u recall 0.520 vs off 0.998 at ef=128
-fp_cached	KILLED	test_sq4u:test_sq4u.cpp:373	FAIL tests/test_sq4u.cpp:373 e.find("DISCARDED") == std::string::npos: after reorderForLocality: a valid sidecar was discarded on load ([fixHoleTombstones] tombstoned 0 zero-norm (hole) nodes
-fp_const	KILLED	test_sq4u:test_sq4u.cpp:277	FAIL tests/test_sq4u.cpp:277 e.find("PHANTOM-ACCEPTED") == std::string::npos: stale sidecar (different id order) accepted
-fp_head	KILLED	test_sq4u:test_sq4u.cpp:293	FAIL tests/test_sq4u.cpp:293 !accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }): stale: last row's SQ8 code changed, sidecar accepted
-fp_nocodes	KILLED	test_sq4u:test_sq4u.cpp:293	FAIL tests/test_sq4u.cpp:293 !accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }): stale: last row's SQ8 code changed, sidecar accepted
-fp_nomax	KILLED	test_sq4u:test_sq4u.cpp:296	FAIL tests/test_sq4u.cpp:296 !accepts([&](ArcFlareIndex& r) { r.sq8_max_[7] *= 1.01f; }): stale: one per-node SQ8 max changed, sidecar accepted
-fp_norm	KILLED	test_sq4u:test_sq4u.cpp:293	FAIL tests/test_sq4u.cpp:293 !accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }): stale: last row's SQ8 code changed, sidecar accepted
-fp_sizes	KILLED	test_sq4u:test_sq4u.cpp:277	FAIL tests/test_sq4u.cpp:277 e.find("PHANTOM-ACCEPTED") == std::string::npos: stale sidecar (different id order) accepted
-insert_stale_lo	KILLED	test_sq4u:test_sq4u.cpp:593	FAIL tests/test_sq4u.cpp:593 std::abs(g - w) <= 1: insert: new node 600 dim 0 code 0 vs 5
-ins_noenc	KILLED	test_sq4u:test_sq4u.cpp:593	FAIL tests/test_sq4u.cpp:593 std::abs(g - w) <= 1: insert: new node 600 dim 0 code 0 vs 5
-ins_nogrow	KILLED	test_sq4u:rc=134	(rc=134, no FAIL line: timeout: 監視しているコマンドがコアダンプしました)
-kern_acc1_drop	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:55	FAIL tests/test_sq4u_kernel.cpp:55 Sr == Sk: d=128 it=1 S_ref=18720 S_kernel=9843
-kern_swap	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:55 test_sq4u:test_sq4u.cpp:196	FAIL tests/test_sq4u_kernel.cpp:55 Sr == Sk: d=64 it=1 S_ref=3119 S_kernel=732
-kern_tail_swap	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:55	FAIL tests/test_sq4u_kernel.cpp:55 Sr == Sk: d=16 it=1 S_ref=1667 S_kernel=1958
-load_nofp	KILLED	test_sq4u:test_sq4u.cpp:237	FAIL tests/test_sq4u.cpp:237 e.find("PHANTOM-ACCEPTED") == std::string::npos: fingerprint (u64 at 28): bad sidecar accepted
-load_nostride	KILLED	test_sq4u:test_sq4u.cpp:237	FAIL tests/test_sq4u.cpp:237 e.find("PHANTOM-ACCEPTED") == std::string::npos: stride mismatch, consistent length: bad sidecar accepted
-load_notrail	KILLED	test_sq4u:test_sq4u.cpp:237	FAIL tests/test_sq4u.cpp:237 e.find("PHANTOM-ACCEPTED") == std::string::npos: trailing bytes: bad sidecar accepted
-lock_pre	KILLED	test_sq4u:test_sq4u.cpp:411	FAIL tests/test_sq4u.cpp:411 ctx.stats.sq4u_evals == 0: search used the sq4u path on a store cleared while it waited for the lock (evals=603)
-no_delete	KILLED	test_sq4u:test_sq4u.cpp:267	FAIL tests/test_sq4u.cpp:267 access(sec.c_str(), F_OK) != 0: save without a store left the stale mt_sq4u.bin in place
-no_finger_excl	KILLED	test_sq4u:test_sq4u.cpp:204	FAIL tests/test_sq4u.cpp:204 x.evals == 0 && x.beam == 0: finger gate: sq4u evals counted (23437 / beam 22467)
-no_param	KILLED	test_sq4u:test_sq4u.cpp:178	FAIL tests/test_sq4u.cpp:178 b.evals == 0: flag off counted sq4u evals
-no_rpq_excl	KILLED	test_sq4u:test_sq4u.cpp:203	FAIL tests/test_sq4u.cpp:203 x.ids == y.ids: rpq filter: sq4u changed results of an ineligible config
+beam_both_sq4	KILLED	test_sq4u:test_sq4u.cpp:525	FAIL tests/test_sq4u.cpp:525 fbits(ref) == fbits(got): beam distance 240.772 != sq4u reference 241.914 for node 298 (beam used another quantizer?)
+beam_nomark	KILLED	test_sq4u:test_sq4u.cpp:188	FAIL tests/test_sq4u.cpp:188 on.evals > 0 && on.evals < qs.size() * ds.size() * 2: sq4u path not taken / too many evals (533336)
+beam_notomb	KILLED	test_sq4u:test_sq4u.cpp:403	FAIL tests/test_sq4u.cpp:403 on.tomb == 0: sq4u beam evaluated 5641 tombstoned nodes
+beam_off	KILLED	test_sq4u:test_sq4u.cpp:192	FAIL tests/test_sq4u.cpp:192 on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2: sq4u BEAM block not taken (beam evals 0 of 970 total)
+beam_sq4dist	KILLED	test_sq4u:test_sq4u.cpp:525	FAIL tests/test_sq4u.cpp:525 fbits(ref) == fbits(got): beam distance 240.772 != sq4u reference 241.914 for node 298 (beam used another quantizer?)
+bmt_flagonly	KILLED	test_sq4u:test_sq4u.cpp:646	FAIL tests/test_sq4u.cpp:646 !idx.hasSQ4U() && idx.sq4u_rec_.empty(): buildMultiTier left a stale sq4u store
+bmt_noclear	KILLED	test_sq4u:test_sq4u.cpp:272	FAIL tests/test_sq4u.cpp:272 !a.hasSQ4U(): buildMultiTier must invalidate
+build_nolock	KILLED	test_sq4u:test_sq4u.cpp:469	FAIL tests/test_sq4u.cpp:469 !finished.load(): buildSQ4U completed while a reader held the shared graph lock (no unique lock)
+build_sample64	KILLED	test_sq4u:test_sq4u.cpp:346	FAIL tests/test_sq4u.cpp:346 fbits(want.step) == fbits(idx.sq4u_step_): variant 0: step 0.352054 != 0.363163 trained on all 600 live rows
+build_untrained_lo	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:162 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:162	FAIL tests/test_sq4u_kernel.cpp:162 std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5: variant 0 dim 0: lo=2.68616, expected mean-7.5*step=2.51978 (per-dim offset)
+clamp127	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:95 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:95	FAIL tests/test_sq4u_kernel.cpp:95 qq[j] >= -112 && qq[j] <= 112: d=16 it=0 dim 0 qq=120 outside the +-112 clamp
+desc_fallback_sq4	KILLED	test_sq4u:test_sq4u.cpp:559	FAIL tests/test_sq4u.cpp:559 fbits(ref) == fbits(got): scenario 0: fallback distance 245.908 != sq4u reference 246.662 for node 215 (fallback used SQ4?)
+desc_sq4	KILLED	test_sq4u:test_sq4u.cpp:379	FAIL tests/test_sq4u.cpp:379 a == b: descent distance 230.379 != sq4u reference 226.483 for node 576 (descent used another quantizer?)
+dist_noqq2	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:61 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:61	FAIL tests/test_sq4u_kernel.cpp:61 sq4u::dist_from_S(Sk, qq2, step) >= 0.f: negative distance d=16 it=6
+enc_noclamp	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:129 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:129	FAIL tests/test_sq4u_kernel.cpp:129 std::fabs(back[j] - v) <= 0.5f * a.step * 1.0001f + 1e-6f: dim 43 err 0.089679 step 0.166508
+finger_le0	KILLED	test_sq4u:test_sq4u.cpp:207	FAIL tests/test_sq4u.cpp:207 x.evals == 0 && x.beam == 0: finger gate == 0 (gate on): sq4u evals counted (23437 / beam 22467)
+flush_drop_q	KILLED	test_sq4u:test_sq4u.cpp:199	FAIL tests/test_sq4u.cpp:199 recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03: sq4u recall 0.912 vs off 0.998 at ef=128
+flush_garbage	KILLED	test_sq4u:test_sq4u.cpp:199	FAIL tests/test_sq4u.cpp:199 recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03: sq4u recall 0.520 vs off 0.998 at ef=128
+fp_cached	KILLED	test_sq4u:test_sq4u.cpp:420	FAIL tests/test_sq4u.cpp:420 e.find("DISCARDED") == std::string::npos: after reorderForLocality: a valid sidecar was discarded on load ([fixHoleTombstones] tombstoned 0 zero-norm (hole) nodes
+fp_const	KILLED	test_sq4u:test_sq4u.cpp:284	FAIL tests/test_sq4u.cpp:284 e.find("PHANTOM-ACCEPTED") == std::string::npos: stale sidecar (different id order) accepted
+fp_head	KILLED	test_sq4u:test_sq4u.cpp:300	FAIL tests/test_sq4u.cpp:300 !accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }): stale: last row's SQ8 code changed, sidecar accepted
+fp_nocodes	KILLED	test_sq4u:test_sq4u.cpp:300	FAIL tests/test_sq4u.cpp:300 !accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }): stale: last row's SQ8 code changed, sidecar accepted
+fp_nomax	KILLED	test_sq4u:test_sq4u.cpp:303	FAIL tests/test_sq4u.cpp:303 !accepts([&](ArcFlareIndex& r) { r.sq8_max_[7] *= 1.01f; }): stale: one per-node SQ8 max changed, sidecar accepted
+fp_norm	KILLED	test_sq4u:test_sq4u.cpp:300	FAIL tests/test_sq4u.cpp:300 !accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }): stale: last row's SQ8 code changed, sidecar accepted
+fp_sizes	KILLED	test_sq4u:test_sq4u.cpp:284	FAIL tests/test_sq4u.cpp:284 e.find("PHANTOM-ACCEPTED") == std::string::npos: stale sidecar (different id order) accepted
+insert_stale_lo	KILLED	test_sq4u:test_sq4u.cpp:639	FAIL tests/test_sq4u.cpp:639 std::abs(g - w) <= 1: insert: new node 600 dim 0 code 0 vs 5
+insert_step2	KILLED	test_sq4u:test_sq4u.cpp:639	FAIL tests/test_sq4u.cpp:639 std::abs(g - w) <= 1: insert: new node 600 dim 0 code 2 vs 5
+ins_noenc	KILLED	test_sq4u:test_sq4u.cpp:639	FAIL tests/test_sq4u.cpp:639 std::abs(g - w) <= 1: insert: new node 600 dim 0 code 0 vs 5
+ins_nogrow	KILLED	test_sq4u:rc=139	(rc=139, no FAIL line: [buildSQ4Utimeout: 監視しているコマンドがコアダンプしました)
+kern_acc1_drop	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:57	FAIL tests/test_sq4u_kernel.cpp:57 Sr == Sk: d=128 it=1 S_ref=18720 S_kernel=9843
+kern_swap	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:57 test_sq4u:test_sq4u.cpp:199	FAIL tests/test_sq4u_kernel.cpp:57 Sr == Sk: d=64 it=1 S_ref=3119 S_kernel=732
+kern_tail_swap	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:57	FAIL tests/test_sq4u_kernel.cpp:57 Sr == Sk: d=16 it=1 S_ref=1667 S_kernel=1958
+load_noclear0	KILLED	test_sq4u:test_sq4u.cpp:319	FAIL tests/test_sq4u.cpp:319 !a.hasSQ4U() && a.sq4u_rec_.empty() && a.sq4u_lo_.empty(): loadMultiTier kept the previous sq4u store (no sidecar in the dir)
+load_nofp	KILLED	test_sq4u:test_sq4u.cpp:240	FAIL tests/test_sq4u.cpp:240 e.find("PHANTOM-ACCEPTED") == std::string::npos: fingerprint (u64 at 28): bad sidecar accepted
+load_nostep	KILLED	test_sq4u:test_sq4u.cpp:240	FAIL tests/test_sq4u.cpp:240 e.find("PHANTOM-ACCEPTED") == std::string::npos: corrupt step 0.000000: bad sidecar accepted
+load_nostride	KILLED	test_sq4u:test_sq4u.cpp:240	FAIL tests/test_sq4u.cpp:240 e.find("PHANTOM-ACCEPTED") == std::string::npos: stride mismatch, consistent length: bad sidecar accepted
+load_notrail	KILLED	test_sq4u:test_sq4u.cpp:240	FAIL tests/test_sq4u.cpp:240 e.find("PHANTOM-ACCEPTED") == std::string::npos: trailing bytes: bad sidecar accepted
+lock_pre	KILLED	test_sq4u:test_sq4u.cpp:458	FAIL tests/test_sq4u.cpp:458 ctx.stats.sq4u_evals == 0: search used the sq4u path on a store cleared while it waited for the lock (evals=603)
+no_delete	KILLED	test_sq4u:test_sq4u.cpp:274	FAIL tests/test_sq4u.cpp:274 access(sec.c_str(), F_OK) != 0: save without a store left the stale mt_sq4u.bin in place
+no_finger_excl	KILLED	test_sq4u:test_sq4u.cpp:207	FAIL tests/test_sq4u.cpp:207 x.evals == 0 && x.beam == 0: finger gate: sq4u evals counted (23437 / beam 22467)
+no_param	KILLED	test_sq4u:test_sq4u.cpp:181	FAIL tests/test_sq4u.cpp:181 b.evals == 0: flag off counted sq4u evals
+no_rpq_excl	KILLED	test_sq4u:test_sq4u.cpp:206	FAIL tests/test_sq4u.cpp:206 x.ids == y.ids: rpq filter: sq4u changed results of an ineligible config
+no_seed_req	KILLED	test_sq4u:test_sq4u.cpp:207	FAIL tests/test_sq4u.cpp:207 x.evals == 0 && x.beam == 0: hnsw_seed off: sq4u evals counted (19853 / beam 19853)
 no_store_check	KILLED	test_sq4u:rc=139	(rc=139, no FAIL line: timeout: 監視しているコマンドがコアダンプしました)
-pf2hop_off	KILLED	test_sq4u:test_sq4u.cpp:538	FAIL tests/test_sq4u.cpp:538 on.visits > 0: sq4u + pf2hop issued no pf2hop hops (pf2hop branch missing from the sq4u block)
+pf2hop_off	KILLED	test_sq4u:test_sq4u.cpp:584	FAIL tests/test_sq4u.cpp:584 on.visits > 0: sq4u + pf2hop issued no pf2hop hops (pf2hop branch missing from the sq4u block)
+prep_trunc	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:232 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:232	FAIL tests/test_sq4u_kernel.cpp:232 (int)qq[j] == want: lo=0 step=2 t=-111.5: qq=-112, want -111
 PRISTINE	SURVIVED	-	-
-q_halfdim	KILLED	test_sq4u:test_sq4u.cpp:196	FAIL tests/test_sq4u.cpp:196 recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03: sq4u recall 0.762 vs off 0.998 at ef=128
-reg_drop	KILLED	test_sq4u:test_sq4u.cpp:568	FAIL tests/test_sq4u.cpp:568 idx.hasSQ4U() && idx.sq4u_rec_.size() == idx.nodeCount() * (size_t)idx.sq4u_stride_: rebuild: store size 38400
+qbuf_short	KILLED	test_sq4u:rc=134	(rc=134, no FAIL line: timeout: 監視しているコマンドがコアダンプしました)
+q_halfdim	KILLED	test_sq4u:test_sq4u.cpp:199	FAIL tests/test_sq4u.cpp:199 recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03: sq4u recall 0.762 vs off 0.998 at ef=128
+reg_drop	KILLED	test_sq4u:test_sq4u.cpp:614	FAIL tests/test_sq4u.cpp:614 idx.hasSQ4U() && idx.sq4u_rec_.size() == idx.nodeCount() * (size_t)idx.sq4u_stride_: rebuild: store size 38400
 save_hdr_n	SURVIVED	-	-
-save_swap_de_st	KILLED	test_sq4u:test_sq4u.cpp:225	FAIL tests/test_sq4u.cpp:225 a.hasSQ4U(): sidecar not loaded
-stride_plus16	KILLED	test_sq4u:test_sq4u.cpp:150	FAIL tests/test_sq4u.cpp:150 idx.sq4u_stride_ == sq4u::stride_for(idx.d_eff_): stride 80
-tail_skip	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:55	FAIL tests/test_sq4u_kernel.cpp:55 Sr == Sk: d=16 it=1 S_ref=1667 S_kernel=0
-tail_sq4	KILLED	test_sq4u:test_sq4u.cpp:479	FAIL tests/test_sq4u.cpp:479 fbits(ref) == fbits(got): beam distance 337.888 != sq4u reference 334.894 for node 587 (beam used another quantizer?)
+save_swap_de_st	KILLED	test_sq4u:test_sq4u.cpp:228	FAIL tests/test_sq4u.cpp:228 a.hasSQ4U(): sidecar not loaded
+scalar_swap	KILLED	test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:57	FAIL tests/test_sq4u_kernel.cpp:57 Sr == Sk: d=16 it=1 S_ref=1667 S_kernel=1958
+scalar_w32	KILLED	test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:57	FAIL tests/test_sq4u_kernel.cpp:57 Sr == Sk: d=16 it=1 S_ref=1667 S_kernel=1094
+seed_insert_sq4	SURVIVED	-	-
+stride_plus16	KILLED	test_sq4u:test_sq4u.cpp:153	FAIL tests/test_sq4u.cpp:153 idx.sq4u_stride_ == sq4u::stride_for(idx.d_eff_): stride 80
+tail_drop_rem	KILLED	test_sq4u:test_sq4u.cpp:199	FAIL tests/test_sq4u.cpp:199 recall(on.ids, qs, ds) >= 0.88 && recall(on.ids, qs, ds) >= recall(off.ids, qs, ds) - 0.03: sq4u recall 0.938 vs off 0.998 at ef=128
+tail_skip	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:57	FAIL tests/test_sq4u_kernel.cpp:57 Sr == Sk: d=16 it=1 S_ref=1667 S_kernel=0
+tail_sq4	KILLED	test_sq4u:test_sq4u.cpp:525	FAIL tests/test_sq4u.cpp:525 fbits(ref) == fbits(got): beam distance 337.888 != sq4u reference 334.894 for node 587 (beam used another quantizer?)
 tomb_count_side	SURVIVED	-	-
-train_lo_mean	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:130 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:130	FAIL tests/test_sq4u_kernel.cpp:130 unclamped > 200 * d * 8 / 10: most values should be inside the learned box (12782)
-train_lo_zero	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:160 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:160	FAIL tests/test_sq4u_kernel.cpp:160 std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5: variant 0 dim 0: lo=0, expected mean-7.5*step=2.51978 (per-dim offset)
-train_step_x4	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:160 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:160	FAIL tests/test_sq4u_kernel.cpp:160 std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5: variant 0 dim 0: lo=2.51978, expected mean-7.5*step=-4.9671 (per-dim offset)
-train_worst	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:169 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:169	FAIL tests/test_sq4u_kernel.cpp:169 mine <= m * (1.0 + 1e-6): variant 0: trained step 1.0648 has MSE 12124.6 > candidate clip 2 (step 0.2662) MSE 2152.57
+train_lo_mean	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:132 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:132	FAIL tests/test_sq4u_kernel.cpp:132 unclamped > 200 * d * 8 / 10: most values should be inside the learned box (12782)
+train_lo_zero	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:162 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:162	FAIL tests/test_sq4u_kernel.cpp:162 std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5: variant 0 dim 0: lo=0, expected mean-7.5*step=2.51978 (per-dim offset)
+train_step_x4	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:162 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:162	FAIL tests/test_sq4u_kernel.cpp:162 std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5: variant 0 dim 0: lo=2.51978, expected mean-7.5*step=-4.9671 (per-dim offset)
+train_worst	KILLED	test_sq4u_kernel:test_sq4u_kernel.cpp:171 test_sq4u_kernel_scalar:test_sq4u_kernel.cpp:171	FAIL tests/test_sq4u_kernel.cpp:171 mine <= m * (1.0 + 1e-6): variant 0: trained step 1.0648 has MSE 12124.6 > candidate clip 2 (step 0.2662) MSE 2152.57

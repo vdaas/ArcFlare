@@ -7,5 +7,5 @@
 249	3	src/Index.cpp
 17	2	tests/CMakeLists.txt
 251	0	tests/bench_sq4u_gates.cpp
-641	0	tests/test_sq4u.cpp
-254	0	tests/test_sq4u_kernel.cpp
+688	0	tests/test_sq4u.cpp
+296	0	tests/test_sq4u_kernel.cpp

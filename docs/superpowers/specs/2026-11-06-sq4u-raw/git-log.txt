@@ -1,6 +1,8 @@
-9c1ddc6 G test(sq4u): reject a length-consistent sidecar with another stride (load_nostride)
-7b47e04 G fix(sq4u): sq4u_trace test hook makes beam distances observable; scalar kernel ctest
-8763e56 G test(sq4u): RED for beam quantizer; tests for trained values, fallback, pf2hop, fingerprint, persist
+c3a16f5 G test(sq4u): prep_trunc, load_nostep, build_sample64, load_noclear0 (round-4 survivors)
+7908f9f G docs(spec): sq4u attempt 4 (c17 corrected, mutant table 46/48 killed, scalar ctest)
+efd18d4 G test(sq4u): reject a length-consistent sidecar with another stride (load_nostride)
+2cad321 G fix(sq4u): sq4u_trace test hook makes beam distances observable; scalar kernel ctest
+988c429 G test(sq4u): RED for beam quantizer; tests for trained values, fallback, pf2hop, fingerprint, persist
 8d836ce G docs(spec): sq4u attempt 3 (mutant kill table, default-config ctest, recompute fixes)
 af9d450 G fix(sq4u): observable descent quantizer and beam tombstones; ctest skip for test_sq4u
 1c8b47b G test(sq4u): RED for four surviving mutants (descent quantizer, beam tombstones, clamp, fingerprint cache)

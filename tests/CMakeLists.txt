@@ -102,6 +102,7 @@ if(HDF5_FOUND)
         bench_finger
         dyn_update_bench
         bench_set_index
+        bench_sq4u_gates
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${HDF5_SRC}.cpp")
             add_executable(${HDF5_SRC} "${HDF5_SRC}.cpp")

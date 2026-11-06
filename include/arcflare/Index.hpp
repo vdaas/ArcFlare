@@ -41,6 +41,7 @@
 #include "arcflare/KMeansCentering.hpp"
 #include "arcflare/PCAProjector.hpp"
 #include "arcflare/AsymDist.hpp"
+#include "arcflare/Sq4u.hpp"
 #include "arcflare/RoutingPQ.hpp"
 #include "arcflare/SearchContext.hpp"
 #include "arcflare/MetricType.hpp"
@@ -279,6 +280,11 @@ public:
     // Use after loadMultiTier() to add sq4.bin/sq2.bin to an existing index that
     // was built without AF_SQ4/AF_SQ2. Requires hasSQ8(). Faster than full rebuild.
     void buildSQ4SQ2Only();
+
+    // SQ4U (opt-in, see sq4u_rec_): train a global codebook on a deterministic <=100k live-row sample of xrot
+    // (recovered from the SQ8 store, so it also works on an existing index) and encode every live row.
+    // Takes the graph unique lock. Throws if SQ8 is absent. buildMultiTier() invalidates the result.
+    void buildSQ4U();
 
     // Persist all multi-tier state to dir/ as mt_*.bin files.
     // Must be called after buildMultiTier(); may be called after reorderForLocality().
@@ -719,6 +725,27 @@ private:
     std::vector<float>   rabitq_x0_;
 
     HnswUpper            hnsw_upper_;   // B1 optional seeding hierarchy (empty = absent)
+
+    // SQ4U (D6/B2 stage 2, opt-in; see Sq4u.hpp): meta-less global-scale SQ4, sq4u_stride_ B/record (sift: 64 = one
+    // line). Own stride (not sq4_stride_): sq4.bin loading can drop the sq4 store while this one stays valid.
+    // Registered in AF_INDEX_PER_NODE_STORES, so rebuild()/reorderForLocality()/insert follow it. Invalidated by
+    // buildMultiTier() (codebook was trained on the previous encoding); persisted as the optional mt_sq4u.bin.
+    // Never built automatically on load.
+    bool                 has_sq4u_ = false;
+    int                  sq4u_stride_ = 0;
+    float                sq4u_step_ = 0.f;
+    std::vector<float>   sq4u_lo_;
+    std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4u_rec_;
+    bool hasSQ4U() const { return has_sq4u_ && sq4u_stride_ > 0 && !sq4u_rec_.empty(); }
+    const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
+    void clearSQ4U() { has_sq4u_ = false; sq4u_stride_ = 0; sq4u_step_ = 0.f; sq4u_lo_.clear(); sq4u_rec_.clear(); }
+    float sq4uDist1(uint32_t id, const int8_t* qperm, int32_t qq2) const {
+        return sq4u::dist_from_S(sq4u::S_kernel(sq4uAt(id), qperm, sq4u_stride_), qq2, sq4u_step_);
+    }
+    // Per-id kernel over n ids (the kernel is not batched across ids; the loop lets the CPU overlap the records).
+    void sq4uDistN(const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
+        for (int k = 0; k < n; ++k) out[k] = sq4uDist1(ids[k], qperm, qq2);
+    }
 
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
     // requires a residual-trained codebook. Called after buildMultiTier and loadMultiTier.

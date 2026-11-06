@@ -41,6 +41,7 @@
       - solo 1T: 4 帯 (recall 0.90/0.95/0.97/0.99) 中 3 帯以上で等 recall QPS +7% 以上。主比較は pf2hop on 同士 (`hs_pf2` vs `hs_u_pf2`)。
       - contended (`--contend=30`): +5% 必須。測り方は対にした測定 — solo sweep から帯ごとに recall が一致する ef 対 (ef_cur(b), ef_u(b)) を決め、contended でその対を同一 core・交互に帯ごと 10 対 (計 40 対) 走らせ、対ごとの QPS 比を取る。合格 = 40 対 pool の比の中央値 ≥ 1.05 かつ各帯の中央値 ≥ 1.00。比較は pf2hop off 同士 (`hs` vs `hs_u`)。測定前に pf2hop の既存 raw を off-vs-off に割って同ルールの偶然合格率を較正する。
       - kill: G0 = sift 標本で recall@64 が現行 SQ4 比 0.01 超悪化 (data のみ / data+query 丸めの 2 系統で原因切り分け)、G1 = kernel micro (先読み付き) 1.25× 未満。
+    - 段階 2 結果 (merge 2e2f887, T-sq4u): 採否条件を両方満たし採用 (opt-in `--sq4u=1`、既定 off、sidecar `mt_sq4u.bin` v4)。sift solo 等 recall hs_u_pf2/hs_pf2 = 1.396/1.360/1.327/1.269、contended 40 対 pooled median 1.6875 (帯 1.68/1.71/1.72/1.33)、fashion solo 1.12〜1.13 (退行なし)。contended の背景負荷は各 arm と同じ workload (ann-benchmarks `--parallelism` 同型)。angular・AVX-512 は未測定。
 
 ## 用語
 

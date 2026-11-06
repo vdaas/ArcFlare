@@ -53,6 +53,8 @@ using namespace qcbtest;
 
 static int g_fail = 0;
 static bool g_skipped_sq4 = false;
+// mt_sq4u.bin header bytes before lo[]: magic ver N d_eff stride step fp (+ payload hash since v3).
+static constexpr size_t SQ4U_HDR = 36;
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
 
 // beam-only counter (RED compiles before the field exists)
@@ -250,7 +252,7 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
     { std::string b = good; b[20] ^= 0x10; put(b); disabled("stride mismatch"); } // u32 stride at 20
     {   // Length-consistent sidecar with another stride (every record padded by 16 B): the stride check is the only thing
         // that rejects it (header 36 B = magic ver N d_eff stride step fp, then lo[d_eff], then N records).
-        const size_t N = ds.size(), st0 = (size_t)idx.sq4u_stride_, hdr = 36 + 4 * (size_t)idx.d_eff_;
+        const size_t N = ds.size(), st0 = (size_t)idx.sq4u_stride_, hdr = SQ4U_HDR + 4 * (size_t)idx.d_eff_;
         std::string b = good.substr(0, hdr); const uint32_t st1 = (uint32_t)st0 + 16; std::memcpy(&b[20], &st1, 4);
         for (size_t i = 0; i < N; ++i) { b += good.substr(hdr + i * st0, st0); b.append(16, '\0'); }
         put(b); disabled("stride mismatch, consistent length");
@@ -261,6 +263,19 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
         std::string b = good; std::memcpy(&b[24], &bad, 4); put(b); disabled(("corrupt step " + std::to_string(bad)).c_str());   // f32 step at 24
     }
     { std::string b = good; b[28] ^= 0x01; put(b); disabled("fingerprint (u64 at 28)"); }
+    {   // The SQ8 fingerprint binds the sidecar to the SQ8 content, not the sidecar's own bytes: lo[] and the records
+        // must be protected by their own payload hash (and lo[] must be finite).
+        const size_t D_ = (size_t)idx.d_eff_, st0 = (size_t)idx.sq4u_stride_, loOff = SQ4U_HDR, recOff = loOff + 4 * D_;
+        const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+        auto setLo = [&](size_t from, size_t cnt, float v) { std::string b = good; for (size_t i = from; i < from + cnt; ++i) std::memcpy(&b[loOff + 4 * i], &v, 4); return b; };
+        put(setLo(0, D_, nan));  disabled("lo all NaN");
+        put(setLo(0, 1, inf));   disabled("lo[0] = Inf");
+        put(setLo(0, 1, nan));   disabled("lo[0] = NaN");
+        put(setLo(0, D_, 1e30f)); disabled("lo all 1e30");
+        { std::string b = good; for (size_t i = 0; i < 200 && recOff + i * 7 < b.size(); ++i) b[recOff + i * 7] ^= 0xFF; put(b); disabled("200 flipped record bytes"); }
+        { std::string b = good; b[recOff + st0 * ds.size() - 1] ^= 0x01; put(b); disabled("last record byte flipped"); }
+        { std::string b = good; b[recOff] ^= 0x01; put(b); disabled("first record byte flipped"); }
+    }
     put(good);
 
     // Stale sidecar #1: save() of an index WITHOUT a store must not leave an old mt_sq4u.bin behind

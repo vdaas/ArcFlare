@@ -16,7 +16,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <shared_mutex>
+#include <thread>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -42,6 +46,9 @@ using namespace qcbtest;
 static int g_fail = 0;
 static bool g_skipped_sq4 = false;
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
+
+// beam-only counter (RED compiles before the field exists)
+template <class S> static uint64_t beamEvals(const S& s) { if constexpr (requires { s.sq4u_beam_evals; }) return s.sq4u_beam_evals; else return 0; }
 
 static void removeDir(const std::string& d) { std::error_code ec; std::filesystem::remove_all(d, ec); }
 static std::string tmpdir() { char t[] = "/tmp/af_sq4u_XXXXXX"; char* d = mkdtemp(t); return d ? std::string(d) : std::string(); }
@@ -70,7 +77,7 @@ static HnswUpper makeHierarchy(const std::vector<std::vector<float>>& ds, uint32
     return u;
 }
 
-struct Run { std::vector<uint32_t> ids; uint64_t evals = 0, visits = 0; };
+struct Run { std::vector<uint32_t> ids; uint64_t evals = 0, beam = 0, visits = 0; };
 static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& qs, bool seed, bool u,
                BeamMode bm = BeamMode::SQ4, int ef = 64, float finger = -1.f, int rpqk = 0) {
     Run r; SearchParameters p; p.k = 10; p.ef = ef; p.beam_mode = bm; p.hnsw_seed = seed; p.sq4u = u;
@@ -79,6 +86,7 @@ static Run run(const ArcFlareIndex& idx, const std::vector<std::vector<float>>& 
     for (const auto& q : qs) {
         auto res = idx.search(q, p, ctx);
         r.evals += ctx.stats.sq4u_evals;
+        r.beam += beamEvals(ctx.stats);
         r.visits += ctx.stats.visits;
         for (int j = 0; j < 10; ++j) {
             uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
@@ -160,6 +168,11 @@ static void testSearch(const std::vector<std::vector<float>>& ds, const std::vec
     const Run on = run(idx, qs, true, true, BeamMode::SQ4, 128);
     const Run off = run(idx, qs, true, false, BeamMode::SQ4, 128);
     CHECK(on.evals > 0 && on.evals < qs.size() * ds.size() * 2, "sq4u path not taken / too many evals (%llu)", (unsigned long long)on.evals);
+    // The beam block must be what ran: descent alone satisfies evals>0 and a visits difference, so the beam has its own
+    // counter. Descent evals are ~170/query, beam evals thousands: the beam must dominate.
+    CHECK(on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2,
+          "sq4u BEAM block not taken (beam evals %llu of %llu total)", (unsigned long long)on.beam, (unsigned long long)on.evals);
+    CHECK(off.beam == 0, "flag off counted beam evals");
     // Returned distances are exact (implicit rerank), so ids can legitimately coincide on a small set; the beam's
     // traversal (pool order from a different quantizer) must still differ: compare expanded-node totals at a low ef.
     { const Run a = run(idx, qs, true, true, BeamMode::SQ4, 24), b = run(idx, qs, true, false, BeamMode::SQ4, 24);
@@ -172,7 +185,7 @@ static void testSearch(const std::vector<std::vector<float>>& ds, const std::vec
                          Cfg{"finger gate", true, BeamMode::SQ4, 1.0f, 0}, Cfg{"rpq filter", true, BeamMode::SQ4, -1.f, 8}}) {
         Run x = run(idx, qs, c.seed, true, c.bm, 64, c.finger, c.rpqk), y = run(idx, qs, c.seed, false, c.bm, 64, c.finger, c.rpqk);
         CHECK(x.ids == y.ids, "%s: sq4u changed results of an ineligible config", c.name);
-        CHECK(x.evals == 0, "%s: sq4u evals counted (%llu)", c.name, (unsigned long long)x.evals);
+        CHECK(x.evals == 0 && x.beam == 0, "%s: sq4u evals counted (%llu / beam %llu)", c.name, (unsigned long long)x.evals, (unsigned long long)x.beam);
     }
     // tombstoned nodes are never returned (descent + beam skip them).
     idx.remove(0); idx.remove(8);
@@ -217,8 +230,69 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
     { std::string b = good; b[16] ^= 0x01; put(b); disabled("d_eff mismatch"); }  // u32 d_eff at 16
     { std::string b = good; b[20] ^= 0x10; put(b); disabled("stride mismatch"); } // u32 stride at 20
     put(good + "x"); disabled("trailing bytes");
+    { std::string b = good; b[28] ^= 0x01; put(b); disabled("fingerprint (u64 at 28)"); }
     put(good);
+
+    // Stale sidecar #1: save() of an index WITHOUT a store must not leave an old mt_sq4u.bin behind
+    // (`arcflare build`: load -> buildMultiTier -> reorder -> save into the same dir).
+    {
+        auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+        CHECK(a.hasSQ4U(), "setup: store must load");
+        a.buildMultiTier();
+        CHECK(!a.hasSQ4U(), "buildMultiTier must invalidate");
+        a.save(dir + "/aqindex"); a.saveMultiTier(dir);
+        CHECK(access(sec.c_str(), F_OK) != 0, "save without a store left the stale mt_sq4u.bin in place");
+    }
+    // Stale sidecar #2: a sidecar that no longer matches the SQ8 store (reordered ids, same N/d_eff/stride) is rejected.
+    {
+        ArcFlareIndex r = build(ds, D);
+        r.reorderForLocality(ArcFlareIndex::ReorderMode::BFS);
+        r.save(dir + "/aqindex"); r.saveMultiTier(dir);     // no store => (b) removes any sidecar
+        put(good);                                          // plant the sidecar of the un-reordered index
+        const std::string e = capture_stderr([&] { auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+                                                    if (a.hasSQ4U()) std::fputs("PHANTOM-ACCEPTED\n", stderr); });
+        CHECK(e.find("PHANTOM-ACCEPTED") == std::string::npos, "stale sidecar (different id order) accepted");
+        CHECK(e.find("mt_sq4u.bin") != std::string::npos, "stale sidecar: no warning naming mt_sq4u.bin");
+    }
     removeDir(dir);
+}
+
+// ---------- U6: build/clear racing searches (sq4u_active must be decided under the graph lock) ----------
+static void testConcurrentBuild(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    // Deterministic form of the race: a search that already did its pre-lock work is blocked on the graph lock while
+    // the store is cleared under the unique lock. Deciding sq4u_active before the lock would then run the sq4u path on
+    // an empty store (evals > 0, distances from stale memory); deciding after the lock must fall back to SQ4.
+    {
+        SearchParameters p; p.k = 10; p.ef = 32; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
+        SearchContext ctx; std::vector<SearchResult> res;
+        std::unique_lock<std::shared_mutex> lk(idx.graph_->mutex());
+        std::thread t([&] { res = idx.search(qs[0], p, ctx); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));   // t is now blocked on the shared lock
+        idx.clearSQ4U();
+        lk.unlock(); t.join();
+        CHECK(ctx.stats.sq4u_evals == 0, "search used the sq4u path on a store cleared while it waited for the lock (evals=%llu)", (unsigned long long)ctx.stats.sq4u_evals);
+        CHECK(res.size() == 10, "search after concurrent clear returned %zu results", res.size());
+        idx.buildSQ4U();
+    }
+    std::atomic<bool> done{false}; std::atomic<int> bad{0}; std::atomic<uint64_t> n{0};
+    auto searcher = [&] {
+        SearchParameters p; p.k = 10; p.ef = 32; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
+        SearchContext ctx;
+        while (!done.load()) for (const auto& q : qs) { if (idx.search(q, p, ctx).size() != 10) ++bad; ++n; }
+    };
+    std::thread t1(searcher), t2(searcher);
+    for (int i = 0; i < 40; ++i) {
+        { std::unique_lock<std::shared_mutex> lk(idx.graph_->mutex()); idx.clearSQ4U(); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));   // searches run here with no store
+        idx.buildSQ4U();
+    }
+    done = true; t1.join(); t2.join();
+    CHECK(bad == 0, "%d searches returned a short result while the store was rebuilt", bad.load());
+    CHECK(n > 100, "stress test did not run searches (%llu)", (unsigned long long)n.load());
 }
 
 // ---------- U5 ----------
@@ -307,6 +381,7 @@ int main() {
     testBuild(ds, D);
     testPersistence(ds, qs, D);
     testRenumbering(ds, qs, D);
+    testConcurrentBuild(ds, qs, D);
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

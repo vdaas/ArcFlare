@@ -6,12 +6,15 @@
 //   K2  training is deterministic; encode->decode error <= step/2 (unclamped dims); diagnostics finite.
 //   K3  math equivalence: kernel distance == ||q' - x_hat||^2 up to the analytic query-rounding bound
 //       sum (s/4)(2|b_d| + s/4) (only the half-step query rounding differs) + float slack.
-//   K4  dispatcher: with __AVX2__ the kernel reports "avx2" (a scalar fallback would silently void timings).
+//   K4  dispatcher: with __AVX2__ the kernel reports "avx2" (a scalar fallback would silently void timings);
+//       built with AF_EXPECT_SCALAR_ISA (ctest test_sq4u_kernel_scalar, -mno-avx2) it must report "scalar".
+//   K6  trained lo / step values (per-dim offset, MSE-minimal clip); K7 recall floor of the trained codebook.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -127,6 +130,78 @@ static void testTrainEncode() {
     CHECK(unclamped > 200 * d * 8 / 10, "most values should be inside the learned box (%d)", unclamped);
 }
 
+// K6: the trained values themselves, on data whose per-dim means are far from 0 (SRHT output is near zero-mean, so
+// only large means distinguish a per-dim offset from lo = 0). Contract (Sq4u.hpp): lo_d = mean_d - 7.5 step, and step
+// is the sample-MSE minimum over the fixed clip grid {clip * sigma_pool / 7.5}.
+static double mseOf(const std::vector<float>& x, size_t n, int d, const sq4u::Codebook& cb) {
+    const int B = sq4u::stride_for(d);
+    std::vector<uint8_t> rec((size_t)B); std::vector<float> back((size_t)d);
+    double mse = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sq4u::encode(&x[i * d], cb, rec.data(), B); sq4u::decode(rec.data(), cb, d, back.data());
+        for (int j = 0; j < d; ++j) { const double e = (double)x[i * d + j] - back[j]; mse += e * e; }
+    }
+    return mse;
+}
+static void testTrainValues() {
+    const int d = 64; const size_t n = 2000;
+    for (int variant = 0; variant < 2; ++variant) {
+        std::mt19937 rng(100 + variant); std::normal_distribution<float> g(0.f, 1.f);
+        std::vector<float> x(n * d);
+        const float sig = variant ? 0.3f : 1.0f;
+        for (size_t i = 0; i < n; ++i) for (int j = 0; j < d; ++j) x[i * d + j] = (variant ? -20.f : 5.f) + 0.9f * (float)j + sig * g(rng);
+        const sq4u::Codebook cb = sq4u::train(x.data(), n, d);
+        std::vector<double> mean((size_t)d, 0.0); double pool = 0;
+        for (size_t i = 0; i < n; ++i) for (int j = 0; j < d; ++j) mean[j] += x[i * d + j] / (double)n;
+        for (size_t i = 0; i < n; ++i) for (int j = 0; j < d; ++j) { const double t = x[i * d + j] - mean[j]; pool += t * t; }
+        const double sigma = std::sqrt(pool / ((double)n * d));
+        for (int j = 0; j < d; ++j)
+            CHECK(std::fabs((double)cb.lo[j] - (mean[j] - 7.5 * (double)cb.step)) <= 1e-3 * (double)cb.step + 1e-5,
+                  "variant %d dim %d: lo=%g, expected mean-7.5*step=%g (per-dim offset)", variant, j, cb.lo[j], mean[j] - 7.5 * (double)cb.step);
+        const double mine = mseOf(x, n, d, cb);
+        bool on_grid = false; double worst = 0, bestc = -1;
+        for (double clip : {2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0}) {
+            sq4u::Codebook c; c.step = (float)(clip * sigma / 7.5); c.lo.resize((size_t)d);
+            for (int j = 0; j < d; ++j) c.lo[j] = (float)(mean[j] - 7.5 * (double)c.step);
+            const double m = mseOf(x, n, d, c);
+            on_grid = on_grid || std::fabs((double)cb.step - (double)c.step) <= 1e-6 * (double)c.step;
+            worst = std::max(worst, m); bestc = bestc < 0 ? m : std::min(bestc, m);
+            CHECK(mine <= m * (1.0 + 1e-6), "variant %d: trained step %g has MSE %g > candidate clip %g (step %g) MSE %g", variant, cb.step, mine, clip, c.step, m);
+        }
+        CHECK(on_grid, "variant %d: trained step %g is not on the clip grid", variant, cb.step);
+        CHECK(worst > 1.5 * bestc, "variant %d: clip grid MSEs do not differ (worst %g best %g): minimality check is vacuous", variant, worst, bestc);
+    }
+}
+
+// K7: quality floor of the trained codebook, through the real encode / prepare_query / kernel chain, on zero-mean
+// data (n=20000, d=128). Measured against brute force: recall10@64 is 1.000 for the shipped train(); lo=0 gives 0.49 and
+// step*4 gives 0.80 (those are what this guards against).
+static void testTrainRecall() {
+    const int d = 128, n = 20000, nq = 100; std::mt19937 rng(5); std::normal_distribution<float> g(0.f, 1.f);
+    std::vector<float> x((size_t)n * d), q((size_t)nq * d);
+    for (auto& v : x) v = g(rng);
+    for (auto& v : q) v = g(rng);
+    const int B = sq4u::stride_for(d);
+    const sq4u::Codebook cb = sq4u::train(x.data(), n, d);
+    std::vector<uint8_t> rec((size_t)n * B);
+    for (int i = 0; i < n; ++i) sq4u::encode(&x[(size_t)i * d], cb, &rec[(size_t)i * B], B);
+    std::vector<int8_t> qq(d), qp((size_t)2 * B); std::vector<float> ex(n), ap(n); std::vector<int> o(n), a(n);
+    double hit = 0;
+    for (int t = 0; t < nq; ++t) {
+        int32_t qq2 = 0; sq4u::prepare_query(&q[(size_t)t * d], d, cb.lo.data(), cb.step, B, qq.data(), qp.data(), &qq2);
+        for (int i = 0; i < n; ++i) {
+            float e = 0; for (int j = 0; j < d; ++j) { const float u = q[(size_t)t * d + j] - x[(size_t)i * d + j]; e += u * u; }
+            ex[i] = e; ap[i] = sq4u::dist_from_S(sq4u::S_kernel(&rec[(size_t)i * B], qp.data(), B), qq2, cb.step);
+        }
+        std::iota(o.begin(), o.end(), 0); std::iota(a.begin(), a.end(), 0);
+        std::partial_sort(o.begin(), o.begin() + 10, o.end(), [&](int i, int j) { return ex[i] < ex[j]; });
+        std::partial_sort(a.begin(), a.begin() + 64, a.end(), [&](int i, int j) { return ap[i] < ap[j]; });
+        for (int k = 0; k < 10; ++k) hit += std::find(a.begin(), a.begin() + 64, o[k]) != a.begin() + 64;
+    }
+    const double r = hit / (10.0 * nq);
+    CHECK(r >= 0.97, "sq4u recall10@64 = %.3f on zero-mean gaussian data (shipped codebook 1.000; lo=0 0.49, step*4 0.80)", r);
+}
+
 static void testMathEquivalence() {
     const int d = 128; const size_t n = 2000;
     std::mt19937 rng(11); std::normal_distribution<float> g(0.f, 1.f);
@@ -159,12 +234,17 @@ static void testDispatcher() {
 #else
     CHECK(std::strcmp(sq4u::kernel_isa(), "scalar") == 0, "kernel_isa()=%s", sq4u::kernel_isa());
 #endif
+#if defined(AF_EXPECT_SCALAR_ISA)
+    CHECK(std::strcmp(sq4u::kernel_isa(), "scalar") == 0, "AF_EXPECT_SCALAR_ISA but kernel_isa()=%s (-mno-avx2 not applied?)", sq4u::kernel_isa());
+#endif
 }
 
 int main() {
     testKernelExact();
     testClampBoundary();
     testTrainEncode();
+    testTrainValues();
+    testTrainRecall();
     testMathEquivalence();
     testDispatcher();
     if (g_fail) { std::printf("test_sq4u_kernel: %d failure(s)\n", g_fail); return 1; }

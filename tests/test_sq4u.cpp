@@ -9,6 +9,11 @@
 //   U4  sidecar mt_sq4u.bin: save/load round trip (bytes + search results); absent / truncated / bad magic /
 //       N / d_eff / stride mismatch => warning + store disabled, load still succeeds.
 //   U5  EVERY id-renumbering / store-mutating path (enumerated in the comment above testRenumbering).
+//   U10 the BEAM (flush + tail batches) ranks with the sq4u distance: every (id, distance) the sq4u beam evaluated is
+//       recomputed bit-for-bit (SearchContext::sq4u_trace test hook) and is distinguishable from the SQ4 distance.
+//   U11 descent fallback (all upper nodes tombstoned) uses the sq4u quantizer in both fallback loops.
+//   U12 pf2hop acts in the sq4u block (pf2hop_hops > 0) and is prefetch-only (results unchanged).
+//   U13 buildSQ4U takes the graph unique lock (deterministic: blocked while a reader holds the shared lock).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <atomic>
+#include <utility>
 #include <chrono>
 #include <functional>
 #include <shared_mutex>
@@ -52,6 +58,8 @@ template <class S> static uint64_t beamEvals(const S& s) { if constexpr (require
 // tombstoned ids the sq4u BEAM evaluated (must stay 0); descent end node + its distance (for the descent-quantizer check)
 template <class S> static uint64_t beamTomb(const S& s) { if constexpr (requires { s.sq4u_beam_tomb_evals; }) return s.sq4u_beam_tomb_evals; else return 0; }
 template <class S> static constexpr bool kHasTomb = requires(const S& s) { s.sq4u_beam_tomb_evals; };
+template <class C> static constexpr bool kHasTrace = requires(C& c) { c.sq4u_trace; };
+template <class C, class V> static void setTrace(C& c, V* v) { if constexpr (requires { c.sq4u_trace; }) c.sq4u_trace = v; }
 template <class S> static constexpr bool kHasSeedFields = requires(const S& s) { s.hnsw_seed_dist; s.hnsw_seed_id; };
 template <class S> static float seedDist(const S& s) { if constexpr (requires { s.hnsw_seed_dist; }) return s.hnsw_seed_dist; else return 0.f; }
 template <class S> static uint32_t seedId(const S& s) { if constexpr (requires { s.hnsw_seed_id; }) return s.hnsw_seed_id; else return 0u; }
@@ -189,7 +197,8 @@ static void testSearch(const std::vector<std::vector<float>>& ds, const std::vec
     // (d) inert when ineligible: result equals flag off, no sq4u evals.
     struct Cfg { const char* name; bool seed; BeamMode bm; float finger; int rpqk; };
     for (const Cfg& c : {Cfg{"hnsw_seed off", false, BeamMode::SQ4, -1.f, 0}, Cfg{"beam_mode=auto", true, BeamMode::Auto, -1.f, 0},
-                         Cfg{"finger gate", true, BeamMode::SQ4, 1.0f, 0}, Cfg{"rpq filter", true, BeamMode::SQ4, -1.f, 8}}) {
+                         Cfg{"finger gate", true, BeamMode::SQ4, 1.0f, 0},
+                         Cfg{"finger gate == 0 (gate on)", true, BeamMode::SQ4, 0.0f, 0}, Cfg{"rpq filter", true, BeamMode::SQ4, -1.f, 8}}) {
         Run x = run(idx, qs, c.seed, true, c.bm, 64, c.finger, c.rpqk), y = run(idx, qs, c.seed, false, c.bm, 64, c.finger, c.rpqk);
         CHECK(x.ids == y.ids, "%s: sq4u changed results of an ineligible config", c.name);
         CHECK(x.evals == 0 && x.beam == 0, "%s: sq4u evals counted (%llu / beam %llu)", c.name, (unsigned long long)x.evals, (unsigned long long)x.beam);
@@ -260,6 +269,30 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
                                                     if (a.hasSQ4U()) std::fputs("PHANTOM-ACCEPTED\n", stderr); });
         CHECK(e.find("PHANTOM-ACCEPTED") == std::string::npos, "stale sidecar (different id order) accepted");
         CHECK(e.find("mt_sq4u.bin") != std::string::npos, "stale sidecar: no warning naming mt_sq4u.bin");
+    }
+    // Stale sidecar #3: the fingerprint must cover EVERY SQ8 byte and every per-node max. Each variant keeps row 0's first
+    // 64 bytes (and N / d_eff / stride) intact, so a fingerprint over only the head of the code store cannot see it.
+    {
+        auto accepts = [&](const std::function<void(ArcFlareIndex&)>& mutate) {
+            ArcFlareIndex r = build(ds, D); mutate(r);
+            r.save(dir + "/aqindex"); r.saveMultiTier(dir);
+            put(good);
+            const std::string e = capture_stderr([&] { auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+                                                        if (a.hasSQ4U()) std::fputs("PHANTOM-ACCEPTED\n", stderr); });
+            return e.find("PHANTOM-ACCEPTED") != std::string::npos;
+        };
+        CHECK(accepts([](ArcFlareIndex&) {}), "setup: the sidecar of an identical SQ8 store must be accepted");
+        const size_t al = (size_t)idx.sq8_dim_align_;
+        CHECK(!accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() - 1) * al + 5] ^= 1; }), "stale: last row's SQ8 code changed, sidecar accepted");
+        CHECK(!accepts([&](ArcFlareIndex& r) { r.sq8_codes_[100] ^= 1; }), "stale: row 0 dim 100 (outside the first 64 B) changed, sidecar accepted");
+        CHECK(!accepts([&](ArcFlareIndex& r) { r.sq8_codes_[(ds.size() / 2) * al + 70] ^= 1; }), "stale: middle row's SQ8 code changed, sidecar accepted");
+        CHECK(!accepts([&](ArcFlareIndex& r) { r.sq8_max_[7] *= 1.01f; }), "stale: one per-node SQ8 max changed, sidecar accepted");
+        // A reorder that MOVES row 0 (swap rows 0 and N-1 of codes and max; all other bytes identical).
+        CHECK(!accepts([&](ArcFlareIndex& r) {
+                  const size_t last = ds.size() - 1;
+                  for (size_t j = 0; j < al; ++j) std::swap(r.sq8_codes_[j], r.sq8_codes_[last * al + j]);
+                  std::swap(r.sq8_max_[0], r.sq8_max_[last]); }),
+              "stale: rows 0 and N-1 swapped, sidecar accepted");
     }
     removeDir(dir);
 }
@@ -339,6 +372,16 @@ static void testSaveAfterMutation(const std::vector<std::vector<float>>& ds, int
     { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U(); for (uint32_t id : {3u, 5u, 7u, 64u, 100u}) idx.remove(id); idx.rebuild(); roundtrip(idx, "after remove + rebuild"); }
     { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U();
       auto nv = clusteredVecs(5, D, 777); for (const auto& v : nv) idx.insert(v); roundtrip(idx, "after insert x5"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U();
+      auto nv = clusteredVecs(5, D, 778); std::vector<float> flat; for (const auto& v : nv) flat.insert(flat.end(), v.begin(), v.end());
+      idx.insertBatch(flat.data(), (int)nv.size(), 1); roundtrip(idx, "after insertBatch x5"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U(); for (uint32_t id : {2u, 9u, 77u}) idx.remove(id); roundtrip(idx, "after remove (tombstones only)"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U();
+      std::vector<std::vector<uint32_t>> adj(idx.nodeCount());
+      for (size_t i = 0; i < adj.size(); ++i) for (uint32_t k = 1; k <= 8; ++k) adj[i].push_back((uint32_t)((i + k) % adj.size()));
+      idx.replaceGraphEdges(adj); roundtrip(idx, "after replaceGraphEdges");
+      idx.rebuildGraphBruteForce(16); roundtrip(idx, "after rebuildGraphBruteForce"); }
+    { ArcFlareIndex idx = build(ds, D); idx.buildSQ4U(); idx.buildSQ4SQ2Only(); roundtrip(idx, "after buildSQ4SQ2Only"); }
 }
 
 // ---------- U6: build/clear racing searches (sq4u_active must be decided under the graph lock) ----------
@@ -362,6 +405,17 @@ static void testConcurrentBuild(const std::vector<std::vector<float>>& ds, const
         CHECK(res.size() == 10, "search after concurrent clear returned %zu results", res.size());
         idx.buildSQ4U();
     }
+    // U13: buildSQ4U must take the graph UNIQUE lock: while a reader holds the shared lock it cannot complete.
+    {
+        ArcFlareIndex b = build(ds, D);
+        std::atomic<bool> finished{false};
+        std::shared_lock<std::shared_mutex> reader(b.graph_->mutex());
+        std::thread t([&] { b.buildSQ4U(); finished = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        CHECK(!finished.load(), "buildSQ4U completed while a reader held the shared graph lock (no unique lock)");
+        reader.unlock(); t.join();
+        CHECK(finished.load() && b.hasSQ4U(), "buildSQ4U did not complete after the reader released the lock");
+    }
     std::atomic<bool> done{false}; std::atomic<int> bad{0}; std::atomic<uint64_t> n{0};
     auto searcher = [&] {
         SearchParameters p; p.k = 10; p.ef = 32; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
@@ -377,6 +431,106 @@ static void testConcurrentBuild(const std::vector<std::vector<float>>& ds, const
     done = true; t1.join(); t2.join();
     CHECK(bad == 0, "%d searches returned a short result while the store was rebuilt", bad.load());
     CHECK(n > 100, "stress test did not run searches (%llu)", (unsigned long long)n.load());
+}
+
+// Shared by U10/U11: reference sq4u and SQ4 distances of one node for query q (same preparation as the search).
+struct QRef {
+    std::vector<int8_t> qperm; int32_t qq2 = 0; std::vector<int8_t> q8; float qmax = 0.f, qn = 0.f; int32_t qsum = 0;
+};
+static QRef prepRef(const ArcFlareIndex& idx, const std::vector<float>& q, int D) {
+    QRef r; const int stride = idx.sq4u_stride_;
+    std::vector<float> qrot((size_t)D); idx.srht_->apply(q.data(), qrot.data());
+    r.qperm.assign((size_t)2 * stride + D, 0);
+    sq4u::prepare_query(qrot.data(), D, idx.sq4u_lo_.data(), idx.sq4u_step_, stride, r.qperm.data() + 2 * stride, r.qperm.data(), &r.qq2);
+    r.q8.assign((size_t)idx.sq8_dim_align_, 0);
+    r.qmax = sq8_encode_sym(qrot.data(), r.q8.data(), D);
+    for (int d = 0; d < D; ++d) { r.qn += qrot[d] * qrot[d]; r.qsum += (int32_t)r.q8[d]; }
+    return r;
+}
+static uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+// ---------- U10: the beam ranks with the sq4u distance (flush AND tail batches) ----------
+static void testBeamQuantizer(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    CHECK(kHasTrace<SearchContext>, "SearchContext lacks sq4u_trace (beam distances not observable)");
+    {
+        SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
+        SearchContext ctx; std::vector<std::pair<uint32_t, float>> tr;
+        size_t n = 0, differ = 0;
+        for (const auto& q : qs) {
+            tr.clear(); setTrace(ctx, &tr);
+            (void)idx.search(q, p, ctx);
+            setTrace(ctx, static_cast<std::vector<std::pair<uint32_t, float>>*>(nullptr));
+            CHECK(tr.size() == ctx.stats.sq4u_beam_evals, "trace has %zu entries, beam evals %llu", tr.size(), (unsigned long long)ctx.stats.sq4u_beam_evals);
+            const QRef r = prepRef(idx, q, D);
+            for (const auto& [id, got] : tr) {
+                if (id >= ds.size()) { CHECK(false, "traced id %u", id); continue; }
+                const float ref = idx.sq4uDist1(id, r.qperm.data(), r.qq2);
+                CHECK(fbits(ref) == fbits(got), "beam distance %g != sq4u reference %g for node %u (beam used another quantizer?)", got, ref, id);
+                differ += fbits(idx.sq4Dist(id, r.q8.data(), r.qmax, r.qn, r.qsum)) != fbits(got); ++n;
+            }
+        }
+        CHECK(n > 10000, "only %zu beam evals traced", n);
+        CHECK(differ * 4 >= n * 3, "sq4u and SQ4 distances coincide for %zu/%zu beam evals: check is vacuous", n - differ, n);
+    }
+}
+
+// ---------- U11: descent fallback quantizer ----------
+// Every upper-hierarchy node is tombstoned (levels are multiples of 8), so descend() finds nothing and the code falls back
+// to (a) the best live global entry point, then (b) the first live id when no entry point is live.
+static void testDescentFallback(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    for (uint32_t id = 0; id < ds.size(); id += 8) idx.remove(id);
+    bool live_ep = false; for (uint32_t ep : idx.entry_points_) live_ep = live_ep || (ep % 8 != 0);
+    CHECK(live_ep, "setup: no live entry point (fallback loop (a) would not run)");
+    CHECK(kHasSeedFields<SearchStats>, "SearchStats lacks hnsw_seed_dist/hnsw_seed_id");
+    for (int scenario = 0; scenario < 2; ++scenario) {
+        if (scenario == 1) idx.entry_points_.clear();
+        SearchParameters p; p.k = 10; p.ef = 32; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
+        SearchContext ctx; size_t n = 0, differ = 0;
+        for (const auto& q : qs) {
+            (void)idx.search(q, p, ctx);
+            const uint32_t id = seedId(ctx.stats);
+            CHECK(id < ds.size() && id % 8 != 0, "scenario %d: seed %u is not from the fallback", scenario, id);
+            if (id >= ds.size()) continue;
+            if (scenario == 1) CHECK(id == 1, "scenario %d: first live id expected, got %u", scenario, id);
+            else CHECK(std::find(idx.entry_points_.begin(), idx.entry_points_.end(), id) != idx.entry_points_.end(), "scenario 0: seed %u is not an entry point", id);
+            const QRef r = prepRef(idx, q, D);
+            const float ref = idx.sq4uDist1(id, r.qperm.data(), r.qq2), got = seedDist(ctx.stats);
+            CHECK(fbits(ref) == fbits(got), "scenario %d: fallback distance %g != sq4u reference %g for node %u (fallback used SQ4?)", scenario, got, ref, id);
+            differ += fbits(idx.sq4Dist(id, r.q8.data(), r.qmax, r.qn, r.qsum)) != fbits(got); ++n;
+        }
+        CHECK(differ * 4 >= n * 3, "scenario %d: sq4u and SQ4 distances coincide for %zu/%zu queries: vacuous", scenario, n - differ, n);
+    }
+}
+
+// ---------- U12: pf2hop in the sq4u block ----------
+static void testPf2hop(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U();
+    auto go = [&](bool pf) {
+        SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true; p.pf2hop = pf;
+        SearchContext ctx; Run r;
+        for (const auto& q : qs) {
+            auto res = idx.search(q, p, ctx);
+            r.visits += ctx.stats.pf2hop_hops; r.beam += ctx.stats.sq4u_beam_evals;
+            for (int j = 0; j < 10; ++j) { r.ids.push_back(j < (int)res.size() ? res[j].id : 0xFFFFFFFFu); r.ids.push_back(j < (int)res.size() ? fbits(res[j].distance) : 0u); }
+        }
+        return r;
+    };
+    const Run on = go(true), off = go(false);
+    CHECK(on.beam > 0, "sq4u beam did not run");
+    CHECK(on.visits > 0, "sq4u + pf2hop issued no pf2hop hops (pf2hop branch missing from the sq4u block)");
+    CHECK(off.visits == 0, "pf2hop off counted %llu hops", (unsigned long long)off.visits);
+    CHECK(on.ids == off.ids, "pf2hop changed results (it must be prefetch only)");
 }
 
 // ---------- U5 ----------
@@ -469,6 +623,9 @@ int main() {
     testDescentQuantizer(ds, qs, D);
     testBeamTombstones(ds, qs, D);
     testSaveAfterMutation(ds, D);
+    testBeamQuantizer(ds, qs, D);
+    testDescentFallback(ds, qs, D);
+    testPf2hop(ds, qs, D);
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

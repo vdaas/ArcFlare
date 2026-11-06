@@ -1,0 +1,70 @@
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: step x4.000000: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: step x4.000000: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: step x0.250000: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: step x0.250000: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: step x1000000.000000: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: step x1000000.000000: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 0: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 0: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 1: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 1: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 2: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 2: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 3: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 3: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 4: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 4: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 5: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 5: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 6: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 6: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 24 bit 7: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 24 bit 7: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 0: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 0: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 1: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 1: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 2: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 2: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 3: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 3: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 4: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 4: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 5: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 5: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 6: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 6: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 25 bit 7: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 25 bit 7: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 0: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 0: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 1: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 1: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 2: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 2: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 3: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 3: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 4: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 4: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 5: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 5: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 6: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 6: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 26 bit 7: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 26 bit 7: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 0: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 0: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 1: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 1: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 2: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 2: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 3: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 3: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 4: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 4: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 5: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 5: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:257 e.find("PHANTOM-ACCEPTED") == std::string::npos: hdr byte 27 bit 6: bad sidecar accepted
+FAIL tests/test_sq4u.cpp:258 e.find("mt_sq4u.bin") != std::string::npos: hdr byte 27 bit 6: no warning naming mt_sq4u.bin
+FAIL tests/test_sq4u.cpp:322 b == good: forge self-check: re-implemented hash != stored hash
+test_sq4u: 69 failure(s)

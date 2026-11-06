@@ -214,6 +214,18 @@ static void testSearch(const std::vector<std::vector<float>>& ds, const std::vec
     for (size_t i = 0; i < rm.ids.size(); i += 2) CHECK(rm.ids[i] != 0 && rm.ids[i] != 8, "tombstoned id returned");
 }
 
+// Independent re-implementation of the documented v3 payload hash (lo[nlo] then records, hash at byte 36): lets a test
+// build a corrupt sidecar whose hash is VALID, so that only the check under test can reject it.
+static std::string forgePayloadHash(std::string b, size_t nlo) {
+    const size_t loOff = SQ4U_HDR, recOff = loOff + 4 * nlo;
+    uint64_t h = 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)nlo << 32) ^ (uint64_t)(b.size() - recOff);
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; };
+    uint64_t v;
+    for (size_t i = 0; i < nlo; ++i) { v = 0; std::memcpy(&v, &b[loOff + 4 * i], 4); mix(v); }
+    for (size_t i = 0; i + 8 <= b.size() - recOff; i += 8) { std::memcpy(&v, &b[recOff + i], 8); mix(v); }
+    std::memcpy(&b[36], &h, 8); return b;
+}
+
 // ---------- U4 ----------
 static void testPersistence(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
     ArcFlareIndex idx = build(ds, D);
@@ -255,7 +267,7 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
         const size_t N = ds.size(), st0 = (size_t)idx.sq4u_stride_, hdr = SQ4U_HDR + 4 * (size_t)idx.d_eff_;
         std::string b = good.substr(0, hdr); const uint32_t st1 = (uint32_t)st0 + 16; std::memcpy(&b[20], &st1, 4);
         for (size_t i = 0; i < N; ++i) { b += good.substr(hdr + i * st0, st0); b.append(16, '\0'); }
-        put(b); disabled("stride mismatch, consistent length");
+        put(forgePayloadHash(b, (size_t)idx.d_eff_)); disabled("stride mismatch, consistent length");
     }
     put(good + "x"); disabled("trailing bytes");
     // The step is not covered by the fingerprint: a corrupt step (0, negative, NaN, Inf) must be rejected by its own check.
@@ -280,16 +292,7 @@ static void testPersistence(const std::vector<std::vector<float>>& ds, const std
         { std::string b = good; b[recOff + st0 * ds.size() - 1] ^= 0x01; put(b); disabled("last record byte flipped"); }
         { std::string b = good; b[recOff] ^= 0x01; put(b); disabled("first record byte flipped"); }
         // Forged payload hash (independent re-implementation of the documented v3 hash): only the finite-lo[] check can reject.
-        auto forge = [&](std::string b) {
-            uint64_t h = 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)D_ << 32) ^ (uint64_t)(b.size() - recOff);
-            auto run = [&](size_t off, size_t n) {
-                size_t i = 0; uint64_t v;
-                for (; i + 8 <= n; i += 8) { std::memcpy(&v, &b[off + i], 8); h ^= v; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
-                if (i < n) { v = 0; std::memcpy(&v, &b[off + i], n - i); h ^= v ^ ((uint64_t)(n - i) << 56); h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
-            };
-            run(loOff, 4 * D_); run(recOff, b.size() - recOff);
-            std::memcpy(&b[36], &h, 8); return b;
-        };
+        auto forge = [&](std::string b) { return forgePayloadHash(std::move(b), D_); };
         { std::string b = forge(good); put(b); CHECK(b == good, "forge self-check: re-implemented hash != stored hash"); }
         put(forge(setLo(0, 1, nan))); disabled("lo[0] NaN, valid hash");
         put(forge(setLo(D_ - 1, 1, inf))); disabled("lo[last] Inf, valid hash");

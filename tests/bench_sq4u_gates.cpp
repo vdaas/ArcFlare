@@ -49,6 +49,16 @@ static int g0(int argc, char** argv) {
     idx.buildSQ4U();   // in memory only: nothing is saved
     const int D = idx.d_eff_, Draw = idx.prop_.dimension;
     const size_t N = idx.graph_->size();
+    {   // cost of the sidecar fingerprint (paid at every sidecar load and save): hash of the whole SQ8 store
+        std::vector<double> ms; uint64_t h = 0;
+        for (int r = 0; r < 5; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            h ^= idx.sq8Fingerprint();
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::printf("g0: sq8Fingerprint over %zu bytes: median %.1f ms (n=5, xor=%llx)\n",
+                    idx.sq8_codes_.size() + idx.sq8_max_.size() * sizeof(float), median(ms), (unsigned long long)h);
+    }
     H5FloatDataset test = h5_read_float(argv[3], "test");
     const int nq = std::min(nq_req, test.n_rows);
 

@@ -244,10 +244,10 @@ inline int run_bench(int argc, char** argv) {
     // context over the first queries; a zero here means the run measures the default SQ4 path and must be discarded.
     if (params.sq4u) {
         ArcFlare::SearchContext probe;
-        uint64_t ev = 0; const int np = std::min(100, nq);
-        for (int qi = 0; qi < np; ++qi) { idx.search(queries[qi], params, probe); ev += probe.stats.sq4u_evals; }
-        fprintf(stderr, "[Sq4u] probe: sq4u_evals=%llu over %d queries  has_store=%d  isa=%s%s\n", (unsigned long long)ev, np,
-                (int)idx.hasSQ4U(), ArcFlare::sq4u::kernel_isa(), ev == 0 ? "  *** PATH NOT TAKEN: discard this run ***" : "");
+        uint64_t ev = 0, evb = 0; const int np = std::min(100, nq);
+        for (int qi = 0; qi < np; ++qi) { idx.search(queries[qi], params, probe); ev += probe.stats.sq4u_evals; evb += probe.stats.sq4u_beam_evals; }
+        fprintf(stderr, "[Sq4u] probe: sq4u_evals=%llu sq4u_beam_evals=%llu over %d queries  has_store=%d  isa=%s%s\n", (unsigned long long)ev, (unsigned long long)evb, np,
+                (int)idx.hasSQ4U(), ArcFlare::sq4u::kernel_isa(), evb == 0 ? "  *** BEAM PATH NOT TAKEN: discard this run ***" : "");
     }
 
     const int WARMUP = std::min(200, nq);

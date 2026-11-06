@@ -1955,17 +1955,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
     uint64_t n_pf2hop = 0;
     // D6/B2 stage 2: SQ4U (meta-less global-scale SQ4) ranking for descent + beam. The FINGER gate and the RPQ
     // top-K filter are not ported to the sq4u block (they stay on the SQ4 path), hence the exclusions.
-    const bool sq4u_active = params.sq4u && hnsw_seed_active && hasSQ4U() &&
-                             params.finger_gate_factor < 0.f && params.beam_rpq_filter_k == 0;
-    uint64_t n_sq4u = 0;
-    if (params.sq4u && !sq4u_active) {
-        static std::atomic<bool> sq4u_warned{false};
-        if (!sq4u_warned.exchange(true))
-            std::fprintf(stderr, "[arcflare] sq4u requested but not applicable (%s); using the SQ4 path\n",
-                         !hnsw_seed_active ? "needs an active hnsw_seed"
-                         : !hasSQ4U()      ? "index has no SQ4U store (buildSQ4U / mt_sq4u.bin)"
-                                           : "FINGER gate / RPQ filter are not supported");
-    }
+    uint64_t n_sq4u = 0, n_sq4u_beam = 0;   // sq4u_active itself is decided below, under the graph lock
     if (params.hnsw_seed && !hnsw_seed_active) {
         static std::atomic<bool> hnsw_warned{false};
         if (!hnsw_warned.exchange(true))
@@ -2072,6 +2062,19 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
     std::shared_lock<std::shared_mutex> lock(graph_->mutex());
     const size_t N = graph_->size();
+
+    // sq4u_active is read under the shared lock: buildSQ4U()/clear take the unique lock, so the store (stride, lo,
+    // records) cannot change between this decision and its use below.
+    const bool sq4u_active = params.sq4u && hnsw_seed_active && hasSQ4U() &&
+                             params.finger_gate_factor < 0.f && params.beam_rpq_filter_k == 0;
+    if (params.sq4u && !sq4u_active) {
+        static std::atomic<bool> sq4u_warned{false};
+        if (!sq4u_warned.exchange(true))
+            std::fprintf(stderr, "[arcflare] sq4u requested but not applicable (%s); using the SQ4 path\n",
+                         !hnsw_seed_active ? "needs an active hnsw_seed"
+                         : !hasSQ4U()      ? "index has no SQ4U store (buildSQ4U / mt_sq4u.bin)"
+                                           : "FINGER gate / RPQ filter are not supported");
+    }
 
     // Build cluster membership and cluster-neighbourhood tables once per index load.
     // Protected by std::call_once to be thread-safe for concurrent search() calls.
@@ -3944,7 +3947,7 @@ seeds_done:
                     lp.insert8(u_batch + 8,  u_d32 + 8);
                     lp.insert8(u_batch + 16, u_d32 + 16);
                     lp.insert8(u_batch + 24, u_d32 + 24);
-                    n_sq4u += 32;
+                    n_sq4u += 32; n_sq4u_beam += 32;
                     u_bcnt = 0;
                 };
                 auto tail_u = [&]() __attribute__((always_inline)) {
@@ -3952,7 +3955,7 @@ seeds_done:
                     int k = 0;
                     for (; k + 8 <= u_bcnt; k += 8) lp.insert8(u_batch + k, u_d32 + k);
                     for (; k < u_bcnt; ++k) lp.insert(u_batch[k], u_d32[k]);
-                    n_sq4u += (uint64_t)u_bcnt;
+                    n_sq4u += (uint64_t)u_bcnt; n_sq4u_beam += (uint64_t)u_bcnt;
                     u_bcnt = 0;
                 };
                 for (int pf = 0; pf < U_PFAH && (size_t)pf < u_cnt; ++pf)
@@ -4697,6 +4700,7 @@ post_dabs:
     ctx.stats.visits     = n_visits;
     ctx.stats.pf2hop_hops = n_pf2hop;
     ctx.stats.sq4u_evals  = n_sq4u;
+    ctx.stats.sq4u_beam_evals = n_sq4u_beam;
 
     if (rerank_factor < 0) {
         const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());
@@ -6508,18 +6512,42 @@ void ArcFlareIndex::buildSQ4U() {
 
 // SQ4U sidecar writer (format: see below). Separate from saveMultiTier() so an existing index can gain the store
 // without rewriting any other file.
+uint64_t ArcFlareIndex::sq8Fingerprint() const {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ ((uint64_t)sq8_codes_.size() * 0x100000001B3ull) ^ (uint64_t)sq8_max_.size();
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; };
+    auto run = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) { uint64_t v; std::memcpy(&v, b + i, 8); mix(v); }
+        uint64_t t = 0; if (i < n) { std::memcpy(&t, b + i, n - i); mix(t ^ ((uint64_t)(n - i) << 56)); }
+    };
+    run(sq8_codes_.data(), sq8_codes_.size());
+    run(sq8_max_.data(), sq8_max_.size() * sizeof(float));
+    return h;
+}
+
 void ArcFlareIndex::saveSQ4U(const std::string& dir) const {
-    // SQ4U (opt-in): little-endian  u32 'SQ4U' | u32 ver=1 | u64 N | u32 d_eff | u32 stride | f32 step | f32 lo[d_eff]
-    // | N*stride record bytes. Additive sidecar (no meta_version bump): absent/invalid => store disabled on load.
-    if (!graph_ || !hasSQ4U()) return;
+    // SQ4U (opt-in): little-endian  u32 'SQ4U' | u32 ver=2 | u64 N | u32 d_eff | u32 stride | f32 step |
+    // u64 sq8 fingerprint | f32 lo[d_eff] | N*stride record bytes. Additive sidecar (no meta_version bump):
+    // absent/invalid/stale => store disabled on load. Saving WITHOUT a store removes an existing sidecar, otherwise
+    // a later load would pair the old file with a rebuilt/reordered index (the fingerprint is the second line of defence).
+    if (!hasSQ4U()) {
+        std::error_code ec;
+        std::filesystem::remove(dir + "/mt_sq4u.bin", ec);
+        if (ec) throw std::runtime_error("saveSQ4U: cannot remove stale " + dir + "/mt_sq4u.bin: " + ec.message());
+        return;
+    }
+    if (!graph_) return;
     {
         std::ofstream f(dir + "/mt_sq4u.bin", std::ios::binary);
-        const uint32_t magic = 0x55345153u /* 'SQ4U' little-endian bytes S,Q,4,U */, ver = 1;
+        const uint32_t magic = 0x55345153u /* 'SQ4U' little-endian bytes S,Q,4,U */, ver = 2;
+        const uint64_t fp = sq8Fingerprint();
         const uint64_t n = (uint64_t)sq4u_rec_.size() / (uint64_t)sq4u_stride_;
         const uint32_t de = (uint32_t)d_eff_, st = (uint32_t)sq4u_stride_;
         f.write(reinterpret_cast<const char*>(&magic), 4); f.write(reinterpret_cast<const char*>(&ver), 4);
         f.write(reinterpret_cast<const char*>(&n), 8);     f.write(reinterpret_cast<const char*>(&de), 4);
         f.write(reinterpret_cast<const char*>(&st), 4);    f.write(reinterpret_cast<const char*>(&sq4u_step_), 4);
+        f.write(reinterpret_cast<const char*>(&fp), 8);
         f.write(reinterpret_cast<const char*>(sq4u_lo_.data()), (std::streamsize)(sq4u_lo_.size() * 4));
         f.write(reinterpret_cast<const char*>(sq4u_rec_.data()), (std::streamsize)sq4u_rec_.size());
         f.flush();
@@ -7106,15 +7134,17 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 clearSQ4U();
                 fprintf(stderr, "[loadMultiTier] mt_sq4u.bin invalid (%s) — sq4u disabled\n", why);
             };
-            uint32_t magic = 0, ver = 0, de = 0, st = 0; uint64_t n = 0; float step = 0.f;
+            uint32_t magic = 0, ver = 0, de = 0, st = 0; uint64_t n = 0, fp = 0; float step = 0.f;
             f.read(reinterpret_cast<char*>(&magic), 4); f.read(reinterpret_cast<char*>(&ver), 4);
             f.read(reinterpret_cast<char*>(&n), 8);     f.read(reinterpret_cast<char*>(&de), 4);
             f.read(reinterpret_cast<char*>(&st), 4);    f.read(reinterpret_cast<char*>(&step), 4);
+            f.read(reinterpret_cast<char*>(&fp), 8);
             if (!f) bad("short header");
-            else if (magic != 0x55345153u || ver != 1) bad("magic/version");
+            else if (magic != 0x55345153u || ver != 2) bad("magic/version");
             else if (n != (uint64_t)graph_->size()) bad("N mismatch");
             else if ((int)de != d_eff_ || (int)st != sq4u::stride_for(d_eff_)) bad("d_eff/stride mismatch");
             else if (!(step > 0.f) || !std::isfinite(step)) bad("step");
+            else if (fp != sq8Fingerprint()) bad("SQ8 fingerprint mismatch: built for a different node order/content");
             else {
                 std::vector<float> lo((size_t)de);
                 f.read(reinterpret_cast<char*>(lo.data()), (std::streamsize)(lo.size() * 4));

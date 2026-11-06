@@ -288,6 +288,9 @@ public:
     void buildSQ4U();
     // Writes ONLY the optional sidecar <dir>/mt_sq4u.bin (also called by saveMultiTier()). No-op without a store.
     void saveSQ4U(const std::string& dir) const;
+    // 64-bit hash of the SQ8 store (codes in id order + per-node max) binding a sidecar to the node order/content it
+    // was built from. O(N*d) read of the store (sift-1M: ~128 MB), computed at save and at load.
+    uint64_t sq8Fingerprint() const;
 
     // Persist all multi-tier state to dir/ as mt_*.bin files.
     // Must be called after buildMultiTier(); may be called after reorderForLocality().

@@ -415,7 +415,8 @@ struct SearchStats {
     uint64_t pool         = 0;   // candidates in `results` when the final rerank pool was selected
     uint64_t hnsw_seed_evals = 0; // B1: SQ4 distances evaluated by the upper-layer descent (0 = path not taken)
     uint64_t pf2hop_hops     = 0; // B2: hops that issued the pf2hop prefetch (0 = flag off / not active)
-    uint64_t sq4u_evals      = 0; // B2 stage 2: SQ4U distances evaluated (descent + beam; 0 = path not taken)
+    uint64_t sq4u_evals      = 0; // B2 stage 2: SQ4U distances evaluated (descent + beam + fallback; 0 = path not taken)
+    uint64_t sq4u_beam_evals = 0; // ... of which in the sq4u BEAM block (0 = the beam block did not run)
 };
 
 struct SearchContext {

@@ -1,0 +1,2 @@
+[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=avx2)
+[Sq4u] probe: sq4u_evals=180703 sq4u_beam_evals=164084 over 100 queries  has_store=1  isa=avx2

@@ -1,0 +1,54 @@
+# mutants run against HEAD af9d450 tests in a scratch tree + own build dir (AF_SQ4=ON AF_SQ8=ON). mutation definitions: mut.py (reviewer's, copied). control = unmutated.
+control: test_sq4u rc=0 FAIL-lines=0 | kernel rc=0 FAIL-lines=0
+fp_cached: test_sq4u rc=1 FAIL-lines=3 | kernel rc=0 FAIL-lines=0
+clamp127: test_sq4u rc=0 FAIL-lines=0 | kernel rc=1 FAIL-lines=731815
+desc_sq4: test_sq4u rc=1 FAIL-lines=40 | kernel rc=0 FAIL-lines=0
+beam_notomb: test_sq4u rc=1 FAIL-lines=1 | kernel rc=0 FAIL-lines=0
+beam_off: test_sq4u rc=1 FAIL-lines=2 | kernel rc=0 FAIL-lines=0
+lock_pre: test_sq4u rc=1 FAIL-lines=1 | kernel rc=0 FAIL-lines=0
+ALL DONE
+
+## control
+test_sq4u FAIL lines by test line:
+first FAIL: 
+kernel FAIL lines by test line:
+first kernel FAIL: 
+## fp_cached
+test_sq4u FAIL lines by test line:
+      3 tests/test_sq4u.cpp:333 e.find("DISCARDED") == std
+first FAIL: tests/test_sq4u.cpp:333 e.find("DISCARDED") == std::string::npos: after reorderForLocality: a valid sidecar was discarded on load ([fixHoleTombstones] tombstoned 0 zero-norm (hole) nodes
+kernel FAIL lines by test line:
+first kernel FAIL: 
+## clamp127
+test_sq4u FAIL lines by test line:
+first FAIL: 
+kernel FAIL lines by test line:
+ 365308 tests/test_sq4u_kernel.cpp:90 qq[j] >= -112 && qq[j] <= 112
+ 183646 tests/test_sq4u_kernel.cpp:92 qq[j] == 112
+ 181662 tests/test_sq4u_kernel.cpp:93 qq[j] == -112
+first kernel FAIL: tests/test_sq4u_kernel.cpp:90 qq[j] >= -112 && qq[j] <= 112: d=16 it=0 dim 0 qq=120 outside the +-112 clamp
+## desc_sq4
+test_sq4u FAIL lines by test line:
+     40 tests/test_sq4u.cpp:292 a == b
+first FAIL: tests/test_sq4u.cpp:292 a == b: descent distance 230.379 != sq4u reference 226.483 for node 576 (descent used another quantizer?)
+kernel FAIL lines by test line:
+first kernel FAIL: 
+## beam_notomb
+test_sq4u FAIL lines by test line:
+      1 tests/test_sq4u.cpp:316 on.tomb == 0
+first FAIL: tests/test_sq4u.cpp:316 on.tomb == 0: sq4u beam evaluated 5641 tombstoned nodes
+kernel FAIL lines by test line:
+first kernel FAIL: 
+## beam_off
+test_sq4u FAIL lines by test line:
+      1 tests/test_sq4u.cpp:315 on.beam > 0
+      1 tests/test_sq4u.cpp:181 on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2
+first FAIL: tests/test_sq4u.cpp:181 on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2: sq4u BEAM block not taken (beam evals 0 of 970 total)
+kernel FAIL lines by test line:
+first kernel FAIL: 
+## lock_pre
+test_sq4u FAIL lines by test line:
+      1 tests/test_sq4u.cpp:361 ctx.stats.sq4u_evals == 0
+first FAIL: tests/test_sq4u.cpp:361 ctx.stats.sq4u_evals == 0: search used the sq4u path on a store cleared while it waited for the lock (evals=603)
+kernel FAIL lines by test line:
+first kernel FAIL: 

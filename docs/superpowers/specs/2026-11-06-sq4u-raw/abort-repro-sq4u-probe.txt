@@ -1,0 +1,1 @@
+[Sq4u] probe: sq4u_evals=458953 sq4u_beam_evals=442334 over 100 queries  has_store=1  isa=avx2

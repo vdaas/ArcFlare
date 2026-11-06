@@ -40,6 +40,8 @@ foreach(TEST_SRC
     test_sq4_layout
     test_seed_cap
     test_hnsw_upper
+    test_sq4u_kernel
+    test_sq4u
     gen_sq4sq2
     graft_hnsw_graph
 )
@@ -69,13 +71,25 @@ foreach(TEST_SRC
             set_tests_properties(${TEST_SRC} PROPERTIES SKIP_RETURN_CODE 77)
         elseif(TEST_SRC MATCHES "^test_")
             add_test(NAME ${TEST_SRC} COMMAND ${TEST_SRC})
-            if(TEST_SRC STREQUAL "test_hnsw_upper")
-                # exit 77 = SQ4-dependent parts skipped (AF_SQ4=OFF); the parse/remap/persistence parts still ran.
+            if(TEST_SRC STREQUAL "test_hnsw_upper" OR TEST_SRC STREQUAL "test_sq4u")
+                # exit 77 = SQ4-dependent parts skipped (AF_SQ4=OFF); for test_hnsw_upper the parse/remap/persistence parts still ran.
                 set_tests_properties(${TEST_SRC} PROPERTIES SKIP_RETURN_CODE 77)
             endif()
         endif()
     endif()
 endforeach()
+
+# The SIMD kernel is selected by __AVX2__ in Sq4u.hpp; no ctest otherwise compiles the scalar fallback. Same source, built
+# with -mno-avx2 (appended after the directory-wide -march=native, so it wins) and AF_EXPECT_SCALAR_ISA (asserts "scalar").
+# Header-only dependency: do not link `arcflare` (its interface flags must not re-enable AVX2).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_sq4u_kernel.cpp")
+    add_executable(test_sq4u_kernel_scalar test_sq4u_kernel.cpp)
+    target_include_directories(test_sq4u_kernel_scalar PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_compile_features(test_sq4u_kernel_scalar PRIVATE cxx_std_20)
+    target_compile_options(test_sq4u_kernel_scalar PRIVATE -UNDEBUG -mno-avx2)
+    target_compile_definitions(test_sq4u_kernel_scalar PRIVATE AF_EXPECT_SCALAR_ISA)
+    add_test(NAME test_sq4u_kernel_scalar COMMAND test_sq4u_kernel_scalar)
+endif()
 
 # HDF5-dependent targets
 find_package(HDF5 QUIET COMPONENTS C)
@@ -100,6 +114,7 @@ if(HDF5_FOUND)
         bench_finger
         dyn_update_bench
         bench_set_index
+        bench_sq4u_gates
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${HDF5_SRC}.cpp")
             add_executable(${HDF5_SRC} "${HDF5_SRC}.cpp")

@@ -1,0 +1,7 @@
+g1: N=1048576 evals=2000000 reps=5 PFAH=32 isa=avx2 sink=8.01326e+08
+  current SQ4 (80B, DRAM, pf)        median   27.88 ns/eval  runs: 27.98 27.90 27.86 27.82 27.88
+  sq4u       (64B, DRAM, pf)         median   12.54 ns/eval  runs: 12.24 12.55 12.54 12.39 12.54
+  current SQ4 (L1, compute only)     median    4.34 ns/eval  runs: 4.34 4.33 4.35 4.34 4.30
+  sq4u       (L1, compute only)      median    4.01 ns/eval  runs: 4.01 4.02 4.01 4.01 4.03
+  cpu (start/end of every timed run, warm-ups included): 44 samples, distinct cpus = 1, first = 127  => all runs of both variants on ONE core
+g1 speedup (DRAM+prefetch, median ratio) = 2.224x  compute-only ratio = 1.081x  PASS (threshold 1.25x)

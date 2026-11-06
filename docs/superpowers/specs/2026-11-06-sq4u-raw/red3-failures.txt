@@ -1,0 +1,6 @@
+RED commit 988c429 (tree-identical to the pre-rewrite 8763e56) (sq4u_trace hook absent), test_sq4u:
+FAIL lines: 42
+FAIL lines not from U10 (test_sq4u.cpp:458/467/476): 0
+FAIL tests/test_sq4u.cpp:458 kHasTrace<SearchContext>: SearchContext lacks sq4u_trace (beam distances not observable)
+test_sq4u: 42 failure(s)
+test_sq4u_kernel on the same tree: test_sq4u_kernel: OK (isa=avx2)

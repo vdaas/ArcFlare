@@ -1,0 +1,5 @@
+2026-11-06 03:54:29.770842762 +0000  703 bytes  base_sift_ef256___hnsw_seed_1___pf2hop_1.bin.err
+2026-11-06 03:54:33.314919428 +0000  592 bytes  base_sift_ef256___hnsw_seed_1___pf2hop_1.bin.out
+2026-11-06 03:54:33.319919536 +0000  0 bytes  new_sift_ef256___hnsw_seed_1___pf2hop_1.bin.out
+2026-11-06 03:54:35.278961914 +0000  793 bytes  new_sift_ef256___hnsw_seed_1___pf2hop_1.bin.err
+2026-11-06 03:16:05.999514835 +0000  400000 bytes  new_sift_ef256___hnsw_seed_1___pf2hop_1.bin

@@ -345,6 +345,11 @@ struct SearchParameters {
     // D6/B2 stage 1: hop-end SQ4 record prefetch (next frontier + 2nd-best candidate neighbours, adjacency
     // re-prefetch on a mispredicted frontier). Prefetch only; acts only when hnsw_seed is active. Default off.
     bool  pf2hop           = false;
+    // D6/B2 stage 2 (opt-in): rank the beam and the upper-layer descent with the meta-less global-scale SQ4U store
+    // (1 cache line/eval on D_eff<=128) instead of per-vector-meta SQ4. Acts only when hnsw_seed is active, the
+    // index carries a SQ4U store (buildSQ4U / mt_sq4u.bin), finger_gate_factor < 0 and beam_rpq_filter_k == 0;
+    // otherwise the default path runs and one warning is printed. Default off.
+    bool  sq4u             = false;
 };
 
 // Round-5C: memory-only tuned prefetch depths (NO index-format change; held in a
@@ -410,6 +415,11 @@ struct SearchStats {
     uint64_t pool         = 0;   // candidates in `results` when the final rerank pool was selected
     uint64_t hnsw_seed_evals = 0; // B1: SQ4 distances evaluated by the upper-layer descent (0 = path not taken)
     uint64_t pf2hop_hops     = 0; // B2: hops that issued the pf2hop prefetch (0 = flag off / not active)
+    uint64_t sq4u_evals      = 0; // B2 stage 2: SQ4U distances evaluated (descent + beam + fallback; 0 = path not taken)
+    uint64_t sq4u_beam_evals = 0; // ... of which in the sq4u BEAM block (0 = the beam block did not run)
+    uint64_t sq4u_beam_tomb_evals = 0; // tombstoned ids the sq4u beam evaluated (must be 0; only counted when the graph has tombstones)
+    uint32_t hnsw_seed_id    = 0;     // B1: node the upper-layer descent ended on (the one level-0 entry); valid when hnsw_seed_evals > 0
+    float    hnsw_seed_dist  = 0.f;   // ... and its distance in the active quantizer (SQ4 or SQ4U): lets tests tell which one ranked it
 };
 
 struct SearchContext {
@@ -445,6 +455,9 @@ struct SearchContext {
 
     // SQ8 routing
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
+    std::vector<int8_t> q_sq4u;             // SQ4U half-step query: [2*sq4u_stride_ permuted][d_eff natural]
+    // Test hook (nullptr in production): when set, every distance the sq4u BEAM computes is appended as (id, dist).
+    std::vector<std::pair<uint32_t, float>>* sq4u_trace = nullptr;
 
     // BQ beam routing
     std::vector<uint64_t> q_global_sign;    // packed SRHT full-vector sign bits (D/64 words)

@@ -1,0 +1,3 @@
+# int32 ids that differ between --hnsw-seed=1 and --hnsw-seed=1 --sq4u=1 (same index + sidecar, k=10, all 10000 queries); 'cmp -l' lines = differing bytes, ids = differing queries x slots (lower bound)
+sift-b1 ef=64: differing bytes=17590 of 400000
+fashion-b1 ef=32: differing bytes=2406 of 400000

@@ -10,7 +10,7 @@ c02() { cat $R/cpuinfo-avx512-count.txt; }
 c03() { grep -h -o "isa=[a-z0-9]*" $R/g0-sift.err $R/g0-fashion.err $R/g1-run1.txt $R/g1-run2.txt $R/g1-run3.txt | sort | uniq -c; }
 c04() { echo "sift record: $(( (64+16+15) & ~15 ))  fashion record: $(( (512+16+15) & ~15 ))  fashion sq4u lines: $((512/64))"; }
 c05() { grep -o "stride=[0-9]*" $R/g0-sift.err $R/g0-fashion.err; }
-c06() { cat $R/sidecar-sizes.txt; echo "formula (36+4*d_eff+N*stride) sift: $((36+128*4+1000000*64))  fashion: $((36+1024*4+60000*512))"; }
+c06() { cat $R/sidecar-sizes.txt; echo "formula (44+4*d_eff+N*stride) sift: $((44+128*4+1000000*64))  fashion: $((44+1024*4+60000*512))"; }
 c07() { grep -o "sigma_ratio=[0-9.]*" $R/g0-sift.err $R/g0-fashion.err; }
 c08() { grep -E "recall@64 of|current SQ4  |sq4u \(" $R/g0-sift.txt; }
 c09() { grep supplementary $R/g0-sift.txt; }
@@ -56,5 +56,10 @@ c49() { cat $R/attempt3-abort-mtimes.txt; cut -c1-200 $R/attempt3-abort-new.err.
 c50() { grep -E "ReserveShadow|asan_static|valgrind" $R/asan-impossible.txt; }
 c51() { cat $R/abort-repro-sq4u-probe.txt | sed 's/over [0-9]* queries//'; }
 c47() { grep -E "tests passed|test_sq4u" $R/ctest-default.txt | sed 's/^ *//'; }
-all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51"
+c52() { cat $R/hash-bench.txt; echo "records words (sift, 64,000,000 B / 8) = $((64000000/8))"; }
+c53() { echo "FAIL lines: $(grep -c "FAIL /" $R/red-sidecar-payload.txt)"; grep -o ": [^:]*: bad sidecar accepted" $R/red-sidecar-payload.txt | sed "s/^: //; s/: bad sidecar accepted//"; }
+c54() { cat $R/realdata-v3.txt; }
+c55() { grep -E '^(load_nohash|load_nofinite|hash_nolo|hash_norec|save_nohash|load_ver2|load_nostride)' $R/mutants-final.tsv | cut -f1-3; }
+c56() { tail -1 $R/cmpdump.result; echo "IDENTICAL lines: $(grep -c "^IDENTICAL" $R/cmpdump.result)"; }
+all="c01 c02 c03 c04 c05 c06 c07 c08 c09 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51 c52 c53 c54 c55 c56"
 for id in ${*:-$all}; do echo "### $id"; $id; done

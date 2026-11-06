@@ -1,6 +1,6 @@
 #!/bin/bash
 # Mutation runner (scratch copy only; never touches the worktree).
-#   run_mutants.sh <pristine-src-root> <work-dir> <tools-dir (mut.py, mymut.py)> <make-jobs> <mutant:tool>...   (tool = mut | my | r;  r = rmut.py, the round-4 reviewer's 15 mutants)
+#   run_mutants.sh <pristine-src-root> <work-dir> <tools-dir (mut.py, mymut.py)> <make-jobs> <mutant:tool>...   (tool = mut | my | r | n (nmut.py, round-6 payload-hash mutants);  r = rmut.py, the round-4 reviewer's 15 mutants)
 # One rebuild per mutant: pristine files are copied over the lane's tree, the single mutation is applied (exactly-once
 # text replacement, see the tools), then test_sq4u / test_sq4u_kernel / test_sq4u_kernel_scalar are built and run.
 # Result line (tab separated) appended to <work-dir>/results.tsv:
@@ -19,7 +19,7 @@ for spec in "$@"; do
   m=${spec%%:*}; tool=${spec##*:}
   for f in $FILES; do command cp "$SRC/$f" "$W/src/$f"; done
   if [ "$m" != PRISTINE ]; then
-    py=mut.py; [ "$tool" = my ] && py=mymut.py; [ "$tool" = r ] && py=rmut.py
+    py=mut.py; [ "$tool" = my ] && py=mymut.py; [ "$tool" = r ] && py=rmut.py; [ "$tool" = n ] && py=nmut.py
     python3 -I "$T/$py" "$W/src" "$m" > "$W/$m.apply" 2>&1 || { printf '%s\tAPPLY_FAIL\t-\t%s\n' "$m" "$(head -c 200 "$W/$m.apply")" >> "$OUT"; continue; }
   fi
   (cd "$W/build" && timeout 1800 cmake --build . --target test_sq4u test_sq4u_kernel test_sq4u_kernel_scalar -j"$J" > "$W/$m.build" 2>&1) \

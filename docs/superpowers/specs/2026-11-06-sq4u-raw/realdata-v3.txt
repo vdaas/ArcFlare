@@ -1,0 +1,19 @@
+## valid v3 sidecar
+[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=avx2)
+[Sq4u] probe: sq4u_evals=180703 sq4u_beam_evals=164084 over 100 queries  has_store=1  isa=avx2
+recall@10  = 0.9840
+recall_id = 0.9840  recall_annb = 0.9848
+## one record byte flipped (1 bit of 64 MB)
+[loadMultiTier] mt_sq4u.bin invalid (payload hash mismatch: lo[]/records corrupted) — sq4u disabled
+[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=avx2)
+[arcflare] sq4u requested but not applicable (index has no SQ4U store (buildSQ4U / mt_sq4u.bin)); using the SQ4 path
+[Sq4u] probe: sq4u_evals=0 sq4u_beam_evals=0 over 100 queries  has_store=0  isa=avx2  *** BEAM PATH NOT TAKEN: discard this run ***
+recall@10  = 0.9846
+recall_id = 0.9846  recall_annb = 0.9853
+## lo[0] = NaN
+[loadMultiTier] mt_sq4u.bin invalid (non-finite lo[]) — sq4u disabled
+[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=avx2)
+[arcflare] sq4u requested but not applicable (index has no SQ4U store (buildSQ4U / mt_sq4u.bin)); using the SQ4 path
+[Sq4u] probe: sq4u_evals=0 sq4u_beam_evals=0 over 100 queries  has_store=0  isa=avx2  *** BEAM PATH NOT TAKEN: discard this run ***
+recall@10  = 0.9846
+recall_id = 0.9846  recall_annb = 0.9853

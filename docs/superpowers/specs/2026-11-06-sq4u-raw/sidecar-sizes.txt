@@ -1,2 +1,2 @@
-idxu/sift-b1/mt_sq4u.bin 64000548
-idxu/fashion-b1/mt_sq4u.bin 30724132
+idxv3/sift-b1/mt_sq4u.bin 64000556
+idxv3/fashion-b1/mt_sq4u.bin 30724140

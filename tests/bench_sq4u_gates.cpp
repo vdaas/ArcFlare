@@ -19,8 +19,10 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
+#include <sched.h>
 #include "arcflare/SoAGraph.hpp"
 #include "arcflare/SignQuantizer.hpp"
 #include "arcflare/KMeansCentering.hpp"
@@ -171,8 +173,11 @@ static int g1(int argc, char** argv) {
     auto make_ids = [&](size_t range) { std::vector<uint32_t> v((E / 32) * 32); for (auto& x : v) x = (uint32_t)(rng() % range); return v; };
     const auto ids_dram = make_ids(N), ids_l1 = make_ids(256);
     float sink = 0.f;
+    // Core pairing is recorded, not assumed: every timed run notes the CPU it started and ended on.
+    std::vector<int> cpus_cur, cpus_u;
     auto run_cur = [&](const std::vector<uint32_t>& ids, bool pf) {
         float out[32]; const size_t n = ids.size();
+        cpus_cur.push_back(sched_getcpu());
         auto t0 = std::chrono::steady_clock::now();
         if (pf) for (int k = 0; k < PFAH; ++k) { const uint8_t* p = cur.p + (size_t)ids[k] * rstride;
             const int cl = (int)((((uintptr_t)p & 63) + rstride + 63) / 64); for (int c = 0; c < cl; ++c) __builtin_prefetch(p + 64 * c, 0, 1); }
@@ -183,10 +188,13 @@ static int g1(int argc, char** argv) {
             sq4_32x(cur.p, rstride, code_stride, d, &ids[b], q.data(), 1.f, 100.f, qsum, out);
             sink += out[0] + out[31];
         }
-        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double)n;
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double)n;
+        cpus_cur.push_back(sched_getcpu());
+        return ns;
     };
     auto run_u = [&](const std::vector<uint32_t>& ids, bool pf) {
         float out[32]; const size_t n = ids.size();
+        cpus_u.push_back(sched_getcpu());
         auto t0 = std::chrono::steady_clock::now();
         if (pf) for (int k = 0; k < PFAH; ++k) __builtin_prefetch(uu.p + (size_t)ids[k] * u_stride, 0, 1);
         for (size_t b = 0; b < n; b += 32) {
@@ -195,7 +203,9 @@ static int g1(int argc, char** argv) {
                 out[k] = sq4u::dist_from_S(sq4u::S_kernel(uu.p + (size_t)ids[b + k] * u_stride, qperm.data(), u_stride), qq2, step);
             sink += out[0] + out[31];
         }
-        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double)n;
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double)n;
+        cpus_u.push_back(sched_getcpu());
+        return ns;
     };
     // warm-up
     (void)run_cur(ids_dram, true); (void)run_u(ids_dram, true);
@@ -212,6 +222,11 @@ static int g1(int argc, char** argv) {
     show("sq4u       (64B, DRAM, pf)", ud);
     show("current SQ4 (L1, compute only)", cl1);
     show("sq4u       (L1, compute only)", ul1);
+    std::vector<int> all(cpus_cur); all.insert(all.end(), cpus_u.begin(), cpus_u.end());
+    const bool one_core = std::all_of(all.begin(), all.end(), [&](int c) { return c == all.front(); });
+    std::printf("  cpu (start/end of every timed run, warm-ups included): %zu samples, distinct cpus = %d, first = %d  => %s\n",
+                all.size(), (int)std::set<int>(all.begin(), all.end()).size(), all.front(),
+                one_core ? "all runs of both variants on ONE core" : "*** CORE CHANGED: discard this run ***");
     const double sp = median(cd) / median(ud);
     std::printf("g1 speedup (DRAM+prefetch, median ratio) = %.3fx  compute-only ratio = %.3fx  %s (threshold 1.25x)\n", sp,
                 median(cl1) / median(ul1), sp < 1.25 ? "FAIL" : "PASS");

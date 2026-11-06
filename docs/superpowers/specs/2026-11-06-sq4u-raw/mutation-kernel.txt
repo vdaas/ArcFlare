@@ -1,0 +1,5 @@
+FAIL tests/test_sq4u_kernel.cpp:52 Sr == Sk: d=64 it=1 S_ref=3119 S_kernel=87
+FAIL tests/test_sq4u_kernel.cpp:55 bits(sq4u::dist_from_S(Sk, qq2, step)) == bits(sq4u::dist_ref(rec.data(), qq.data(), d, qq2, step)): d=64 it=1 dist bits differ
+FAIL tests/test_sq4u_kernel.cpp:52 Sr == Sk: d=64 it=2 S_ref=8460 S_kernel=12272
+FAIL lines: 3020
+test_sq4u_kernel: OK (isa=avx2)

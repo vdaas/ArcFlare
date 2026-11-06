@@ -1,6 +1,10 @@
-bccf9ba G fix(sq4u): hash without unreachable tail branch; forge hash in stride test
-013cab2 G fix(sq4u): sidecar v3 payload hash + finite lo[] check; reject v2
-7428d3a G test(sq4u): RED - sidecar lo[] / record payload corruption must be rejected
+05e883f G test(sq4u): corrupt step with a valid file hash; mutants for v4 hash coverage
+6b64b17 G fix(sq4u): sidecar v4 - integrity hash covers the whole file but the hash field
+505a193 G test(sq4u): RED - sidecar header (step) must be covered by the integrity hash
+dfdf795 G docs(spec): sq4u attempt 6 (sidecar v3 payload hash, mutants 66/66 + 3 equivalents, cmp 20/20)
+36a2107 G fix(sq4u): hash without unreachable tail branch; forge hash in stride test
+a61c14b G fix(sq4u): sidecar v3 payload hash + finite lo[] check; reject v2
+f085d42 G test(sq4u): RED - sidecar lo[] / record payload corruption must be rejected
 2b28945 G docs(spec): sq4u attempt 5 (fixed mutant set 60/63 killed, abort re-diagnosis retracts attempt 4)
 c3a16f5 G test(sq4u): prep_trunc, load_nostep, build_sample64, load_noclear0 (round-4 survivors)
 7908f9f G docs(spec): sq4u attempt 4 (c17 corrected, mutant table 46/48 killed, scalar ctest)

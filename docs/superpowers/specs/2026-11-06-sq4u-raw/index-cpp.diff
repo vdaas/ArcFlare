@@ -1,5 +1,5 @@
 diff --git c/src/Index.cpp w/src/Index.cpp
-index a25360e..f7d6301 100644
+index a25360e..7d8f150 100644
 --- c/src/Index.cpp
 +++ w/src/Index.cpp
 @@ -709,6 +709,7 @@ void ArcFlareIndex::remove(uint32_t id) {
@@ -206,7 +206,7 @@ index a25360e..f7d6301 100644
      // Step 10: Reset lazy cluster structures
      cluster_members_once_ = std::make_unique<std::once_flag>();
      cluster_members_.clear();
-@@ -6354,6 +6480,92 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
+@@ -6354,6 +6480,110 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
              has_sq4_ ? "OK" : "SKIP", has_sq2_ ? "OK" : "SKIP", N);
  }
  
@@ -267,9 +267,25 @@ index a25360e..f7d6301 100644
 +    return h;
 +}
 +
++// 64-bit hash over the WHOLE sidecar except the hash field itself: the 36 header bytes before it (read raw, so no field can
++// be left out), then lo[], then records. Non-cryptographic corruption detector: every step is a bijection of h, so a
++// change confined to one word always changes the result. lo[] is mixed per float (any d_eff), records per 8 B word: nrec
++// is N*stride with stride a multiple of 16 (sq4u::stride_for), so there is no partial tail word.
++// Cost: one dependent mul+xorshift per word (~12.6 ms per 64 MB of records, measured).
++static constexpr size_t kSq4uHashedHdr = 36;
++static uint64_t sq4uFileHash(const uint8_t* hdr, const float* lo, size_t nlo, const uint8_t* rec, size_t nrec) {
++    uint64_t h = 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)nlo << 32) ^ (uint64_t)nrec;
++    auto mix = [&h](uint64_t v) { h ^= v; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; };
++    for (size_t i = 0; i + 8 <= kSq4uHashedHdr; i += 8) { uint64_t v; std::memcpy(&v, hdr + i, 8); mix(v); }
++    { uint32_t v; std::memcpy(&v, hdr + 32, 4); mix(v); }
++    for (size_t i = 0; i < nlo; ++i) { uint32_t v; std::memcpy(&v, lo + i, 4); mix(v); }
++    for (size_t i = 0; i + 8 <= nrec; i += 8) { uint64_t v; std::memcpy(&v, rec + i, 8); mix(v); }
++    return h;
++}
++
 +void ArcFlareIndex::saveSQ4U(const std::string& dir) const {
-+    // SQ4U (opt-in): little-endian  u32 'SQ4U' | u32 ver=2 | u64 N | u32 d_eff | u32 stride | f32 step |
-+    // u64 sq8 fingerprint | f32 lo[d_eff] | N*stride record bytes. Additive sidecar (no meta_version bump):
++    // SQ4U (opt-in): little-endian  u32 'SQ4U' | u32 ver=4 | u64 N | u32 d_eff | u32 stride | f32 step |
++    // u64 sq8 fingerprint | u64 file hash (all other bytes: header, lo[], records) | f32 lo[d_eff] | N*stride record bytes. Additive sidecar (no meta_version bump):
 +    // absent/invalid/stale => store disabled on load. Saving WITHOUT a store removes an existing sidecar, otherwise
 +    // a later load would pair the old file with a rebuilt/reordered index (the fingerprint is the second line of defence).
 +    if (!hasSQ4U()) {
@@ -281,14 +297,16 @@ index a25360e..f7d6301 100644
 +    if (!graph_) return;
 +    {
 +        std::ofstream f(dir + "/mt_sq4u.bin", std::ios::binary);
-+        const uint32_t magic = 0x55345153u /* 'SQ4U' little-endian bytes S,Q,4,U */, ver = 2;
++        const uint32_t magic = 0x55345153u /* 'SQ4U' little-endian bytes S,Q,4,U */, ver = 4;
 +        const uint64_t fp = sq8Fingerprint();
 +        const uint64_t n = (uint64_t)sq4u_rec_.size() / (uint64_t)sq4u_stride_;
 +        const uint32_t de = (uint32_t)d_eff_, st = (uint32_t)sq4u_stride_;
-+        f.write(reinterpret_cast<const char*>(&magic), 4); f.write(reinterpret_cast<const char*>(&ver), 4);
-+        f.write(reinterpret_cast<const char*>(&n), 8);     f.write(reinterpret_cast<const char*>(&de), 4);
-+        f.write(reinterpret_cast<const char*>(&st), 4);    f.write(reinterpret_cast<const char*>(&sq4u_step_), 4);
-+        f.write(reinterpret_cast<const char*>(&fp), 8);
++        uint8_t hdr[kSq4uHashedHdr];
++        std::memcpy(hdr, &magic, 4); std::memcpy(hdr + 4, &ver, 4); std::memcpy(hdr + 8, &n, 8); std::memcpy(hdr + 16, &de, 4);
++        std::memcpy(hdr + 20, &st, 4); std::memcpy(hdr + 24, &sq4u_step_, 4); std::memcpy(hdr + 28, &fp, 8);
++        const uint64_t ph = sq4uFileHash(hdr, sq4u_lo_.data(), sq4u_lo_.size(), sq4u_rec_.data(), sq4u_rec_.size());
++        f.write(reinterpret_cast<const char*>(hdr), (std::streamsize)sizeof hdr);
++        f.write(reinterpret_cast<const char*>(&ph), 8);
 +        f.write(reinterpret_cast<const char*>(sq4u_lo_.data()), (std::streamsize)(sq4u_lo_.size() * 4));
 +        f.write(reinterpret_cast<const char*>(sq4u_rec_.data()), (std::streamsize)sq4u_rec_.size());
 +        f.flush();
@@ -299,7 +317,7 @@ index a25360e..f7d6301 100644
  // ---------------------------------------------------------------------------
  // saveMultiTier / loadMultiTier
  //
-@@ -6526,6 +6738,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
+@@ -6526,6 +6756,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
          std::ofstream f(dir + "/mt_hnsw_upper.bin", std::ios::binary);
          hnsw_upper_.write(f, (uint64_t)graph_->size());
      }
@@ -307,7 +325,7 @@ index a25360e..f7d6301 100644
      // Save edge_lens (FINGER gate sidecar)
      if (graph_ && graph_->hasEdgeLens()) {
          std::string el_path = dir + "/edge_lens.bin";
-@@ -6921,6 +7134,39 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
+@@ -6921,6 +7152,43 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
              fprintf(stderr, "[loadMultiTier] mt_hnsw_upper.bin invalid or N mismatch — ignored (hnsw_seed falls back to legacy seeding)\n");
          }
      }
@@ -322,13 +340,15 @@ index a25360e..f7d6301 100644
 +                clearSQ4U();
 +                fprintf(stderr, "[loadMultiTier] mt_sq4u.bin invalid (%s) — sq4u disabled\n", why);
 +            };
-+            uint32_t magic = 0, ver = 0, de = 0, st = 0; uint64_t n = 0, fp = 0; float step = 0.f;
-+            f.read(reinterpret_cast<char*>(&magic), 4); f.read(reinterpret_cast<char*>(&ver), 4);
-+            f.read(reinterpret_cast<char*>(&n), 8);     f.read(reinterpret_cast<char*>(&de), 4);
-+            f.read(reinterpret_cast<char*>(&st), 4);    f.read(reinterpret_cast<char*>(&step), 4);
-+            f.read(reinterpret_cast<char*>(&fp), 8);
++            uint32_t magic = 0, ver = 0, de = 0, st = 0; uint64_t n = 0, fp = 0, ph = 0; float step = 0.f;
++            uint8_t hdr[kSq4uHashedHdr];
++            f.read(reinterpret_cast<char*>(hdr), (std::streamsize)sizeof hdr); f.read(reinterpret_cast<char*>(&ph), 8);
++            if (f) {
++                std::memcpy(&magic, hdr, 4); std::memcpy(&ver, hdr + 4, 4); std::memcpy(&n, hdr + 8, 8); std::memcpy(&de, hdr + 16, 4);
++                std::memcpy(&st, hdr + 20, 4); std::memcpy(&step, hdr + 24, 4); std::memcpy(&fp, hdr + 28, 8);
++            }
 +            if (!f) bad("short header");
-+            else if (magic != 0x55345153u || ver != 2) bad("magic/version");
++            else if (magic != 0x55345153u || ver != 4) bad("magic/version");
 +            else if (n != (uint64_t)graph_->size()) bad("N mismatch");
 +            else if ((int)de != d_eff_ || (int)st != sq4u::stride_for(d_eff_)) bad("d_eff/stride mismatch");
 +            else if (!(step > 0.f) || !std::isfinite(step)) bad("step");
@@ -340,6 +360,8 @@ index a25360e..f7d6301 100644
 +                if (f) f.read(reinterpret_cast<char*>(rec.data()), (std::streamsize)rec.size());
 +                if (!f) bad("truncated");
 +                else if (f.peek() != std::ifstream::traits_type::eof()) bad("trailing bytes");
++                else if (!std::all_of(lo.begin(), lo.end(), [](float v) { return std::isfinite(v); })) bad("non-finite lo[]");
++                else if (ph != sq4uFileHash(hdr, lo.data(), lo.size(), rec.data(), rec.size())) bad("file hash mismatch: header/lo[]/records corrupted");
 +                else { sq4u_lo_ = std::move(lo); sq4u_rec_ = std::move(rec); sq4u_step_ = step; sq4u_stride_ = (int)st; has_sq4u_ = true; }
 +            }
 +        }

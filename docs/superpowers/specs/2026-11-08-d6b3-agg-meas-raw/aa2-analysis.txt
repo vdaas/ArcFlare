@@ -1,0 +1,5 @@
+file aa2.jsonl runs with problems: 0
+ef  24 n=10 median new/base 0.9970  CI95 [0.9948, 0.9995]  min 0.9827 max 1.0362  core-mismatch pairs 1  recall set [0.9179]
+ef  40 n=10 median new/base 0.9944  CI95 [0.9895, 0.9980]  min 0.9869 max 1.0106  core-mismatch pairs 1  recall set [0.964]
+ef  48 n=10 median new/base 0.9965  CI95 [0.9936, 0.9986]  min 0.9922 max 1.0001  core-mismatch pairs 0  recall set [0.9743]
+ef 128 n=10 median new/base 0.9941  CI95 [0.9907, 0.9955]  min 0.9871 max 0.9973  core-mismatch pairs 1  recall set [0.9969]

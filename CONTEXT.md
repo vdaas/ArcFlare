@@ -51,6 +51,8 @@
     - 案2 の形 (2026-11-07, ユーザー決定): 設定だけ・軽量版ではなく、計画どおり sq4u 経路専用の集約処理を新フラグで実装する (implicit を落とす、SQ4U 近似の上位 R 件、fp16 8 本バッチ、全 line 先読み、専用テスト一式)。採用条件は上記のまま。比較対象は hs_u_pf2 (T1) とし、T0g/T0R (既存設定のみ) も対照として併記する。
     - 案2 測定結果 (2026-11-10, branch swarm/t-d6b3-agg-20261106-193744, spec 2026-11-08-d6b3-agg-meas.md): Checker PASS。solo FAIL (1.046/1.045/1.048/1.071、≥1.05 は 1/4)、contended FAIL (pooled 0.9815、帯 0.973/0.960/0.954/1.053)、fashion PASS (+1.3〜3.5%)。全 line 先読みは solo で −0.3〜0.5%。flag off の A/A は noinline 化後 −0.4〜0.6% (未解明)。
     - 案2 の扱い (2026-11-10, ユーザー決定): 採否の前に、contended で低 ef 帯が負になる原因を調べる調査タスクを入れる (B3 継続、未 merge)。
+    - contended 調査 (2026-11-10, spec 2026-11-10-d6b3-agg-contended.md): 低 ef 劣化は再現せず (fresh 20 対/帯: 0.997/1.001/1.005、A/A null pooled 0.9999)。0.99 帯 (ef 128) は contended +6.5% (2 回とも利得)。規則上は pooled 1.0074 で FAIL のまま。
+    - 案2 の結論 (2026-11-11, ユーザー決定): **不採用**。事前固定の採用条件 (solo 1/4、contended pooled <1.03) を満たさないため。mission branch には spec と raw のみ取り込み、ライブラリ・bench のコードは branch `swarm/t-d6b3-agg-20261106-193744` (HEAD 48fd89a) に残す。0.99 帯の利得 (solo +7.1%、contended +6.5%) は champion 再調整時の再検討候補として記録するのみ。B3 は終了。
 
 ## 用語
 

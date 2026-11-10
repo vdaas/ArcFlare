@@ -1,0 +1,21 @@
+M1	KILLED	FAIL test_d6b3_agg.cpp:153 sumTrav(on) == 0: R=0: exact_trav 2561 != 0 with the flag on
+M2	KILLED	FAIL test_d6b3_agg.cpp:239 sameBits(x, y): sq4u off: flag on changed the results of an ineligible config
+M2b	KILLED	FAIL test_d6b3_agg.cpp:239 sameBits(x, y): term_eps_fp16: flag on changed the results of an ineligible config
+M3	KILLED	FAIL test_d6b3_agg.cpp:159 on.st[i].exact_rerank == want: R=1 q=0: exact_rerank 1 != 10 (pool 64)
+M4	KILLED	FAIL test_d6b3_agg.cpp:193 r16 >= r0 - 0.03 && r16 >= 0.7: R=16 recall 0.000 vs R=0 0.998
+M5	KILLED	FAIL test_d6b3_agg.cpp:165 std::fabs(x.distance - w) <= 1e-5f * std::max(1.f, w): R=0 q=0 id=267: dist 7.645846 != fp16 L2 7.661715
+M6	KILLED	FAIL test_d6b3_agg.cpp:165 std::fabs(x.distance - w) <= 1e-5f * std::max(1.f, w): R=0 q=0 id=9: dist 7.533334 != fp16 L2 7.587666
+M7	KILLED	FAIL test_d6b3_agg.cpp:159 on.st[i].exact_rerank == want: R=0 q=36: exact_rerank 64 != 65 (pool 65)
+M8a	SURVIVED	rc=0
+M8b	SURVIVED	rc=0
+M9a	SURVIVED	rc=0
+M9b	SURVIVED	rc=0
+M10	KILLED	FAIL test_d6b3_agg.cpp:171 sameBits(on, onNoPf): R=0: prefetch on/off changed ids or distance bits
+M11	KILLED	FAIL test_d6b3_agg.cpp:282 on.lines[i] == (uint64_t)n_cl * expectedPfVectors(nr): D=128 R=0 q=0: pf lines 320 != 4 * 64 (nr 64)
+M12	KILLED	FAIL test_d6b3_agg.cpp:159 on.st[i].exact_rerank == want: R=0 q=0: exact_rerank 128 != 64 (pool 64)
+M13	SURVIVED	rc=0
+M14	KILLED	FAIL test_d6b3_agg.cpp:256 a.st[i].exact_rerank == base.st[i].exact_rerank: rerank_sq8>0 changed the rerank count (12 vs 64)
+M15	KILLED	FAIL test_d6b3_agg.cpp:145 sumTrav(off) > 0: flag off: implicit rerank not active (exact_trav == 0)
+M16	KILLED	FAIL test_d6b3_agg.cpp:282 on.lines[i] == (uint64_t)n_cl * expectedPfVectors(nr): D=80 R=0 q=0: pf lines 260 != 3 * 65 (nr 65)
+M17	KILLED	FAIL test_d6b3_agg.cpp:260 b.st[i].exact_rerank == base.st[i].exact_rerank: feef>=0 early-exited the aggregated rerank (16 vs 64)
+M-perf	SURVIVED	rc=0

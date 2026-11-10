@@ -1,0 +1,83 @@
+ef 24 n= 10 median qps 22676.0
+ef 40 n= 10 median qps 15679.5
+ef 48 n= 10 median qps 13779.5
+ef 128 n= 10 median qps 6422.5
+true effect 1.00: pass rate 0.0000  pooled median 2.5/50/97.5% 0.987/1.000/1.014
+true effect 1.03: pass rate 0.4911  pooled median 2.5/50/97.5% 1.016/1.030/1.044
+true effect 1.05: pass rate 0.9968  pooled median 2.5/50/97.5% 1.036/1.050/1.064
+true effect 1.08: pass rate 1.0000  pooled median 2.5/50/97.5% 1.065/1.080/1.095
+=== A/A before remedy (aa.jsonl)
+file aa.jsonl runs with problems: 0
+ef  24 n=10 median new/base 0.9790  CI95 [0.9741, 0.9830]  min 0.9713 max 1.0216  core-mismatch pairs 0  recall set [0.9179]  **<0.98**
+ef  40 n=10 median new/base 0.9780  CI95 [0.9749, 0.9890]  min 0.9730 max 1.0106  core-mismatch pairs 2  recall set [0.964]  **<0.98**
+ef  48 n=10 median new/base 0.9794  CI95 [0.9785, 0.9818]  min 0.9612 max 1.0012  core-mismatch pairs 1  recall set [0.9743]  **<0.98**
+ef 128 n=10 median new/base 0.9777  CI95 [0.9740, 0.9817]  min 0.9711 max 0.9866  core-mismatch pairs 0  recall set [0.9969]  **<0.98**
+=== A/A after remedy (aa2.jsonl)
+file aa2.jsonl runs with problems: 0
+ef  24 n=10 median new/base 0.9970  CI95 [0.9948, 0.9995]  min 0.9827 max 1.0362  core-mismatch pairs 1  recall set [0.9179]
+ef  40 n=10 median new/base 0.9944  CI95 [0.9895, 0.9980]  min 0.9869 max 1.0106  core-mismatch pairs 1  recall set [0.964]
+ef  48 n=10 median new/base 0.9965  CI95 [0.9936, 0.9986]  min 0.9922 max 1.0001  core-mismatch pairs 0  recall set [0.9743]
+ef 128 n=10 median new/base 0.9941  CI95 [0.9907, 0.9955]  min 0.9871 max 0.9973  core-mismatch pairs 1  recall set [0.9969]
+=== selection (frozen.json is rewritten identically)
+frozen.json identical
+=== solo confirmation
+file conf.jsonl num=AGG_.* den=T1 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 1.0457 CI95 [1.0423, 1.0469] min 1.0024 max 1.0720  recall num [0.9179] den [0.9179]  core-mismatch 1  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 1.0452 CI95 [1.0425, 1.0529] min 0.9245 max 1.0763  recall num [0.964] den [0.964]  core-mismatch 1  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 1.0483 CI95 [1.0456, 1.0521] min 1.0251 max 1.0790  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 1.0711 CI95 [1.0706, 1.0733] min 1.0453 max 1.0795  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 1.0479 over 40 pairs
+RULE solo: bands with median >= 1.05: 1/4 -> FAIL
+  boundary band 40 (CI contains 1.05)
+  boundary band 48 (CI contains 1.05)
+=== prefetch solo pf1/pf0
+file pf.jsonl num=AGG_R\d+_pf1 den=AGG_R\d+_pf0 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 0.9972 CI95 [0.9953, 0.9992] min 0.9866 max 1.0010  recall num [0.9179] den [0.9179]  core-mismatch 0  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 0.9947 CI95 [0.9922, 0.9977] min 0.9909 max 1.0027  recall num [0.964] den [0.964]  core-mismatch 0  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 0.9952 CI95 [0.9947, 0.9967] min 0.9927 max 1.0005  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 0.9946 CI95 [0.9924, 0.9953] min 0.9901 max 0.9968  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 0.9952 over 40 pairs
+=== contended
+file cont.jsonl num=AGG_.* den=T1 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 0.9732 CI95 [0.9536, 1.0115] min 0.9358 max 1.3793  recall num [0.9179] den [0.9179]  core-mismatch 0  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 0.9598 CI95 [0.9477, 1.0061] min 0.8538 max 1.0202  recall num [0.964] den [0.964]  core-mismatch 0  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 0.9541 CI95 [0.9118, 0.9895] min 0.8031 max 1.0460  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 1.0528 CI95 [1.0489, 1.0766] min 1.0042 max 1.0885  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 0.9815 over 40 pairs
+RULE cont: pooled 0.9815 >= 1.03 and all band medians >= 1.00 (24:0.9732 40:0.9598 48:0.9541 128:1.0528) -> FAIL
+=== contended prefetch pf1/pf0
+file contpf.jsonl num=AGG_R\d+_pf1 den=AGG_R\d+_pf0 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 1.0163 CI95 [0.9930, 1.0292] min 0.9457 max 1.0414  recall num [0.9179] den [0.9179]  core-mismatch 0  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 1.0080 CI95 [0.9897, 1.0242] min 0.8471 max 1.0571  recall num [0.964] den [0.964]  core-mismatch 0  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 0.9895 CI95 [0.9788, 1.0102] min 0.9741 max 1.1664  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 0.9973 CI95 [0.9599, 1.0112] min 0.7317 max 1.0300  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 1.0032 over 40 pairs
+=== fashion
+fsweep ef 6 n 3 recall [0.9125] median qps 27801.0
+fsweep ef 8 n 3 recall [0.9125] median qps 27834.0
+fsweep ef 12 n 3 recall [0.9558] median qps 25646.0
+fsweep ef 16 n 3 recall [0.9783] median qps 22483.0
+fsweep ef 24 n 3 recall [0.9912] median qps 18073.0
+fsweep ef 32 n 3 recall [0.9954] median qps 15466.0
+fsweep ef 48 n 3 recall [0.9979] median qps 12168.0
+fsweep ef 64 n 3 recall [0.9989] median qps 10290.0
+fsweep ef 96 n 3 recall [0.9994] median qps 7841.0
+fsweep ef 128 n 3 recall [0.9997] median qps 6447.0
+file fconf.jsonl num=AGG_R0_pf1 den=T1 problem runs: []
+band 0.90  n= 5 ef(num)=[6] ef(den)=[6]  median 1.0191 CI95 [1.0073, 1.0201] min 1.0073 max 1.0201  recall num [0.9125] den [0.9125]  core-mismatch 0  num arms ['AGG_R0_pf1']
+band 0.95  n= 5 ef(num)=[12] ef(den)=[12]  median 1.0125 CI95 [1.0099, 1.0152] min 1.0099 max 1.0152  recall num [0.9558] den [0.9558]  core-mismatch 0  num arms ['AGG_R0_pf1']
+band 0.97  n= 5 ef(num)=[16] ef(den)=[16]  median 1.0230 CI95 [1.0183, 1.0271] min 1.0183 max 1.0271  recall num [0.9783] den [0.9783]  core-mismatch 0  num arms ['AGG_R0_pf1']
+band 0.99  n= 5 ef(num)=[24] ef(den)=[24]  median 1.0348 CI95 [1.0318, 1.0368] min 1.0318 max 1.0368  recall num [0.9912] den [0.9912]  core-mismatch 0  num arms ['AGG_R0_pf1']
+pooled median 1.0198 over 20 pairs
+RULE floor: all band medians >= 0.97 (0.90:1.0191 0.95:1.0125 0.97:1.0230 0.99:1.0348) -> PASS
+=== run counts / rc / problem runs
+aa 80 rc {1: 60, 0: 20} no-result-block 0 beam_not_taken 0
+aa2 80 rc {1: 60, 0: 20} no-result-block 0 beam_not_taken 0
+sel-aborted-timeout 151 rc {1: 112, 0: 39} no-result-block 0 beam_not_taken 0
+sel 280 rc {1: 190, 0: 90} no-result-block 0 beam_not_taken 0
+conf 80 rc {1: 60, 0: 20} no-result-block 0 beam_not_taken 0
+pf 80 rc {1: 60, 0: 20} no-result-block 0 beam_not_taken 0
+cont 80 rc {1: 60, 0: 20} no-result-block 0 beam_not_taken 0
+contpf 80 rc {1: 60, 0: 20} no-result-block 0 beam_not_taken 0
+fsweep 30 rc {1: 12, 0: 18} no-result-block 0 beam_not_taken 0
+fconf 40 rc {1: 30, 0: 10} no-result-block 0 beam_not_taken 0

@@ -1,0 +1,205 @@
+runs with problems (excluded from stats, listed): 0
+
+band ef_T1=24  T1 recall 0.9179  median QPS 29366 (n=5)
+  AGG_R0_pf1     ef= 24 n=5 recall 0.9179 QPS 30691  qps/T1(band) 1.045 Q
+  AGG_R16_pf1    ef= 24 n=5 recall 0.8984 QPS 31203  qps/T1(band) 1.063 
+  AGG_R32_pf1    ef= 24 n=5 recall 0.9179 QPS 30674  qps/T1(band) 1.045 Q
+  AGG_R48_pf1    ef= 24 n=5 recall 0.9179 QPS 30682  qps/T1(band) 1.045 Q
+  AGG_R64_pf1    ef= 24 n=5 recall 0.9179 QPS 30661  qps/T1(band) 1.044 Q
+  AGG_R96_pf1    ef= 24 n=5 recall 0.9179 QPS 30727  qps/T1(band) 1.046 Q
+  AGG_R0_pf1     ef= 32 n=5 recall 0.9477 QPS 25007  qps/T1(band) 0.852 Q
+  AGG_R16_pf1    ef= 32 n=5 recall 0.9217 QPS 25967  qps/T1(band) 0.884 Q
+  AGG_R32_pf1    ef= 32 n=5 recall 0.9476 QPS 25147  qps/T1(band) 0.856 Q
+  AGG_R48_pf1    ef= 32 n=5 recall 0.9477 QPS 25115  qps/T1(band) 0.855 Q
+  AGG_R64_pf1    ef= 32 n=5 recall 0.9477 QPS 25070  qps/T1(band) 0.854 Q
+  AGG_R96_pf1    ef= 32 n=5 recall 0.9477 QPS 25027  qps/T1(band) 0.852 Q
+  AGG_R0_pf1     ef= 40 n=5 recall 0.9640 QPS 21270  qps/T1(band) 0.724 Q
+  AGG_R16_pf1    ef= 40 n=5 recall 0.9341 QPS 22165  qps/T1(band) 0.755 Q
+  AGG_R32_pf1    ef= 40 n=5 recall 0.9632 QPS 21530  qps/T1(band) 0.733 Q
+  AGG_R48_pf1    ef= 40 n=5 recall 0.9640 QPS 21303  qps/T1(band) 0.725 Q
+  AGG_R64_pf1    ef= 40 n=5 recall 0.9640 QPS 21236  qps/T1(band) 0.723 Q
+  AGG_R96_pf1    ef= 40 n=5 recall 0.9640 QPS 21302  qps/T1(band) 0.725 Q
+  AGG_R0_pf1     ef= 48 n=5 recall 0.9743 QPS 18465  qps/T1(band) 0.629 Q
+  AGG_R16_pf1    ef= 48 n=5 recall 0.9415 QPS 19379  qps/T1(band) 0.660 Q
+  AGG_R32_pf1    ef= 48 n=5 recall 0.9733 QPS 18875  qps/T1(band) 0.643 Q
+  AGG_R48_pf1    ef= 48 n=5 recall 0.9743 QPS 18472  qps/T1(band) 0.629 Q
+  AGG_R64_pf1    ef= 48 n=5 recall 0.9743 QPS 18549  qps/T1(band) 0.632 Q
+  AGG_R96_pf1    ef= 48 n=5 recall 0.9743 QPS 18464  qps/T1(band) 0.629 Q
+  AGG_R0_pf1     ef= 64 n=5 recall 0.9848 QPS 14777  qps/T1(band) 0.503 Q
+  AGG_R16_pf1    ef= 64 n=5 recall 0.9492 QPS 15646  qps/T1(band) 0.533 Q
+  AGG_R32_pf1    ef= 64 n=5 recall 0.9836 QPS 15371  qps/T1(band) 0.523 Q
+  AGG_R48_pf1    ef= 64 n=5 recall 0.9847 QPS 15064  qps/T1(band) 0.513 Q
+  AGG_R64_pf1    ef= 64 n=5 recall 0.9848 QPS 14817  qps/T1(band) 0.505 Q
+  AGG_R96_pf1    ef= 64 n=5 recall 0.9848 QPS 14794  qps/T1(band) 0.504 Q
+  AGG_R0_pf1     ef= 96 n=5 recall 0.9939 QPS 10702  qps/T1(band) 0.364 Q
+  AGG_R16_pf1    ef= 96 n=5 recall 0.9556 QPS 11426  qps/T1(band) 0.389 Q
+  AGG_R32_pf1    ef= 96 n=5 recall 0.9924 QPS 11216  qps/T1(band) 0.382 Q
+  AGG_R48_pf1    ef= 96 n=5 recall 0.9937 QPS 11068  qps/T1(band) 0.377 Q
+  AGG_R64_pf1    ef= 96 n=5 recall 0.9939 QPS 10919  qps/T1(band) 0.372 Q
+  AGG_R96_pf1    ef= 96 n=5 recall 0.9939 QPS 10645  qps/T1(band) 0.362 Q
+  AGG_R0_pf1     ef=128 n=5 recall 0.9969 QPS 8487  qps/T1(band) 0.289 Q
+  AGG_R16_pf1    ef=128 n=5 recall 0.9576 QPS 9126  qps/T1(band) 0.311 Q
+  AGG_R32_pf1    ef=128 n=5 recall 0.9952 QPS 9034  qps/T1(band) 0.308 Q
+  AGG_R48_pf1    ef=128 n=5 recall 0.9967 QPS 8922  qps/T1(band) 0.304 Q
+  AGG_R64_pf1    ef=128 n=5 recall 0.9968 QPS 8807  qps/T1(band) 0.300 Q
+  AGG_R96_pf1    ef=128 n=5 recall 0.9969 QPS 8618  qps/T1(band) 0.293 Q
+  AGG_R0_pf1     ef=192 n=5 recall 0.9987 QPS 6058  qps/T1(band) 0.206 Q
+  AGG_R16_pf1    ef=192 n=5 recall 0.9587 QPS 6605  qps/T1(band) 0.225 Q
+  AGG_R32_pf1    ef=192 n=5 recall 0.9970 QPS 6554  qps/T1(band) 0.223 Q
+  AGG_R48_pf1    ef=192 n=5 recall 0.9985 QPS 6503  qps/T1(band) 0.221 Q
+  AGG_R64_pf1    ef=192 n=5 recall 0.9987 QPS 6423  qps/T1(band) 0.219 Q
+  AGG_R96_pf1    ef=192 n=5 recall 0.9987 QPS 6344  qps/T1(band) 0.216 Q
+  => chosen: {'ef': 24, 'R': 96, 'sel_qps': 30727.0, 'sel_recall': 0.9179, 't1_recall': 0.9179, 't1_qps': 29366.0}
+
+band ef_T1=40  T1 recall 0.9640  median QPS 20320 (n=5)
+  AGG_R0_pf1     ef= 24 n=5 recall 0.9179 QPS 30691  qps/T1(band) 1.510 
+  AGG_R16_pf1    ef= 24 n=5 recall 0.8984 QPS 31203  qps/T1(band) 1.536 
+  AGG_R32_pf1    ef= 24 n=5 recall 0.9179 QPS 30674  qps/T1(band) 1.510 
+  AGG_R48_pf1    ef= 24 n=5 recall 0.9179 QPS 30682  qps/T1(band) 1.510 
+  AGG_R64_pf1    ef= 24 n=5 recall 0.9179 QPS 30661  qps/T1(band) 1.509 
+  AGG_R96_pf1    ef= 24 n=5 recall 0.9179 QPS 30727  qps/T1(band) 1.512 
+  AGG_R0_pf1     ef= 32 n=5 recall 0.9477 QPS 25007  qps/T1(band) 1.231 
+  AGG_R16_pf1    ef= 32 n=5 recall 0.9217 QPS 25967  qps/T1(band) 1.278 
+  AGG_R32_pf1    ef= 32 n=5 recall 0.9476 QPS 25147  qps/T1(band) 1.238 
+  AGG_R48_pf1    ef= 32 n=5 recall 0.9477 QPS 25115  qps/T1(band) 1.236 
+  AGG_R64_pf1    ef= 32 n=5 recall 0.9477 QPS 25070  qps/T1(band) 1.234 
+  AGG_R96_pf1    ef= 32 n=5 recall 0.9477 QPS 25027  qps/T1(band) 1.232 
+  AGG_R0_pf1     ef= 40 n=5 recall 0.9640 QPS 21270  qps/T1(band) 1.047 Q
+  AGG_R16_pf1    ef= 40 n=5 recall 0.9341 QPS 22165  qps/T1(band) 1.091 
+  AGG_R32_pf1    ef= 40 n=5 recall 0.9632 QPS 21530  qps/T1(band) 1.060 
+  AGG_R48_pf1    ef= 40 n=5 recall 0.9640 QPS 21303  qps/T1(band) 1.048 Q
+  AGG_R64_pf1    ef= 40 n=5 recall 0.9640 QPS 21236  qps/T1(band) 1.045 Q
+  AGG_R96_pf1    ef= 40 n=5 recall 0.9640 QPS 21302  qps/T1(band) 1.048 Q
+  AGG_R0_pf1     ef= 48 n=5 recall 0.9743 QPS 18465  qps/T1(band) 0.909 Q
+  AGG_R16_pf1    ef= 48 n=5 recall 0.9415 QPS 19379  qps/T1(band) 0.954 
+  AGG_R32_pf1    ef= 48 n=5 recall 0.9733 QPS 18875  qps/T1(band) 0.929 Q
+  AGG_R48_pf1    ef= 48 n=5 recall 0.9743 QPS 18472  qps/T1(band) 0.909 Q
+  AGG_R64_pf1    ef= 48 n=5 recall 0.9743 QPS 18549  qps/T1(band) 0.913 Q
+  AGG_R96_pf1    ef= 48 n=5 recall 0.9743 QPS 18464  qps/T1(band) 0.909 Q
+  AGG_R0_pf1     ef= 64 n=5 recall 0.9848 QPS 14777  qps/T1(band) 0.727 Q
+  AGG_R16_pf1    ef= 64 n=5 recall 0.9492 QPS 15646  qps/T1(band) 0.770 
+  AGG_R32_pf1    ef= 64 n=5 recall 0.9836 QPS 15371  qps/T1(band) 0.756 Q
+  AGG_R48_pf1    ef= 64 n=5 recall 0.9847 QPS 15064  qps/T1(band) 0.741 Q
+  AGG_R64_pf1    ef= 64 n=5 recall 0.9848 QPS 14817  qps/T1(band) 0.729 Q
+  AGG_R96_pf1    ef= 64 n=5 recall 0.9848 QPS 14794  qps/T1(band) 0.728 Q
+  AGG_R0_pf1     ef= 96 n=5 recall 0.9939 QPS 10702  qps/T1(band) 0.527 Q
+  AGG_R16_pf1    ef= 96 n=5 recall 0.9556 QPS 11426  qps/T1(band) 0.562 
+  AGG_R32_pf1    ef= 96 n=5 recall 0.9924 QPS 11216  qps/T1(band) 0.552 Q
+  AGG_R48_pf1    ef= 96 n=5 recall 0.9937 QPS 11068  qps/T1(band) 0.545 Q
+  AGG_R64_pf1    ef= 96 n=5 recall 0.9939 QPS 10919  qps/T1(band) 0.537 Q
+  AGG_R96_pf1    ef= 96 n=5 recall 0.9939 QPS 10645  qps/T1(band) 0.524 Q
+  AGG_R0_pf1     ef=128 n=5 recall 0.9969 QPS 8487  qps/T1(band) 0.418 Q
+  AGG_R16_pf1    ef=128 n=5 recall 0.9576 QPS 9126  qps/T1(band) 0.449 
+  AGG_R32_pf1    ef=128 n=5 recall 0.9952 QPS 9034  qps/T1(band) 0.445 Q
+  AGG_R48_pf1    ef=128 n=5 recall 0.9967 QPS 8922  qps/T1(band) 0.439 Q
+  AGG_R64_pf1    ef=128 n=5 recall 0.9968 QPS 8807  qps/T1(band) 0.433 Q
+  AGG_R96_pf1    ef=128 n=5 recall 0.9969 QPS 8618  qps/T1(band) 0.424 Q
+  AGG_R0_pf1     ef=192 n=5 recall 0.9987 QPS 6058  qps/T1(band) 0.298 Q
+  AGG_R16_pf1    ef=192 n=5 recall 0.9587 QPS 6605  qps/T1(band) 0.325 
+  AGG_R32_pf1    ef=192 n=5 recall 0.9970 QPS 6554  qps/T1(band) 0.323 Q
+  AGG_R48_pf1    ef=192 n=5 recall 0.9985 QPS 6503  qps/T1(band) 0.320 Q
+  AGG_R64_pf1    ef=192 n=5 recall 0.9987 QPS 6423  qps/T1(band) 0.316 Q
+  AGG_R96_pf1    ef=192 n=5 recall 0.9987 QPS 6344  qps/T1(band) 0.312 Q
+  => chosen: {'ef': 40, 'R': 48, 'sel_qps': 21303.0, 'sel_recall': 0.964, 't1_recall': 0.964, 't1_qps': 20320.0}
+
+band ef_T1=48  T1 recall 0.9743  median QPS 17617 (n=5)
+  AGG_R0_pf1     ef= 24 n=5 recall 0.9179 QPS 30691  qps/T1(band) 1.742 
+  AGG_R16_pf1    ef= 24 n=5 recall 0.8984 QPS 31203  qps/T1(band) 1.771 
+  AGG_R32_pf1    ef= 24 n=5 recall 0.9179 QPS 30674  qps/T1(band) 1.741 
+  AGG_R48_pf1    ef= 24 n=5 recall 0.9179 QPS 30682  qps/T1(band) 1.742 
+  AGG_R64_pf1    ef= 24 n=5 recall 0.9179 QPS 30661  qps/T1(band) 1.740 
+  AGG_R96_pf1    ef= 24 n=5 recall 0.9179 QPS 30727  qps/T1(band) 1.744 
+  AGG_R0_pf1     ef= 32 n=5 recall 0.9477 QPS 25007  qps/T1(band) 1.419 
+  AGG_R16_pf1    ef= 32 n=5 recall 0.9217 QPS 25967  qps/T1(band) 1.474 
+  AGG_R32_pf1    ef= 32 n=5 recall 0.9476 QPS 25147  qps/T1(band) 1.427 
+  AGG_R48_pf1    ef= 32 n=5 recall 0.9477 QPS 25115  qps/T1(band) 1.426 
+  AGG_R64_pf1    ef= 32 n=5 recall 0.9477 QPS 25070  qps/T1(band) 1.423 
+  AGG_R96_pf1    ef= 32 n=5 recall 0.9477 QPS 25027  qps/T1(band) 1.421 
+  AGG_R0_pf1     ef= 40 n=5 recall 0.9640 QPS 21270  qps/T1(band) 1.207 
+  AGG_R16_pf1    ef= 40 n=5 recall 0.9341 QPS 22165  qps/T1(band) 1.258 
+  AGG_R32_pf1    ef= 40 n=5 recall 0.9632 QPS 21530  qps/T1(band) 1.222 
+  AGG_R48_pf1    ef= 40 n=5 recall 0.9640 QPS 21303  qps/T1(band) 1.209 
+  AGG_R64_pf1    ef= 40 n=5 recall 0.9640 QPS 21236  qps/T1(band) 1.205 
+  AGG_R96_pf1    ef= 40 n=5 recall 0.9640 QPS 21302  qps/T1(band) 1.209 
+  AGG_R0_pf1     ef= 48 n=5 recall 0.9743 QPS 18465  qps/T1(band) 1.048 Q
+  AGG_R16_pf1    ef= 48 n=5 recall 0.9415 QPS 19379  qps/T1(band) 1.100 
+  AGG_R32_pf1    ef= 48 n=5 recall 0.9733 QPS 18875  qps/T1(band) 1.071 
+  AGG_R48_pf1    ef= 48 n=5 recall 0.9743 QPS 18472  qps/T1(band) 1.049 Q
+  AGG_R64_pf1    ef= 48 n=5 recall 0.9743 QPS 18549  qps/T1(band) 1.053 Q
+  AGG_R96_pf1    ef= 48 n=5 recall 0.9743 QPS 18464  qps/T1(band) 1.048 Q
+  AGG_R0_pf1     ef= 64 n=5 recall 0.9848 QPS 14777  qps/T1(band) 0.839 Q
+  AGG_R16_pf1    ef= 64 n=5 recall 0.9492 QPS 15646  qps/T1(band) 0.888 
+  AGG_R32_pf1    ef= 64 n=5 recall 0.9836 QPS 15371  qps/T1(band) 0.873 Q
+  AGG_R48_pf1    ef= 64 n=5 recall 0.9847 QPS 15064  qps/T1(band) 0.855 Q
+  AGG_R64_pf1    ef= 64 n=5 recall 0.9848 QPS 14817  qps/T1(band) 0.841 Q
+  AGG_R96_pf1    ef= 64 n=5 recall 0.9848 QPS 14794  qps/T1(band) 0.840 Q
+  AGG_R0_pf1     ef= 96 n=5 recall 0.9939 QPS 10702  qps/T1(band) 0.607 Q
+  AGG_R16_pf1    ef= 96 n=5 recall 0.9556 QPS 11426  qps/T1(band) 0.649 
+  AGG_R32_pf1    ef= 96 n=5 recall 0.9924 QPS 11216  qps/T1(band) 0.637 Q
+  AGG_R48_pf1    ef= 96 n=5 recall 0.9937 QPS 11068  qps/T1(band) 0.628 Q
+  AGG_R64_pf1    ef= 96 n=5 recall 0.9939 QPS 10919  qps/T1(band) 0.620 Q
+  AGG_R96_pf1    ef= 96 n=5 recall 0.9939 QPS 10645  qps/T1(band) 0.604 Q
+  AGG_R0_pf1     ef=128 n=5 recall 0.9969 QPS 8487  qps/T1(band) 0.482 Q
+  AGG_R16_pf1    ef=128 n=5 recall 0.9576 QPS 9126  qps/T1(band) 0.518 
+  AGG_R32_pf1    ef=128 n=5 recall 0.9952 QPS 9034  qps/T1(band) 0.513 Q
+  AGG_R48_pf1    ef=128 n=5 recall 0.9967 QPS 8922  qps/T1(band) 0.506 Q
+  AGG_R64_pf1    ef=128 n=5 recall 0.9968 QPS 8807  qps/T1(band) 0.500 Q
+  AGG_R96_pf1    ef=128 n=5 recall 0.9969 QPS 8618  qps/T1(band) 0.489 Q
+  AGG_R0_pf1     ef=192 n=5 recall 0.9987 QPS 6058  qps/T1(band) 0.344 Q
+  AGG_R16_pf1    ef=192 n=5 recall 0.9587 QPS 6605  qps/T1(band) 0.375 
+  AGG_R32_pf1    ef=192 n=5 recall 0.9970 QPS 6554  qps/T1(band) 0.372 Q
+  AGG_R48_pf1    ef=192 n=5 recall 0.9985 QPS 6503  qps/T1(band) 0.369 Q
+  AGG_R64_pf1    ef=192 n=5 recall 0.9987 QPS 6423  qps/T1(band) 0.365 Q
+  AGG_R96_pf1    ef=192 n=5 recall 0.9987 QPS 6344  qps/T1(band) 0.360 Q
+  => chosen: {'ef': 48, 'R': 64, 'sel_qps': 18549.0, 'sel_recall': 0.9743, 't1_recall': 0.9743, 't1_qps': 17617.0}
+
+band ef_T1=128  T1 recall 0.9969  median QPS 8040 (n=5)
+  AGG_R0_pf1     ef= 24 n=5 recall 0.9179 QPS 30691  qps/T1(band) 3.817 
+  AGG_R16_pf1    ef= 24 n=5 recall 0.8984 QPS 31203  qps/T1(band) 3.881 
+  AGG_R32_pf1    ef= 24 n=5 recall 0.9179 QPS 30674  qps/T1(band) 3.815 
+  AGG_R48_pf1    ef= 24 n=5 recall 0.9179 QPS 30682  qps/T1(band) 3.816 
+  AGG_R64_pf1    ef= 24 n=5 recall 0.9179 QPS 30661  qps/T1(band) 3.814 
+  AGG_R96_pf1    ef= 24 n=5 recall 0.9179 QPS 30727  qps/T1(band) 3.822 
+  AGG_R0_pf1     ef= 32 n=5 recall 0.9477 QPS 25007  qps/T1(band) 3.110 
+  AGG_R16_pf1    ef= 32 n=5 recall 0.9217 QPS 25967  qps/T1(band) 3.230 
+  AGG_R32_pf1    ef= 32 n=5 recall 0.9476 QPS 25147  qps/T1(band) 3.128 
+  AGG_R48_pf1    ef= 32 n=5 recall 0.9477 QPS 25115  qps/T1(band) 3.124 
+  AGG_R64_pf1    ef= 32 n=5 recall 0.9477 QPS 25070  qps/T1(band) 3.118 
+  AGG_R96_pf1    ef= 32 n=5 recall 0.9477 QPS 25027  qps/T1(band) 3.113 
+  AGG_R0_pf1     ef= 40 n=5 recall 0.9640 QPS 21270  qps/T1(band) 2.646 
+  AGG_R16_pf1    ef= 40 n=5 recall 0.9341 QPS 22165  qps/T1(band) 2.757 
+  AGG_R32_pf1    ef= 40 n=5 recall 0.9632 QPS 21530  qps/T1(band) 2.678 
+  AGG_R48_pf1    ef= 40 n=5 recall 0.9640 QPS 21303  qps/T1(band) 2.650 
+  AGG_R64_pf1    ef= 40 n=5 recall 0.9640 QPS 21236  qps/T1(band) 2.641 
+  AGG_R96_pf1    ef= 40 n=5 recall 0.9640 QPS 21302  qps/T1(band) 2.650 
+  AGG_R0_pf1     ef= 48 n=5 recall 0.9743 QPS 18465  qps/T1(band) 2.297 
+  AGG_R16_pf1    ef= 48 n=5 recall 0.9415 QPS 19379  qps/T1(band) 2.410 
+  AGG_R32_pf1    ef= 48 n=5 recall 0.9733 QPS 18875  qps/T1(band) 2.348 
+  AGG_R48_pf1    ef= 48 n=5 recall 0.9743 QPS 18472  qps/T1(band) 2.298 
+  AGG_R64_pf1    ef= 48 n=5 recall 0.9743 QPS 18549  qps/T1(band) 2.307 
+  AGG_R96_pf1    ef= 48 n=5 recall 0.9743 QPS 18464  qps/T1(band) 2.297 
+  AGG_R0_pf1     ef= 64 n=5 recall 0.9848 QPS 14777  qps/T1(band) 1.838 
+  AGG_R16_pf1    ef= 64 n=5 recall 0.9492 QPS 15646  qps/T1(band) 1.946 
+  AGG_R32_pf1    ef= 64 n=5 recall 0.9836 QPS 15371  qps/T1(band) 1.912 
+  AGG_R48_pf1    ef= 64 n=5 recall 0.9847 QPS 15064  qps/T1(band) 1.874 
+  AGG_R64_pf1    ef= 64 n=5 recall 0.9848 QPS 14817  qps/T1(band) 1.843 
+  AGG_R96_pf1    ef= 64 n=5 recall 0.9848 QPS 14794  qps/T1(band) 1.840 
+  AGG_R0_pf1     ef= 96 n=5 recall 0.9939 QPS 10702  qps/T1(band) 1.331 
+  AGG_R16_pf1    ef= 96 n=5 recall 0.9556 QPS 11426  qps/T1(band) 1.421 
+  AGG_R32_pf1    ef= 96 n=5 recall 0.9924 QPS 11216  qps/T1(band) 1.395 
+  AGG_R48_pf1    ef= 96 n=5 recall 0.9937 QPS 11068  qps/T1(band) 1.377 
+  AGG_R64_pf1    ef= 96 n=5 recall 0.9939 QPS 10919  qps/T1(band) 1.358 
+  AGG_R96_pf1    ef= 96 n=5 recall 0.9939 QPS 10645  qps/T1(band) 1.324 
+  AGG_R0_pf1     ef=128 n=5 recall 0.9969 QPS 8487  qps/T1(band) 1.056 Q
+  AGG_R16_pf1    ef=128 n=5 recall 0.9576 QPS 9126  qps/T1(band) 1.135 
+  AGG_R32_pf1    ef=128 n=5 recall 0.9952 QPS 9034  qps/T1(band) 1.124 
+  AGG_R48_pf1    ef=128 n=5 recall 0.9967 QPS 8922  qps/T1(band) 1.110 
+  AGG_R64_pf1    ef=128 n=5 recall 0.9968 QPS 8807  qps/T1(band) 1.095 
+  AGG_R96_pf1    ef=128 n=5 recall 0.9969 QPS 8618  qps/T1(band) 1.072 Q
+  AGG_R0_pf1     ef=192 n=5 recall 0.9987 QPS 6058  qps/T1(band) 0.753 Q
+  AGG_R16_pf1    ef=192 n=5 recall 0.9587 QPS 6605  qps/T1(band) 0.822 
+  AGG_R32_pf1    ef=192 n=5 recall 0.9970 QPS 6554  qps/T1(band) 0.815 Q
+  AGG_R48_pf1    ef=192 n=5 recall 0.9985 QPS 6503  qps/T1(band) 0.809 Q
+  AGG_R64_pf1    ef=192 n=5 recall 0.9987 QPS 6423  qps/T1(band) 0.799 Q
+  AGG_R96_pf1    ef=192 n=5 recall 0.9987 QPS 6344  qps/T1(band) 0.789 Q
+  => chosen: {'ef': 128, 'R': 96, 'sel_qps': 8618.0, 'sel_recall': 0.9969, 't1_recall': 0.9969, 't1_qps': 8040.0}

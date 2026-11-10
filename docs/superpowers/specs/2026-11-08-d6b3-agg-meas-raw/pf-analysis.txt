@@ -1,0 +1,6 @@
+file pf.jsonl num=AGG_R\d+_pf1 den=AGG_R\d+_pf0 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 0.9972 CI95 [0.9953, 0.9992] min 0.9866 max 1.0010  recall num [0.9179] den [0.9179]  core-mismatch 0  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 0.9947 CI95 [0.9922, 0.9977] min 0.9909 max 1.0027  recall num [0.964] den [0.964]  core-mismatch 0  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 0.9952 CI95 [0.9947, 0.9967] min 0.9927 max 1.0005  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 0.9946 CI95 [0.9924, 0.9953] min 0.9901 max 0.9968  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 0.9952 over 40 pairs

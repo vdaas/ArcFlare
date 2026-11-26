@@ -476,10 +476,10 @@ void buildSigs(SetData& I, int nt) {
     const uint32_t n = I.n, R = I.p.R, W = I.W;
     I.sig.assign((size_t)n * W, 0);
     I.nsig.assign((size_t)n * R * W, 0);
-#pragma omp parallel for num_threads(nt) schedule(static)
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
     for (int64_t v = 0; v < (int64_t)n; ++v)
         minhashSig(I.row((uint32_t)v), I.len((uint32_t)v), I.p.sig_bits, I.p.seed, &I.sig[(size_t)v * W]);
-#pragma omp parallel for num_threads(nt) schedule(static)
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
     for (int64_t v = 0; v < (int64_t)n; ++v)
         for (uint32_t j = 0; j < R; ++j) {
             const uint32_t u = I.adj[(size_t)v * R + j];

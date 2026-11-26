@@ -52,6 +52,12 @@ int main() {
     auto ds = clusteredVecs(N, D, 42);
     auto qs = clusteredVecs(60, D, 99);
     ArcFlareIndex idx = buildMT(ds, D);
+#ifndef AF_SQ4
+    if (!idx.hasSQ4()) {
+        std::printf("test_seed_cap: SKIP (built with AF_SQ4=OFF)\n");
+        return 77;
+    }
+#endif
     CHECK(idx.hasSQ4(), "SQ4 store not built (AF_SQ4=OFF?)");
     if (!idx.hasSQ4()) return 1;
 

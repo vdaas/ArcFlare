@@ -6,240 +6,295 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
+    inputs:
+      datasets:
+        description: 'Comma-separated datasets (fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular,sift-128-euclidean,glove-100-angular,glove-25-angular,gist-960-euclidean)'
+        required: false
+        default: 'fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular'
+        type: string
+      engines:
+        description: 'Comma-separated engines (arcflare,ngt-qg,scann)'
+        required: false
+        default: 'arcflare,ngt-qg,scann'
+        type: string
+      runner:
+        description: 'GitHub Actions runner label (e.g. ubuntu-24.04 or custom AVX-512 runner)'
+        required: false
+        default: 'ubuntu-24.04'
+        type: string
+      profile:
+        description: 'Benchmark sweep profile'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - quick
 
 permissions:
   contents: read
-  packages: read
-  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  plan:
+    name: Resolve Benchmark Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      datasets: ${{ steps.resolve.outputs.datasets }}
+      engines: ${{ steps.resolve.outputs.engines }}
+      runner: ${{ steps.resolve.outputs.runner }}
+      profile: ${{ steps.resolve.outputs.profile }}
+    steps:
+      - name: Validate and resolve inputs
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_DATASETS: ${{ inputs.datasets }}
+          IN_ENGINES: ${{ inputs.engines }}
+          IN_RUNNER: ${{ inputs.runner }}
+          IN_PROFILE: ${{ inputs.profile }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          ALLOWED_DS = [
+              "fashion-mnist-784-euclidean",
+              "lastfm-64-dot",
+              "nytimes-256-angular",
+              "sift-128-euclidean",
+              "glove-100-angular",
+              "glove-25-angular",
+              "gist-960-euclidean",
+          ]
+          ALLOWED_ENG = {"arcflare", "ngt-qg", "scann"}
+
+          if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+              raw_ds = os.environ.get("IN_DATASETS") or "fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular"
+              datasets = [d.strip() for d in raw_ds.split(",") if d.strip()]
+              engines_raw = os.environ.get("IN_ENGINES") or "arcflare,ngt-qg,scann"
+              engines = [e.strip().lower() for e in engines_raw.split(",") if e.strip()]
+              runner = (os.environ.get("IN_RUNNER") or "ubuntu-24.04").strip()
+              profile = (os.environ.get("IN_PROFILE") or "full").strip()
+          else:
+              datasets = ["fashion-mnist-784-euclidean", "lastfm-64-dot", "nytimes-256-angular"]
+              engines = ["arcflare", "ngt-qg", "scann"]
+              runner = "ubuntu-24.04"
+              profile = "quick"
+
+          invalid_ds = [d for d in datasets if d not in ALLOWED_DS]
+          if invalid_ds or not datasets:
+              raise SystemExit(f"Invalid or empty dataset selection: {invalid_ds or datasets}")
+          invalid_eng = [e for e in engines if e not in ALLOWED_ENG]
+          if invalid_eng or not engines:
+              raise SystemExit(f"Invalid or empty engine selection: {invalid_eng or engines}")
+          if profile not in ("quick", "full"):
+              raise SystemExit(f"Invalid profile: {profile}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"datasets={json.dumps(datasets)}\n")
+              out.write(f"engines={','.join(engines)}\n")
+              out.write(f"runner={runner}\n")
+              out.write(f"profile={profile}\n")
+          PY
+
   benchmark:
-    name: ANN Benchmark
-    runs-on: ubuntu-latest
+    name: Compare (${{ matrix.dataset }})
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: ${{ fromJson(needs.plan.outputs.datasets) }}
+    timeout-minutes: 120
+    env:
+      BUILD_DIR: build-ci
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      # ------------------------------------------------------------------ #
-      # Build                                                                #
-      # ------------------------------------------------------------------ #
-      - name: Install build dependencies
+      - name: Detect CPU ISA & runner specs
+        id: cpu
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo || true
+          nproc
+          free -h
+          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          REQ="avx512f avx512bw avx512vl avx512_vnni avx512_vbmi avx512_vpopcntdq"
+          ISA="avx512"
+          for f in $REQ; do
+            case "$FLAGS" in *" $f "*) ;; *) ISA="avx2"; break ;; esac
+          done
+          echo "isa_key=$ISA" >> "$GITHUB_OUTPUT"
+          echo "Detected ISA profile: $ISA"
+
+      - name: Install build & Python dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build \
-            libhdf5-dev libhdf5-serial-dev \
-            libomp-dev
+            cmake ninja-build build-essential git ca-certificates \
+            libhdf5-dev libomp-dev libblas-dev liblapack-dev \
+            python3-venv python3-dev
 
-      - name: CMake configure
+      - name: Configure & Build ArcFlare
         run: |
-          cmake -S . -B build-ci -G Ninja \
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DARCFLARE_MARCH=native \
+            -DAF_SQ4=ON -DAF_SQ8=ON \
             -DARCFLARE_BUILD_TESTS=ON
+          cmake --build "$BUILD_DIR" --target arcflare build_index graft_hnsw_graph -j"$(nproc)"
 
-      - name: Build ann_bench + build_index
-        run: cmake --build build-ci --target ann_bench build_index -- -j$(nproc)
+      - name: Setup Python benchmark environment
+        env:
+          ENGINES: ${{ needs.plan.outputs.engines }}
+        run: |
+          python3 -m venv .venv-bench
+          .venv-bench/bin/python -m pip install --upgrade pip wheel setuptools
+          PKGS=(h5py "pybind11>=2.12.0" hnswlib==0.8.0)
+          case ",$ENGINES," in
+            *,scann,*)
+              PKGS+=(scann==1.4.2)
+              ;;
+          esac
+          .venv-bench/bin/python -m pip install "${PKGS[@]}"
+          .venv-bench/bin/python -c "import numpy, h5py, hnswlib; print('numpy:', numpy.__version__)"
+          case ",$ENGINES," in
+            *,scann,*)
+              .venv-bench/bin/python -c "import scann; print('SCaNN version:', getattr(scann, '__version__', '1.4.2'))"
+              ;;
+          esac
 
-      # ------------------------------------------------------------------ #
-      # Datasets (from pre-built Docker image)                               #
-      # ------------------------------------------------------------------ #
-      - name: Log in to GHCR (read)
-        uses: docker/login-action@v3
+      - name: Cache NGT v2.8.3 build & wheel
+        id: ngt-cache
+        if: contains(needs.plan.outputs.engines, 'ngt-qg')
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          path: |
+            /tmp/ngt-cache-install
+            /tmp/ngt-cache-wheels
+          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.isa_key }}-v1
 
-      - name: Cache extracted datasets
-        id: ds-cache
-        uses: actions/cache@v4
+      - name: Build & Install NGT v2.8.3 (with QG + ngtpy)
+        if: contains(needs.plan.outputs.engines, 'ngt-qg')
+        run: |
+          set -euo pipefail
+          VENV_PY="$(pwd)/.venv-bench/bin/python"
+          if [ "${{ steps.ngt-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf /tmp/ngt-src /tmp/ngt-cache-install /tmp/ngt-cache-wheels
+            git clone --depth=1 --branch v2.8.3 https://github.com/NGT-labs/NGT.git /tmp/ngt-src
+            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr/local
+            cmake --build /tmp/ngt-src/build -j"$(nproc)"
+            sudo cmake --install /tmp/ngt-src/build
+            sudo ldconfig
+
+            mkdir -p /tmp/ngt-cache-install /tmp/ngt-cache-wheels
+            cmake --install /tmp/ngt-src/build --prefix /tmp/ngt-cache-install
+
+            pushd /tmp/ngt-src/python >/dev/null
+            "$VENV_PY" setup.py bdist_wheel
+            cp dist/ngt-*.whl /tmp/ngt-cache-wheels/
+            popd >/dev/null
+          else
+            sudo cp -r /tmp/ngt-cache-install/* /usr/local/
+            sudo ldconfig
+          fi
+          "$VENV_PY" -m pip install --no-deps --force-reinstall /tmp/ngt-cache-wheels/ngt-*.whl
+          command -v ngt qbg
+          LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" "$VENV_PY" -c "import ngtpy; assert hasattr(ngtpy, 'QuantizedIndex'); print('ngtpy QuantizedIndex ready')"
+
+      - name: Cache ANN-Benchmarks dataset
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: datasets
-          key: arcflare-datasets-v1
+          path: data/${{ matrix.dataset }}.hdf5
+          key: annb-ds-v1-${{ matrix.dataset }}
 
-      - name: Extract datasets from Docker image
-        if: steps.ds-cache.outputs.cache-hit != 'true'
+      - name: Run comparison benchmark (ArcFlare vs NGT-QG vs SCaNN)
+        env:
+          ENGINES: ${{ needs.plan.outputs.engines }}
+          PROFILE: ${{ needs.plan.outputs.profile }}
+          DATASET: ${{ matrix.dataset }}
         run: |
-          docker create --name ds \
-            ghcr.io/${{ github.repository_owner }}/arcflare-datasets:latest
-          docker cp ds:/datasets ./datasets
-          docker rm ds
+          set -euo pipefail
+          mkdir -p results work data
+          .venv-bench/bin/python scripts/ci_compare_bench.py \
+            --dataset "$DATASET" \
+            --engines "$ENGINES" \
+            --profile "$PROFILE" \
+            --build-dir "$BUILD_DIR" \
+            --data-dir data \
+            --work-dir work \
+            --out-json "results/${DATASET}.json" \
+            --out-md "results/${DATASET}.md"
+          cat "results/${DATASET}.md" >> "$GITHUB_STEP_SUMMARY"
 
-      # ------------------------------------------------------------------ #
-      # Indices (cached per source-code hash)                                #
-      # ------------------------------------------------------------------ #
-      - name: Cache indices
-        id: idx-cache
-        uses: actions/cache@v4
+      - name: Upload per-dataset result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          path: index-cache
-          key: arcflare-indices-${{ hashFiles('src/Index.cpp', 'include/**/*.h') }}
+          name: bench-result-${{ matrix.dataset }}
+          path: results/
+          if-no-files-found: warn
 
-      - name: Build indices
-        if: steps.idx-cache.outputs.cache-hit != 'true'
+  summarize:
+    name: Publish Comparison Summary
+    needs: [plan, benchmark]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bench-result-*
+          merge-multiple: true
+          path: all-results
+
+      - name: Merge comparison results
         run: |
-          mkdir -p index-cache
+          set -euo pipefail
+          python3 scripts/ci_merge_summary.py \
+            --results-dir all-results \
+            --out-json benchmark-comparison.json \
+            --out-md benchmark-comparison.md
+          cat benchmark-comparison.md >> "$GITHUB_STEP_SUMMARY"
 
-          build() {
-            local name=$1 hdf=$2 metric=$3
-            local out="index-cache/$name"
-            echo "=== Building index: $name ==="
-            build-ci/tests/build_index \
-              "datasets/$hdf" "$out" \
-              32 256 1.4 "$metric" gorder 128 $(nproc) 50000
-          }
-
-          build sift-128          sift-128-euclidean.hdf5          l2
-          build fashion-mnist-784 fashion-mnist-784-euclidean.hdf5 l2
-          build glove-50          glove-50-angular.hdf5            angular
-          build glove-100         glove-100-angular.hdf5           angular
-          build glove-200         glove-200-angular.hdf5           angular
-          build gist-960          gist-960-euclidean.hdf5          l2
-          build nytimes-256       nytimes-256-angular.hdf5         angular
-
-      # ------------------------------------------------------------------ #
-      # Benchmark                                                            #
-      # ------------------------------------------------------------------ #
-      - name: Run benchmarks
-        run: |
-          python3 - <<'EOF'
-          import subprocess, json, re, sys
-
-          BENCH = "build-ci/tests/ann_bench"
-          IDX   = "index-cache"
-          DS    = "datasets"
-
-          # (dataset_name, hdf5_file, metric, configs)
-          # config: [label, n_probe, ef, ncs, psm, crinn, rpqgm, eps]
-          DATASETS = [
-            ("sift-128",          "sift-128-euclidean.hdf5",          "l2", [
-              ["np=16 ef=60",           16,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=24 ef=60 ncs=96",    24,  60,  96, 24, -1, -1.0, -1.0],
-              ["np=24 ef=80",           24,  80, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80 rpqgm=0.2", 32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-            ("fashion-mnist-784",  "fashion-mnist-784-euclidean.hdf5", "l2", [
-              ["np=16 ef=60",           16,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=24 ef=80",           24,  80, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80 rpqgm=0.2", 32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-            ("glove-50",           "glove-50-angular.hdf5",            "angular", [
-              ["np=20 ef=60",           20,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-            ("glove-100",          "glove-100-angular.hdf5",           "angular", [
-              ["np=20 ef=60",           20,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-            ("glove-200",          "glove-200-angular.hdf5",           "angular", [
-              ["np=24 ef=60",           24,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-            ("gist-960",           "gist-960-euclidean.hdf5",          "l2", [
-              ["np=24 ef=60",           24,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80 rpqgm=0.2", 32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-            ("nytimes-256",        "nytimes-256-angular.hdf5",         "angular", [
-              ["np=20 ef=60",           20,  60, 128, 24, -1, -1.0, -1.0],
-              ["np=32 ef=80",           32,  80, 128, 24, -1,  0.2, -1.0],
-              ["np=48 ef=128",          48, 128, 128, 24, -1,  0.2,  0.05],
-            ]),
-          ]
-
-          def grab(pat, s):
-              m = re.search(pat, s)
-              return float(m.group(1)) if m else 0.0
-
-          all_results = {}
-          for ds_name, hdf, _metric, configs in DATASETS:
-              idx = f"{IDX}/{ds_name}"
-              hdf_path = f"{DS}/{hdf}"
-              rows = []
-              for cfg in configs:
-                  label, np_, ef, ncs, psm, crinn, rpqgm, eps = cfg
-                  cmd = [BENCH, idx, hdf_path,
-                         "10",          # k
-                         str(np_),      # n_probe
-                         str(ef),       # ef
-                         str(ncs),      # n_cluster_seeds
-                         str(psm),      # presort_seed_mult
-                         str(crinn),    # crinn_no_improve_limit
-                         str(rpqgm),    # beam_rpq_gate_margin
-                         str(eps),      # term_eps_fp16
-                         "4",           # n_threads
-                  ]
-                  r = subprocess.run(cmd, capture_output=True, text=True)
-                  out = r.stdout + r.stderr
-                  rows.append({
-                      "label":  label,
-                      "recall": grab(r"recall@\d+\s*=\s*([\d.]+)", out),
-                      "qps":    grab(r"agg_QPS\s*=\s*([\d.]+)", out),
-                      "p50":    grab(r"P50\(us\)\s*=\s*([\d.]+)", out),
-                      "p99":    grab(r"P99\(us\)\s*=\s*([\d.]+)", out),
-                  })
-                  print(f"  {ds_name}/{label}: recall={rows[-1]['recall']:.4f} QPS={rows[-1]['qps']:.0f}")
-
-              all_results[ds_name] = rows
-
-          with open("bench-results.json", "w") as f:
-              json.dump(all_results, f, indent=2)
-          print("Saved bench-results.json")
-          EOF
-
-      # ------------------------------------------------------------------ #
-      # Format & post PR comment                                             #
-      # ------------------------------------------------------------------ #
-      - name: Format comment
-        run: |
-          python3 - <<'EOF'
-          import json
-
-          with open("bench-results.json") as f:
-              all_results = json.load(f)
-
-          DATASET_LABELS = {
-              "sift-128":          "SIFT-128 (euclidean)",
-              "fashion-mnist-784": "Fashion-MNIST-784 (euclidean)",
-              "glove-50":          "GloVe-50 (angular)",
-              "glove-100":         "GloVe-100 (angular)",
-              "glove-200":         "GloVe-200 (angular)",
-              "gist-960":          "GIST-960 (euclidean)",
-              "nytimes-256":       "NYTimes-256 (angular)",
-          }
-
-          sections = ["## ArcFlare Benchmark Results\n",
-                      "_k=10 · 4 threads_\n"]
-
-          for ds_name, rows in all_results.items():
-              label = DATASET_LABELS.get(ds_name, ds_name)
-              sections.append(f"\n### {label}\n")
-              sections.append("| Config | recall@10 | QPS | P50 (μs) | P99 (μs) |")
-              sections.append("|--------|-----------|-----|----------|----------|")
-              for r in rows:
-                  sections.append(
-                      f"| `{r['label']}` | {r['recall']:.4f} | {r['qps']:.0f} | {r['p50']:.1f} | {r['p99']:.1f} |"
-                  )
-
-          body = "\n".join(sections) + "\n"
-          with open("bench-comment.md", "w") as f:
-              f.write(body)
-          print(body)
-          EOF
+      - name: Upload merged comparison report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-comparison-${{ github.sha }}
+          path: |
+            benchmark-comparison.json
+            benchmark-comparison.md
 
       - name: Post / update PR comment
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        if: |
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');
-            const body = fs.readFileSync('bench-comment.md', 'utf8');
-            const MARKER = '## ArcFlare Benchmark Results';
+            if (!fs.existsSync('benchmark-comparison.md')) {
+              console.log('No benchmark-comparison.md found; skipping PR comment.');
+              return;
+            }
+            const body = fs.readFileSync('benchmark-comparison.md', 'utf8');
+            const MARKER = '<!-- arcflare-remote-bench -->';
+            const trimmed = body.length > 64000
+              ? body.slice(0, 64000) + '\n\n_(Truncated to fit GitHub comment limit; see workflow artifact for full table.)_\n'
+              : body;
 
             const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,
@@ -247,35 +302,26 @@ jobs:
               issue_number: context.issue.number,
             });
             const existing = comments.find(
-              c => c.user.type === 'Bot' && c.body.includes(MARKER)
+              c => c.user.type === 'Bot' && c.body && c.body.includes(MARKER)
             );
-
             if (existing) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 comment_id: existing.id,
-                body,
+                body: trimmed,
               });
-              console.log(`Updated comment ${existing.id}`);
             } else {
-              const { data: created } = await github.rest.issues.createComment({
+              await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: context.issue.number,
-                body,
+                body: trimmed,
               });
-              console.log(`Created comment ${created.id}`);
             }
 
-      # ------------------------------------------------------------------ #
-      # Artifacts                                                            #
-      # ------------------------------------------------------------------ #
-      - name: Upload benchmark results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-results-${{ github.sha }}
-          path: |
-            bench-results.json
-            bench-comment.md
+      - name: Enforce matrix benchmark outcome
+        if: needs.benchmark.result != 'success'
+        run: |
+          echo "::error::Matrix benchmark job finished with status=${{ needs.benchmark.result }}"
+          exit 1

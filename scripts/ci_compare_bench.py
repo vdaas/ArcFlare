@@ -217,17 +217,26 @@ def ensure_dataset_hdf5(ds_name: str, cfg: dict[str, Any], data_dir: Path, work_
         url = f"{ANNB_BASE_URL}/{cfg['hdf5']}"
         tmp_path = data_dir / f".{cfg['hdf5']}.tmp.{os.getpid()}"
         print(f"[Data] Downloading {url} -> {raw_path}", flush=True)
-        for attempt in range(3):
-            try:
-                urllib.request.urlretrieve(url, tmp_path)
+        try:
+            if shutil.which("curl"):
+                subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(tmp_path), url], check=True)
                 os.replace(tmp_path, raw_path)
-                break
-            except Exception as exc:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-                if attempt == 2:
-                    raise RuntimeError(f"Failed downloading {url}: {exc}") from exc
-                time.sleep(2 ** attempt)
+            else:
+                for attempt in range(3):
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
+                        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
+                            shutil.copyfileobj(resp, out_f)
+                        os.replace(tmp_path, raw_path)
+                        break
+                    except Exception:
+                        if attempt == 2:
+                            raise
+                        time.sleep(2 ** attempt)
+        except Exception as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise RuntimeError(f"Failed downloading {url}: {exc}") from exc
 
     if cfg.get("fix_glove100"):
         fixed_path = work_dir / "glove-100-angular-annbfix.hdf5"

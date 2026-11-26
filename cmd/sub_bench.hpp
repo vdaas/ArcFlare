@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <thread>
@@ -33,9 +34,24 @@ inline int run_bench(int argc, char** argv) {
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, contend = 0;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_retrain_k = 0, contend = 0, cli_batch = -1;
+    std::string cli_save_dir;
     {
         bool arg_err = false;
+        auto parse_str_flag = [&](const std::string& a, const char* key, std::string& out) -> bool {
+            if (a.rfind(key, 0) != 0) return false;
+            const std::string eqk = std::string(key) + "=";
+            if (a.rfind(eqk, 0) != 0) {
+                fprintf(stderr, "[error] %s requires a value: use %s=VALUE\n", key, key);
+                arg_err = true; return true;
+            }
+            out = a.substr(eqk.size());
+            if (out.empty()) {
+                fprintf(stderr, "[error] %s= needs a non-empty string\n", key);
+                arg_err = true;
+            }
+            return true;
+        };
         // Parse a `--key=<int>` flag. Any arg that *starts* with `--key` is claimed by this
         // flag (so `--key`, `--key=`, `--keyfoo` can't silently fall through to a positional
         // std::stoi/stof slot and crash). Missing/empty/non-integer values are hard errors.
@@ -74,7 +90,11 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--sq4u", cli_sq4u)) continue;
             else if (parse_int_flag(a, "--rerank-factor", cli_rerank_factor)) continue;
             else if (parse_int_flag(a, "--rerank-n", cli_rerank_n)) continue;
+            else if (parse_int_flag(a, "--rpq-raw", cli_rpq_raw)) continue;
+            else if (parse_int_flag(a, "--retrain-k", cli_retrain_k)) continue;
+            else if (parse_str_flag(a, "--save-dir", cli_save_dir)) continue;
             else if (parse_int_flag(a, "--contend",   contend))       continue;
+            else if (parse_int_flag(a, "--batch",     cli_batch))     continue;
             argv[w++] = argv[r];
         }
         argc = w;
@@ -169,16 +189,26 @@ inline int run_bench(int argc, char** argv) {
         ArcFlare::ArcFlareIndex::load(std::string(idx_dir) + "/aqindex");
     idx.loadMultiTier(idx_dir);
 
-    if (rpq_m_retrain > 0) {
+    if (cli_retrain_k > 0) {
+        fprintf(stderr, "[RetrainK] retrainKMeans(k=%d) ...\n", cli_retrain_k);
+        idx.retrainKMeans(cli_retrain_k);
+    }
+    if (rpq_m_retrain > 0 || cli_rpq_raw > 0) {
         const float avq_thr = (avq_arg > 0.0f) ? avq_arg
                                                : std::numeric_limits<float>::quiet_NaN();
-        fprintf(stderr, "[Retrain] rebuildRoutingPQ(m=%d, avq_threshold=%s%.3f) ...\n",
-                rpq_m_retrain, (avq_arg > 0.0f ? "T=" : "NaN "), avq_arg > 0.0f ? avq_arg : 0.0f);
-        idx.rebuildRoutingPQ(rpq_m_retrain, avq_thr);
+        fprintf(stderr, "[Retrain] rebuildRoutingPQ(m=%d, avq_threshold=%s%.3f, raw=%d) ...\n",
+                rpq_m_retrain, (avq_arg > 0.0f ? "T=" : "NaN "), avq_arg > 0.0f ? avq_arg : 0.0f, cli_rpq_raw != 0);
+        idx.rebuildRoutingPQ(rpq_m_retrain, avq_thr, cli_rpq_raw != 0);
     }
     if (enable_soar > 0) {
         fprintf(stderr, "[SOAR] enableSoarSecondary(orthogonal=%d) ...\n", enable_soar == 2);
         idx.enableSoarSecondary(enable_soar == 2);
+    }
+    if (!cli_save_dir.empty()) {
+        std::filesystem::create_directories(cli_save_dir);
+        idx.save(cli_save_dir + "/aqindex");
+        idx.saveMultiTier(cli_save_dir);
+        fprintf(stderr, "[Save] saved retrained index to %s\n", cli_save_dir.c_str());
     }
 
     ArcFlare::SearchParameters params;
@@ -311,26 +341,44 @@ inline int run_bench(int argc, char** argv) {
     if (contend > 0)   // let the background load reach steady state before measuring
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    const double t_start = now_us();
-    for (int t = 0; t < n_threads; ++t) {
-        threads.emplace_back([&]() {
-            if (contend > 0) pin_to_core(cont_cores[0]);
-            ArcFlare::SearchContext ctx;
-            for (;;) {
-                int qi = next_qi.fetch_add(1, std::memory_order_relaxed);
-                if (qi >= nq) break;
-                const double t0 = now_us();
-                auto sr = idx.search(queries[qi], params, ctx);
-                const double t1 = now_us();
-                latencies[qi] = t1 - t0;
-                results[qi].resize(sr.size());
-                for (int i = 0; i < (int)sr.size(); ++i)
-                    results[qi][i] = (int)sr[i].id;
-            }
-        });
+    const bool use_batch = (cli_batch > 0) || (cli_batch < 0 && n_threads > 1 && contend == 0 && params.scan_reorder > 0);
+    double elapsed_s = 0.0;
+    if (use_batch) {
+        const int nwarm = std::min(256, nq);
+        std::vector<std::vector<float>> warm_qs(queries.begin(), queries.begin() + nwarm);
+        (void)idx.searchBatch(warm_qs, params, n_threads);
+        const double t_start = now_us();
+        auto bres = idx.searchBatch(queries, params, n_threads);
+        elapsed_s = (now_us() - t_start) / 1e6;
+        const double avg_us = (elapsed_s * 1e6) / std::max(1, nq);
+        for (int qi = 0; qi < nq; ++qi) {
+            latencies[qi] = avg_us;
+            results[qi].resize(bres[qi].size());
+            for (int i = 0; i < (int)bres[qi].size(); ++i)
+                results[qi][i] = (int)bres[qi][i].id;
+        }
+    } else {
+        const double t_start = now_us();
+        for (int t = 0; t < n_threads; ++t) {
+            threads.emplace_back([&]() {
+                if (contend > 0) pin_to_core(cont_cores[0]);
+                ArcFlare::SearchContext ctx;
+                for (;;) {
+                    int qi = next_qi.fetch_add(1, std::memory_order_relaxed);
+                    if (qi >= nq) break;
+                    const double t0 = now_us();
+                    auto sr = idx.search(queries[qi], params, ctx);
+                    const double t1 = now_us();
+                    latencies[qi] = t1 - t0;
+                    results[qi].resize(sr.size());
+                    for (int i = 0; i < (int)sr.size(); ++i)
+                        results[qi][i] = (int)sr[i].id;
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        elapsed_s = (now_us() - t_start) / 1e6;
     }
-    for (auto& th : threads) th.join();
-    const double elapsed_s = (now_us() - t_start) / 1e6;
     stop_bg.store(true, std::memory_order_relaxed);
     for (auto& th : bg) th.join();
 

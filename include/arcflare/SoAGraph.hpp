@@ -22,6 +22,7 @@
 //   search paths hold a shared lock; insert/remove/rebuild hold a unique lock.
 #pragma once
 
+#include "arcflare/AlignedAlloc.hpp"
 #include "arcflare/VectorRecord.hpp"
 #include <algorithm>
 #include <cassert>
@@ -802,7 +803,7 @@ private:
     mutable bool          any_tombstone_     = false;
     // CSR edge list: node i's neighbors are edge_ids_[offsets_[i]..offsets_[i+1]-1].
     std::vector<uint32_t> offsets_;
-    std::vector<uint32_t> edge_ids_;
+    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> edge_ids_;
     // FINGER per-edge overlay: edge_lens_[k] = fp16(d(node_i, neighbor_k)²), parallel to edge_ids_.
     // Empty unless buildEdgeLens() was called. Cleared by resetEdges().
     std::vector<uint16_t> edge_lens_;
@@ -832,7 +833,7 @@ private:
     // Packed neighbor RoutingPQ code blocks, 16 neighbors per block.
     // Block layout: ((M+1)/2)*16 bytes of 4-bit codes + 32 bytes of 16 × bf16 norms.
     // Enables vpshufb batch scoring of 16 neighbors with M/2 shuffles per block.
-    std::vector<uint8_t>  rpq_blocks_;
+    std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> rpq_blocks_;
 
     // SymphonyQG co-located neighbor codes:
     // neighbor_codes_[neighbor_codes_offsets_[i] .. neighbor_codes_offsets_[i+1]-1] holds

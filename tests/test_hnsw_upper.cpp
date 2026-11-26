@@ -453,6 +453,18 @@ static void testRebuild(const std::vector<std::vector<float>>& ds, const std::ve
     }
 }
 
+static void testFp16HnswSeed(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasRoutingPQ() || idx.raw_flat_.empty()) return;
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    uint64_t ev_fp16 = 0;
+    const auto res_on = run(idx, qs, true, BeamMode::FP16, 128, 0, &ev_fp16);
+    CHECK(ev_fp16 > 0 && ev_fp16 < qs.size() * ds.size() / 4,
+          "fp16 hnsw_seed descent not taken / too many evals (%llu)", (unsigned long long)ev_fp16);
+    const double rec = recall(res_on, qs, ds);
+    CHECK(rec >= 0.95, "fp16 hnsw_seed recall@10 %.3f < 0.95 at ef=128", rec);
+}
+
 int main() {
     testParseReal();
     testMapping();
@@ -465,6 +477,7 @@ int main() {
     testMutation(ds, qs, D);
     testPf2hop(ds, qs, D);
     testRebuild(ds, qs, D);
+    testFp16HnswSeed(ds, qs, D);
     if (g_fail) { std::printf("test_hnsw_upper: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_hnsw_upper: SKIP (SQ4-dependent parts need AF_SQ4=ON; the rest passed)\n"); return 77; }
     std::printf("test_hnsw_upper: OK\n");

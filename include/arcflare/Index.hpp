@@ -52,27 +52,13 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include "arcflare/AlignedAlloc.hpp"
 #include <vector>
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
 #endif
 
 namespace ArcFlare {
-
-// Minimal over-aligned allocator for the SQ4 record store (sq4_rec_, 64B-aligned buffer).
-template <class T, size_t Align>
-struct AlignedAlloc {
-    using value_type = T;
-    template <class U> struct rebind { using other = AlignedAlloc<U, Align>; };
-    AlignedAlloc() = default;
-    template <class U> AlignedAlloc(const AlignedAlloc<U, Align>&) {}
-    T* allocate(size_t n) {
-        void* p = ::operator new(n * sizeof(T), std::align_val_t(Align));
-        return static_cast<T*>(p);
-    }
-    void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(Align)); }
-    template <class U> bool operator==(const AlignedAlloc<U, Align>&) const { return true; }
-};
 
 // Structural search-topology flags, resolved once at index construction from the AF_*
 // environment variables via searchConfig(). Unlike the per-query budget knobs in
@@ -299,8 +285,10 @@ public:
     void loadMultiTier(const std::string& dir);
 
     bool hasMultiTier()  const { return has_multi_tier_; }
-    // True when the index metric is InnerProduct (angular/cosine); affects seeding strategy.
-    bool isAngular()     const { return is_angular_; }
+    // True when the index metric is angular/cosine; affects seeding strategy.
+    bool isAngular()      const { return is_angular_; }
+    // True when the index metric is raw InnerProduct (MIPS, distance = -dot(q, x)).
+    bool isInnerProduct() const { return is_inner_product_; }
     // Effective dimension after optional PCA reduction (0 → raw dimension prop_.dimension).
     int  dEff()          const { return d_eff_ > 0 ? d_eff_ : prop_.dimension; }
     // Tier-2 PQ subspace count (used for AsymDistTable tier-2 scoring).
@@ -311,6 +299,11 @@ public:
     // Falls back to m_pq_ for indices built without an explicit routing_pq_m_ field.
     int  routingPQM()    const { return routing_pq_m_ > 0 ? routing_pq_m_ : m_pq_; }
     void setRoutingPQM(int m) { routing_pq_m_ = m; }
+    int  routingPQDSub() const {
+        if (routing_pq_d_sub_ > 0) return routing_pq_d_sub_;
+        const int m = routingPQM();
+        return (m > 0 && d_eff_ > 0) ? (d_eff_ / m) : 8;
+    }
     // RoutingPQ sub-vector dimension: dEff() / routingPQM(). Falls back to 8 if M=0.
     int  gpq4DSub()      const { int m = routingPQM(); return m > 0 ? dEff() / m : 8; }
 
@@ -355,6 +348,14 @@ public:
                            SearchContext& ctx,
                            float* ip_out = nullptr,
                            bool dist_lut = false) const;
+    float buildGlobalLUT16FromPrepared(const float* q_norm_padded,
+                                       const float* q_rot,
+                                       RoutingPQLUT& lut,
+                                       SearchContext& ctx,
+                                       float* ip_out = nullptr,
+                                       bool dist_lut = false,
+                                       bool negate_ip = false,
+                                       int max_q = 255) const;
 
     // Read-only view of the raw fp16 flat store [N × D]. Elements are IEEE 754 fp16;
     // decode per-component with fp16_to_float. Used by standalone benchmarks.
@@ -440,8 +441,12 @@ public:
     // Requires has_multi_tier_ == true. Pass 0 to keep current routing_pq_m_.
     // avq_threshold: NaN (default) = min-L2 codebook (historical). Finite T (e.g. 0.2)
     // = ScaNN score-aware anisotropic quantization (η=(d-1)T²/(1-T²), d=routingPQM*D_sub).
+    // raw_space = true: skip SRHT/BAPQ/SAQ and encode padded raw vectors directly (D_sub = ceil(D/M)).
     void rebuildRoutingPQ(int new_routing_pq_m = 0,
-                          float avq_threshold = std::numeric_limits<float>::quiet_NaN());
+                          float avq_threshold = std::numeric_limits<float>::quiet_NaN(),
+                          bool raw_space = false);
+    // Re-train KMeans centroids (spherical when is_angular_) and reassign live centroid IDs.
+    void retrainKMeans(int new_k_clusters);
 
     // Experimental: bulk-replace the entire graph adjacency with an external
     // neighbor list (e.g. grafted from an hnswlib level-0 graph), keyed by
@@ -511,6 +516,8 @@ private:
     // per-query call order).
     void scanTierScanPartition(uint32_t cid, const SearchParameters& params,
                                SearchContext& ctx) const;
+    void scanTierScanPartition2Q(uint32_t cid, const SearchParameters& params,
+                                 SearchContext& ctx0, SearchContext& ctx1) const;
 
     // Step 1 refactor: finalizes a query after all its partitions have been scanned via
     // scanTierScanPartition -- id-sorts survivors (F1/Step0), fp16-exact-reranks them
@@ -535,12 +542,33 @@ private:
                              const SearchParameters& params,
                              std::vector<SearchContext>& ctxs,
                              std::vector<std::vector<SearchResult>>& out) const;
+    void searchScanTierBatchGlobal(const std::vector<std::vector<float>>& queries,
+                                   const SearchParameters& params,
+                                   int n_threads,
+                                   std::vector<std::vector<SearchResult>>& out) const;
 
     // Build cluster_members_ / cluster_neighbors_ / cluster_local_blocks_ (and SOAR
     // secondary tables) exactly once via cluster_members_once_. Called by both search()
     // and searchScanTier() so either entry point triggers the same one-time init.
     // Defined in src/ScanTier.cpp.
     void ensureClusterTables() const;
+    // Build 32-vector FastScan packed blocks lazily for ScanTier (AVX2+). Defined in src/ScanTier.cpp.
+    void ensureScanBlocks32() const;
+    inline void invalidateClusterTables() const {
+        cluster_members_once_ = std::make_unique<std::once_flag>();
+        cluster_members_.clear();
+        cluster_neighbors_.clear();
+        cluster_local_blocks_.clear();
+        cluster_secondary_local_blocks_.clear();
+        secondary_cluster_members_.clear();
+        scan_blocks32_once_ = std::make_unique<std::once_flag>();
+        scan_flat_blocks32_.clear();
+        scan_flat_off32_.clear();
+        scan_flat_n32_.clear();
+        scan_sec_flat_blocks32_.clear();
+        scan_sec_flat_off32_.clear();
+        scan_sec_flat_n32_.clear();
+    }
 
     // Concurrency model:
     //   graph_->mutex() (std::shared_mutex) guards: graph_, raw_flat_, entry_points_
@@ -564,7 +592,7 @@ private:
     std::vector<uint32_t>           entry_points_;
     // Flat fp16-packed exact vectors [N × D] for final squared-L2 reranking.
     // Indexed as raw_flat_[node_id * D .. (node_id+1)*D - 1].
-    std::vector<uint16_t>           raw_flat_;
+    std::vector<uint16_t, AlignedAlloc<uint16_t, 64>> raw_flat_;
     // Internal→insertion-order ID map set by reorderForLocality(). Empty = identity
     // (no reorder applied). Serialized with save() so loaded indices still report
     // the original insertion IDs in search results.
@@ -589,7 +617,8 @@ private:
     // ---- Multi-tier ADC state ----
     // All fields below are empty/false until loadMultiTier() (or buildMultiTier()) is called.
     bool                            has_multi_tier_ = false;
-    bool                            is_angular_ = false;   // true when metric is InnerProduct (angular/cosine)
+    bool                            is_angular_ = false;         // true when metric is Angular/Cosine
+    bool                            is_inner_product_ = false;   // true when metric is raw InnerProduct (MIPS)
     int                             d_eff_      = 0;        // post-PCA dimension; 0 = prop_.dimension
     int                             m_pq_       = 16;       // tier-2 PQ subspace count
     // SRHT rotation applied to every query and to all stored vectors at buildMultiTier time.
@@ -633,6 +662,8 @@ private:
     // granularity can be tuned independently of the tier-2 ADC accuracy.
     // 0 = inherit m_pq_ (backward-compatible with indices built without this field).
     int                  routing_pq_m_ = 0;
+    bool                 rpq_raw_space_ = false;
+    int                  routing_pq_d_sub_ = 0;
     // [routing_pq_m_][16][D_sub] row-major codebook (SRHT-rotated space).
     std::vector<float>   routing_pq_codebook_;
     // [routing_pq_m_][D_sub][16] transposed for fast per-query LUT build.
@@ -666,7 +697,7 @@ private:
     // Built at buildMultiTier time; persisted in mt_sq8.bin.
     bool                 has_sq8_ = false;
     int                  sq8_dim_align_ = 0;  // D padded to a multiple of 64 (code stride in bytes)
-    std::vector<int8_t>  sq8_codes_;          // [N × sq8_dim_align_] symmetric int8 codes
+    std::vector<int8_t, AlignedAlloc<int8_t, 64>> sq8_codes_;          // [N × sq8_dim_align_] symmetric int8 codes
     std::vector<float>   sq8_max_;            // [N] per-node max|x_rot| scale (for dequantization)
     std::vector<float>   sq8_norm_;           // [N] per-node ||x_rot||² for L2 assembly
     bool hasSQ8() const { return has_sq8_ && !sq8_codes_.empty(); }
@@ -749,9 +780,17 @@ private:
     float sq4uDist1(uint32_t id, const int8_t* qperm, int32_t qq2) const {
         return sq4u::dist_from_S(sq4u::S_kernel(sq4uAt(id), qperm, sq4u_stride_), qq2, sq4u_step_);
     }
-    // Per-id kernel over n ids (the kernel is not batched across ids; the loop lets the CPU overlap the records).
+    // 4-way interleaved kernel over n ids with scalar tail.
     void sq4uDistN(const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
-        for (int k = 0; k < n; ++k) out[k] = sq4uDist1(ids[k], qperm, qq2);
+        int k = 0;
+        for (; k + 4 <= n; k += 4) {
+            int32_t s4[4];
+            sq4u::S4x_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
+                             sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+                             qperm, sq4u_stride_, s4);
+            for (int j = 0; j < 4; ++j) out[k + j] = sq4u::dist_from_S(s4[j], qq2, sq4u_step_);
+        }
+        for (; k < n; ++k) out[k] = sq4uDist1(ids[k], qperm, qq2);
     }
 
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding
@@ -770,6 +809,7 @@ private:
         const int8_t* xc = sq8_codes_.data() + (size_t)node_id * sq8_dim_align_;
         int32_t dot = dot_s8_s8(q_i8, xc, sq8_dim_align_);
         float scale = max_q * sq8_max_[node_id] * (1.0f / (127.0f * 127.0f));
+        if (is_inner_product_) [[unlikely]] return -((float)dot * scale);
         return q_nsq + sq8_norm_[node_id] - 2.0f * (float)dot * scale;
     }
 
@@ -784,6 +824,11 @@ private:
         }
         int32_t dots[8] = {};
         dot_s8_s8_8x(q_i8, xc, sq8_dim_align_, dots);
+        if (is_inner_product_) [[unlikely]] {
+            const float inv127_2 = max_q * (1.0f / (127.0f * 127.0f));
+            for (int k = 0; k < 8; ++k) dists[k] = -((float)dots[k] * sq8_max_[ids[k]] * inv127_2);
+            return;
+        }
 #if defined(__AVX2__) && defined(__FMA__)
         {
             __m256i vid   = _mm256_loadu_si256((const __m256i*)ids);
@@ -813,6 +858,11 @@ private:
         }
         int32_t dots[16] = {};
         dot_s8_s8_16x(q_i8, xc, sq8_dim_align_, dots);
+        if (is_inner_product_) [[unlikely]] {
+            const float inv127_2 = max_q * (1.0f / (127.0f * 127.0f));
+            for (int k = 0; k < 16; ++k) dists[k] = -((float)dots[k] * sq8_max_[ids[k]] * inv127_2);
+            return;
+        }
 #if defined(__AVX512F__)
         {
             __m512i vid   = _mm512_loadu_si512(ids);
@@ -859,6 +909,7 @@ private:
         int32_t dot_u = dot_q_sq4_asym(q_i8, xc, d_eff_);
         float scale = max_q / 127.f;
         float x_contrib = m.inv15 * (float)dot_u + m.min * (float)q_sum;
+        if (is_inner_product_) [[unlikely]] return -(x_contrib * scale);
         return q_norm_sq + m.norm - 2.f * x_contrib * scale;
     }
 
@@ -883,6 +934,13 @@ private:
         int32_t dots[8] = {};
         dot_q_sq4_asym_8x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
+        if (is_inner_product_) [[unlikely]] {
+            for (int k = 0; k < 8; ++k) {
+                const SQ4Meta& m = sq4MetaAt(ids[k]);
+                dists[k] = -((m.inv15 * (float)dots[k] + m.min * (float)q_sum) * scale);
+            }
+            return;
+        }
 #if defined(__AVX2__) && defined(__FMA__)
         {
             float g_inv[8], g_nrm[8], g_min[8];
@@ -988,6 +1046,13 @@ private:
         int32_t dots[16] = {};
         dot_q_sq4_asym_16x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
+        if (is_inner_product_) [[unlikely]] {
+            for (int k = 0; k < 16; ++k) {
+                const SQ4Meta& m = sq4MetaAt(ids[k]);
+                dists[k] = -((m.inv15 * (float)dots[k] + m.min * (float)q_sum) * scale);
+            }
+            return;
+        }
 #if defined(__AVX512F__)
         {
             float g_inv[16], g_nrm[16], g_min[16];
@@ -1030,6 +1095,13 @@ private:
         int32_t dots[32] = {};
         dot_q_sq4_asym_32x(q_i8, q_sum, xcs, d_eff_, dots);
         const float scale = max_q / 127.f;
+        if (is_inner_product_) [[unlikely]] {
+            for (int k = 0; k < 32; ++k) {
+                const SQ4Meta& m = sq4MetaAt(ids[k]);
+                dists[k] = -((m.inv15 * (float)dots[k] + m.min * (float)q_sum) * scale);
+            }
+            return;
+        }
 #if defined(__AVX512F__)
         {
             const __m512 vs2 = _mm512_set1_ps(2.f * scale);
@@ -1155,6 +1227,7 @@ private:
 #else
         for (int s = 0; s < M_PQ; ++s) ip += ip_table[(size_t)s * ROUTING_PQ_K + codes[s]];
 #endif
+        if (is_inner_product_) [[unlikely]] return -ip;
         return q_norm_sq + routing_pq_norm_sq_[node_id] - 2.0f * ip;
     }
 
@@ -1215,7 +1288,7 @@ private:
     // gpq4_pack_block format: ceil(|members|/16) contiguous blocks of ((M+1)/2)*16 bytes.
     // Built alongside cluster_members_ when has_routing_pq_ is true.
     // Enables 16-at-a-time vpshufb batch scoring in seeding (vs scalar random access).
-    mutable std::vector<std::vector<uint8_t>> cluster_local_blocks_;
+    mutable std::vector<std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>> cluster_local_blocks_;
 
     // SOAR / secondary-cluster state (stub declarations for encodeNewNodeMultiTier).
     bool                                         has_soar_        = false;
@@ -1225,7 +1298,15 @@ private:
     int                                          bq_stride_       = 0;
     int                                          tier1_n_         = 0;
     mutable std::vector<std::vector<uint32_t>>   secondary_cluster_members_;
-    mutable std::vector<std::vector<uint8_t>>    cluster_secondary_local_blocks_;
+    mutable std::vector<std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>> cluster_secondary_local_blocks_;
+    // Wave 3: 32-vector FastScan flat hugepage-aligned arena built lazily for ScanTier (AVX2+).
+    mutable std::unique_ptr<std::once_flag> scan_blocks32_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> scan_flat_blocks32_;
+    mutable std::vector<size_t>                              scan_flat_off32_;
+    mutable std::vector<int>                                 scan_flat_n32_;
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> scan_sec_flat_blocks32_;
+    mutable std::vector<size_t>                              scan_sec_flat_off32_;
+    mutable std::vector<int>                                 scan_sec_flat_n32_;
 
 public:
     // Direct constructor used by load() and unit tests.

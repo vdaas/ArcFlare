@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: %s <sparse-jaccard.hdf5> [--R=48 --nnk=64 --alpha=1.2 --sig=0 --landmark=64 --nt=8\n"
-                     "       --k=10 --ef=16,32,64 --rerank=0 --nentry=0 --contend=0 --min_s=5 --cache=DIR --seed=42]\n",
+                     "       --k=10 --ef=16,32,64 --rerank=0 --nentry=0 --contend=0 --threads=1 --min_s=5 --cache=DIR --seed=42]\n",
                      argv[0]);
         return 1;
     }
@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
         const uint32_t rerank = (uint32_t)std::stoul(getArg(argc, argv, "rerank", "0"));
         const uint32_t nentry = (uint32_t)std::stoul(getArg(argc, argv, "nentry", "0"));
         const int contend = std::stoi(getArg(argc, argv, "contend", "0"));
+        const int threads = std::stoi(getArg(argc, argv, "threads", "1"));
         const double min_s = std::stod(getArg(argc, argv, "min_s", "5"));
         const std::string cache = getArg(argc, argv, "cache", "");
 
@@ -146,6 +147,32 @@ int main(int argc, char** argv) {
         for (uint32_t ef : efs) {
             SetSearchParams sp;
             sp.ef = ef; sp.rerank = rerank; sp.n_entry = nentry;
+            if (threads > 1 && contend == 0) {
+                std::vector<uint32_t> all_ids((size_t)nq * k);
+                std::vector<float> all_ds((size_t)nq * k);
+                idx.searchBatch(test.off.data(), test.items.data(), nq, k, sp, threads, all_ids.data(), all_ds.data());
+                double hit = 0;
+                size_t done = 0;
+                const double t_start = nowUs();
+                for (int pass = 0; pass == 0 || (nowUs() - t_start) / 1e6 < min_s; ++pass) {
+                    idx.searchBatch(test.off.data(), test.items.data(), nq, k, sp, threads, all_ids.data(), all_ds.data());
+                    if (pass == 0) {
+                        for (uint32_t q = 0; q < nq; ++q) {
+                            const float thr = gtd.row((int)q)[k - 1] + 1e-3f;
+                            for (uint32_t i = 0; i < k; ++i)
+                                if (all_ids[(size_t)q * k + i] != UINT32_MAX && all_ds[(size_t)q * k + i] <= thr) ++hit;
+                        }
+                    }
+                    done += nq;
+                }
+                const double el = (nowUs() - t_start) / 1e6;
+                std::printf("RESULT ef=%u rerank=%u sig=%u R=%u nnk=%u alpha=%.2f recall_annb=%.4f qps=%.1f p50_us=0.0 p99_us=0.0 "
+                            "contend=0 threads=%d kernel=%s queries=%zu\n",
+                            ef, rerank, P.sig_bits, P.R, P.nn_k, P.alpha, hit / ((double)nq * k), done / el,
+                            threads, setKernelName(), done);
+                std::fflush(stdout);
+                continue;
+            }
             std::atomic<bool> stop{false};
             std::vector<std::thread> bg;
             for (int b = 0; b < contend; ++b)

@@ -375,6 +375,186 @@ int main() {
             }
         }
     }
+
+    // Wave 3: 32-vector FastScan block layout (gpq4_pack_block32, gpq4_batch32_i16_avx2,
+    // gpq4_scan_block32_q4_et_avx2) bit-exact vs scalar across odd/even M and partial blocks.
+    {
+        auto valid32_of = [](int cnt) -> uint32_t {
+            return (cnt >= 32) ? 0xFFFFFFFFu : ((1u << cnt) - 1u);
+        };
+        for (int shift : {3, 4}) {
+            for (int M : {1, 2, 7, 13, 32, 33, 50, 64, 128}) {
+                for (int trial = 0; trial < 40; ++trial) {
+                    std::vector<float> ip((size_t)M * 16);
+                    for (auto& x : ip) x = uf(rng);
+                    RoutingPQLUT lut;
+                    gpq4_build_lut(ip.data(), M, lut);
+                    gpq4_derive_q4(lut, shift);
+
+                    const int planes = (M + 1) / 2;
+                    for (int n_real : {1, 15, 16, 17, 31, 32}) {
+                        std::vector<uint8_t> codes((size_t)32 * M, 0);
+                        for (int i = 0; i < n_real * M; ++i) codes[i] = (uint8_t)uc(rng);
+                        std::vector<uint8_t> blk32((size_t)planes * 32, 0);
+                        gpq4_pack_block32(codes.data(), M, n_real, blk32.data());
+
+                        uint16_t sc[32];
+                        gpq4_batch32_i16_scalar(blk32.data(), lut, sc);
+                        __m256i a0, a1;
+                        gpq4_batch32_i16_avx2(blk32.data(), lut, a0, a1);
+                        alignas(32) uint16_t got32[32];
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(got32),      a0);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(got32 + 16), a1);
+                        for (int n = 0; n < n_real; ++n) {
+                            int ref8 = 0;
+                            for (int s = 0; s < M; ++s) {
+                                int pl = s >> 1, half = (s & 1) * 16;
+                                ref8 += lut.planes[(size_t)pl * 32 + half + codes[(size_t)n * M + s]];
+                            }
+                            if ((int)got32[n] != (int)sc[n] || (int)sc[n] != ref8) {
+                                if (fails < 10) printf("BLK32 I16 MISMATCH M=%d n_real=%d n=%d got=%u sc=%u ref=%d\n",
+                                                       M, n_real, n, got32[n], sc[n], ref8);
+                                ++fails;
+                            }
+                        }
+
+                        if (n_real == 32 || n_real == 17 || n_real == 1) {
+                            int qb[32];
+                            int mn8 = 1 << 30, mx8 = -1;
+                            for (int n = 0; n < n_real; ++n) {
+                                mn8 = std::min(mn8, (int)sc[n]);
+                                mx8 = std::max(mx8, (int)sc[n]);
+                                int s4 = 0;
+                                for (int s = 0; s < M; ++s) {
+                                    int pl = s >> 1, half = (s & 1) * 16;
+                                    s4 += (lut.planes[(size_t)pl * 32 + half + codes[(size_t)n * M + s]] >> shift);
+                                }
+                                qb[n] = s4;
+                            }
+                            const uint32_t valid32 = valid32_of(n_real);
+                            const int epsqs[] = {-1, mn8 - 1, mn8, (mn8 + mx8) / 2, mx8, 32767};
+                            for (int eqi : epsqs) {
+                                int eq = std::max(-1, std::min(32767, eqi));
+                                int16_t thr = static_cast<int16_t>(eq >> shift);
+                                uint32_t exp32 = 0;
+                                for (int n = 0; n < n_real; ++n)
+                                    if (qb[n] <= (int)thr) exp32 |= (1u << n);
+                                uint32_t gotm = gpq4_scan_block32_q4_et_avx2(blk32.data(), lut, thr, valid32);
+                                if (gotm != exp32) {
+                                    if (fails < 10) printf("BLK32 Q4 MISMATCH sh=%d M=%d n_real=%d thr=%d got=%08x exp=%08x\n",
+                                                           shift, M, n_real, (int)thr, gotm, exp32);
+                                    ++fails;
+                                }
+                                for (int n = 0; n < n_real; ++n) {
+                                    if ((int)sc[n] <= eq && ((gotm >> n) & 1u) == 0u) {
+                                        if (fails < 10) printf("BLK32 SUPERSET VIOLATION sh=%d M=%d n=%d sc=%u eq=%d qb=%d thr=%d\n",
+                                                               shift, M, n, sc[n], eq, qb[n], (int)thr);
+                                        ++fails;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Wave 3 Step 3.4A: 1-pass 32-vec & 64-vec (2-block) direct vpaddusb kernels (QChunk=4 max_q=63, QChunk=8 max_q=31).
+    {
+        auto valid32_of = [](int cnt) -> uint32_t {
+            return (cnt >= 32) ? 0xFFFFFFFFu : ((1u << cnt) - 1u);
+        };
+        for (int max_q : {63, 31, 15}) {
+            for (int M : {1, 2, 13, 33, 50, 64, 128}) {
+                for (int trial = 0; trial < 20; ++trial) {
+                    std::vector<float> ip0((size_t)M * 16), ip1((size_t)M * 16);
+                    for (auto& x : ip0) x = uf(rng);
+                    for (auto& x : ip1) x = uf(rng);
+                    RoutingPQLUT lut, lut1;
+                    gpq4_build_lut_q(ip0.data(), M, max_q, lut);
+                    gpq4_build_lut_q(ip1.data(), M, max_q, lut1);
+
+                    const int planes = (M + 1) / 2;
+                    for (int n0 : {1, 17, 32}) {
+                        const int n1 = (n0 == 32) ? 31 : 32;
+                        std::vector<uint8_t> c0((size_t)32 * M, 0), c1((size_t)32 * M, 0);
+                        for (int i = 0; i < n0 * M; ++i) c0[i] = (uint8_t)uc(rng);
+                        for (int i = 0; i < n1 * M; ++i) c1[i] = (uint8_t)uc(rng);
+                        std::vector<uint8_t> b0((size_t)planes * 32, 0), b1((size_t)planes * 32, 0);
+                        gpq4_pack_block32(c0.data(), M, n0, b0.data());
+                        gpq4_pack_block32(c1.data(), M, n1, b1.data());
+
+                        uint16_t sc0[32], sc1[32], sc0_q1[32];
+                        uint32_t exp0 = gpq4_scan_block32_q_scalar(b0.data(), lut, 32767, valid32_of(n0), sc0);
+                        uint32_t exp1 = gpq4_scan_block32_q_scalar(b1.data(), lut, 32767, valid32_of(n1), sc1);
+                        (void)exp0; (void)exp1;
+
+                        int mn = 1 << 30, mx = -1;
+                        for (int n = 0; n < n0; ++n) { mn = std::min(mn, (int)sc0[n]); mx = std::max(mx, (int)sc0[n]); }
+                        for (int eq : {-1, mn - 1, mn, (mn + mx) / 2, mx, 32767}) {
+                            int16_t eq16 = static_cast<int16_t>(std::max(-1, std::min(32767, eq)));
+                            uint32_t r0 = gpq4_scan_block32_q_scalar(b0.data(), lut, eq16, valid32_of(n0), sc0);
+                            uint32_t r1 = gpq4_scan_block32_q_scalar(b1.data(), lut, eq16, valid32_of(n1), sc1);
+                            const __m256i veps = _mm256_set1_epi16(eq16);
+                            __m256i g0_lo, g0_hi, g1_lo, g1_hi, d0_lo, d0_hi;
+                            uint32_t m1b = (max_q == 63)
+                                ? gpq4_scan_block32_q<4>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi)
+                                : ((max_q == 31)
+                                    ? gpq4_scan_block32_q<8>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi)
+                                    : gpq4_scan_block32_q<16>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi));
+                            uint32_t m2_0 = 0, m2_1 = 0;
+                            if (max_q == 63)
+                                gpq4_scan_2block32_q<4>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            else if (max_q == 31)
+                                gpq4_scan_2block32_q<8>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            else
+                                gpq4_scan_2block32_q<16>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
+
+                            if (m1b != r0 || m2_0 != r0 || m2_1 != r1) {
+                                if (fails < 10) printf("1PASS Q%d MASK MISMATCH M=%d eq=%d m1=%08x r0=%08x m2=(%08x,%08x) exp1=%08x\n",
+                                                       max_q, M, (int)eq16, m1b, r0, m2_0, m2_1, r1);
+                                ++fails;
+                            }
+                            alignas(32) uint16_t ga0[32], ga1[32];
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga0),      g0_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga0 + 16), g0_hi);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga1),      g1_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga1 + 16), g1_hi);
+                            for (int n = 0; n < n0; ++n)
+                                if (ga0[n] != sc0[n]) { if (fails < 10) printf("1PASS ACC0 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga0[n], sc0[n]); ++fails; }
+                            for (int n = 0; n < n1; ++n)
+                                if (ga1[n] != sc1[n]) { if (fails < 10) printf("1PASS ACC1 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga1[n], sc1[n]); ++fails; }
+
+                            // 2-query shared-block equivalence against two independent scalar calls.
+                            const int16_t eq1_16 = (eq16 >= 10) ? static_cast<int16_t>(eq16 / 2) : eq16;
+                            uint32_t rq1 = gpq4_scan_block32_q_scalar(b0.data(), lut1, eq1_16, valid32_of(n0), sc0_q1);
+                            uint32_t s2q0 = 0, s2q1 = 0;
+                            if (max_q == 63)
+                                gpq4_scan_block32_2q<4>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            else if (max_q == 31)
+                                gpq4_scan_block32_2q<8>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            else
+                                gpq4_scan_block32_2q<16>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            if (s2q0 != r0 || s2q1 != rq1) {
+                                if (fails < 10) printf("2Q Q%d MASK MISMATCH M=%d s0=%08x/%08x s1=%08x/%08x\n", max_q, M, s2q0, r0, s2q1, rq1);
+                                ++fails;
+                            }
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga0),      g0_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga0 + 16), g0_hi);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga1),      g1_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga1 + 16), g1_hi);
+                            for (int n = 0; n < n0; ++n)
+                                if (ga0[n] != sc0[n] || ga1[n] != sc0_q1[n]) {
+                                    if (fails < 10) printf("2Q ACC MISMATCH M=%d n=%d\n", M, n);
+                                    ++fails;
+                                }
+                        }
+                    }
+                }
+            }
+        }
+    }
 #endif
 #if defined(__AVX512BW__)
     printf("  [AVX512BW 4-block path active]\n");

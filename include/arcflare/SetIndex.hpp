@@ -73,6 +73,12 @@ public:
     uint32_t search(const uint32_t* q, uint32_t qlen, uint32_t k, const SetSearchParams& sp,
                     uint32_t* out_ids, float* out_dist) const;
 
+    // Batch search over CSR queries (q_off[nq+1], q_items[q_off[nq]]).
+    // Writes nq*k ids and distances (padded with UINT32_MAX / 1.0f if < k).
+    void searchBatch(const uint64_t* q_off, const uint32_t* q_items, uint32_t nq,
+                     uint32_t k, const SetSearchParams& sp, int n_threads,
+                     uint32_t* out_ids, float* out_dist) const;
+
     void save(const std::string& dir) const;
     void load(const std::string& dir);
     uint32_t size() const;

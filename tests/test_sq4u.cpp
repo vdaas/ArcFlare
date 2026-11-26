@@ -727,6 +727,67 @@ static void testRenumbering(const std::vector<std::vector<float>>& ds, const std
     { ArcFlareIndex idx = fresh(); auto r5 = rec(idx, 5); idx.remove(5); CHECK(rec(idx, 5) == r5, "remove() changed a record"); }
 }
 
+// ---------- Angular hnsw_seed + sq4u + pf2hop ----------
+static void testAngular() {
+    constexpr int D = 64, N = 400;
+    auto ds = clusteredVecs(N, D, 123);
+    auto qs = clusteredVecs(40, D, 456);
+    // Deliberately scale stored & query vectors by non-unit norms so angular normalization is exercised.
+    for (size_t i = 0; i < ds.size(); ++i) {
+        const float s = 0.5f + 2.0f * (float)((i % 7) + 1);
+        for (float& x : ds[i]) x *= s;
+    }
+    for (size_t i = 0; i < qs.size(); ++i) {
+        const float s = 0.3f + 3.0f * (float)((i % 5) + 1);
+        for (float& x : qs[i]) x *= s;
+    }
+    auto ds_norm = ds;
+    for (auto& v : ds_norm) {
+        double n2 = 0.0; for (float x : v) n2 += (double)x * x;
+        float inv = 1.f / (float)std::sqrt(n2); for (float& x : v) x *= inv;
+    }
+    ArcFlareIndex idx = buildMT(ds, D, 0, MetricType::Angular);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds_norm, 8, 64, 0));
+    idx.buildSQ4U();
+    CHECK(idx.hasSQ4U(), "angular buildSQ4U failed");
+
+    auto run_ang = [&](int ef, bool pf2) {
+        Run r; SearchParameters p; p.k = 10; p.ef = ef; p.beam_mode = BeamMode::SQ4;
+        p.hnsw_seed = true; p.sq4u = true; p.pf2hop = pf2;
+        SearchContext ctx;
+        for (const auto& q : qs) {
+            auto res = idx.search(q, p, ctx);
+            r.evals += ctx.stats.sq4u_evals;
+            r.beam += beamEvals(ctx.stats);
+            r.visits += ctx.stats.visits;
+            for (int j = 0; j < 10; ++j) {
+                uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
+                if (j < (int)res.size()) { id = res[j].id; std::memcpy(&db, &res[j].distance, 4); }
+                r.ids.push_back(id); r.ids.push_back(db);
+            }
+        }
+        return r;
+    };
+
+    const Run r16 = run_ang(16, false);
+    const Run r64 = run_ang(64, false);
+    const Run r64_pf2 = run_ang(64, true);
+    CHECK(r64.evals > 0 && r64.beam > 0, "angular sq4u path not taken (evals=%llu beam=%llu)",
+          (unsigned long long)r64.evals, (unsigned long long)r64.beam);
+    CHECK(r16.visits < r64.visits, "angular lp_ef clamped (ef=16 visits %llu >= ef=64 visits %llu)",
+          (unsigned long long)r16.visits, (unsigned long long)r64.visits);
+    CHECK(r64.ids == r64_pf2.ids, "angular pf2hop changed results");
+
+    std::vector<std::vector<float>> qs_norm = qs;
+    for (auto& v : qs_norm) {
+        double n2 = 0.0; for (float x : v) n2 += (double)x * x;
+        float inv = 1.f / (float)std::sqrt(n2); for (float& x : v) x *= inv;
+    }
+    const double rec64 = recall(r64.ids, qs_norm, ds_norm);
+    CHECK(rec64 >= 0.90, "angular hnsw_seed+sq4u ef=64 recall %.3f < 0.90", rec64);
+}
+
 int main() {
     constexpr int D = 128, N = 600;
     auto ds = clusteredVecs(N, D, 42);
@@ -743,6 +804,7 @@ int main() {
     testDescentFallback(ds, qs, D);
     testPf2hop(ds, qs, D);
     testTrainingSample(ds, D);
+    testAngular();
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

@@ -34,8 +34,12 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include <atomic>
+#include <memory>
+#ifdef _OPENMP
+#  include <omp.h>
+#endif
 #if defined(AF_PROFILE)
-#  include <atomic>
 #  include <chrono>
 #endif
 #if defined(__AVX512F__) || defined(__AVX2__)
@@ -187,7 +191,7 @@ void ArcFlareIndex::enableSoarSecondary(bool orthogonal) {
     const int      Draw = prop_.dimension;
     const int      D    = dEff();
     const uint32_t K    = kmeans_->num_clusters();
-    const float    lambda = 1.5f;   // SOAR orthogonality amplification (orthogonal mode)
+    const float lambda = []() { const char* s = getenv("AF_SOAR_LAMBDA"); return s ? std::stof(s) : 1.5f; }();   // SOAR orthogonality amplification
     secondary_cid_.assign(N, UINT32_MAX);
 #ifdef _OPENMP
     #pragma omp parallel
@@ -230,12 +234,7 @@ void ArcFlareIndex::enableSoarSecondary(bool orthogonal) {
     }
     has_soar_ = true;
     // Invalidate cluster tables so the next search rebuilds primary + secondary blocks.
-    cluster_members_once_ = std::make_unique<std::once_flag>();
-    cluster_members_.clear();
-    cluster_neighbors_.clear();
-    cluster_local_blocks_.clear();
-    cluster_secondary_local_blocks_.clear();
-    secondary_cluster_members_.clear();
+    invalidateClusterTables();
     fprintf(stderr, "[enableSoarSecondary] N=%zu K=%u orthogonal=%d done\n",
             N, K, static_cast<int>(orthogonal));
 }
@@ -247,22 +246,25 @@ void ArcFlareIndex::enableSoarSecondary(bool orthogonal) {
 // function-local `static` would get its own independent storage and the profile print would
 // silently only reflect whichever entry point happened to be called, not the combined total.
 static std::atomic<uint64_t> g_scantier_route_ns{0}, g_scantier_scan_ns{0},
-                              g_scantier_rerank_ns{0}, g_scantier_calls{0};
-// Prints a running per-query-mean summary roughly every 2000 queries. `added_calls` may be >1
-// (batch path adds a whole chunk at once), so this checks whether the running total CROSSED a
-// multiple of 2000 rather than testing `c % 2000 == 0` (which a multi-query increment could
-// step over and never land on exactly).
+                              g_scantier_rerank_ns{0}, g_scantier_calls{0},
+                              g_scantier_blocks{0}, g_scantier_surv_blk{0},
+                              g_scantier_surv_lanes{0}, g_scantier_evicts{0};
 static void scanTierProfilePrint(uint64_t added_calls) {
     const uint64_t prev = g_scantier_calls.fetch_add(added_calls);
     const uint64_t c    = prev + added_calls;
     if (prev / 2000 == c / 2000) return;
     const double inv = 1e3 * static_cast<double>(c);
+    const double dc  = static_cast<double>(c);
     fprintf(stderr,
-        "[scan_tier prof] n=%llu  route=%.1fus  scan=%.1fus  rerank=%.1fus  (per-query mean)\n",
+        "[scan_tier prof] n=%llu  route=%.1fus  scan=%.1fus  rerank=%.1fus  blk=%.1f sblk=%.1f slane=%.1f ev=%.1f\n",
         (unsigned long long)c,
         static_cast<double>(g_scantier_route_ns.load()) / inv,
         static_cast<double>(g_scantier_scan_ns.load()) / inv,
-        static_cast<double>(g_scantier_rerank_ns.load()) / inv);
+        static_cast<double>(g_scantier_rerank_ns.load()) / inv,
+        static_cast<double>(g_scantier_blocks.load()) / dc,
+        static_cast<double>(g_scantier_surv_blk.load()) / dc,
+        static_cast<double>(g_scantier_surv_lanes.load()) / dc,
+        static_cast<double>(g_scantier_evicts.load()) / dc);
 }
 #endif
 
@@ -292,10 +294,13 @@ void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
         }
         q_src = ctx.q_normalized.data();
     }
-    ctx.q_padded.assign(static_cast<size_t>(D), 0.f);
+    const size_t pad_dim = std::max<size_t>(static_cast<size_t>(D),
+                                            static_cast<size_t>(routingPQM()) * routingPQDSub());
+    ctx.q_padded.assign(pad_dim, 0.f);
     std::copy(q_src, q_src + std::min(D_orig, D), ctx.q_padded.begin());
     const float* q_ptr = ctx.q_padded.data();   // fp32 query for exact fp16 rerank
     ctx.q_rot.resize(static_cast<size_t>(D));
+    // KMeans coarse centroids always live in SRHT-rotated space.
     srht_->apply(q_ptr, ctx.q_rot.data());
 
     // --- Centroid route: top-n_probe partitions ----------------------------------
@@ -314,7 +319,19 @@ void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
     } else {
         ctx.probe_dists.clear();
     }
-    kmeans_->nearest_n_fp16(ctx.q_rot.data(), n_probe, probe_clusters.data(), pd_out);
+    if (K >= 256) {
+        if (pd_out)
+            kmeans_->nearest_n_sq8_rerank(ctx.q_rot.data(), n_probe, probe_clusters.data(),
+                                          pd_out, is_inner_product_);
+        else
+            kmeans_->nearest_n_sq8(ctx.q_rot.data(), n_probe, probe_clusters.data(),
+                                   is_inner_product_);
+    } else {
+        if (is_inner_product_)
+            kmeans_->nearest_n_ip_fp16(ctx.q_rot.data(), n_probe, probe_clusters.data(), pd_out);
+        else
+            kmeans_->nearest_n_fp16(ctx.q_rot.data(), n_probe, probe_clusters.data(), pd_out);
+    }
 
     // Adaptive n_probe: trim tail probe clusters whose centroid distance exceeds
     // dist[0] * (1 + adaptive_probe_ratio). Same pattern as the beam path
@@ -322,7 +339,7 @@ void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
     // here on (not a separately-tracked n_probe local) -- this function no longer exposes an
     // n_probe output, only the (possibly trimmed) probe_clusters vector itself.
     if (params.adaptive_probe_ratio > 0.0f && !ctx.probe_dists.empty() &&
-        probe_clusters.size() > 1) {
+        probe_clusters.size() > 1 && !(is_inner_product_ && ctx.probe_dists[0] <= 0.f)) {
         const float* pd = ctx.probe_dists.data();
         const float threshold = pd[0] * (1.0f + params.adaptive_probe_ratio);
         size_t keep = 1;
@@ -345,12 +362,31 @@ void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
     if (getenv("AF_SCANTIER_REVERSE_PROBE"))
         std::reverse(probe_clusters.begin(), probe_clusters.end());
 
-    // --- dist-mode LUT16 (batch scan estimates are approximate L2² directly) ------
-    ctx.batch_ip.resize(static_cast<size_t>(routingPQM()) * ROUTING_PQ_K);
-    (void)buildGlobalLUT16(query, ctx.batch_lut, ctx, ctx.batch_ip.data(), /*dist_lut=*/true);
+    // --- dist-mode LUT16 (or negated-IP LUT for Angular / MIPS) ----------------
+    const int M_rpq_lut = routingPQM();
+    ctx.batch_ip.resize(static_cast<size_t>(M_rpq_lut) * ROUTING_PQ_K);
+    const bool use_neg_ip_lut = is_angular_ || is_inner_product_;
+    static const int scan_qbits_cfg = []() -> int {
+        const char* s = getenv("AF_SCAN_QBITS");
+        return s ? atoi(s) : 6;
+    }();
+    int max_q = 63;
+#if defined(__AVX2__)
+    max_q = (scan_qbits_cfg == 4 || M_rpq_lut > 1057) ? 15
+          : ((scan_qbits_cfg == 5 || M_rpq_lut > 520) ? 31 : 63);
+#else
+    max_q = 255;
+#endif
+    (void)buildGlobalLUT16FromPrepared(
+        q_ptr, ctx.q_rot.data(), ctx.batch_lut, ctx, ctx.batch_ip.data(),
+        /*dist_lut=*/!use_neg_ip_lut, /*negate_ip=*/use_neg_ip_lut, max_q);
 
-    // --- Dynamic-ε top-N: bounded max-heap over ctx.scored -----------------------
+    // --- Dynamic-ε top-N: lazy top-N over ctx.scan_acc (AVX2) / heap (scalar) ----
     const int cap = params.scan_reorder;
+    ctx.scan_acc.clear();
+    if (cap > 0 && ctx.scan_acc.capacity() < static_cast<size_t>(cap) * 2 + 64)
+        ctx.scan_acc.reserve(static_cast<size_t>(cap) * 2 + 64);
+    ctx.scan_eps_q16 = 32767;
     auto& heap = ctx.scored;                // reused SeedScore{score,id} buffer
     heap.clear();
     if (cap > 0 && heap.capacity() < static_cast<size_t>(cap) + 16)
@@ -371,189 +407,324 @@ void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
 // (partition, probing-query) pair in partition-major order instead of the original
 // query-major order, with no separate carried-eps state to keep in sync.
 // ---------------------------------------------------------------------------
+void ArcFlareIndex::ensureScanBlocks32() const {
+    std::call_once(*scan_blocks32_once_, [this]() {
+        if (!has_routing_pq_ || routing_pq_codes_.empty() || cluster_members_.empty()) return;
+        const uint32_t K = static_cast<uint32_t>(cluster_members_.size());
+        const int M_rpq = routingPQM();
+        const int blk32_bytes = ((M_rpq + 1) / 2) * 32;
+        std::vector<uint8_t> tmp(static_cast<size_t>(32) * M_rpq);
+        auto pack_list = [&](const std::vector<std::vector<uint32_t>>& lists,
+                             std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>& out_buf,
+                             std::vector<size_t>& out_off,
+                             std::vector<int>& out_n) {
+            out_off.resize(K);
+            out_n.resize(K);
+            size_t total_bytes = 0;
+            for (uint32_t c = 0; c < K; ++c) {
+                const int n = static_cast<int>(lists[c].size());
+                out_n[c] = n;
+                total_bytes = (total_bytes + 63) & ~size_t(63);
+                out_off[c] = total_bytes;
+                const int nb = (n + 31) / 32;
+                total_bytes += static_cast<size_t>(nb) * blk32_bytes;
+            }
+            out_buf.assign(total_bytes, 0);
+            for (uint32_t c = 0; c < K; ++c) {
+                const auto& mems = lists[c];
+                const int n = out_n[c];
+                const int nb = (n + 31) / 32;
+                uint8_t* dst = out_buf.data() + out_off[c];
+                for (int b = 0; b < nb; ++b, dst += blk32_bytes) {
+                    const int cnt = std::min(32, n - b * 32);
+                    for (int i = 0; i < cnt; ++i) {
+                        const uint32_t id = mems[static_cast<size_t>(b * 32 + i)];
+                        std::memcpy(tmp.data() + static_cast<size_t>(i) * M_rpq,
+                                    routing_pq_codes_.data() + static_cast<size_t>(id) * M_rpq,
+                                    static_cast<size_t>(M_rpq));
+                    }
+                    gpq4_pack_block32(tmp.data(), M_rpq, cnt, dst);
+                }
+            }
+        };
+        pack_list(cluster_members_, scan_flat_blocks32_, scan_flat_off32_, scan_flat_n32_);
+        if (has_soar_ && !secondary_cluster_members_.empty())
+            pack_list(secondary_cluster_members_, scan_sec_flat_blocks32_, scan_sec_flat_off32_, scan_sec_flat_n32_);
+    });
+}
+
 void ArcFlareIndex::scanTierScanPartition(uint32_t cid, const SearchParameters& params,
                                            SearchContext& ctx) const {
     if (cid >= cluster_local_blocks_.size()) return;
     const int cap = params.scan_reorder;
     if (cap <= 0) return;
-    auto& heap = ctx.scored;
     const RoutingPQLUT& lut = ctx.batch_lut;
-    const float lut_scale = lut.scale;
-    const float lut_toff  = lut.total_offset;
-    assert(lut_scale > 0.f);   // gpq4_build_lut guarantees scale = max(range/255, 1) > 0
-
-    // K1: int16-quantized epsilon for the fast-path block filter. f = acc*scale + toff
-    // is the approximate L2², so  f < eps  ⟺  acc < (eps - toff)/scale  (scale > 0 by
-    // gpq4_build_lut construction). eps_q16 is the int16 boundary; blocks whose 16 raw
-    // uint16 accumulators all exceed it are rejected with one vpcmpgtw + movemask and
-    // never float-converted. Recomputed only when eps changes (inside push_cand).
-    float eps = (static_cast<int>(heap.size()) >= cap)
-                    ? heap.front().score : std::numeric_limits<float>::infinity();
-    int16_t eps_q16 = 32767;                       // eps == inf → admit every lane
-    auto requantize_eps = [&]() {
-        if (!std::isfinite(eps)) { eps_q16 = 32767; return; }
-        // +1 conservative slack: guarantees eps_q16 >= ceil((eps-toff)/scale), so the
-        // int16 filter is a strict superset of {f < eps} and never drops a true survivor.
-        // F1/Step0 note: this slack also still covers the f == eps boundary under the
-        // (score,id) full-order tie-break below -- the int16 filter only decides whether a
-        // BLOCK gets float-converted at all (a coarse, conservative admit/reject), never the
-        // final keep/evict decision between two candidates of equal approx score. That exact
-        // decision is made in push_cand() using the full (float d, id) pair against
-        // heap.front(), so a same-eps candidate is never wrongly dropped by this quantized
-        // pre-filter -- it is always let through to the precise comparison.
-        double t = ((double)eps - (double)lut_toff) / (double)lut_scale;
-        double q = std::ceil(t) + 1.0;
-        if (q >= 32767.0)  eps_q16 = 32767;
-        else if (q < 0.0)  eps_q16 = -1;           // eps below the min possible score → reject all
-        else               eps_q16 = static_cast<int16_t>(q);
-    };
-    if (std::isfinite(eps)) requantize_eps();
-
-    // F1/Step0: (score,id) lexicographic full order, NOT just score. front() is the "worst"
-    // survivor under this order: highest score, and among score ties, highest id. This means
-    // among exact-score ties the heap always keeps the SMALLEST id (deterministic, scan-order-
-    // independent) -- required because the previous tie-break (arrival-order-dependent "first
-    // seen wins") is not a valid total order and made bit-identical results across differing
-    // partition scan orders (this task's Step 2 batch reordering) mathematically impossible.
-    auto cmp = [](const SeedScore& a, const SeedScore& b) {
-        return a.score < b.score || (a.score == b.score && a.id < b.id);
-    };
-    auto push_cand = [&](float d, uint32_t id) {
-        if (static_cast<int>(heap.size()) < cap) {
-            heap.push_back({d, id});
-            std::push_heap(heap.begin(), heap.end(), cmp);
-            if (static_cast<int>(heap.size()) == cap) { eps = heap.front().score; requantize_eps(); }
-        } else {
-            const SeedScore& w = heap.front();
-            // Full-order strictly-better check: smaller score always wins; on an exact score
-            // tie, the smaller id wins (matches cmp's tie-break so the heap content converges
-            // to the same set regardless of insertion order).
-            const bool better = (d < w.score) || (d == w.score && id < w.id);
-            if (better) {
-                std::pop_heap(heap.begin(), heap.end(), cmp);
-                heap.back() = {d, id};
-                std::push_heap(heap.begin(), heap.end(), cmp);
-                eps = heap.front().score; requantize_eps();
-            }
-        }
-    };
+    assert(lut.scale > 0.f);   // gpq4_build_lut guarantees scale = max(range/255, 1) > 0
 
     const int M_rpq     = routingPQM();
-    const int blk_bytes = ((M_rpq + 1) / 2) * 16;
-    // Round-5C: tunable block-ahead (params.scan_pf_dist > tune > 12). Every block prefetch
-    // below is guarded (`b + PF_DIST < n_blocks`) before pointer math → clamp-safe. B1 found
-    // this contiguous scan load-latency-bound, so the tuner is expected to keep the default.
     const int PF_DIST = af_resolve_pfah(params.scan_pf_dist, prefetch_tune_.scan_pf_dist,
                                         prefetch_tune_.active, 12);
 
 #if defined(__AVX2__)
-    // K1 early-termination fast path. gpq4_scan_block_i16_et (AVX-512BW 2-plane/iter on
-    // Ice Lake, else AVX2 1-plane/iter) accumulates the block's
-    // code sum in chunks; because dist-LUT entries are >= 0 the partial sum is a lower
-    // bound, so a block whose partial already exceeds eps_q for all 16 lanes is rejected
-    // WITHOUT touching the remaining planes (the dominant vpshufb cost). It returns the
-    // survivor bitmask + full acc for survivors; push_cand re-checks f < eps exactly, so
-    // results stay bit-identical to the full-accumulation float path.
-    alignas(32) int16_t accbuf[16];
-    auto push_survivors = [&](uint32_t surv, const __m256i acc16, const uint32_t* mp) {
-        _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf), acc16);
-        while (surv) {
-            int b = __builtin_ctz(surv);
-            surv &= surv - 1;
-            int n = b >> 1;
-            float f = static_cast<float>(static_cast<uint16_t>(accbuf[n])) * lut_scale + lut_toff;
-            push_cand(f, mp[n]);
-        }
-    };
-    auto valid_of = [](int cnt) -> uint32_t {
-        return (cnt >= 16) ? 0x55555555u : ((1u << (2 * cnt)) - 1u) & 0x55555555u;
-    };
-    // Per-block early termination. A 4-block lockstep variant was measured slower here:
-    // a quad can only bail when ALL four blocks reject, so one surviving lane forces the
-    // full plane sweep on its three neighbours. Independent per-block exit wins because
-    // members are distance-sorted (far blocks reject after the first chunk, on their own).
-    auto scan_one = [&](const std::vector<uint8_t>& blocks,
-                        const std::vector<uint32_t>& members) {
-        const int total = static_cast<int>(members.size());
-        if (total == 0 || blocks.empty()) return;
-        const int n_blocks   = (total + 15) / 16;
-        const uint8_t* base  = blocks.data();
-        const uint32_t* mbase = members.data();
-        __m256i acc;
-        for (int b = 0; b < n_blocks; ++b) {
-            if (b + PF_DIST < n_blocks) {
-                const uint8_t* pf = base + static_cast<size_t>(b + PF_DIST) * blk_bytes;
-                __builtin_prefetch(pf, 0, 1);
-                __builtin_prefetch(pf + 512, 0, 1);
+    if (cid < scan_flat_n32_.size()) {
+        const int blk32_bytes = ((M_rpq + 1) / 2) * 32;
+        const int pf32_dist   = std::max(2, PF_DIST / 3);
+        alignas(32) uint16_t accbuf32[32];
+        auto& acc_buf = ctx.scan_acc;
+        int16_t eps_q16 = ctx.scan_eps_q16;
+        auto valid32_of = [](int cnt) -> uint32_t {
+            return (cnt >= 32) ? 0xFFFFFFFFu : ((1u << cnt) - 1u);
+        };
+        auto scan_flat = [&](const uint8_t* base, int total, const std::vector<uint32_t>& members) {
+            if (total <= 0) return;
+            const int n_blocks32  = (total + 31) / 32;
+            const uint32_t* mbase = members.data();
+
+            auto emit_surv = [&](uint32_t surv32, const __m256i acc_lo, const __m256i acc_hi,
+                                 const uint32_t* mp) {
+                if (!surv32) return;
+#if defined(AF_PROFILE)
+                g_scantier_surv_blk.fetch_add(1, std::memory_order_relaxed);
+                g_scantier_surv_lanes.fetch_add((uint64_t)__builtin_popcount(surv32), std::memory_order_relaxed);
+#endif
+                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf32),      acc_lo);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf32 + 16), acc_hi);
+                while (surv32) {
+                    const int n = __builtin_ctz(surv32);
+                    surv32 &= surv32 - 1;
+                    acc_buf.push_back((static_cast<uint64_t>(accbuf32[n]) << 32) |
+                                      static_cast<uint64_t>(mp[n]));
+                }
+                if ((eps_q16 == 32767 && static_cast<int>(acc_buf.size()) >= cap) ||
+                    static_cast<int>(acc_buf.size()) >= cap * 2) {
+#if defined(AF_PROFILE)
+                    if (static_cast<int>(acc_buf.size()) > cap)
+                        g_scantier_evicts.fetch_add((uint64_t)(acc_buf.size() - static_cast<size_t>(cap)),
+                                                    std::memory_order_relaxed);
+#endif
+                    std::nth_element(acc_buf.begin(), acc_buf.begin() + (cap - 1), acc_buf.end());
+                    acc_buf.resize(static_cast<size_t>(cap));
+                    eps_q16 = static_cast<int16_t>(acc_buf[static_cast<size_t>(cap - 1)] >> 32);
+                }
+            };
+
+            auto run_loop = [&](auto qtag) {
+                constexpr int QC = decltype(qtag)::value;
+#if defined(AF_PROFILE)
+                g_scantier_blocks.fetch_add((uint64_t)n_blocks32, std::memory_order_relaxed);
+#endif
+                __m256i a0_lo, a0_hi, a1_lo, a1_hi;
+                int b = 0;
+                for (; b + 1 < n_blocks32; b += 2) {
+                    if (b + pf32_dist + 1 < n_blocks32) {
+                        const uint8_t* pf0 = base + static_cast<size_t>(b + pf32_dist)     * blk32_bytes;
+                        const uint8_t* pf1 = base + static_cast<size_t>(b + pf32_dist + 1) * blk32_bytes;
+                        for (int po = 0; po < blk32_bytes; po += 128) {
+                            __builtin_prefetch(pf0 + po, 0, 3);
+                            __builtin_prefetch(pf1 + po, 0, 3);
+                        }
+                    }
+                    const int c0 = std::min(32, total - b * 32);
+                    const int c1 = std::min(32, total - (b + 1) * 32);
+                    const uint8_t* blk0 = base + static_cast<size_t>(b)     * blk32_bytes;
+                    const uint8_t* blk1 = base + static_cast<size_t>(b + 1) * blk32_bytes;
+                    uint32_t s0 = 0, s1 = 0;
+                    gpq4_scan_2block32_q<QC>(blk0, blk1, lut, eps_q16, valid32_of(c0), valid32_of(c1),
+                                                  s0, s1, a0_lo, a0_hi, a1_lo, a1_hi);
+                    if (s0) emit_surv(s0, a0_lo, a0_hi, mbase + static_cast<size_t>(b)     * 32);
+                    if (s1) emit_surv(s1, a1_lo, a1_hi, mbase + static_cast<size_t>(b + 1) * 32);
+                }
+                if (b < n_blocks32) {
+                    const int c0 = std::min(32, total - b * 32);
+                    const uint8_t* blk0 = base + static_cast<size_t>(b) * blk32_bytes;
+                    const __m256i veps = _mm256_set1_epi16(eps_q16);
+                    uint32_t s0 = gpq4_scan_block32_q<QC>(blk0, lut, veps, valid32_of(c0), a0_lo, a0_hi);
+                    if (s0) emit_surv(s0, a0_lo, a0_hi, mbase + static_cast<size_t>(b) * 32);
+                }
+            };
+
+            if      (lut.q_max <= 15) run_loop(std::integral_constant<int, 16>{});
+            else if (lut.q_max <= 31) run_loop(std::integral_constant<int, 8>{});
+            else                      run_loop(std::integral_constant<int, 4>{});
+        };
+
+        scan_flat(scan_flat_blocks32_.data() + scan_flat_off32_[cid],
+                  scan_flat_n32_[cid], cluster_members_[cid]);
+        if (!scan_sec_flat_n32_.empty() && cid < scan_sec_flat_n32_.size())
+            scan_flat(scan_sec_flat_blocks32_.data() + scan_sec_flat_off32_[cid],
+                      scan_sec_flat_n32_[cid], secondary_cluster_members_[cid]);
+        ctx.scan_eps_q16 = eps_q16;
+        return;
+    }
+#endif
+    {
+        auto& heap = ctx.scored;
+        float eps = (static_cast<int>(heap.size()) >= cap)
+                        ? heap.front().score : std::numeric_limits<float>::infinity();
+        auto cmp = [](const SeedScore& a, const SeedScore& b) {
+            return a.score < b.score || (a.score == b.score && a.id < b.id);
+        };
+        auto push_cand = [&](float d, uint32_t id) {
+            if (static_cast<int>(heap.size()) < cap) {
+                heap.push_back({d, id});
+                std::push_heap(heap.begin(), heap.end(), cmp);
+                if (static_cast<int>(heap.size()) == cap) eps = heap.front().score;
+            } else {
+                const SeedScore& w = heap.front();
+                const bool better = (d < w.score) || (d == w.score && id < w.id);
+                if (better) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp);
+                    heap.back() = {d, id};
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                    eps = heap.front().score;
+                }
             }
-            const int cnt = std::min(16, total - b * 16);
-            const __m256i veps_q = _mm256_set1_epi16(eps_q16);
-            uint32_t surv = gpq4_scan_block_i16_et(
-                base + static_cast<size_t>(b) * blk_bytes, lut, veps_q, valid_of(cnt), acc);
-            if (surv) push_survivors(surv, acc, mbase + static_cast<size_t>(b) * 16);
-        }
-    };
-#else
-    // Scalar / non-AVX2 fallback: float-convert every block then epsilon-compare.
-    // F1/Step0: prefilter relaxed from `< eps` to `<= eps` -- a candidate exactly tied with
-    // the current worst survivor's score must still reach push_cand(), because push_cand's
-    // full (score,id) order may prefer it (smaller id) over the current heap.front(). The
-    // precise keep/evict decision is push_cand's full-order comparison, not this prefilter;
-    // this prefilter only needs to be a superset of "could possibly be admitted".
-    auto consume_block = [&](const float* bip, const uint32_t* mp, int cnt) {
-        for (int i = 0; i < cnt; ++i)
-            if (bip[i] <= eps) push_cand(bip[i], mp[i]);
-    };
-    auto scan_one = [&](const std::vector<uint8_t>& blocks,
-                        const std::vector<uint32_t>& members) {
-        const int total = static_cast<int>(members.size());
-        if (total == 0 || blocks.empty()) return;
-        const int n_blocks   = (total + 15) / 16;
-        const uint8_t* base  = blocks.data();
-        const uint32_t* mbase = members.data();
-        alignas(64) float bip0[16], bip1[16], bip2[16], bip3[16];
-        int b = 0;
-        for (; b + 3 < n_blocks; b += 4) {
-            for (int kk = 0; kk < 4; ++kk)
-                if (b + PF_DIST + kk < n_blocks) {
-                    const uint8_t* pf = base + static_cast<size_t>(b + PF_DIST + kk) * blk_bytes;
+        };
+        const int blk_bytes = ((M_rpq + 1) / 2) * 16;
+        auto consume_block = [&](const float* bip, const uint32_t* mp, int cnt) {
+            for (int i = 0; i < cnt; ++i)
+                if (bip[i] <= eps) push_cand(bip[i], mp[i]);
+        };
+        auto scan_one = [&](const auto& blocks,
+                            const std::vector<uint32_t>& members) {
+            const int total = static_cast<int>(members.size());
+            if (total == 0 || blocks.empty()) return;
+            const int n_blocks   = (total + 15) / 16;
+            const uint8_t* base  = blocks.data();
+            const uint32_t* mbase = members.data();
+            alignas(64) float bip0[16], bip1[16], bip2[16], bip3[16];
+            int b = 0;
+            for (; b + 3 < n_blocks; b += 4) {
+                for (int kk = 0; kk < 4; ++kk)
+                    if (b + PF_DIST + kk < n_blocks) {
+                        const uint8_t* pf = base + static_cast<size_t>(b + PF_DIST + kk) * blk_bytes;
+                        __builtin_prefetch(pf, 0, 1);
+                        __builtin_prefetch(pf + 512, 0, 1);
+                    }
+                gpq4_batch_ip_4block(
+                    base + static_cast<size_t>(b)     * blk_bytes,
+                    base + static_cast<size_t>(b + 1) * blk_bytes,
+                    base + static_cast<size_t>(b + 2) * blk_bytes,
+                    base + static_cast<size_t>(b + 3) * blk_bytes,
+                    lut, bip0, bip1, bip2, bip3);
+                consume_block(bip0, mbase + static_cast<size_t>(b)     * 16, std::min(16, total - b * 16));
+                consume_block(bip1, mbase + static_cast<size_t>(b + 1) * 16, std::min(16, total - (b + 1) * 16));
+                consume_block(bip2, mbase + static_cast<size_t>(b + 2) * 16, std::min(16, total - (b + 2) * 16));
+                consume_block(bip3, mbase + static_cast<size_t>(b + 3) * 16, std::min(16, total - (b + 3) * 16));
+            }
+            for (; b + 1 < n_blocks; b += 2) {
+                if (b + PF_DIST < n_blocks) {
+                    const uint8_t* pf = base + static_cast<size_t>(b + PF_DIST) * blk_bytes;
                     __builtin_prefetch(pf, 0, 1);
                     __builtin_prefetch(pf + 512, 0, 1);
                 }
-            gpq4_batch_ip_4block(
-                base + static_cast<size_t>(b)     * blk_bytes,
-                base + static_cast<size_t>(b + 1) * blk_bytes,
-                base + static_cast<size_t>(b + 2) * blk_bytes,
-                base + static_cast<size_t>(b + 3) * blk_bytes,
-                lut, bip0, bip1, bip2, bip3);
-            consume_block(bip0, mbase + static_cast<size_t>(b)     * 16, std::min(16, total - b * 16));
-            consume_block(bip1, mbase + static_cast<size_t>(b + 1) * 16, std::min(16, total - (b + 1) * 16));
-            consume_block(bip2, mbase + static_cast<size_t>(b + 2) * 16, std::min(16, total - (b + 2) * 16));
-            consume_block(bip3, mbase + static_cast<size_t>(b + 3) * 16, std::min(16, total - (b + 3) * 16));
-        }
-        for (; b + 1 < n_blocks; b += 2) {
-            if (b + PF_DIST < n_blocks) {
-                const uint8_t* pf = base + static_cast<size_t>(b + PF_DIST) * blk_bytes;
-                __builtin_prefetch(pf, 0, 1);
-                __builtin_prefetch(pf + 512, 0, 1);
+                gpq4_batch_ip_2block(
+                    base + static_cast<size_t>(b)     * blk_bytes,
+                    base + static_cast<size_t>(b + 1) * blk_bytes,
+                    lut, bip0, bip1);
+                consume_block(bip0, mbase + static_cast<size_t>(b)     * 16, std::min(16, total - b * 16));
+                consume_block(bip1, mbase + static_cast<size_t>(b + 1) * 16, std::min(16, total - (b + 1) * 16));
             }
-            gpq4_batch_ip_2block(
-                base + static_cast<size_t>(b)     * blk_bytes,
-                base + static_cast<size_t>(b + 1) * blk_bytes,
-                lut, bip0, bip1);
-            consume_block(bip0, mbase + static_cast<size_t>(b)     * 16, std::min(16, total - b * 16));
-            consume_block(bip1, mbase + static_cast<size_t>(b + 1) * 16, std::min(16, total - (b + 1) * 16));
-        }
-        if (b < n_blocks) {
-            gpq4_batch_ip(base + static_cast<size_t>(b) * blk_bytes, lut, bip0);
-            consume_block(bip0, mbase + static_cast<size_t>(b) * 16, std::min(16, total - b * 16));
-        }
-    };
-#endif
+            if (b < n_blocks) {
+                gpq4_batch_ip(base + static_cast<size_t>(b) * blk_bytes, lut, bip0);
+                consume_block(bip0, mbase + static_cast<size_t>(b) * 16, std::min(16, total - b * 16));
+            }
+        };
+        scan_one(cluster_local_blocks_[cid], cluster_members_[cid]);
+        if (!cluster_secondary_local_blocks_.empty() && cid < cluster_secondary_local_blocks_.size())
+            scan_one(cluster_secondary_local_blocks_[cid], secondary_cluster_members_[cid]);
+    }
+}
 
-    scan_one(cluster_local_blocks_[cid], cluster_members_[cid]);
-    if (!cluster_secondary_local_blocks_.empty() && cid < cluster_secondary_local_blocks_.size())
-        scan_one(cluster_secondary_local_blocks_[cid], secondary_cluster_members_[cid]);
+void ArcFlareIndex::scanTierScanPartition2Q(uint32_t cid, const SearchParameters& params,
+                                             SearchContext& ctx0, SearchContext& ctx1) const {
+    if (cid >= cluster_local_blocks_.size()) return;
+    const int cap = params.scan_reorder;
+    if (cap <= 0) return;
+#if defined(__AVX2__)
+    const RoutingPQLUT& lut0 = ctx0.batch_lut;
+    const RoutingPQLUT& lut1 = ctx1.batch_lut;
+    if (cid < scan_flat_n32_.size() && lut0.q_max == lut1.q_max) {
+        const int M_rpq = routingPQM();
+        const int PF_DIST = af_resolve_pfah(params.scan_pf_dist, prefetch_tune_.scan_pf_dist,
+                                            prefetch_tune_.active, 12);
+        const int blk32_bytes = ((M_rpq + 1) / 2) * 32;
+        const int pf32_dist   = std::max(2, PF_DIST / 3);
+        alignas(32) uint16_t accbuf32[32];
+        int16_t eps0 = ctx0.scan_eps_q16;
+        int16_t eps1 = ctx1.scan_eps_q16;
+        auto valid32_of = [](int cnt) -> uint32_t {
+            return (cnt >= 32) ? 0xFFFFFFFFu : ((1u << cnt) - 1u);
+        };
+        auto emit_q = [&](std::vector<uint64_t>& acc_buf, int16_t& eps_q16,
+                          uint32_t surv32, const __m256i alo, const __m256i ahi,
+                          const uint32_t* mp) {
+#if defined(AF_PROFILE)
+            g_scantier_surv_blk.fetch_add(1, std::memory_order_relaxed);
+            g_scantier_surv_lanes.fetch_add((uint64_t)__builtin_popcount(surv32), std::memory_order_relaxed);
+#endif
+            _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf32),      alo);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf32 + 16), ahi);
+            while (surv32) {
+                const int n = __builtin_ctz(surv32);
+                surv32 &= surv32 - 1;
+                acc_buf.push_back((static_cast<uint64_t>(accbuf32[n]) << 32) |
+                                  static_cast<uint64_t>(mp[n]));
+            }
+            if ((eps_q16 == 32767 && static_cast<int>(acc_buf.size()) >= cap) ||
+                static_cast<int>(acc_buf.size()) >= cap * 2) {
+#if defined(AF_PROFILE)
+                if (static_cast<int>(acc_buf.size()) > cap)
+                    g_scantier_evicts.fetch_add((uint64_t)(acc_buf.size() - static_cast<size_t>(cap)),
+                                                std::memory_order_relaxed);
+#endif
+                std::nth_element(acc_buf.begin(), acc_buf.begin() + (cap - 1), acc_buf.end());
+                acc_buf.resize(static_cast<size_t>(cap));
+                eps_q16 = static_cast<int16_t>(acc_buf[static_cast<size_t>(cap - 1)] >> 32);
+            }
+        };
+        auto scan_flat_2q = [&](const uint8_t* base, int total, const std::vector<uint32_t>& members) {
+            if (total <= 0) return;
+            const int n_blocks32  = (total + 31) / 32;
+            const uint32_t* mbase = members.data();
+            auto run_loop = [&](auto qtag) {
+                constexpr int QC = decltype(qtag)::value;
+#if defined(AF_PROFILE)
+                g_scantier_blocks.fetch_add((uint64_t)n_blocks32 * 2u, std::memory_order_relaxed);
+#endif
+                __m256i a0_lo, a0_hi, a1_lo, a1_hi;
+                for (int b = 0; b < n_blocks32; ++b) {
+                    if (b + pf32_dist < n_blocks32) {
+                        const uint8_t* pf = base + static_cast<size_t>(b + pf32_dist) * blk32_bytes;
+                        for (int po = 0; po < blk32_bytes; po += 128)
+                            __builtin_prefetch(pf + po, 0, 3);
+                    }
+                    const int cnt = std::min(32, total - b * 32);
+                    const uint8_t* blk = base + static_cast<size_t>(b) * blk32_bytes;
+                    uint32_t s0 = 0, s1 = 0;
+                    gpq4_scan_block32_2q<QC>(blk, lut0, lut1, eps0, eps1, valid32_of(cnt),
+                                                  s0, s1, a0_lo, a0_hi, a1_lo, a1_hi);
+                    const uint32_t* mp = mbase + static_cast<size_t>(b) * 32;
+                    if (s0) emit_q(ctx0.scan_acc, eps0, s0, a0_lo, a0_hi, mp);
+                    if (s1) emit_q(ctx1.scan_acc, eps1, s1, a1_lo, a1_hi, mp);
+                }
+            };
+            if      (lut0.q_max <= 15) run_loop(std::integral_constant<int, 16>{});
+            else if (lut0.q_max <= 31) run_loop(std::integral_constant<int, 8>{});
+            else                       run_loop(std::integral_constant<int, 4>{});
+        };
+        scan_flat_2q(scan_flat_blocks32_.data() + scan_flat_off32_[cid],
+                     scan_flat_n32_[cid], cluster_members_[cid]);
+        if (!scan_sec_flat_n32_.empty() && cid < scan_sec_flat_n32_.size())
+            scan_flat_2q(scan_sec_flat_blocks32_.data() + scan_sec_flat_off32_[cid],
+                         scan_sec_flat_n32_[cid], secondary_cluster_members_[cid]);
+        ctx0.scan_eps_q16 = eps0;
+        ctx1.scan_eps_q16 = eps1;
+        return;
+    }
+#endif
+    scanTierScanPartition(cid, params, ctx0);
+    scanTierScanPartition(cid, params, ctx1);
 }
 
 // ---------------------------------------------------------------------------
@@ -568,6 +739,24 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
     const int k_out = params.k > 0 ? params.k : 10;
     const float* q_ptr = ctx.q_padded.data();
     auto& heap = ctx.scored;
+    if (!ctx.scan_acc.empty()) {
+        const int cap = params.scan_reorder;
+        if (cap > 0 && static_cast<int>(ctx.scan_acc.size()) > cap) {
+            std::nth_element(ctx.scan_acc.begin(), ctx.scan_acc.begin() + (cap - 1), ctx.scan_acc.end());
+            ctx.scan_acc.resize(static_cast<size_t>(cap));
+        }
+        const float lscale = ctx.batch_lut.scale;
+        const float ltoff  = ctx.batch_lut.total_offset;
+        heap.resize(ctx.scan_acc.size());
+        for (size_t i = 0; i < ctx.scan_acc.size(); ++i) {
+            const uint64_t kv = ctx.scan_acc[i];
+            heap[i] = SeedScore{
+                static_cast<float>(kv >> 32) * lscale + ltoff,
+                static_cast<uint32_t>(kv & 0xFFFFFFFFu)
+            };
+        }
+        ctx.scan_acc.clear();
+    }
 
     // Filter-quality diagnostic (env-gated, zero overhead when unset): with a large
     // scan_reorder the heap holds ~all scanned candidates, so this reports whether the
@@ -582,7 +771,12 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
             double amean = 0, avar = 0;
             for (auto& e : s) amean += e.score; amean /= s.size();
             for (auto& e : s) avar += (e.score - amean) * (e.score - amean); avar /= s.size();
-            auto ex = [&](const SeedScore& e){ return l2_sq_f32_fp16(q_ptr, raw_flat_.data() + (size_t)e.id * Draw, Draw); };
+            auto ex = [&](const SeedScore& e){
+                const uint16_t* v = raw_flat_.data() + (size_t)e.id * Draw;
+                if (is_inner_product_) return -ip_f32_fp16(q_ptr, v, Draw);
+                if (is_angular_) return std::max(0.f, 2.0f - 2.0f * ip_f32_fp16(q_ptr, v, Draw));
+                return l2_sq_f32_fp16(q_ptr, v, Draw);
+            };
             const int W = std::min<int>(100, (int)s.size());
             double near_ex = 0, far_ex = 0;
             for (int i = 0; i < W; ++i) { near_ex += ex(s[i]); far_ex += ex(s[s.size()-1-i]); }
@@ -593,19 +787,22 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
         }
     }
 
-    // F1/Step0 (4): sort survivors by id ascending now that the heap is finalized (scan loop
-    // done). The rerank stage below dispatches candidates into 8x/4x/1x SIMD batches by their
-    // POSITION in `heap`, which previously depended on partition scan order (arrival order
-    // into the max-heap). Fixing the order here makes the rerank batching -- and therefore the
-    // final id-sort applied by the SOAR dedup step and the closing partial_sort -- a pure
-    // function of the candidate SET, independent of which order partitions were scanned in
-    // (required for Step 2's batch reordering to stay bit-identical to the single-query path).
+    // F1/Step0 (4): sort survivors by id ascending now that the heap is finalized, then
+    // deduplicate SOAR duplicates BEFORE fp16 rerank so shared primary/secondary candidates are
+    // only reranked once.
     std::sort(heap.begin(), heap.end(),
               [](const SeedScore& a, const SeedScore& b) { return a.id < b.id; });
+    const bool have_secondary = !cluster_secondary_local_blocks_.empty();
+    if (have_secondary) {
+        heap.erase(std::unique(heap.begin(), heap.end(),
+                       [](const SeedScore& a, const SeedScore& b) { return a.id == b.id; }),
+                   heap.end());
+    }
 
     // --- fp16 exact rerank of the <=cap survivors (SEED_PFAH prefetch, 8x batches) -
     const size_t ns = heap.size();
     if (ns == 0) return {};
+    const bool use_ip_rerank = is_inner_product_ || is_angular_;
     {
         const int SEED_PFAH = af_resolve_pfah(params.seed_pfah, prefetch_tune_.seed_pfah,
                                               prefetch_tune_.active, 16);
@@ -620,10 +817,17 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
         };
         auto rerank_one = [&](size_t i) {
             SeedScore& s = heap[i];
-            if (static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size())
-                s.score = l2_sq_f32_fp16(q_ptr, raw_flat_.data() + static_cast<size_t>(s.id) * Draw, Draw);
-            else
+            if (static_cast<size_t>(s.id) * Draw + Draw <= raw_flat_.size()) {
+                const uint16_t* vp = raw_flat_.data() + static_cast<size_t>(s.id) * Draw;
+                if (use_ip_rerank) {
+                    const float ip = ip_f32_fp16(q_ptr, vp, Draw);
+                    s.score = is_inner_product_ ? -ip : std::max(0.f, 2.0f - 2.0f * ip);
+                } else {
+                    s.score = l2_sq_f32_fp16(q_ptr, vp, Draw);
+                }
+            } else {
                 s.score = std::numeric_limits<float>::infinity();
+            }
         };
         auto in_range = [&](size_t i) {
             return static_cast<size_t>(heap[i].id) * Draw + Draw <= raw_flat_.size();
@@ -635,17 +839,34 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
             for (int kk = 0; kk < 8; ++kk) pf_seed(ni + SEED_PFAH + kk);
             if (in_range(ni) && in_range(ni+1) && in_range(ni+2) && in_range(ni+3) &&
                 in_range(ni+4) && in_range(ni+5) && in_range(ni+6) && in_range(ni+7)) {
-                l2_sq_f32_fp16_8x(q_ptr,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni  ].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+1].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+2].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+3].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+4].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+5].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+6].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+7].id) * Draw,
-                    Draw, bd);
-                for (int kk = 0; kk < 8; ++kk) heap[ni + kk].score = bd[kk];
+                if (use_ip_rerank) {
+                    ip_f32_fp16_8x(q_ptr,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni  ].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+1].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+2].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+3].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+4].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+5].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+6].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+7].id) * Draw,
+                        Draw, bd);
+                    if (is_inner_product_)
+                        for (int kk = 0; kk < 8; ++kk) heap[ni + kk].score = -bd[kk];
+                    else
+                        for (int kk = 0; kk < 8; ++kk) heap[ni + kk].score = std::max(0.f, 2.0f - 2.0f * bd[kk]);
+                } else {
+                    l2_sq_f32_fp16_8x(q_ptr,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni  ].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+1].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+2].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+3].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+4].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+5].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+6].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+7].id) * Draw,
+                        Draw, bd);
+                    for (int kk = 0; kk < 8; ++kk) heap[ni + kk].score = bd[kk];
+                }
             } else {
                 for (int kk = 0; kk < 8; ++kk) rerank_one(ni + kk);
             }
@@ -653,30 +874,31 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
         for (; ni + 4 <= ns; ni += 4) {
             for (int kk = 0; kk < 4; ++kk) pf_seed(ni + SEED_PFAH + kk);
             if (in_range(ni) && in_range(ni+1) && in_range(ni+2) && in_range(ni+3)) {
-                l2_sq_f32_fp16_4x(q_ptr,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni  ].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+1].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+2].id) * Draw,
-                    raw_flat_.data() + static_cast<size_t>(heap[ni+3].id) * Draw,
-                    Draw, bd);
-                for (int kk = 0; kk < 4; ++kk) heap[ni + kk].score = bd[kk];
+                if (use_ip_rerank) {
+                    ip_f32_fp16_4x(q_ptr,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni  ].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+1].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+2].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+3].id) * Draw,
+                        Draw, bd);
+                    if (is_inner_product_)
+                        for (int kk = 0; kk < 4; ++kk) heap[ni + kk].score = -bd[kk];
+                    else
+                        for (int kk = 0; kk < 4; ++kk) heap[ni + kk].score = std::max(0.f, 2.0f - 2.0f * bd[kk]);
+                } else {
+                    l2_sq_f32_fp16_4x(q_ptr,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni  ].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+1].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+2].id) * Draw,
+                        raw_flat_.data() + static_cast<size_t>(heap[ni+3].id) * Draw,
+                        Draw, bd);
+                    for (int kk = 0; kk < 4; ++kk) heap[ni + kk].score = bd[kk];
+                }
             } else {
                 for (int kk = 0; kk < 4; ++kk) rerank_one(ni + kk);
             }
         }
         for (; ni < ns; ++ni) rerank_one(ni);
-    }
-
-    // SOAR can surface the same node via both its primary and a secondary partition.
-    // Dedup by id (equal ids carry the identical fp16 score) only when SOAR is active.
-    const bool have_secondary = !cluster_secondary_local_blocks_.empty();
-    if (have_secondary) {
-        std::sort(heap.begin(), heap.end(), [](const SeedScore& a, const SeedScore& b) {
-            return a.id < b.id || (a.id == b.id && a.score < b.score);
-        });
-        heap.erase(std::unique(heap.begin(), heap.end(),
-                       [](const SeedScore& a, const SeedScore& b) { return a.id == b.id; }),
-                   heap.end());
     }
 
     const size_t ns2  = heap.size();
@@ -695,7 +917,7 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
         uint32_t id = heap[i].id;
         const float sq = heap[i].score;
         if (!id_to_external_.empty() && id < id_to_external_.size()) id = id_to_external_[id];
-        out.push_back({id, std::sqrt(std::max(0.f, sq)), sq});
+        out.push_back({id, is_inner_product_ ? sq : std::sqrt(std::max(0.f, sq)), sq});
     }
     return out;
 }
@@ -718,14 +940,31 @@ std::vector<SearchResult> ArcFlareIndex::searchScanTier(
 
     ensureClusterTables();
     if (!kmeans_ || cluster_local_blocks_.empty()) return {};
+#if defined(__AVX2__)
+    ensureScanBlocks32();
+#endif
 
     scanTierPrepare(query, params, ctx);
 #if defined(AF_PROFILE)
     g_scantier_route_ns += _lap();
 #endif
 
-    for (uint32_t cid : ctx.probe_clusters)
-        scanTierScanPartition(cid, params, ctx);
+    const size_t np_sz = ctx.probe_clusters.size();
+    for (size_t pi = 0; pi < np_sz; ++pi) {
+#if defined(__AVX2__)
+        if (pi + 1 < np_sz) {
+            const uint32_t nxt = ctx.probe_clusters[pi + 1];
+            if (nxt < scan_flat_off32_.size() && scan_flat_n32_[nxt] > 0) {
+                const uint8_t* pfn = scan_flat_blocks32_.data() + scan_flat_off32_[nxt];
+                __builtin_prefetch(pfn, 0, 1);
+                __builtin_prefetch(pfn + 64, 0, 1);
+                __builtin_prefetch(pfn + 128, 0, 1);
+                __builtin_prefetch(pfn + 192, 0, 1);
+            }
+        }
+#endif
+        scanTierScanPartition(ctx.probe_clusters[pi], params, ctx);
+    }
 #if defined(AF_PROFILE)
     g_scantier_scan_ns += _lap();
 #endif
@@ -768,6 +1007,9 @@ void ArcFlareIndex::searchScanTierBatch(
         for (int qi = 0; qi < nq_chunk; ++qi) out[static_cast<size_t>(qi)].clear();
         return;
     }
+#if defined(__AVX2__)
+    ensureScanBlocks32();
+#endif
 #if defined(AF_PROFILE)
     auto _clk = std::chrono::steady_clock::now();
     auto _lap = [&_clk]() -> uint64_t {
@@ -819,9 +1061,27 @@ void ArcFlareIndex::searchScanTierBatch(
     std::sort(t_touched.begin(), t_touched.end(), [&](uint32_t a, uint32_t b) {
         return t_min_rank[a] < t_min_rank[b] || (t_min_rank[a] == t_min_rank[b] && a < b);
     });
-    for (uint32_t cid : t_touched)
-        for (uint32_t qi : t_qis_for_cid[cid])
-            scanTierScanPartition(cid, params, ctxs[qi]);
+    const size_t nt_sz = t_touched.size();
+    for (size_t ti = 0; ti < nt_sz; ++ti) {
+        const uint32_t cid = t_touched[ti];
+        if (ti + 1 < nt_sz) {
+            const uint32_t nxt = t_touched[ti + 1];
+            if (nxt < scan_flat_off32_.size() && scan_flat_n32_[nxt] > 0) {
+                const uint8_t* pfn = scan_flat_blocks32_.data() + scan_flat_off32_[nxt];
+                __builtin_prefetch(pfn, 0, 1);
+                __builtin_prefetch(pfn + 64, 0, 1);
+                __builtin_prefetch(pfn + 128, 0, 1);
+                __builtin_prefetch(pfn + 192, 0, 1);
+            }
+        }
+        const auto& qis = t_qis_for_cid[cid];
+        const size_t nq_c = qis.size();
+        size_t qi_idx = 0;
+        for (; qi_idx + 1 < nq_c; qi_idx += 2)
+            scanTierScanPartition2Q(cid, params, ctxs[qis[qi_idx]], ctxs[qis[qi_idx + 1]]);
+        if (qi_idx < nq_c)
+            scanTierScanPartition(cid, params, ctxs[qis[qi_idx]]);
+    }
 #if defined(AF_PROFILE)
     g_scantier_scan_ns += _lap();
 #endif
@@ -858,6 +1118,280 @@ void ArcFlareIndex::searchScanTierBatch(
     g_scantier_route_ns += _lap();  // lumped (no per-phase split in the sequential fallback)
     scanTierProfilePrint(static_cast<uint64_t>(nq_chunk));
 #endif
+#endif
+}
+
+// Global 2-stage rank-split partition-parallel batch ScanTier (across a wave W<=2048).
+// Stage A scans the top R0 nearest partitions per query in parallel to tighten eps_q16 before
+// Stage B scans remaining partitions (r >= R0) in parallel by partition with lock-free CSR lists.
+void ArcFlareIndex::searchScanTierBatchGlobal(
+        const std::vector<std::vector<float>>& queries,
+        const SearchParameters& params,
+        int n_threads,
+        std::vector<std::vector<SearchResult>>& out) const {
+    const int nq = static_cast<int>(queries.size());
+    out.resize(static_cast<size_t>(nq));
+    if (nq <= 0) return;
+
+    ensureClusterTables();
+    if (!kmeans_ || cluster_local_blocks_.empty()) {
+        for (int qi = 0; qi < nq; ++qi) out[static_cast<size_t>(qi)].clear();
+        return;
+    }
+#if defined(__AVX2__)
+    ensureScanBlocks32();
+#endif
+
+#if defined(__AVX2__) && defined(_OPENMP)
+    const int cap = params.scan_reorder;
+    if (cap <= 0 || scan_flat_n32_.empty()) {
+        for (int qi = 0; qi < nq; ++qi) out[static_cast<size_t>(qi)].clear();
+        return;
+    }
+    const int nt = std::max(1, n_threads);
+    const uint32_t K = kmeans_->num_clusters();
+    const int M_rpq = routingPQM();
+    const int blk32_bytes = ((M_rpq + 1) / 2) * 32;
+    const int PF_DIST = af_resolve_pfah(params.scan_pf_dist, prefetch_tune_.scan_pf_dist,
+                                        prefetch_tune_.active, 12);
+    const int pf32_dist = std::max(2, PF_DIST / 3);
+    const int W = std::min(nq, 2048);
+
+    std::vector<SearchContext> ctxs(static_cast<size_t>(W));
+    std::vector<int16_t> eps_stageA(static_cast<size_t>(W), 32767);
+    std::vector<uint32_t> r0_of(static_cast<size_t>(W), 0);
+    std::vector<std::vector<std::pair<uint32_t, uint64_t>>> thread_surv(static_cast<size_t>(nt));
+    std::vector<uint32_t> local_cnt(static_cast<size_t>(nt) * K, 0);
+    std::vector<uint32_t> local_off(static_cast<size_t>(nt) * K, 0);
+    std::vector<uint32_t> cid_off(static_cast<size_t>(K) + 1, 0);
+    std::vector<uint32_t> cid_qis;
+    std::vector<uint32_t> touched_cids;
+    touched_cids.reserve(K);
+
+    auto valid32_of = [](int cnt) -> uint32_t {
+        return (cnt >= 32) ? 0xFFFFFFFFu : ((1u << cnt) - 1u);
+    };
+
+    for (int base = 0; base < nq; base += W) {
+        const int w = std::min(W, nq - base);
+
+        // Stage A: parallel per-query prepare + scan initial top-R0 partitions to tighten eps_q16.
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (int qi = 0; qi < w; ++qi) {
+            SearchContext& c = ctxs[static_cast<size_t>(qi)];
+            scanTierPrepare(queries[static_cast<size_t>(base + qi)], params, c);
+            const auto& pc = c.probe_clusters;
+            size_t r = 0;
+            const size_t r0_lim = std::min<size_t>(pc.size(), std::max<size_t>(8, std::min<size_t>(pc.size() / 4, 32)));
+            while (r < r0_lim || (r < pc.size() && r < 40 && c.scan_eps_q16 == 32767)) {
+                scanTierScanPartition(pc[r], params, c);
+                ++r;
+            }
+            r0_of[static_cast<size_t>(qi)] = static_cast<uint32_t>(r);
+            eps_stageA[static_cast<size_t>(qi)] = c.scan_eps_q16;
+        }
+
+        // Parallel Flat-CSR inverted list for tail partitions r >= r0_of[qi].
+        std::fill(local_cnt.begin(), local_cnt.end(), 0u);
+        #pragma omp parallel num_threads(nt)
+        {
+            const int tid = omp_get_thread_num();
+            const int start = (tid * w) / nt;
+            const int end   = ((tid + 1) * w) / nt;
+            uint32_t* my_cnt = local_cnt.data() + static_cast<size_t>(tid) * K;
+            for (int qi = start; qi < end; ++qi) {
+                const auto& pc = ctxs[static_cast<size_t>(qi)].probe_clusters;
+                const size_t r0 = r0_of[static_cast<size_t>(qi)];
+                for (size_t r = r0; r < pc.size(); ++r) {
+                    const uint32_t cid = pc[r];
+                    if (cid < K) ++my_cnt[cid];
+                }
+            }
+        }
+
+        touched_cids.clear();
+        uint32_t total_refs = 0;
+        for (uint32_t cid = 0; cid < K; ++cid) {
+            cid_off[cid] = total_refs;
+            uint32_t c_sum = 0;
+            for (int t = 0; t < nt; ++t) {
+                const size_t idx_tk = static_cast<size_t>(t) * K + cid;
+                local_off[idx_tk] = total_refs + c_sum;
+                c_sum += local_cnt[idx_tk];
+            }
+            if (c_sum > 0) touched_cids.push_back(cid);
+            total_refs += c_sum;
+        }
+        cid_off[K] = total_refs;
+        cid_qis.resize(total_refs);
+
+        if (total_refs > 0) {
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int start = (tid * w) / nt;
+                const int end   = ((tid + 1) * w) / nt;
+                uint32_t* my_off = local_off.data() + static_cast<size_t>(tid) * K;
+                for (int qi = start; qi < end; ++qi) {
+                    const auto& pc = ctxs[static_cast<size_t>(qi)].probe_clusters;
+                    const size_t r0 = r0_of[static_cast<size_t>(qi)];
+                    for (size_t r = r0; r < pc.size(); ++r) {
+                        const uint32_t cid = pc[r];
+                        if (cid < K) cid_qis[my_off[cid]++] = static_cast<uint32_t>(qi);
+                    }
+                }
+            }
+
+            const int ntouched = static_cast<int>(touched_cids.size());
+
+            // Stage B: partition-parallel scan across tail partitions using read-only eps_stageA.
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                auto& my_surv = thread_surv[static_cast<size_t>(tid)];
+                my_surv.clear();
+                alignas(32) uint16_t accbuf32[32];
+
+                auto emit_surv = [&](uint32_t qi, uint32_t surv32, const __m256i alo, const __m256i ahi,
+                                     const uint32_t* mp) {
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf32),      alo);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf32 + 16), ahi);
+                    while (surv32) {
+                        const int n = __builtin_ctz(surv32);
+                        surv32 &= surv32 - 1;
+                        my_surv.emplace_back(qi, (static_cast<uint64_t>(accbuf32[n]) << 32) |
+                                                 static_cast<uint64_t>(mp[n]));
+                    }
+                };
+
+                auto scan_part_qis = [&](const uint8_t* cbase, int total, const std::vector<uint32_t>& members,
+                                         const uint32_t* qis, size_t nq_c) {
+                    if (total <= 0 || nq_c == 0) return;
+                    const int n_blocks32 = (total + 31) / 32;
+                    const uint32_t* mbase = members.data();
+                    size_t qi_idx = 0;
+
+                    auto run_pair = [&](auto qtag, uint32_t q0, uint32_t q1) {
+                        constexpr int QC = decltype(qtag)::value;
+                        const RoutingPQLUT& lut0 = ctxs[q0].batch_lut;
+                        const RoutingPQLUT& lut1 = ctxs[q1].batch_lut;
+                        const int16_t e0 = eps_stageA[q0];
+                        const int16_t e1 = eps_stageA[q1];
+                        __m256i a0_lo, a0_hi, a1_lo, a1_hi;
+                        for (int b = 0; b < n_blocks32; ++b) {
+                            if (qi_idx == 0 && b + pf32_dist < n_blocks32) {
+                                const uint8_t* pf = cbase + static_cast<size_t>(b + pf32_dist) * blk32_bytes;
+                                for (int po = 0; po < blk32_bytes; po += 128)
+                                    __builtin_prefetch(pf + po, 0, 3);
+                            }
+                            const int cnt = std::min(32, total - b * 32);
+                            const uint8_t* blk = cbase + static_cast<size_t>(b) * blk32_bytes;
+                            uint32_t s0 = 0, s1 = 0;
+                            gpq4_scan_block32_2q<QC>(blk, lut0, lut1, e0, e1, valid32_of(cnt),
+                                                          s0, s1, a0_lo, a0_hi, a1_lo, a1_hi);
+                            const uint32_t* mp = mbase + static_cast<size_t>(b) * 32;
+                            if (s0) emit_surv(q0, s0, a0_lo, a0_hi, mp);
+                            if (s1) emit_surv(q1, s1, a1_lo, a1_hi, mp);
+                        }
+                    };
+
+                    auto run_single = [&](auto qtag, uint32_t q0) {
+                        constexpr int QC = decltype(qtag)::value;
+                        const RoutingPQLUT& lut0 = ctxs[q0].batch_lut;
+                        const int16_t e0 = eps_stageA[q0];
+                        const __m256i veps = _mm256_set1_epi16(e0);
+                        __m256i a0_lo, a0_hi, a1_lo, a1_hi;
+                        int b = 0;
+                        for (; b + 1 < n_blocks32; b += 2) {
+                            if (qi_idx == 0 && b + pf32_dist + 1 < n_blocks32) {
+                                const uint8_t* pf0 = cbase + static_cast<size_t>(b + pf32_dist)     * blk32_bytes;
+                                const uint8_t* pf1 = cbase + static_cast<size_t>(b + pf32_dist + 1) * blk32_bytes;
+                                for (int po = 0; po < blk32_bytes; po += 128) {
+                                    __builtin_prefetch(pf0 + po, 0, 3);
+                                    __builtin_prefetch(pf1 + po, 0, 3);
+                                }
+                            }
+                            const int c0 = std::min(32, total - b * 32);
+                            const int c1 = std::min(32, total - (b + 1) * 32);
+                            const uint8_t* blk0 = cbase + static_cast<size_t>(b)     * blk32_bytes;
+                            const uint8_t* blk1 = cbase + static_cast<size_t>(b + 1) * blk32_bytes;
+                            uint32_t s0 = 0, s1 = 0;
+                            gpq4_scan_2block32_q<QC>(blk0, blk1, lut0, e0, valid32_of(c0), valid32_of(c1),
+                                                          s0, s1, a0_lo, a0_hi, a1_lo, a1_hi);
+                            if (s0) emit_surv(q0, s0, a0_lo, a0_hi, mbase + static_cast<size_t>(b)     * 32);
+                            if (s1) emit_surv(q0, s1, a1_lo, a1_hi, mbase + static_cast<size_t>(b + 1) * 32);
+                        }
+                        if (b < n_blocks32) {
+                            const int c0 = std::min(32, total - b * 32);
+                            const uint8_t* blk0 = cbase + static_cast<size_t>(b) * blk32_bytes;
+                            uint32_t s0 = gpq4_scan_block32_q<QC>(blk0, lut0, veps, valid32_of(c0), a0_lo, a0_hi);
+                            if (s0) emit_surv(q0, s0, a0_lo, a0_hi, mbase + static_cast<size_t>(b) * 32);
+                        }
+                    };
+
+                    for (; qi_idx + 1 < nq_c; qi_idx += 2) {
+                        const uint32_t q0 = qis[qi_idx];
+                        const uint32_t q1 = qis[qi_idx + 1];
+                        const int qm0 = ctxs[q0].batch_lut.q_max;
+                        if (qm0 == ctxs[q1].batch_lut.q_max) {
+                            if      (qm0 <= 15) run_pair(std::integral_constant<int, 16>{}, q0, q1);
+                            else if (qm0 <= 31) run_pair(std::integral_constant<int, 8>{},  q0, q1);
+                            else                run_pair(std::integral_constant<int, 4>{},  q0, q1);
+                        } else {
+                            for (uint32_t qx : {q0, q1}) {
+                                const int qmx = ctxs[qx].batch_lut.q_max;
+                                if      (qmx <= 15) run_single(std::integral_constant<int, 16>{}, qx);
+                                else if (qmx <= 31) run_single(std::integral_constant<int, 8>{},  qx);
+                                else                run_single(std::integral_constant<int, 4>{},  qx);
+                            }
+                        }
+                    }
+                    if (qi_idx < nq_c) {
+                        const uint32_t q0 = qis[qi_idx];
+                        const int qm0 = ctxs[q0].batch_lut.q_max;
+                        if      (qm0 <= 15) run_single(std::integral_constant<int, 16>{}, q0);
+                        else if (qm0 <= 31) run_single(std::integral_constant<int, 8>{},  q0);
+                        else                run_single(std::integral_constant<int, 4>{},  q0);
+                    }
+                };
+
+                #pragma omp for schedule(dynamic, 2) nowait
+                for (int ti = 0; ti < ntouched; ++ti) {
+                    const uint32_t cid = touched_cids[static_cast<size_t>(ti)];
+                    const uint32_t lo  = cid_off[cid];
+                    const uint32_t hi  = cid_off[cid + 1];
+                    const uint32_t* qis = cid_qis.data() + lo;
+                    const size_t nq_c   = static_cast<size_t>(hi - lo);
+                    if (cid < scan_flat_n32_.size()) {
+                        scan_part_qis(scan_flat_blocks32_.data() + scan_flat_off32_[cid],
+                                      scan_flat_n32_[cid], cluster_members_[cid], qis, nq_c);
+                    }
+                    if (!scan_sec_flat_n32_.empty() && cid < scan_sec_flat_n32_.size()) {
+                        scan_part_qis(scan_sec_flat_blocks32_.data() + scan_sec_flat_off32_[cid],
+                                      scan_sec_flat_n32_[cid], secondary_cluster_members_[cid], qis, nq_c);
+                    }
+                }
+            }
+
+            // Stage C: merge flat per-thread survivors into per-query scan_acc.
+            for (int t = 0; t < nt; ++t) {
+                auto& src = thread_surv[static_cast<size_t>(t)];
+                for (const auto& kv : src)
+                    ctxs[kv.first].scan_acc.push_back(kv.second);
+                src.clear();
+            }
+        }
+
+        // Parallel finalize + fp16 exact rerank.
+        #pragma omp parallel for schedule(dynamic, 8) num_threads(nt)
+        for (int qi = 0; qi < w; ++qi) {
+            out[static_cast<size_t>(base + qi)] = scanTierFinalize(params, ctxs[static_cast<size_t>(qi)]);
+        }
+    }
+#else
+    SearchContext ctx;
+    for (int qi = 0; qi < nq; ++qi)
+        out[static_cast<size_t>(qi)] = searchScanTier(queries[static_cast<size_t>(qi)], params, ctx);
 #endif
 }
 

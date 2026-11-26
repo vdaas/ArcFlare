@@ -23,7 +23,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
@@ -82,15 +82,55 @@ static uint32_t intersectAvx2(const uint32_t* a, uint32_t la, const uint32_t* b,
         i += (amax <= bmax) ? 8 : 0;
         j += (bmax <= amax) ? 8 : 0;
     }
+    while (i + 4 <= la && j + 4 <= lb) {
+        const __m128i va = _mm_loadu_si128((const __m128i*)(a + i));
+        __m128i vb = _mm_loadu_si128((const __m128i*)(b + j));
+        __m128i m = _mm_cmpeq_epi32(va, vb);
+        vb = _mm_shuffle_epi32(vb, _MM_SHUFFLE(0, 3, 2, 1));
+        m = _mm_or_si128(m, _mm_cmpeq_epi32(va, vb));
+        vb = _mm_shuffle_epi32(vb, _MM_SHUFFLE(0, 3, 2, 1));
+        m = _mm_or_si128(m, _mm_cmpeq_epi32(va, vb));
+        vb = _mm_shuffle_epi32(vb, _MM_SHUFFLE(0, 3, 2, 1));
+        m = _mm_or_si128(m, _mm_cmpeq_epi32(va, vb));
+        c += (uint32_t)__builtin_popcount((unsigned)_mm_movemask_ps(_mm_castsi128_ps(m)));
+        const uint32_t amax = a[i + 3], bmax = b[j + 3];
+        i += (amax <= bmax) ? 4 : 0;
+        j += (bmax <= amax) ? 4 : 0;
+    }
     return c + setIntersectScalar(a + i, la - i, b + j, lb - j);
+}
+#endif
+
+#if defined(__AVX512F__)
+// 16x16 all-pairs block merge using AVX-512 mask comparisons + lane rotations; tail falls through to AVX2/SSE/scalar.
+static uint32_t intersectAvx512(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    const __m512i rot1 = _mm512_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0);
+    uint32_t i = 0, j = 0, c = 0;
+    while (i + 16 <= la && j + 16 <= lb) {
+        const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a + i));
+        __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + j));
+        __mmask16 m = _mm512_cmpeq_epi32_mask(va, vb);
+        for (int r = 1; r < 16; ++r) {
+            vb = _mm512_permutexvar_epi32(rot1, vb);
+            m |= _mm512_cmpeq_epi32_mask(va, vb);
+        }
+        c += static_cast<uint32_t>(__builtin_popcount(static_cast<unsigned>(m)));
+        const uint32_t amax = a[i + 15], bmax = b[j + 15];
+        i += (amax <= bmax) ? 16 : 0;
+        j += (bmax <= amax) ? 16 : 0;
+    }
+    return c + intersectAvx2(a + i, la - i, b + j, lb - j);
 }
 #endif
 
 uint32_t setIntersect(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
     if (la > lb) { std::swap(a, b); std::swap(la, lb); }
     if (la == 0) return 0;
+    if (a[la - 1] < b[0] || b[lb - 1] < a[0]) return 0;
     if ((uint64_t)la * kGallopRatio < lb) return intersectGallop(a, la, b, lb);
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+    return intersectAvx512(a, la, b, lb);
+#elif defined(__AVX2__)
     return intersectAvx2(a, la, b, lb);
 #else
     return setIntersectScalar(a, la, b, lb);
@@ -104,7 +144,9 @@ float setJaccardDist(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t
 }
 
 const char* setKernelName() {
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+    return "avx512";
+#elif defined(__AVX2__)
     return "avx2";
 #else
     return "scalar";
@@ -571,6 +613,13 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         if (cur >= pool.size()) break;
         pool[cur].done = true;
         const uint32_t u = pool[cur].id;
+        // Prefetch next unchecked frontier's adjacency list while expanding u.
+        for (size_t np = cur + 1; np < pool.size(); ++np) {
+            if (!pool[np].done) {
+                __builtin_prefetch(I.adj.data() + (size_t)pool[np].id * R, 0, 1);
+                break;
+            }
+        }
         const uint32_t* a = I.adj.data() + (size_t)u * R;
         size_t minpos = cur;
         if (W) {
@@ -590,10 +639,15 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                 const uint32_t v = a[j];
                 if (S.vis[v] == ep) continue;
                 S.vis[v] = ep;
-                __builtin_prefetch(I.row(v));
                 nb[cnt++] = v;  // R <= 512 is enforced in build()/load()
             }
+            constexpr uint32_t PFAH = 8;
+            const uint32_t pf_init = std::min(PFAH, cnt);
+            for (uint32_t p = 0; p < pf_init; ++p)
+                __builtin_prefetch(I.row(nb[p]), 0, 1);
             for (uint32_t j = 0; j < cnt; ++j) {
+                if (j + PFAH < cnt)
+                    __builtin_prefetch(I.row(nb[j + PFAH]), 0, 1);
                 const size_t pos = S.add(ef, nb[j], exactTo(nb[j]));
                 if (pos != SIZE_MAX && pos < minpos) minpos = pos;
             }
@@ -619,6 +673,31 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
     }
     for (uint32_t i = 0; i < kk; ++i) { out_ids[i] = pool[i].id; out_dist[i] = pool[i].d; }
     return kk;
+}
+
+void SetIndex::searchBatch(const uint64_t* q_off, const uint32_t* q_items, uint32_t nq,
+                           uint32_t k, const SetSearchParams& sp, int n_threads,
+                           uint32_t* out_ids, float* out_dist) const {
+    if (nq == 0 || k == 0) return;
+    if (!q_off) throw std::invalid_argument("SetIndex::searchBatch: q_off is null");
+    if (q_off[nq] != 0 && !q_items)
+        throw std::invalid_argument("SetIndex::searchBatch: q_items is null with non-zero q_off[nq]");
+    const int nt = resolveThreads(n_threads);
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
+#endif
+    for (int64_t qi = 0; qi < (int64_t)nq; ++qi) {
+        const uint64_t s = q_off[qi];
+        const uint64_t e = q_off[qi + 1];
+        const uint32_t qlen = (e > s) ? (uint32_t)(e - s) : 0u;
+        uint32_t* dst_id = out_ids + (size_t)qi * k;
+        float* dst_d = out_dist + (size_t)qi * k;
+        const uint32_t got = search(q_items + s, qlen, k, sp, dst_id, dst_d);
+        for (uint32_t i = got; i < k; ++i) {
+            dst_id[i] = UINT32_MAX;
+            dst_d[i] = 1.0f;
+        }
+    }
 }
 
 namespace {

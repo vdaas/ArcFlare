@@ -42,6 +42,8 @@ foreach(TEST_SRC
     test_hnsw_upper
     test_sq4u_kernel
     test_sq4u
+    test_topk_dedup
+    test_inner_product
     gen_sq4sq2
     graft_hnsw_graph
 )

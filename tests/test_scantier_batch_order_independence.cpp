@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <random>
+#include <unistd.h>
 #include <vector>
 
 using namespace ArcFlare;
@@ -53,7 +55,7 @@ static ArcFlareIndex buildMT(const std::vector<std::vector<float>>& vecs, int D,
     SignQuantizer bq; bq.init(D); bq.setRandomRotation(42);
     std::vector<const float*> ptrs; for (const auto& v : vecs) ptrs.push_back(v.data());
     bq.calibrateTau(ptrs, (int)std::min<size_t>(vecs.size(), 2000), metric);
-    auto graph = std::make_unique<SoAGraph>(D / 64);
+    auto graph = std::make_unique<SoAGraph>((D + 63) / 64);
     ArcFlareIndex idx(prop, std::move(bq), std::move(graph), {}, {});
     std::vector<float> flat; flat.reserve(vecs.size() * (size_t)D);
     for (const auto& v : vecs) flat.insert(flat.end(), v.begin(), v.end());
@@ -244,6 +246,24 @@ int main() {
         auto mixed_qs = bqs;                       // old queries
         for (auto& v : extra) mixed_qs.push_back(v); // + the newly-inserted vectors themselves
         checkBatchMatchesSingle(idx, mixed_qs, p, "post-insert");
+    }
+
+    // ---- Test 9: Wave 3 unpadded raw-space RoutingPQ (D=65 -> M=33, D_sub=2) + AVQ + save/load ----
+    {
+        const int D65 = 65;
+        auto ds65 = gaussianVecs(1200, D65, 515);
+        auto qs65 = gaussianVecs(20, D65, 616);
+        auto idx65 = buildMT(ds65, D65, MetricType::Angular, /*soar=*/false);
+        idx65.rebuildRoutingPQ(33, 0.2f, /*raw_space=*/true);
+        const std::string tmpdir = "/tmp/af_test_raw_rpq_" + std::to_string((long)::getpid());
+        std::filesystem::create_directories(tmpdir);
+        idx65.save(tmpdir + "/aqindex");
+        idx65.saveMultiTier(tmpdir);
+        ArcFlareIndex loaded = ArcFlareIndex::load(tmpdir + "/aqindex");
+        loaded.loadMultiTier(tmpdir);
+        auto p65 = mkParams(10, 24, 64, 0.0f);
+        checkBatchMatchesSingle(loaded, qs65, p65, "Ang-raw-M33-loaded");
+        std::filesystem::remove_all(tmpdir);
     }
 
     if (g_fail == 0) { std::printf("ALL SCANTIER_BATCH_ORDER_INDEPENDENCE TESTS PASSED\n"); return 0; }

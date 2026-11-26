@@ -146,7 +146,10 @@ static void test_jaccard_dist() {
 }
 
 static void test_kernel_path() {
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+    CHECK(std::string(setKernelName()) == "avx512", "built with __AVX512F__ but kernel=%s",
+          setKernelName());
+#elif defined(__AVX2__)
     CHECK(std::string(setKernelName()) == "avx2", "built with __AVX2__ but kernel=%s (silent scalar fallback)",
           setKernelName());
 #else
@@ -1050,6 +1053,52 @@ static void test_load_semantic_checks_behind_valid_checksum() {
     CHECK(bad == 0, "%d/%d semantic-corruption cases were not rejected as intended", bad, cases);
 }
 
+static void test_intersect_disjoint_and_4x4() {
+    std::mt19937_64 rng(991);
+    // Disjoint-range O(1) reject cases
+    const Set lo{1, 5, 10, 15, 20, 25, 30, 35, 40};
+    const Set hi{41, 50, 60, 70, 80, 90, 100, 110, 120};
+    CHECK(setIntersect(lo.data(), (uint32_t)lo.size(), hi.data(), (uint32_t)hi.size()) == 0, "disjoint lo<hi");
+    CHECK(setIntersect(hi.data(), (uint32_t)hi.size(), lo.data(), (uint32_t)lo.size()) == 0, "disjoint hi>lo");
+    // Lengths 0..32 spanning 4x4 and 8x8+4x4 tails
+    for (uint32_t la = 0; la <= 32; ++la) {
+        for (uint32_t lb = 0; lb <= 32; ++lb) {
+            for (int rep = 0; rep < 5; ++rep) {
+                Set a = randSet(rng, la, 48);
+                Set b = randSet(rng, lb, 48);
+                const uint32_t exp = setIntersectScalar(a.data(), (uint32_t)a.size(), b.data(), (uint32_t)b.size());
+                const uint32_t got = setIntersect(a.data(), (uint32_t)a.size(), b.data(), (uint32_t)b.size());
+                CHECK(got == exp, "4x4/tail mismatch la=%zu lb=%zu exp=%u got=%u", a.size(), b.size(), exp, got);
+            }
+        }
+    }
+}
+
+static void test_search_batch() {
+    std::mt19937_64 rng(777);
+    std::vector<Set> rows; genData(rng, 400, rows);
+    Csr c = toCsr(rows);
+    SetIndexParams p; p.R = 24; p.nn_k = 32; p.sig_bits = 0;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 2);
+    const uint32_t nq = 40, k = 10;
+    Csr qcsr;
+    for (uint32_t i = 0; i < nq; ++i) addRow(qcsr, rows[(i * 7) % rows.size()]);
+    SetSearchParams sp; sp.ef = 48;
+    std::vector<uint32_t> batch_ids((size_t)nq * k), seq_ids(k);
+    std::vector<float> batch_ds((size_t)nq * k), seq_ds(k);
+    idx.searchBatch(qcsr.off.data(), qcsr.items.data(), nq, k, sp, 4, batch_ids.data(), batch_ds.data());
+    for (uint32_t qi = 0; qi < nq; ++qi) {
+        const uint32_t got = idx.search(qcsr.items.data() + qcsr.off[qi], (uint32_t)(qcsr.off[qi + 1] - qcsr.off[qi]),
+                                        k, sp, seq_ids.data(), seq_ds.data());
+        CHECK(got == k, "got < k");
+        for (uint32_t j = 0; j < got; ++j) {
+            CHECK(batch_ids[(size_t)qi * k + j] == seq_ids[j], "searchBatch id mismatch qi=%u j=%u", qi, j);
+            CHECK(batch_ds[(size_t)qi * k + j] == seq_ds[j], "searchBatch dist mismatch qi=%u j=%u", qi, j);
+        }
+    }
+}
+
 int main() {
     struct T { const char* name; std::function<void()> fn; };
     const T tests[] = {
@@ -1083,6 +1132,8 @@ int main() {
         {"unbuilt_roundtrip_boundary", test_unbuilt_roundtrip_boundary},
         {"checksum_helper_matches_library", test_checksum_helper_matches_library},
         {"load_semantic_checks_behind_valid_checksum", test_load_semantic_checks_behind_valid_checksum},
+        {"intersect_disjoint_and_4x4", test_intersect_disjoint_and_4x4},
+        {"search_batch", test_search_batch},
     };
     int failed_tests = 0;
     for (const auto& t : tests) {

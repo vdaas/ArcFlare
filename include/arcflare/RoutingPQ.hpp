@@ -119,6 +119,7 @@ struct RoutingPQLUT {
     // filter path is active. b = 8 - q4_shift (shift 4 → 4-bit, 3 → 5-bit, 2 → 6-bit).
     std::vector<uint8_t> planes_q4;
     int   q4_shift     = 4;
+    int   q_max        = 255;      // LUT entry max bound used by gpq4_build_lut_q (255=full 8-bit)
 
     void resize(int m) {
         M = m;
@@ -234,8 +235,11 @@ inline void gpq4_dist_table(const float* q_rot, int M, const float* cb_T /* [M][
 // AVX-512F: each subspace is 16 floats = 1 ZMM; reduce_min/max in one load; cvttps→cvtusepi32_epi8 for pack.
 // AVX2: each subspace is 2×8 floats; 2 YMM loads + horizontal min/max reduction.
 // Eliminates 16 scalar comparisons and 16 branch-based clamps per subspace.
-inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& out) {
+inline void gpq4_build_lut_q(const float* ip /* [M*16] */, int M, int max_q, RoutingPQLUT& out) {
     out.resize(M);
+    if (max_q < 1) max_q = 1;
+    if (max_q > 255) max_q = 255;
+    out.q_max = max_q;
     float gmax_range = 0.f;
     static thread_local std::vector<float> mins_tl, maxs_tl;
     mins_tl.resize(M); maxs_tl.resize(M);
@@ -277,13 +281,14 @@ inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& ou
         gmax_range = std::max(gmax_range, hi - lo);
     }
 #endif
-    const float scale = (gmax_range > 1e-20f) ? (gmax_range / 255.f) : 1.f;
+    const float qf = static_cast<float>(max_q);
+    const float scale = (gmax_range > 1e-20f) ? (gmax_range / qf) : 1.f;
     const float inv   = 1.f / scale;
     out.scale = scale;
     float toff = 0.f;
 #if defined(__AVX512F__)
     const __m512i vzero = _mm512_setzero_epi32();
-    const __m512i v255  = _mm512_set1_epi32(255);
+    const __m512i vmaxq = _mm512_set1_epi32(max_q);
     const __m512  vhalf = _mm512_set1_ps(0.5f);
     for (int s = 0; s < M; ++s) {
         const float off = mins_tl[s];
@@ -292,14 +297,14 @@ inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& ou
             _mm512_sub_ps(_mm512_loadu_ps(ip + s * 16), _mm512_set1_ps(off)),
             _mm512_set1_ps(inv));
         __m512i qi = _mm512_cvttps_epi32(_mm512_add_ps(q, vhalf));
-        qi = _mm512_max_epi32(vzero, _mm512_min_epi32(qi, v255));
+        qi = _mm512_max_epi32(vzero, _mm512_min_epi32(qi, vmaxq));
         const int plane = s / 2, half = (s & 1) * 16;
         _mm_storeu_si128((__m128i*)(out.planes.data() + (size_t)plane * 32 + half),
                          _mm512_cvtusepi32_epi8(qi));
     }
 #elif defined(__AVX2__)
     const __m256i vzero = _mm256_setzero_si256();
-    const __m256i v255  = _mm256_set1_epi32(255);
+    const __m256i vmaxq = _mm256_set1_epi32(max_q);
     const __m256  vhalf = _mm256_set1_ps(0.5f);
     for (int s = 0; s < M; ++s) {
         const float off = mins_tl[s];
@@ -310,12 +315,11 @@ inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& ou
         __m256 qb = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(ip + s * 16 + 8), voff), vinv);
         __m256i ia = _mm256_cvttps_epi32(_mm256_add_ps(qa, vhalf));
         __m256i ib = _mm256_cvttps_epi32(_mm256_add_ps(qb, vhalf));
-        ia = _mm256_max_epi32(vzero, _mm256_min_epi32(ia, v255));
-        ib = _mm256_max_epi32(vzero, _mm256_min_epi32(ib, v255));
-        // Pack 8+8 int32 → 16 uint8 via int32→int16→int8
+        ia = _mm256_max_epi32(vzero, _mm256_min_epi32(ia, vmaxq));
+        ib = _mm256_max_epi32(vzero, _mm256_min_epi32(ib, vmaxq));
         __m128i pa = _mm_packs_epi32(_mm256_castsi256_si128(ia), _mm256_extracti128_si256(ia, 1));
         __m128i pb = _mm_packs_epi32(_mm256_castsi256_si128(ib), _mm256_extracti128_si256(ib, 1));
-        __m128i p8 = _mm_packus_epi16(pa, pb);  // unsigned: clamps [0,255]
+        __m128i p8 = _mm_packus_epi16(pa, pb);
         const int plane = s / 2, half = (s & 1) * 16;
         _mm_storeu_si128((__m128i*)(out.planes.data() + (size_t)plane * 32 + half), p8);
     }
@@ -329,11 +333,15 @@ inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& ou
         for (int c = 0; c < ROUTING_PQ_K; ++c) {
             float q = (ip[s * 16 + c] - off) * inv;
             int qi = (int)(q + 0.5f);
-            dst[c] = (uint8_t)(qi < 0 ? 0 : qi > 255 ? 255 : qi);
+            dst[c] = (uint8_t)(qi < 0 ? 0 : qi > max_q ? max_q : qi);
         }
     }
 #endif
     out.total_offset = toff;
+}
+
+inline void gpq4_build_lut(const float* ip /* [M*16] */, int M, RoutingPQLUT& out) {
+    gpq4_build_lut_q(ip, M, 255, out);
 }
 
 // Pack up to ROUTING_PQ_BLOCK=16 neighbors' 4-bit codes into the transposed block layout.
@@ -385,15 +393,36 @@ inline void gpq4_batch_ip_scalar(const uint8_t* block, const RoutingPQLUT& lut,
 // use _mm256_shuffle_epi8 (vpshufb) to look up all 32 table entries in one instruction.
 // Even neighbors use the low nibble (low half of the plane); odd neighbors use the high nibble
 // (high half), selected by shifting bits 4-7 into the low nibble position before shuffling.
-// Accumulates uint16 per-neighbor scores across planes, then FMA-dequantizes to float.
+// One-time de-interleaving & FMA dequantization for deferred mask-shift accumulators.
+inline void gpq4_dequant_deferred_avx2(
+        __m256i acc_lo, __m256i acc_hi,
+        const __m256& vscale, const __m256& voff,
+        float* __restrict out /* [16] */) {
+    __m256i evlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_lo, 0));
+    __m256i evhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_lo, 1));
+    __m256i odlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_hi, 0));
+    __m256i odhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_hi, 1));
+    __m256i ev32 = _mm256_add_epi32(evlo, evhi);
+    __m256i od32 = _mm256_add_epi32(odlo, odhi);
+    __m256i u_lo = _mm256_unpacklo_epi32(ev32, od32);
+    __m256i u_hi = _mm256_unpackhi_epi32(ev32, od32);
+    __m256i tlo  = _mm256_permute2x128_si256(u_lo, u_hi, 0x20);
+    __m256i thi  = _mm256_permute2x128_si256(u_lo, u_hi, 0x31);
+    _mm256_storeu_ps(out,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
+    _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+}
+
+// Fast AVX2 batch inner product for one packed 16-neighbor block using deferred mask-shift.
+// Accumulates uint16 per-neighbor scores across planes, then runs one-time fixup & FMA dequantize.
 inline void gpq4_batch_ip_avx2(const uint8_t* __restrict block,
                                const RoutingPQLUT& lut,
                                float* __restrict out_ip /* [16] */) {
     const int planes = (lut.M + 1) / 2;
-    const __m256i mask0F = _mm256_set1_epi16(0x000f);
-    const __m256i maskF0 = _mm256_set1_epi16(0x00f0);
-    __m256i acc_even = _mm256_setzero_si256();
-    __m256i acc_odd  = _mm256_setzero_si256();
+    const __m256i mask0F  = _mm256_set1_epi16(0x000f);
+    const __m256i maskF0  = _mm256_set1_epi16(0x00f0);
+    const __m256i byte_lo = _mm256_set1_epi16(0x00ff);
+    __m256i acc_lo = _mm256_setzero_si256();
+    __m256i acc_hi = _mm256_setzero_si256();
     const uint8_t* lp = lut.planes.data();
     for (int p = 0; p < planes; ++p) {
         __m256i lookup = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
@@ -402,80 +431,54 @@ inline void gpq4_batch_ip_avx2(const uint8_t* __restrict block,
         __m256i hi  = _mm256_slli_epi16(_mm256_and_si256(packed, maskF0), 4);
         __m256i obj = _mm256_or_si256(lo, hi);
         __m256i v   = _mm256_shuffle_epi8(lookup, obj);
-        acc_even = _mm256_adds_epu16(acc_even, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
-        acc_odd  = _mm256_adds_epu16(acc_odd,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+        acc_lo = _mm256_adds_epu16(acc_lo, _mm256_and_si256(v, byte_lo));
+        acc_hi = _mm256_adds_epu16(acc_hi, _mm256_srli_epi16(v, 8));
     }
-    __m256i evlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 0));
-    __m256i evhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 1));
-    __m256i odlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 0));
-    __m256i odhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 1));
-    __m256i tlo  = _mm256_add_epi32(evlo, odlo);
-    __m256i thi  = _mm256_add_epi32(evhi, odhi);
     const __m256 vscale = _mm256_set1_ps(lut.scale);
     const __m256 voff   = _mm256_set1_ps(lut.total_offset);
-    __m256 flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff);
-    __m256 fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff);
-    _mm256_storeu_ps(out_ip,     flo);
-    _mm256_storeu_ps(out_ip + 8, fhi);
+    gpq4_dequant_deferred_avx2(acc_lo, acc_hi, vscale, voff, out_ip);
 }
 #endif // __AVX2__
 
 #if defined(__AVX512BW__)
-// AVX-512BW kernel: processes 2 subspace-pair planes per iteration using 512-bit vpshufb.
-// Each _mm512_shuffle_epi8 handles 4 independent 128-bit shuffles — one per lane — and each
-// lane covers one subspace's 16-entry LUT. Loading 64 bytes of consecutive LUT planes and
-// 32 bytes of codes per iteration halves the loop count vs the AVX2 kernel (e.g. 32 vs 64
-// iterations for M=128).  No changes to block/LUT layout are required.
+// AVX-512BW kernel with deferred mask-shift: processes 2 subspace-pair planes per iter.
 inline void gpq4_batch_ip_avx512(const uint8_t* __restrict block,
                                   const RoutingPQLUT& lut,
                                   float* __restrict out_ip /* [16] */) {
     const int planes = (lut.M + 1) / 2;
-    const __m512i mask0F = _mm512_set1_epi16(0x000f);
-    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
-    __m256i acc_even = _mm256_setzero_si256();
-    __m256i acc_odd  = _mm256_setzero_si256();
+    const __m512i mask0F     = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0     = _mm512_set1_epi16(0x00f0);
+    const __m512i byte_lo512 = _mm512_set1_epi16(0x00ff);
+    __m512i acc_lo512 = _mm512_setzero_si512();
+    __m512i acc_hi512 = _mm512_setzero_si512();
     const uint8_t* lp = lut.planes.data();
     int p = 0;
     for (; p + 1 < planes; p += 2) {
-        // Load 64B LUT: [plane_p(32B) | plane_p+1(32B)] → 4 lanes of 16 entries each.
         __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
-        // Load 32B codes: [block_p(16B) | block_p+1(16B)], zero-extend u8→u16.
         __m512i packed = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block + (size_t)p * 16)));
         __m512i lo  = _mm512_and_si512(packed, mask0F);
         __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(packed, maskF0), 4);
-        __m512i obj = _mm512_or_si512(lo, hi);
-        __m512i v   = _mm512_shuffle_epi8(lookup, obj);
-        // Lanes 0,2 → even subspaces (sp2p, sp2(p+1)); lanes 1,3 → odd subspaces.
-        __m128i v0 = _mm512_extracti32x4_epi32(v, 0);
-        __m128i v1 = _mm512_extracti32x4_epi32(v, 1);
-        __m128i v2 = _mm512_extracti32x4_epi32(v, 2);
-        __m128i v3 = _mm512_extracti32x4_epi32(v, 3);
-        acc_even = _mm256_adds_epu16(acc_even,
-            _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2)));
-        acc_odd  = _mm256_adds_epu16(acc_odd,
-            _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3)));
+        __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
+        acc_lo512 = _mm512_adds_epu16(acc_lo512, _mm512_and_si512(v, byte_lo512));
+        acc_hi512 = _mm512_adds_epu16(acc_hi512, _mm512_srli_epi16(v, 8));
     }
-    // Tail: handle the last plane when planes is odd (M % 4 != 0).
+    __m256i acc_lo = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo512),
+                                       _mm512_extracti64x4_epi64(acc_lo512, 1));
+    __m256i acc_hi = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi512),
+                                       _mm512_extracti64x4_epi64(acc_hi512, 1));
     if (p < planes) {
+        const __m256i byte_lo256 = _mm256_set1_epi16(0x00ff);
         __m256i lookup256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
         __m256i packed256 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block + (size_t)p * 16)));
         __m256i lo256  = _mm256_and_si256(packed256, _mm256_set1_epi16(0x000f));
         __m256i hi256  = _mm256_slli_epi16(_mm256_and_si256(packed256, _mm256_set1_epi16(0x00f0)), 4);
-        __m256i obj256 = _mm256_or_si256(lo256, hi256);
-        __m256i v256   = _mm256_shuffle_epi8(lookup256, obj256);
-        acc_even = _mm256_adds_epu16(acc_even, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v256, 0)));
-        acc_odd  = _mm256_adds_epu16(acc_odd,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v256, 1)));
+        __m256i v256   = _mm256_shuffle_epi8(lookup256, _mm256_or_si256(lo256, hi256));
+        acc_lo = _mm256_adds_epu16(acc_lo, _mm256_and_si256(v256, byte_lo256));
+        acc_hi = _mm256_adds_epu16(acc_hi, _mm256_srli_epi16(v256, 8));
     }
-    __m256i evlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 0));
-    __m256i evhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even, 1));
-    __m256i odlo = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 0));
-    __m256i odhi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd, 1));
-    __m256i tlo  = _mm256_add_epi32(evlo, odlo);
-    __m256i thi  = _mm256_add_epi32(evhi, odhi);
     const __m256 vscale = _mm256_set1_ps(lut.scale);
     const __m256 voff   = _mm256_set1_ps(lut.total_offset);
-    _mm256_storeu_ps(out_ip,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
-    _mm256_storeu_ps(out_ip + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
+    gpq4_dequant_deferred_avx2(acc_lo, acc_hi, vscale, voff, out_ip);
 }
 #endif // __AVX512BW__
 
@@ -502,87 +505,61 @@ inline void gpq4_batch_ip_avx512_2block(
         float* __restrict out0 /* [16] */,
         float* __restrict out1 /* [16] */) {
     const int planes = (lut.M + 1) / 2;
-    const __m512i mask0F = _mm512_set1_epi16(0x000f);
-    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
-    __m256i acc_even0 = _mm256_setzero_si256();
-    __m256i acc_odd0  = _mm256_setzero_si256();
-    __m256i acc_even1 = _mm256_setzero_si256();
-    __m256i acc_odd1  = _mm256_setzero_si256();
+    const __m512i mask0F     = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0     = _mm512_set1_epi16(0x00f0);
+    const __m512i byte_lo512 = _mm512_set1_epi16(0x00ff);
+    __m512i acc_lo0 = _mm512_setzero_si512(), acc_hi0 = _mm512_setzero_si512();
+    __m512i acc_lo1 = _mm512_setzero_si512(), acc_hi1 = _mm512_setzero_si512();
     const uint8_t* lp = lut.planes.data();
     int p = 0;
     for (; p + 1 < planes; p += 2) {
         __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
-        // Block 0: decode 2 planes (32 bytes → zero-extend to 64 bytes of u16)
         {
-            __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block0 + (size_t)p * 16)));
-            __m512i lo  = _mm512_and_si512(pk, mask0F);
-            __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
-            __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
-            __m128i v0  = _mm512_extracti32x4_epi32(v, 0);
-            __m128i v1  = _mm512_extracti32x4_epi32(v, 1);
-            __m128i v2  = _mm512_extracti32x4_epi32(v, 2);
-            __m128i v3  = _mm512_extracti32x4_epi32(v, 3);
-            acc_even0 = _mm256_adds_epu16(acc_even0,
-                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2)));
-            acc_odd0  = _mm256_adds_epu16(acc_odd0,
-                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3)));
+            __m512i pk = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block0 + (size_t)p * 16)));
+            __m512i lo = _mm512_and_si512(pk, mask0F);
+            __m512i hi = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
+            __m512i v  = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
+            acc_lo0 = _mm512_adds_epu16(acc_lo0, _mm512_and_si512(v, byte_lo512));
+            acc_hi0 = _mm512_adds_epu16(acc_hi0, _mm512_srli_epi16(v, 8));
         }
-        // Block 1: same lookup, different codes
         {
-            __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block1 + (size_t)p * 16)));
-            __m512i lo  = _mm512_and_si512(pk, mask0F);
-            __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
-            __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
-            __m128i v0  = _mm512_extracti32x4_epi32(v, 0);
-            __m128i v1  = _mm512_extracti32x4_epi32(v, 1);
-            __m128i v2  = _mm512_extracti32x4_epi32(v, 2);
-            __m128i v3  = _mm512_extracti32x4_epi32(v, 3);
-            acc_even1 = _mm256_adds_epu16(acc_even1,
-                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2)));
-            acc_odd1  = _mm256_adds_epu16(acc_odd1,
-                _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3)));
+            __m512i pk = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(block1 + (size_t)p * 16)));
+            __m512i lo = _mm512_and_si512(pk, mask0F);
+            __m512i hi = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
+            __m512i v  = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
+            acc_lo1 = _mm512_adds_epu16(acc_lo1, _mm512_and_si512(v, byte_lo512));
+            acc_hi1 = _mm512_adds_epu16(acc_hi1, _mm512_srli_epi16(v, 8));
         }
     }
-    // Tail: handle last plane when M is not divisible by 4
+    __m256i lo256_0 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo0), _mm512_extracti64x4_epi64(acc_lo0, 1));
+    __m256i hi256_0 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi0), _mm512_extracti64x4_epi64(acc_hi0, 1));
+    __m256i lo256_1 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo1), _mm512_extracti64x4_epi64(acc_lo1, 1));
+    __m256i hi256_1 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi1), _mm512_extracti64x4_epi64(acc_hi1, 1));
     if (p < planes) {
+        const __m256i byte_lo256 = _mm256_set1_epi16(0x00ff);
         __m256i lu256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
-        auto tail_block = [&](const uint8_t* blk, __m256i& ae, __m256i& ao) {
+        auto tail_block = [&](const uint8_t* blk, __m256i& alo, __m256i& ahi) {
             __m256i pk = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(blk + (size_t)p * 16)));
             __m256i lo = _mm256_and_si256(pk, _mm256_set1_epi16(0x000f));
             __m256i hi = _mm256_slli_epi16(_mm256_and_si256(pk, _mm256_set1_epi16(0x00f0)), 4);
             __m256i v  = _mm256_shuffle_epi8(lu256, _mm256_or_si256(lo, hi));
-            ae = _mm256_adds_epu16(ae, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
-            ao = _mm256_adds_epu16(ao, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+            alo = _mm256_adds_epu16(alo, _mm256_and_si256(v, byte_lo256));
+            ahi = _mm256_adds_epu16(ahi, _mm256_srli_epi16(v, 8));
         };
-        tail_block(block0, acc_even0, acc_odd0);
-        tail_block(block1, acc_even1, acc_odd1);
+        tail_block(block0, lo256_0, hi256_0);
+        tail_block(block1, lo256_1, hi256_1);
     }
     const __m256 vscale = _mm256_set1_ps(lut.scale);
     const __m256 voff   = _mm256_set1_ps(lut.total_offset);
-    {
-        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 0)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  0)));
-        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 1)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  1)));
-        _mm256_storeu_ps(out0,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
-        _mm256_storeu_ps(out0 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
-    }
-    {
-        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 0)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  0)));
-        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 1)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  1)));
-        _mm256_storeu_ps(out1,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
-        _mm256_storeu_ps(out1 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
-    }
+    gpq4_dequant_deferred_avx2(lo256_0, hi256_0, vscale, voff, out0);
+    gpq4_dequant_deferred_avx2(lo256_1, hi256_1, vscale, voff, out1);
 }
 #endif // __AVX512BW__ (2-block)
 
 #if defined(__AVX512BW__)
 // 4-block AVX-512BW variant: processes four consecutive blocks simultaneously.
 // Shares one ZMM LUT load per 2-plane iteration across all four blocks, quadrupling
-// independent code loads per LUT broadcast. Uses 8 YMM accumulators (4 pairs) +
-// ZMM temporaries; fits comfortably in 32 ZMM registers.
+// independent code loads per LUT broadcast.
 inline void gpq4_batch_ip_avx512_4block(
         const uint8_t* __restrict block0,
         const uint8_t* __restrict block1,
@@ -594,64 +571,61 @@ inline void gpq4_batch_ip_avx512_4block(
         float* __restrict out2 /* [16] */,
         float* __restrict out3 /* [16] */) {
     const int planes = (lut.M + 1) / 2;
-    const __m512i mask0F = _mm512_set1_epi16(0x000f);
-    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
-    __m256i acc_even0 = _mm256_setzero_si256(), acc_odd0 = _mm256_setzero_si256();
-    __m256i acc_even1 = _mm256_setzero_si256(), acc_odd1 = _mm256_setzero_si256();
-    __m256i acc_even2 = _mm256_setzero_si256(), acc_odd2 = _mm256_setzero_si256();
-    __m256i acc_even3 = _mm256_setzero_si256(), acc_odd3 = _mm256_setzero_si256();
+    const __m512i mask0F     = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0     = _mm512_set1_epi16(0x00f0);
+    const __m512i byte_lo512 = _mm512_set1_epi16(0x00ff);
+    __m512i acc_lo0 = _mm512_setzero_si512(), acc_hi0 = _mm512_setzero_si512();
+    __m512i acc_lo1 = _mm512_setzero_si512(), acc_hi1 = _mm512_setzero_si512();
+    __m512i acc_lo2 = _mm512_setzero_si512(), acc_hi2 = _mm512_setzero_si512();
+    __m512i acc_lo3 = _mm512_setzero_si512(), acc_hi3 = _mm512_setzero_si512();
     const uint8_t* lp = lut.planes.data();
     int p = 0;
     for (; p + 1 < planes; p += 2) {
         __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
-#define _GPQ4B(AE,AO,BLK) do { \
-            __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)((BLK) + (size_t)p * 16))); \
-            __m512i lo  = _mm512_and_si512(pk, mask0F); \
-            __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4); \
-            __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi)); \
-            __m128i v0  = _mm512_extracti32x4_epi32(v, 0); \
-            __m128i v1  = _mm512_extracti32x4_epi32(v, 1); \
-            __m128i v2  = _mm512_extracti32x4_epi32(v, 2); \
-            __m128i v3  = _mm512_extracti32x4_epi32(v, 3); \
-            AE = _mm256_adds_epu16(AE, _mm256_adds_epu16(_mm256_cvtepu8_epi16(v0), _mm256_cvtepu8_epi16(v2))); \
-            AO = _mm256_adds_epu16(AO, _mm256_adds_epu16(_mm256_cvtepu8_epi16(v1), _mm256_cvtepu8_epi16(v3))); \
+#define _GPQ4B(ALO,AHI,BLK) do { \
+            __m512i pk = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)((BLK) + (size_t)p * 16))); \
+            __m512i lo = _mm512_and_si512(pk, mask0F); \
+            __m512i hi = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4); \
+            __m512i v  = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi)); \
+            ALO = _mm512_adds_epu16(ALO, _mm512_and_si512(v, byte_lo512)); \
+            AHI = _mm512_adds_epu16(AHI, _mm512_srli_epi16(v, 8)); \
         } while(0)
-        _GPQ4B(acc_even0, acc_odd0, block0);
-        _GPQ4B(acc_even1, acc_odd1, block1);
-        _GPQ4B(acc_even2, acc_odd2, block2);
-        _GPQ4B(acc_even3, acc_odd3, block3);
+        _GPQ4B(acc_lo0, acc_hi0, block0);
+        _GPQ4B(acc_lo1, acc_hi1, block1);
+        _GPQ4B(acc_lo2, acc_hi2, block2);
+        _GPQ4B(acc_lo3, acc_hi3, block3);
 #undef _GPQ4B
     }
-    // Tail: handle last plane when M is not divisible by 4
+    __m256i lo256_0 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo0), _mm512_extracti64x4_epi64(acc_lo0, 1));
+    __m256i hi256_0 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi0), _mm512_extracti64x4_epi64(acc_hi0, 1));
+    __m256i lo256_1 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo1), _mm512_extracti64x4_epi64(acc_lo1, 1));
+    __m256i hi256_1 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi1), _mm512_extracti64x4_epi64(acc_hi1, 1));
+    __m256i lo256_2 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo2), _mm512_extracti64x4_epi64(acc_lo2, 1));
+    __m256i hi256_2 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi2), _mm512_extracti64x4_epi64(acc_hi2, 1));
+    __m256i lo256_3 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo3), _mm512_extracti64x4_epi64(acc_lo3, 1));
+    __m256i hi256_3 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi3), _mm512_extracti64x4_epi64(acc_hi3, 1));
     if (p < planes) {
+        const __m256i byte_lo256 = _mm256_set1_epi16(0x00ff);
         __m256i lu256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
-        auto tail_block = [&](const uint8_t* blk, __m256i& ae, __m256i& ao) {
+        auto tail_block = [&](const uint8_t* blk, __m256i& alo, __m256i& ahi) {
             __m256i pk = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(blk + (size_t)p * 16)));
             __m256i lo = _mm256_and_si256(pk, _mm256_set1_epi16(0x000f));
             __m256i hi = _mm256_slli_epi16(_mm256_and_si256(pk, _mm256_set1_epi16(0x00f0)), 4);
             __m256i v  = _mm256_shuffle_epi8(lu256, _mm256_or_si256(lo, hi));
-            ae = _mm256_adds_epu16(ae, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
-            ao = _mm256_adds_epu16(ao, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+            alo = _mm256_adds_epu16(alo, _mm256_and_si256(v, byte_lo256));
+            ahi = _mm256_adds_epu16(ahi, _mm256_srli_epi16(v, 8));
         };
-        tail_block(block0, acc_even0, acc_odd0);
-        tail_block(block1, acc_even1, acc_odd1);
-        tail_block(block2, acc_even2, acc_odd2);
-        tail_block(block3, acc_even3, acc_odd3);
+        tail_block(block0, lo256_0, hi256_0);
+        tail_block(block1, lo256_1, hi256_1);
+        tail_block(block2, lo256_2, hi256_2);
+        tail_block(block3, lo256_3, hi256_3);
     }
     const __m256 vscale = _mm256_set1_ps(lut.scale);
     const __m256 voff   = _mm256_set1_ps(lut.total_offset);
-    auto convert = [&](const __m256i& ae, const __m256i& ao, float* out) {
-        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(ae, 0)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(ao, 0)));
-        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(ae, 1)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(ao, 1)));
-        _mm256_storeu_ps(out,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
-        _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
-    };
-    convert(acc_even0, acc_odd0, out0);
-    convert(acc_even1, acc_odd1, out1);
-    convert(acc_even2, acc_odd2, out2);
-    convert(acc_even3, acc_odd3, out3);
+    gpq4_dequant_deferred_avx2(lo256_0, hi256_0, vscale, voff, out0);
+    gpq4_dequant_deferred_avx2(lo256_1, hi256_1, vscale, voff, out1);
+    gpq4_dequant_deferred_avx2(lo256_2, hi256_2, vscale, voff, out2);
+    gpq4_dequant_deferred_avx2(lo256_3, hi256_3, vscale, voff, out3);
 }
 #endif // __AVX512BW__ (4-block)
 
@@ -667,12 +641,11 @@ inline void gpq4_batch_ip_avx2_2block(
         float* __restrict out0 /* [16] */,
         float* __restrict out1 /* [16] */) {
     const int planes = (lut.M + 1) / 2;
-    const __m256i mask0F = _mm256_set1_epi16(0x000f);
-    const __m256i maskF0 = _mm256_set1_epi16(0x00f0);
-    __m256i acc_even0 = _mm256_setzero_si256();
-    __m256i acc_odd0  = _mm256_setzero_si256();
-    __m256i acc_even1 = _mm256_setzero_si256();
-    __m256i acc_odd1  = _mm256_setzero_si256();
+    const __m256i mask0F  = _mm256_set1_epi16(0x000f);
+    const __m256i maskF0  = _mm256_set1_epi16(0x00f0);
+    const __m256i byte_lo = _mm256_set1_epi16(0x00ff);
+    __m256i acc_lo0 = _mm256_setzero_si256(), acc_hi0 = _mm256_setzero_si256();
+    __m256i acc_lo1 = _mm256_setzero_si256(), acc_hi1 = _mm256_setzero_si256();
     const uint8_t* lp = lut.planes.data();
     for (int p = 0; p < planes; ++p) {
         __m256i lookup = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
@@ -680,33 +653,19 @@ inline void gpq4_batch_ip_avx2_2block(
         __m256i obj0 = _mm256_or_si256(_mm256_and_si256(pk0, mask0F),
                                         _mm256_slli_epi16(_mm256_and_si256(pk0, maskF0), 4));
         __m256i v0   = _mm256_shuffle_epi8(lookup, obj0);
-        acc_even0 = _mm256_adds_epu16(acc_even0, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v0, 0)));
-        acc_odd0  = _mm256_adds_epu16(acc_odd0,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v0, 1)));
+        acc_lo0 = _mm256_adds_epu16(acc_lo0, _mm256_and_si256(v0, byte_lo));
+        acc_hi0 = _mm256_adds_epu16(acc_hi0, _mm256_srli_epi16(v0, 8));
         __m256i pk1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block1 + (size_t)p * 16)));
         __m256i obj1 = _mm256_or_si256(_mm256_and_si256(pk1, mask0F),
                                         _mm256_slli_epi16(_mm256_and_si256(pk1, maskF0), 4));
         __m256i v1   = _mm256_shuffle_epi8(lookup, obj1);
-        acc_even1 = _mm256_adds_epu16(acc_even1, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v1, 0)));
-        acc_odd1  = _mm256_adds_epu16(acc_odd1,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v1, 1)));
+        acc_lo1 = _mm256_adds_epu16(acc_lo1, _mm256_and_si256(v1, byte_lo));
+        acc_hi1 = _mm256_adds_epu16(acc_hi1, _mm256_srli_epi16(v1, 8));
     }
     const __m256 vscale = _mm256_set1_ps(lut.scale);
     const __m256 voff   = _mm256_set1_ps(lut.total_offset);
-    {
-        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 0)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  0)));
-        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even0, 1)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd0,  1)));
-        _mm256_storeu_ps(out0,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
-        _mm256_storeu_ps(out0 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
-    }
-    {
-        __m256i tlo = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 0)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  0)));
-        __m256i thi = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_even1, 1)),
-                                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc_odd1,  1)));
-        _mm256_storeu_ps(out1,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(tlo), vscale, voff));
-        _mm256_storeu_ps(out1 + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(thi), vscale, voff));
-    }
+    gpq4_dequant_deferred_avx2(acc_lo0, acc_hi0, vscale, voff, out0);
+    gpq4_dequant_deferred_avx2(acc_lo1, acc_hi1, vscale, voff, out1);
 }
 #endif // __AVX2__
 
@@ -1488,5 +1447,544 @@ inline void gpq4_scan_q4_4block(
 #endif
 }
 #endif // __AVX2__
+
+// ===========================================================================
+// Wave 3: 32-vector FastScan block layout for ScanTier.
+//
+// Packing: 32 vectors stored per block, ceil(M/2) planes of 32 bytes each.
+// Within plane p = s/2:
+//   bytes [0..15]  : subspace 2p   (byte j holds vec j in low nibble, vec j+16 in high nibble)
+//   bytes [16..31] : subspace 2p+1 (byte j holds vec j in low nibble, vec j+16 in high nibble)
+// Notice this matches RoutingPQLUT's 32-byte plane layout (lane0=2p, lane1=2p+1), so a
+// single 32B load feeds two _mm256_shuffle_epi8 calls for all 32 vectors across 2 subspaces.
+// ===========================================================================
+inline void gpq4_pack_block32(const uint8_t* codes /* [32*M] */, int M, int n_real,
+                              uint8_t* block32 /* [((M+1)/2)*32] */) {
+    const int planes = (M + 1) / 2;
+    std::memset(block32, 0, static_cast<size_t>(planes) * 32);
+    const int lim = std::min(n_real, 32);
+    for (int n = 0; n < lim; ++n) {
+        const int hi = (n >= 16);
+        const int j  = n & 15;
+        for (int s = 0; s < M; ++s) {
+            const int plane = s >> 1;
+            const int half  = (s & 1) * 16;
+            const uint8_t code = codes[static_cast<size_t>(n) * M + s] & 0x0f;
+            uint8_t& dst = block32[static_cast<size_t>(plane) * 32 + half + j];
+            if (hi) dst |= static_cast<uint8_t>(code << 4);
+            else    dst |= code;
+        }
+    }
+}
+
+inline void gpq4_batch32_i16_scalar(const uint8_t* block32, const RoutingPQLUT& lut,
+                                    uint16_t* out_acc /* [32] */) {
+    const int planes = (lut.M + 1) / 2;
+    const uint8_t* lp = lut.planes.data();
+    for (int n = 0; n < 32; ++n) {
+        uint32_t acc = 0;
+        const int hi = (n >= 16);
+        const int j  = n & 15;
+        for (int p = 0; p < planes; ++p) {
+            const uint8_t* l = lp + static_cast<size_t>(p) * 32;
+            const uint8_t be = block32[static_cast<size_t>(p) * 32 + j];
+            const uint8_t ce = hi ? (be >> 4) : (be & 0x0f);
+            acc += l[ce];
+            const uint8_t bo = block32[static_cast<size_t>(p) * 32 + 16 + j];
+            const uint8_t co = hi ? (bo >> 4) : (bo & 0x0f);
+            acc += l[16 + co];
+        }
+        out_acc[n] = static_cast<uint16_t>(acc);
+    }
+}
+
+#if defined(__AVX2__)
+// Exact 8-bit LUT sum over 32 vectors -> two 16xu16 registers (0..15, 16..31).
+// Valid up to M <= 256 (max sum = 256 * 255 = 65280 <= UINT16_MAX).
+inline void gpq4_batch32_i16_avx2(
+        const uint8_t* __restrict block32,
+        const RoutingPQLUT& lut,
+        __m256i& out_0_15, __m256i& out_16_31) {
+    const int planes = (lut.M + 1) / 2;
+    const __m256i mask0F  = _mm256_set1_epi8(0x0f);
+    const __m256i byte_lo = _mm256_set1_epi16(0x00ff);
+    __m256i ae_lo = _mm256_setzero_si256(), ao_lo = _mm256_setzero_si256();
+    __m256i ae_hi = _mm256_setzero_si256(), ao_hi = _mm256_setzero_si256();
+    const uint8_t* lp = lut.planes.data();
+    for (int p = 0; p < planes; ++p) {
+        __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + static_cast<size_t>(p) * 32));
+        __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block32 + static_cast<size_t>(p) * 32));
+        __m256i v0 = _mm256_shuffle_epi8(lookup, _mm256_and_si256(packed, mask0F));
+        __m256i v1 = _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0F));
+        ae_lo = _mm256_adds_epu16(ae_lo, _mm256_and_si256(v0, byte_lo));
+        ao_lo = _mm256_adds_epu16(ao_lo, _mm256_srli_epi16(v0, 8));
+        ae_hi = _mm256_adds_epu16(ae_hi, _mm256_and_si256(v1, byte_lo));
+        ao_hi = _mm256_adds_epu16(ao_hi, _mm256_srli_epi16(v1, 8));
+    }
+    auto fixup16 = [](__m256i ae, __m256i ao) -> __m256i {
+        __m128i out_even = _mm_add_epi16(_mm256_extracti128_si256(ae, 0),
+                                         _mm256_extracti128_si256(ae, 1));
+        __m128i out_odd  = _mm_add_epi16(_mm256_extracti128_si256(ao, 0),
+                                         _mm256_extracti128_si256(ao, 1));
+        return _mm256_set_m128i(_mm_unpackhi_epi16(out_even, out_odd),
+                                _mm_unpacklo_epi16(out_even, out_odd));
+    };
+    out_0_15  = fixup16(ae_lo, ao_lo);
+    out_16_31 = fixup16(ae_hi, ao_hi);
+}
+
+inline void gpq4_batch32_i16(
+        const uint8_t* __restrict block32,
+        const RoutingPQLUT& lut,
+        __m256i& out_0_15, __m256i& out_16_31) {
+    gpq4_batch32_i16_avx2(block32, lut, out_0_15, out_16_31);
+}
+
+// AVX2 32-vector b-bit FastScan filter with partial-sum early termination.
+// Returns 32-bit survivor mask (bit n == 1 iff valid lane n has acc_qb[n] <= thr).
+inline uint32_t gpq4_scan_block32_q4_et_avx2(
+        const uint8_t* __restrict block32,
+        const RoutingPQLUT& lut,
+        int16_t thr, uint32_t valid_mask32) {
+    const int planes  = (lut.M + 1) / 2;
+    const int q_chunk = gpq4_q4_chunk(lut.q4_shift);
+    const uint8_t* lp = lut.planes_q4.data();
+    const __m256i mask0F = _mm256_set1_epi8(0x0f);
+    const __m256i vthr   = _mm256_set1_epi16(thr);
+    __m256i acc16_lo = _mm256_setzero_si256();
+    __m256i acc16_hi = _mm256_setzero_si256();
+    int p = 0;
+    while (p < planes) {
+        int pe = p + q_chunk;
+        if (pe > planes) pe = planes;
+        __m256i accu8_lo = _mm256_setzero_si256();
+        __m256i accu8_hi = _mm256_setzero_si256();
+        for (; p < pe; ++p) {
+            __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + static_cast<size_t>(p) * 32));
+            __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block32 + static_cast<size_t>(p) * 32));
+            __m256i idx_lo = _mm256_and_si256(packed, mask0F);
+            __m256i idx_hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0F);
+            accu8_lo = _mm256_adds_epu8(accu8_lo, _mm256_shuffle_epi8(lookup, idx_lo));
+            accu8_hi = _mm256_adds_epu8(accu8_hi, _mm256_shuffle_epi8(lookup, idx_hi));
+        }
+        acc16_lo = _mm256_adds_epu16(acc16_lo, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(accu8_lo, 0)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(accu8_lo, 1))));
+        acc16_hi = _mm256_adds_epu16(acc16_hi, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(accu8_hi, 0)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(accu8_hi, 1))));
+        __m256i c_lo = _mm256_cmpgt_epi16(acc16_lo, vthr);
+        __m256i c_hi = _mm256_cmpgt_epi16(acc16_hi, vthr);
+        __m256i rej8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(c_lo, c_hi), 0xD8);
+        uint32_t surv = (~static_cast<uint32_t>(_mm256_movemask_epi8(rej8))) & valid_mask32;
+        if (!surv) return 0u;
+        if (p >= planes) return surv;
+    }
+    return (thr >= 0) ? valid_mask32 : 0u;
+}
+
+inline uint32_t gpq4_scan_block32_q4_et(
+        const uint8_t* __restrict block32,
+        const RoutingPQLUT& lut,
+        int16_t thr, uint32_t valid_mask32) {
+    return gpq4_scan_block32_q4_et_avx2(block32, lut, thr, valid_mask32);
+}
+
+// 1-pass 32-vector direct vpaddusb FastScan (zero 2nd pass):
+// Requires lut built with max_q such that QChunk * max_q <= 255 (e.g., max_q=63 QChunk=4,
+// max_q=31 QChunk=8) and M * max_q <= 32767. Returns survivor bitmask AND exact int16 acc.
+template <int QChunk>
+inline uint32_t gpq4_scan_block32_q_avx2(
+        const uint8_t* __restrict block32,
+        const RoutingPQLUT& lut,
+        const __m256i veps_q, uint32_t valid_mask32,
+        __m256i& acc_lo_out, __m256i& acc_hi_out) {
+    const int planes = (lut.M + 1) / 2;
+    const uint8_t* lp = lut.planes.data();
+    const __m256i mask0F = _mm256_set1_epi8(0x0f);
+    __m256i acc16_lo = _mm256_setzero_si256();
+    __m256i acc16_hi = _mm256_setzero_si256();
+    for (int p = 0; p < planes; ) {
+        int pe = p + QChunk;
+        if (pe > planes) pe = planes;
+        __m256i accu8_lo = _mm256_setzero_si256();
+        __m256i accu8_hi = _mm256_setzero_si256();
+        for (; p < pe; ++p) {
+            __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + static_cast<size_t>(p) * 32));
+            __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block32 + static_cast<size_t>(p) * 32));
+            __m256i idx_lo = _mm256_and_si256(packed, mask0F);
+            __m256i idx_hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0F);
+            accu8_lo = _mm256_adds_epu8(accu8_lo, _mm256_shuffle_epi8(lookup, idx_lo));
+            accu8_hi = _mm256_adds_epu8(accu8_hi, _mm256_shuffle_epi8(lookup, idx_hi));
+        }
+        acc16_lo = _mm256_adds_epu16(acc16_lo, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(accu8_lo)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(accu8_lo, 1))));
+        acc16_hi = _mm256_adds_epu16(acc16_hi, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(accu8_hi)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(accu8_hi, 1))));
+    }
+    acc_lo_out = acc16_lo;
+    acc_hi_out = acc16_hi;
+    __m256i c_lo = _mm256_cmpgt_epi16(acc16_lo, veps_q);
+    __m256i c_hi = _mm256_cmpgt_epi16(acc16_hi, veps_q);
+    __m256i rej8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(c_lo, c_hi), 0xD8);
+    return (~static_cast<uint32_t>(_mm256_movemask_epi8(rej8))) & valid_mask32;
+}
+
+// 1-pass 2-block (64 vectors simultaneously): shares one 32B LUT load per plane across both blocks.
+template <int QChunk>
+inline void gpq4_scan_2block32_q_avx2(
+        const uint8_t* __restrict b0, const uint8_t* __restrict b1,
+        const RoutingPQLUT& lut, int16_t eps_q,
+        uint32_t vm0, uint32_t vm1,
+        uint32_t& surv0, uint32_t& surv1,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi) {
+    const int planes = (lut.M + 1) / 2;
+    const uint8_t* lp = lut.planes.data();
+    const __m256i mask0F = _mm256_set1_epi8(0x0f);
+    __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
+    __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
+    auto fold32 = [](__m256i& t, __m256i u) {
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(u)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(u, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        int pe = p + QChunk;
+        if (pe > planes) pe = planes;
+        __m256i u0_lo = _mm256_setzero_si256(), u0_hi = _mm256_setzero_si256();
+        __m256i u1_lo = _mm256_setzero_si256(), u1_hi = _mm256_setzero_si256();
+        for (; p < pe; ++p) {
+            __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + static_cast<size_t>(p) * 32));
+            __m256i pk0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + static_cast<size_t>(p) * 32));
+            __m256i pk1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + static_cast<size_t>(p) * 32));
+            u0_lo = _mm256_adds_epu8(u0_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk0, mask0F)));
+            u0_hi = _mm256_adds_epu8(u0_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk0, 4), mask0F)));
+            u1_lo = _mm256_adds_epu8(u1_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk1, mask0F)));
+            u1_hi = _mm256_adds_epu8(u1_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk1, 4), mask0F)));
+        }
+        fold32(t0_lo, u0_lo); fold32(t0_hi, u0_hi);
+        fold32(t1_lo, u1_lo); fold32(t1_hi, u1_hi);
+    }
+    a0_lo = t0_lo; a0_hi = t0_hi;
+    a1_lo = t1_lo; a1_hi = t1_hi;
+    const __m256i veps_q = _mm256_set1_epi16(eps_q);
+    __m256i r0 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t0_lo, veps_q), _mm256_cmpgt_epi16(t0_hi, veps_q)), 0xD8);
+    __m256i r1 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t1_lo, veps_q), _mm256_cmpgt_epi16(t1_hi, veps_q)), 0xD8);
+    surv0 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r0))) & vm0;
+    surv1 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r1))) & vm1;
+}
+
+// 1-pass 2-query shared-block (1x32 vectors vs 2 queries): loads each 32B block plane ONCE
+// and evaluates against both lut0 and lut1 simultaneously (halves DRAM bandwidth in batch mode).
+template <int QChunk>
+inline void gpq4_scan_block32_2q_avx2(
+        const uint8_t* __restrict b0,
+        const RoutingPQLUT& lut0, const RoutingPQLUT& lut1,
+        int16_t eps0, int16_t eps1,
+        uint32_t valid_mask32,
+        uint32_t& surv0, uint32_t& surv1,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi) {
+    const int planes = (lut0.M + 1) / 2;
+    const uint8_t* lp0 = lut0.planes.data();
+    const uint8_t* lp1 = lut1.planes.data();
+    const __m256i mask0F = _mm256_set1_epi8(0x0f);
+    __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
+    __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
+    auto fold32 = [](__m256i& t, __m256i u) {
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(u)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(u, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        int pe = p + QChunk;
+        if (pe > planes) pe = planes;
+        __m256i u0_lo = _mm256_setzero_si256(), u0_hi = _mm256_setzero_si256();
+        __m256i u1_lo = _mm256_setzero_si256(), u1_hi = _mm256_setzero_si256();
+        for (; p < pe; ++p) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            __m256i pk   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+            __m256i i_lo = _mm256_and_si256(pk, mask0F);
+            __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F);
+            __m256i lu0  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp0 + off));
+            __m256i lu1  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp1 + off));
+            u0_lo = _mm256_adds_epu8(u0_lo, _mm256_shuffle_epi8(lu0, i_lo));
+            u0_hi = _mm256_adds_epu8(u0_hi, _mm256_shuffle_epi8(lu0, i_hi));
+            u1_lo = _mm256_adds_epu8(u1_lo, _mm256_shuffle_epi8(lu1, i_lo));
+            u1_hi = _mm256_adds_epu8(u1_hi, _mm256_shuffle_epi8(lu1, i_hi));
+        }
+        fold32(t0_lo, u0_lo); fold32(t0_hi, u0_hi);
+        fold32(t1_lo, u1_lo); fold32(t1_hi, u1_hi);
+    }
+    a0_lo = t0_lo; a0_hi = t0_hi;
+    a1_lo = t1_lo; a1_hi = t1_hi;
+    const __m256i veps0 = _mm256_set1_epi16(eps0);
+    const __m256i veps1 = _mm256_set1_epi16(eps1);
+    __m256i r0 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t0_lo, veps0), _mm256_cmpgt_epi16(t0_hi, veps0)), 0xD8);
+    __m256i r1 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t1_lo, veps1), _mm256_cmpgt_epi16(t1_hi, veps1)), 0xD8);
+    surv0 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r0))) & valid_mask32;
+    surv1 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r1))) & valid_mask32;
+}
+
+#if defined(__AVX512BW__)
+// AVX-512BW 1-pass 32-vector FastScan: processes 2 planes per iteration across all 4 128-bit lanes
+// of a ZMM register (each lane accumulates at most QChunk values <= max_q -> no uint8 overflow),
+// then folds the 4 lanes + any trailing single plane into 16x uint16 accumulators.
+template <int QChunk>
+inline uint32_t gpq4_scan_block32_q_avx512(
+        const uint8_t* __restrict block32,
+        const RoutingPQLUT& lut,
+        const __m256i veps_q, uint32_t valid_mask32,
+        __m256i& acc_lo_out, __m256i& acc_hi_out) {
+    const int planes = (lut.M + 1) / 2;
+    const uint8_t* lp = lut.planes.data();
+    const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
+    const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
+    __m256i acc16_lo = _mm256_setzero_si256();
+    __m256i acc16_hi = _mm256_setzero_si256();
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
+        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
+        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
+        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
+        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
+                                                   _mm256_adds_epu16(l2, l3)));
+    };
+    auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        const int pe = std::min(planes, p + 2 * QChunk);
+        __m512i accu8_lo = _mm512_setzero_si512();
+        __m512i accu8_hi = _mm512_setzero_si512();
+        for (; p + 1 < pe; p += 2) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m512i lookup = _mm512_loadu_si512(reinterpret_cast<const void*>(lp + off));
+            const __m512i packed = _mm512_loadu_si512(reinterpret_cast<const void*>(block32 + off));
+            accu8_lo = _mm512_adds_epu8(accu8_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(packed, mask0F5)));
+            accu8_hi = _mm512_adds_epu8(accu8_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(packed, 4), mask0F5)));
+        }
+        fold512(acc16_lo, accu8_lo);
+        fold512(acc16_hi, accu8_hi);
+        if (p < pe) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + off));
+            const __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block32 + off));
+            fold256(acc16_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(packed, mask0F2)));
+            fold256(acc16_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0F2)));
+            ++p;
+        }
+    }
+    acc_lo_out = acc16_lo;
+    acc_hi_out = acc16_hi;
+    __m256i rej8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(acc16_lo, veps_q), _mm256_cmpgt_epi16(acc16_hi, veps_q)), 0xD8);
+    return (~static_cast<uint32_t>(_mm256_movemask_epi8(rej8))) & valid_mask32;
+}
+
+template <int QChunk>
+inline void gpq4_scan_2block32_q_avx512(
+        const uint8_t* __restrict b0, const uint8_t* __restrict b1,
+        const RoutingPQLUT& lut, int16_t eps_q,
+        uint32_t vm0, uint32_t vm1,
+        uint32_t& surv0, uint32_t& surv1,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi) {
+    const int planes = (lut.M + 1) / 2;
+    const uint8_t* lp = lut.planes.data();
+    const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
+    const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
+    __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
+    __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
+        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
+        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
+        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
+        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
+                                                   _mm256_adds_epu16(l2, l3)));
+    };
+    auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        const int pe = std::min(planes, p + 2 * QChunk);
+        __m512i u0_lo = _mm512_setzero_si512(), u0_hi = _mm512_setzero_si512();
+        __m512i u1_lo = _mm512_setzero_si512(), u1_hi = _mm512_setzero_si512();
+        for (; p + 1 < pe; p += 2) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m512i lookup = _mm512_loadu_si512(reinterpret_cast<const void*>(lp + off));
+            const __m512i pk0 = _mm512_loadu_si512(reinterpret_cast<const void*>(b0 + off));
+            const __m512i pk1 = _mm512_loadu_si512(reinterpret_cast<const void*>(b1 + off));
+            u0_lo = _mm512_adds_epu8(u0_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(pk0, mask0F5)));
+            u0_hi = _mm512_adds_epu8(u0_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(pk0, 4), mask0F5)));
+            u1_lo = _mm512_adds_epu8(u1_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(pk1, mask0F5)));
+            u1_hi = _mm512_adds_epu8(u1_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(pk1, 4), mask0F5)));
+        }
+        fold512(t0_lo, u0_lo); fold512(t0_hi, u0_hi);
+        fold512(t1_lo, u1_lo); fold512(t1_hi, u1_hi);
+        if (p < pe) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + off));
+            const __m256i pk0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+            const __m256i pk1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + off));
+            fold256(t0_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk0, mask0F2)));
+            fold256(t0_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk0, 4), mask0F2)));
+            fold256(t1_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk1, mask0F2)));
+            fold256(t1_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk1, 4), mask0F2)));
+            ++p;
+        }
+    }
+    a0_lo = t0_lo; a0_hi = t0_hi;
+    a1_lo = t1_lo; a1_hi = t1_hi;
+    const __m256i veps_q = _mm256_set1_epi16(eps_q);
+    __m256i r0 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t0_lo, veps_q), _mm256_cmpgt_epi16(t0_hi, veps_q)), 0xD8);
+    __m256i r1 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t1_lo, veps_q), _mm256_cmpgt_epi16(t1_hi, veps_q)), 0xD8);
+    surv0 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r0))) & vm0;
+    surv1 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r1))) & vm1;
+}
+
+template <int QChunk>
+inline void gpq4_scan_block32_2q_avx512(
+        const uint8_t* __restrict b0,
+        const RoutingPQLUT& lut0, const RoutingPQLUT& lut1,
+        int16_t eps0, int16_t eps1,
+        uint32_t valid_mask32,
+        uint32_t& surv0, uint32_t& surv1,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi) {
+    const int planes = (lut0.M + 1) / 2;
+    const uint8_t* lp0 = lut0.planes.data();
+    const uint8_t* lp1 = lut1.planes.data();
+    const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
+    const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
+    __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
+    __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
+        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
+        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
+        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
+        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
+                                                   _mm256_adds_epu16(l2, l3)));
+    };
+    auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        const int pe = std::min(planes, p + 2 * QChunk);
+        __m512i u0_lo = _mm512_setzero_si512(), u0_hi = _mm512_setzero_si512();
+        __m512i u1_lo = _mm512_setzero_si512(), u1_hi = _mm512_setzero_si512();
+        for (; p + 1 < pe; p += 2) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m512i pk   = _mm512_loadu_si512(reinterpret_cast<const void*>(b0 + off));
+            const __m512i i_lo = _mm512_and_si512(pk, mask0F5);
+            const __m512i i_hi = _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask0F5);
+            const __m512i lu0  = _mm512_loadu_si512(reinterpret_cast<const void*>(lp0 + off));
+            const __m512i lu1  = _mm512_loadu_si512(reinterpret_cast<const void*>(lp1 + off));
+            u0_lo = _mm512_adds_epu8(u0_lo, _mm512_shuffle_epi8(lu0, i_lo));
+            u0_hi = _mm512_adds_epu8(u0_hi, _mm512_shuffle_epi8(lu0, i_hi));
+            u1_lo = _mm512_adds_epu8(u1_lo, _mm512_shuffle_epi8(lu1, i_lo));
+            u1_hi = _mm512_adds_epu8(u1_hi, _mm512_shuffle_epi8(lu1, i_hi));
+        }
+        fold512(t0_lo, u0_lo); fold512(t0_hi, u0_hi);
+        fold512(t1_lo, u1_lo); fold512(t1_hi, u1_hi);
+        if (p < pe) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m256i pk   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+            const __m256i i_lo = _mm256_and_si256(pk, mask0F2);
+            const __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2);
+            const __m256i lu0  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp0 + off));
+            const __m256i lu1  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp1 + off));
+            fold256(t0_lo, _mm256_shuffle_epi8(lu0, i_lo));
+            fold256(t0_hi, _mm256_shuffle_epi8(lu0, i_hi));
+            fold256(t1_lo, _mm256_shuffle_epi8(lu1, i_lo));
+            fold256(t1_hi, _mm256_shuffle_epi8(lu1, i_hi));
+            ++p;
+        }
+    }
+    a0_lo = t0_lo; a0_hi = t0_hi;
+    a1_lo = t1_lo; a1_hi = t1_hi;
+    const __m256i veps0 = _mm256_set1_epi16(eps0);
+    const __m256i veps1 = _mm256_set1_epi16(eps1);
+    __m256i r0 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t0_lo, veps0), _mm256_cmpgt_epi16(t0_hi, veps0)), 0xD8);
+    __m256i r1 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
+        _mm256_cmpgt_epi16(t1_lo, veps1), _mm256_cmpgt_epi16(t1_hi, veps1)), 0xD8);
+    surv0 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r0))) & valid_mask32;
+    surv1 = (~static_cast<uint32_t>(_mm256_movemask_epi8(r1))) & valid_mask32;
+}
+#endif // __AVX512BW__
+
+template <int QChunk>
+inline uint32_t gpq4_scan_block32_q(
+        const uint8_t* __restrict block32, const RoutingPQLUT& lut,
+        const __m256i veps_q, uint32_t valid_mask32,
+        __m256i& acc_lo_out, __m256i& acc_hi_out) {
+#if defined(__AVX512BW__)
+    return gpq4_scan_block32_q_avx512<QChunk>(block32, lut, veps_q, valid_mask32, acc_lo_out, acc_hi_out);
+#else
+    return gpq4_scan_block32_q_avx2<QChunk>(block32, lut, veps_q, valid_mask32, acc_lo_out, acc_hi_out);
+#endif
+}
+
+template <int QChunk>
+inline void gpq4_scan_2block32_q(
+        const uint8_t* __restrict b0, const uint8_t* __restrict b1,
+        const RoutingPQLUT& lut, int16_t eps_q,
+        uint32_t vm0, uint32_t vm1,
+        uint32_t& surv0, uint32_t& surv1,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi) {
+#if defined(__AVX512BW__)
+    gpq4_scan_2block32_q_avx512<QChunk>(b0, b1, lut, eps_q, vm0, vm1, surv0, surv1, a0_lo, a0_hi, a1_lo, a1_hi);
+#else
+    gpq4_scan_2block32_q_avx2<QChunk>(b0, b1, lut, eps_q, vm0, vm1, surv0, surv1, a0_lo, a0_hi, a1_lo, a1_hi);
+#endif
+}
+
+template <int QChunk>
+inline void gpq4_scan_block32_2q(
+        const uint8_t* __restrict b0,
+        const RoutingPQLUT& lut0, const RoutingPQLUT& lut1,
+        int16_t eps0, int16_t eps1,
+        uint32_t valid_mask32,
+        uint32_t& surv0, uint32_t& surv1,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi) {
+#if defined(__AVX512BW__)
+    gpq4_scan_block32_2q_avx512<QChunk>(b0, lut0, lut1, eps0, eps1, valid_mask32, surv0, surv1, a0_lo, a0_hi, a1_lo, a1_hi);
+#else
+    gpq4_scan_block32_2q_avx2<QChunk>(b0, lut0, lut1, eps0, eps1, valid_mask32, surv0, surv1, a0_lo, a0_hi, a1_lo, a1_hi);
+#endif
+}
+#endif // __AVX2__
+
+inline uint32_t gpq4_scan_block32_q_scalar(
+        const uint8_t* block32, const RoutingPQLUT& lut,
+        int16_t eps_q, uint32_t valid_mask32, uint16_t* out_acc) {
+    gpq4_batch32_i16_scalar(block32, lut, out_acc);
+    uint32_t surv = 0;
+    for (int n = 0; n < 32; ++n) {
+        if (((valid_mask32 >> n) & 1u) && static_cast<int16_t>(out_acc[n]) <= eps_q)
+            surv |= (1u << n);
+    }
+    return surv;
+}
 
 } // namespace ArcFlare

@@ -270,18 +270,58 @@ static void testMathEquivalence() {
 }
 
 static void testDispatcher() {
-#if defined(__AVX2__)
+#if defined(AF_EXPECT_SCALAR_ISA)
+    CHECK(std::strcmp(sq4u::kernel_isa(), "scalar") == 0, "AF_EXPECT_SCALAR_ISA but kernel_isa()=%s (-mno-avx2 not applied?)", sq4u::kernel_isa());
+#elif defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    CHECK(std::strcmp(sq4u::kernel_isa(), "avx512vnni") == 0, "built with AVX512VNNI but kernel_isa()=%s", sq4u::kernel_isa());
+#elif defined(__AVX512BW__)
+    CHECK(std::strcmp(sq4u::kernel_isa(), "avx512bw") == 0, "built with AVX512BW but kernel_isa()=%s", sq4u::kernel_isa());
+#elif defined(__AVX2__)
     CHECK(std::strcmp(sq4u::kernel_isa(), "avx2") == 0, "built with AVX2 but kernel_isa()=%s (scalar fallback would void timings)", sq4u::kernel_isa());
 #else
     CHECK(std::strcmp(sq4u::kernel_isa(), "scalar") == 0, "kernel_isa()=%s", sq4u::kernel_isa());
 #endif
-#if defined(AF_EXPECT_SCALAR_ISA)
-    CHECK(std::strcmp(sq4u::kernel_isa(), "scalar") == 0, "AF_EXPECT_SCALAR_ISA but kernel_isa()=%s (-mno-avx2 not applied?)", sq4u::kernel_isa());
-#endif
+}
+
+static void testS4xExact() {
+    std::mt19937 rng(91);
+    for (int d : {16, 32, 64, 128, 256, 768, 1024}) {
+        const int B = sq4u::stride_for(d);
+        std::vector<uint8_t> r0((size_t)B), r1((size_t)B), r2((size_t)B), r3((size_t)B);
+        std::vector<int8_t> qq((size_t)d), qperm((size_t)2 * B);
+        for (int it = 0; it < 200; ++it) {
+            uint8_t* recs[4] = {r0.data(), r1.data(), r2.data(), r3.data()};
+            for (int k = 0; k < 4; ++k) {
+                std::fill(recs[k], recs[k] + B, uint8_t(0));
+                for (int i = 0; i < d / 2; ++i) {
+                    int c0 = (int)(rng() % 16), c1 = (int)(rng() % 16);
+                    if (it % 7 == 0) { c0 = (k & 1) ? 15 : 0; c1 = (k & 2) ? 15 : 0; }
+                    recs[k][i] = (uint8_t)(c0 | (c1 << 4));
+                }
+            }
+            for (int i = 0; i < d; ++i) {
+                int v = (int)(rng() % 225) - 112;
+                if (it % 5 == 0) v = (rng() & 1) ? 112 : -112;
+                qq[i] = (int8_t)v;
+            }
+            sq4u::permute_query(qq.data(), d, B, qperm.data());
+            int32_t qq2 = 0; for (int i = 0; i < d; ++i) qq2 += (int32_t)qq[i] * qq[i];
+            int32_t s4[4] = {0, 0, 0, 0};
+            sq4u::S4x_kernel(r0.data(), r1.data(), r2.data(), r3.data(), qperm.data(), B, s4);
+            const float step = 0.01f + 0.001f * (float)(it % 11);
+            for (int k = 0; k < 4; ++k) {
+                const int32_t sr = sq4u::S_ref(recs[k], qq.data(), d);
+                CHECK(sr == s4[k], "S4x d=%d B=%d it=%d k=%d ref=%d got=%d", d, B, it, k, sr, s4[k]);
+                CHECK(bits(sq4u::dist_from_S(s4[k], qq2, step)) == bits(sq4u::dist_ref(recs[k], qq.data(), d, qq2, step)),
+                      "S4x d=%d it=%d k=%d dist bits differ", d, it, k);
+            }
+        }
+    }
 }
 
 int main() {
     testKernelExact();
+    testS4xExact();
     testClampBoundary();
     testTrainEncode();
     testTrainValues();

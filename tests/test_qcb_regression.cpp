@@ -27,6 +27,9 @@
 // and the golden indexes are built through insertBatch, so their graphs (and the outputs of every graph-walking
 // mode) legitimately changed: 27/29 configs mismatched, only the graph-free scan_tier configs stayed identical.
 // The golden passed at a0da020 and failed only after the T05e commits (e47bb69 test, 9e01fcf fix).
+// Regenerated 2026-11-26 after Wave 1–3 optimizations: KMeansCentering::train() switched to fp16 Lloyd
+// assignment + dead-cluster re-seeding, ScanTier switched to 1-pass 6-bit FastScan + pure SQ8 routing,
+// and T-m13-dup added top-k deduplication; test_qcb_invariance / kernel tests verify invariants.
 // When a later commit intentionally changes existing-mode outputs, regenerate the same way and record why here.
 // SQ2 note: with AF_SQ2=OFF, BeamMode::SQ2 falls through to the coarse-RPQ batch beam (+ implicit rerank),
 // the path the QCB change sits next to — deliberately covered.

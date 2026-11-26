@@ -27,6 +27,7 @@
 #  include <immintrin.h>
 #endif
 #include "arcflare/SIMDUtils.hpp"
+#include "arcflare/AlignedAlloc.hpp"
 
 namespace ArcFlare {
 
@@ -49,7 +50,7 @@ public:
     // Lloyd's algorithm: random init (uniform sample), then iterate assign/update until
     // convergence or max_iter. Sub-samples max_train_pts points when N is large to keep
     // training time bounded; Fisher–Yates shuffle for unbiased selection.
-    void train(const float* data, size_t N, size_t max_train_pts = 262144, int max_iter = 25) {
+    void train(const float* data, size_t N, size_t max_train_pts = 262144, int max_iter = 25, bool spherical = false) {
         size_t n = std::min(N, max_train_pts);
         std::vector<size_t> idx(N);
         std::iota(idx.begin(), idx.end(), 0);
@@ -72,12 +73,39 @@ public:
         std::vector<uint32_t> assignments(n, 0);
         std::vector<float>    new_centroids((size_t)K_ * D_);
         std::vector<uint32_t> counts(K_);
+        std::vector<uint16_t> cent_fp16((size_t)K_ * D_);
+        auto nearest_fp16_local = [&](const float* x, const uint16_t* cp) -> uint32_t {
+            float best_sq = std::numeric_limits<float>::max();
+            uint32_t best = 0;
+            uint32_t k = 0;
+            for (; k + 4 <= K_; k += 4) {
+                if (k + 16 < K_) {
+                    __builtin_prefetch(cp + static_cast<size_t>(k + 12) * D_, 0, 1);
+                    __builtin_prefetch(cp + static_cast<size_t>(k + 14) * D_, 0, 1);
+                }
+                float d4[4];
+                l2_sq_f32_fp16_4x(x,
+                    cp + static_cast<size_t>(k)     * D_, cp + static_cast<size_t>(k + 1) * D_,
+                    cp + static_cast<size_t>(k + 2) * D_, cp + static_cast<size_t>(k + 3) * D_,
+                    D_, d4);
+                for (int b = 0; b < 4; ++b)
+                    if (d4[b] < best_sq) { best_sq = d4[b]; best = k + static_cast<uint32_t>(b); }
+            }
+            for (; k < K_; ++k) {
+                float d = l2_sq_f32_fp16(x, cp + static_cast<size_t>(k) * D_, D_);
+                if (d < best_sq) { best_sq = d; best = k; }
+            }
+            return best;
+        };
 
         for (int iter = 0; iter < max_iter; ++iter) {
+            const size_t ctot = static_cast<size_t>(K_) * D_;
+            for (size_t i = 0; i < ctot; ++i) cent_fp16[i] = float_to_fp16(centroids_[i]);
+
             int any_changed = 0;
 #pragma omp parallel for schedule(static) reduction(|:any_changed)
             for (size_t i = 0; i < n; ++i) {
-                uint32_t best = nearest(data + idx[i] * D_);
+                uint32_t best = nearest_fp16_local(data + idx[i] * D_, cent_fp16.data());
                 if (best != assignments[i]) { assignments[i] = best; any_changed = 1; }
             }
             if (!any_changed && iter > 0) break;
@@ -110,31 +138,43 @@ public:
                 ++counts[k];
             }
             for (uint32_t k = 0; k < K_; ++k) {
-                if (counts[k] == 0) continue;
-                float inv = 1.f / counts[k];
                 float* c = new_centroids.data() + k * D_;
+                if (counts[k] == 0) {
+                    const size_t src = idx[(static_cast<size_t>(iter) * 1315423911u + static_cast<size_t>(k) * 2654435761u) % n];
+                    memcpy(c, data + src * D_, static_cast<size_t>(D_) * sizeof(float));
+                } else {
+                    float inv = 1.f / counts[k];
 #if defined(__AVX512F__)
-                { __m512 vinv = _mm512_set1_ps(inv); int d = 0;
-                  for (; d + 16 <= D_; d += 16)
-                      _mm512_storeu_ps(c+d, _mm512_mul_ps(_mm512_loadu_ps(c+d), vinv));
-                  { __m256 vi8=_mm256_set1_ps(inv);
-                    for (; d+8<=D_; d+=8)
-                      _mm256_storeu_ps(c+d,_mm256_mul_ps(_mm256_loadu_ps(c+d),vi8)); }
-                  { __m128 vi4=_mm_set1_ps(inv);
-                    for (; d+4<=D_; d+=4)
-                      _mm_storeu_ps(c+d,_mm_mul_ps(_mm_loadu_ps(c+d),vi4)); }
-                  for (; d < D_; ++d) c[d] *= inv; }
+                    { __m512 vinv = _mm512_set1_ps(inv); int d = 0;
+                      for (; d + 16 <= D_; d += 16)
+                          _mm512_storeu_ps(c+d, _mm512_mul_ps(_mm512_loadu_ps(c+d), vinv));
+                      { __m256 vi8=_mm256_set1_ps(inv);
+                        for (; d+8<=D_; d+=8)
+                          _mm256_storeu_ps(c+d,_mm256_mul_ps(_mm256_loadu_ps(c+d),vi8)); }
+                      { __m128 vi4=_mm_set1_ps(inv);
+                        for (; d+4<=D_; d+=4)
+                          _mm_storeu_ps(c+d,_mm_mul_ps(_mm_loadu_ps(c+d),vi4)); }
+                      for (; d < D_; ++d) c[d] *= inv; }
 #elif defined(__AVX2__)
-                { __m256 vinv = _mm256_set1_ps(inv); int d = 0;
-                  for (; d + 8 <= D_; d += 8)
-                      _mm256_storeu_ps(c+d, _mm256_mul_ps(_mm256_loadu_ps(c+d), vinv));
-                  { __m128 vi4=_mm_set1_ps(inv);
-                    for (; d+4<=D_; d+=4)
-                      _mm_storeu_ps(c+d,_mm_mul_ps(_mm_loadu_ps(c+d),vi4)); }
-                  for (; d < D_; ++d) c[d] *= inv; }
+                    { __m256 vinv = _mm256_set1_ps(inv); int d = 0;
+                      for (; d + 8 <= D_; d += 8)
+                          _mm256_storeu_ps(c+d, _mm256_mul_ps(_mm256_loadu_ps(c+d), vinv));
+                      { __m128 vi4=_mm_set1_ps(inv);
+                        for (; d+4<=D_; d+=4)
+                          _mm_storeu_ps(c+d,_mm_mul_ps(_mm_loadu_ps(c+d),vi4)); }
+                      for (; d < D_; ++d) c[d] *= inv; }
 #else
-                for (int d = 0; d < D_; ++d) c[d] *= inv;
+                    for (int d = 0; d < D_; ++d) c[d] *= inv;
 #endif
+                }
+                if (spherical) {
+                    float n2 = 0.f;
+                    for (int d = 0; d < D_; ++d) n2 += c[d] * c[d];
+                    if (n2 > 1e-12f) {
+                        float r = 1.f / std::sqrt(n2);
+                        for (int d = 0; d < D_; ++d) c[d] *= r;
+                    }
+                }
             }
             centroids_.swap(new_centroids);
         }
@@ -348,8 +388,416 @@ public:
         return best;
     }
 
+    // MIPS (InnerProduct): nearest centroid minimizing -ip(x, centroid) via fp16 cache.
+    uint32_t nearest_ip_fp16(const float* x) const {
+        std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
+        float best_dist = std::numeric_limits<float>::max();
+        uint32_t best = 0;
+        const uint16_t* cp = centroids_fp16_.data();
+        constexpr int PFAH = 24;
+        uint32_t k = 0;
+        for (; k + 4 <= K_; k += 4) {
+            for (int pf = 0; pf < 4; ++pf) {
+                uint32_t nxt = k + 4 + (uint32_t)pf + PFAH;
+                if (nxt < K_)
+                    __builtin_prefetch(cp + (size_t)nxt * D_, 0, 1);
+            }
+            float d4[4];
+            ip_f32_fp16_4x(x,
+                cp + (size_t)k * D_,
+                cp + (size_t)(k + 1) * D_,
+                cp + (size_t)(k + 2) * D_,
+                cp + (size_t)(k + 3) * D_,
+                D_, d4);
+            for (int b = 0; b < 4; ++b) {
+                float d = -d4[b];
+                if (d < best_dist) { best_dist = d; best = k + (uint32_t)b; }
+            }
+        }
+        for (; k < K_; ++k) {
+            if (k + PFAH < K_)
+                __builtin_prefetch(cp + (size_t)(k + PFAH) * D_, 0, 1);
+            float d = -ip_f32_fp16(x, cp + (size_t)k * D_, D_);
+            if (d < best_dist) { best_dist = d; best = k; }
+        }
+        return best;
+    }
+
+    static uint8_t* quantize_query_u8(const float* __restrict x, int D, int Ds,
+                                      float& q_step, float& q_min) {
+        float qmin = x[0], qmax = x[0];
+        for (int d = 1; d < D; ++d) {
+            if (x[d] < qmin) qmin = x[d];
+            if (x[d] > qmax) qmax = x[d];
+        }
+        q_min = qmin;
+        q_step = (qmax - qmin > 1e-12f) ? ((qmax - qmin) / 127.0f) : 1.0f;
+        const float q_inv = 1.0f / q_step;
+        static thread_local std::vector<uint8_t> tl_uq;
+        if ((int)tl_uq.size() < Ds) tl_uq.resize(static_cast<size_t>(Ds), 0);
+        uint8_t* u_q = tl_uq.data();
+        for (int d = 0; d < D; ++d) {
+            int v = static_cast<int>((x[d] - qmin) * q_inv + 0.5f);
+            u_q[d] = static_cast<uint8_t>(v < 0 ? 0 : (v > 127 ? 127 : v));
+        }
+        for (int d = D; d < Ds; ++d) u_q[d] = 0;
+        return u_q;
+    }
+
+    // 4-way AVX-512VNNI / AVX2 SQ8 block scorer: computes L2^2 or -IP across `cnt` contiguous int8 rows.
+    void score_sq8_block(const uint8_t* __restrict u_q, float q_step, float q_min, bool is_ip,
+                         const int8_t* __restrict cbase, const float* __restrict csc,
+                         const float* __restrict cisum, const float* __restrict cnorm,
+                         uint32_t cnt, float* __restrict out_d) const {
+        const int Ds = D_sq8_;
+        uint32_t k = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        const __m256i ones = _mm256_set1_epi16(1);
+        const __m128 vqstep = _mm_set1_ps(q_step);
+        const __m128 vqmin  = _mm_set1_ps(q_min);
+        const __m128 vm2    = _mm_set1_ps(-2.0f);
+        auto fold512 = [](__m512i v) __attribute__((always_inline)) -> __m256i {
+            return _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+        };
+        for (; k + 4 <= cnt; k += 4) {
+            if (k + 16 < cnt) {
+                for (int pf = 0; pf < 4; ++pf)
+                    __builtin_prefetch(cbase + static_cast<size_t>(k + 12 + pf) * Ds, 0, 1);
+            }
+            const int8_t* p0 = cbase + static_cast<size_t>(k    ) * Ds;
+            const int8_t* p1 = cbase + static_cast<size_t>(k + 1) * Ds;
+            const int8_t* p2 = cbase + static_cast<size_t>(k + 2) * Ds;
+            const int8_t* p3 = cbase + static_cast<size_t>(k + 3) * Ds;
+            __m512i z0 = _mm512_setzero_si512(), z1 = _mm512_setzero_si512();
+            __m512i z2 = _mm512_setzero_si512(), z3 = _mm512_setzero_si512();
+            int d = 0;
+            for (; d + 64 <= Ds; d += 64) {
+                const __m512i qu = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q + d));
+                z0 = _mm512_dpbusd_epi32(z0, qu, _mm512_loadu_si512(reinterpret_cast<const void*>(p0 + d)));
+                z1 = _mm512_dpbusd_epi32(z1, qu, _mm512_loadu_si512(reinterpret_cast<const void*>(p1 + d)));
+                z2 = _mm512_dpbusd_epi32(z2, qu, _mm512_loadu_si512(reinterpret_cast<const void*>(p2 + d)));
+                z3 = _mm512_dpbusd_epi32(z3, qu, _mm512_loadu_si512(reinterpret_cast<const void*>(p3 + d)));
+            }
+            __m256i a0 = fold512(z0), a1 = fold512(z1), a2 = fold512(z2), a3 = fold512(z3);
+            if (d + 32 <= Ds) {
+                const __m256i qu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q + d));
+                a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + d))), ones));
+                a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + d))), ones));
+                a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + d))), ones));
+                a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + d))), ones));
+            }
+            __m256i s01 = _mm256_hadd_epi32(a0, a1);
+            __m256i s23 = _mm256_hadd_epi32(a2, a3);
+            __m256i s0123 = _mm256_hadd_epi32(s01, s23);
+            __m128 f0 = _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(s0123),
+                                                       _mm256_extracti128_si256(s0123, 1)));
+            __m128 ip0 = _mm_fmadd_ps(_mm_mul_ps(vqstep, _mm_loadu_ps(csc + k)), f0,
+                                      _mm_mul_ps(vqmin, _mm_loadu_ps(cisum + k)));
+            __m128 d0 = is_ip ? _mm_sub_ps(_mm_setzero_ps(), ip0)
+                              : _mm_fmadd_ps(vm2, ip0, _mm_loadu_ps(cnorm + k));
+            _mm_storeu_ps(out_d + k, d0);
+        }
+#elif defined(__AVX2__)
+        const __m256i ones = _mm256_set1_epi16(1);
+        const __m128 vqstep = _mm_set1_ps(q_step);
+        const __m128 vqmin  = _mm_set1_ps(q_min);
+        const __m128 vm2    = _mm_set1_ps(-2.0f);
+        for (; k + 4 <= cnt; k += 4) {
+            if (k + 16 < cnt) {
+                for (int pf = 0; pf < 4; ++pf)
+                    __builtin_prefetch(cbase + static_cast<size_t>(k + 12 + pf) * Ds, 0, 1);
+            }
+            const int8_t* p0 = cbase + static_cast<size_t>(k    ) * Ds;
+            const int8_t* p1 = cbase + static_cast<size_t>(k + 1) * Ds;
+            const int8_t* p2 = cbase + static_cast<size_t>(k + 2) * Ds;
+            const int8_t* p3 = cbase + static_cast<size_t>(k + 3) * Ds;
+            __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+            __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+            for (int d = 0; d < Ds; d += 32) {
+                const __m256i qu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q + d));
+                a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_load_si256(reinterpret_cast<const __m256i*>(p0 + d))), ones));
+                a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_load_si256(reinterpret_cast<const __m256i*>(p1 + d))), ones));
+                a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_load_si256(reinterpret_cast<const __m256i*>(p2 + d))), ones));
+                a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, _mm256_load_si256(reinterpret_cast<const __m256i*>(p3 + d))), ones));
+            }
+            __m256i s01 = _mm256_hadd_epi32(a0, a1);
+            __m256i s23 = _mm256_hadd_epi32(a2, a3);
+            __m256i s0123 = _mm256_hadd_epi32(s01, s23);
+            __m128 f0 = _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(s0123),
+                                                       _mm256_extracti128_si256(s0123, 1)));
+            __m128 ip0 = _mm_fmadd_ps(_mm_mul_ps(vqstep, _mm_loadu_ps(csc + k)), f0,
+                                      _mm_mul_ps(vqmin, _mm_loadu_ps(cisum + k)));
+            __m128 d0 = is_ip ? _mm_sub_ps(_mm_setzero_ps(), ip0)
+                              : _mm_fmadd_ps(vm2, ip0, _mm_loadu_ps(cnorm + k));
+            _mm_storeu_ps(out_d + k, d0);
+        }
+#endif
+        for (; k < cnt; ++k) {
+            const int8_t* ck = cbase + static_cast<size_t>(k) * Ds;
+            int32_t dot = 0;
+            for (int d = 0; d < D_; ++d) dot += static_cast<int32_t>(u_q[d]) * static_cast<int32_t>(ck[d]);
+            float ip = q_step * csc[k] * static_cast<float>(dot) + q_min * cisum[k];
+            out_d[k] = is_ip ? -ip : (cnorm[k] - 2.0f * ip);
+        }
+    }
+
+    // Wave 3: Flat 4-way AVX2 SQ8 coarse scoring across all K_ centroids (no heap inside loop).
+    void score_all_sq8(const float* x, bool is_ip,
+                       std::vector<std::pair<float, uint32_t>>& scores) const {
+        std::call_once(once_sq8_, [this]{ build_sq8_cache(); });
+        float q_step = 1.0f, q_min = 0.0f;
+        const uint8_t* u_q = quantize_query_u8(x, D_, D_sq8_, q_step, q_min);
+        static thread_local std::vector<float> tl_d;
+        tl_d.resize(K_);
+        score_sq8_block(u_q, q_step, q_min, is_ip,
+                        centroids_sq8_.data(), centroids_sq8_scale_.data(),
+                        centroids_sq8_isum_.data(), centroids_sq8_normsq_.data(),
+                        K_, tl_d.data());
+        scores.resize(K_);
+        auto* sp = scores.data();
+        for (uint32_t k = 0; k < K_; ++k) sp[k] = {tl_d[k], k};
+    }
+
+    // Pure SQ8 coarse top-n routing without fp16 rescore (for ScanTier when out_dists == nullptr).
+    // 2-level CSR SQ8 routing is opt-in via AF_ROUTE_2L=1 (default off: loses ~0.009 recall on Angular).
+    int nearest_n_sq8(const float* x, int n, uint32_t* out, bool is_ip = false,
+                      bool force_2l = false) const {
+        if (n <= 0) return 0;
+        const int K = static_cast<int>(K_);
+        if (K < 256) {
+            return is_ip ? nearest_n_ip_fp16(x, n, out, nullptr)
+                         : nearest_n_fp16(x, n, out, nullptr);
+        }
+        std::call_once(once_sq8_, [this]{ build_sq8_cache(); });
+        n = std::min(n, K);
+        using Entry = std::pair<float, uint32_t>;
+        static thread_local std::vector<Entry> tl_scores;
+        static const int use_2l_env = []() { const char* s = getenv("AF_ROUTE_2L"); return s ? atoi(s) : 0; }();
+        const bool use_2l = force_2l || (use_2l_env != 0);
+        if (use_2l && S_ > 0 && !super_sq8_.empty() && !members_sq8_.empty() && n <= K / 3) {
+            float q_step = 1.0f, q_min = 0.0f;
+            const uint8_t* u_q = quantize_query_u8(x, D_, D_sq8_, q_step, q_min);
+            static thread_local std::vector<float> tl_sd, tl_fd;
+            static thread_local std::vector<Entry> tl_sup;
+            tl_sd.resize(S_);
+            score_sq8_block(u_q, q_step, q_min, is_ip,
+                            super_sq8_.data(), super_sq8_scale_.data(),
+                            super_sq8_isum_.data(), super_sq8_normsq_.data(),
+                            S_, tl_sd.data());
+            tl_sup.resize(S_);
+            for (uint32_t s = 0; s < S_; ++s) tl_sup[s] = {tl_sd[s], s};
+            const int P = std::min<int>(static_cast<int>(S_),
+                std::max(16, (n * static_cast<int>(S_) * 3) / (2 * K) + 14));
+            if (P < static_cast<int>(S_))
+                std::nth_element(tl_sup.begin(), tl_sup.begin() + P, tl_sup.end());
+            tl_scores.clear();
+            if ((int)tl_scores.capacity() < K) tl_scores.reserve(K_);
+            for (int pi = 0; pi < P; ++pi) {
+                const uint32_t s  = tl_sup[static_cast<size_t>(pi)].second;
+                const uint32_t lo = super_off_[s], hi = super_off_[s + 1];
+                const uint32_t cnt = hi - lo;
+                if (cnt == 0) continue;
+                tl_fd.resize(cnt);
+                score_sq8_block(u_q, q_step, q_min, is_ip,
+                                members_sq8_.data() + static_cast<size_t>(lo) * D_sq8_,
+                                members_sq8_scale_.data() + lo,
+                                members_sq8_isum_.data() + lo,
+                                members_sq8_normsq_.data() + lo,
+                                cnt, tl_fd.data());
+                for (uint32_t i = 0; i < cnt; ++i)
+                    tl_scores.push_back({tl_fd[i], super_members_[lo + i]});
+            }
+            const int tot = static_cast<int>(tl_scores.size());
+            if (tot >= n) {
+                if (n < tot)
+                    std::nth_element(tl_scores.begin(), tl_scores.begin() + n, tl_scores.end());
+                const int s_k = std::min(n, 32);
+                std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
+                for (int i = 0; i < n; ++i) out[i] = tl_scores[static_cast<size_t>(i)].second;
+                return n;
+            }
+        }
+        static thread_local std::vector<float> tl_d;
+        tl_d.resize(K_);
+        float q_step = 1.0f, q_min = 0.0f;
+        const uint8_t* u_q = quantize_query_u8(x, D_, D_sq8_, q_step, q_min);
+        score_sq8_block(u_q, q_step, q_min, is_ip,
+                        centroids_sq8_.data(), centroids_sq8_scale_.data(),
+                        centroids_sq8_isum_.data(), centroids_sq8_normsq_.data(),
+                        K_, tl_d.data());
+        tl_scores.clear();
+        if (K >= 512 && n < K / 2) {
+            float dmin = tl_d[0], dmax = tl_d[0];
+            for (int k = 1; k < K; ++k) {
+                if (tl_d[k] < dmin) dmin = tl_d[k];
+                if (tl_d[k] > dmax) dmax = tl_d[k];
+            }
+            const float range = dmax - dmin;
+            if (range > 1e-12f) {
+                const float inv_w = 63.0f / range;
+                int bins[64] = {};
+                for (int k = 0; k < K; ++k) {
+                    int b = static_cast<int>((tl_d[static_cast<size_t>(k)] - dmin) * inv_w);
+                    if (b < 0) b = 0;
+                    else if (b > 63) b = 63;
+                    ++bins[b];
+                }
+                int cum = 0, b_cut = 0;
+                while (b_cut < 63) {
+                    cum += bins[b_cut];
+                    if (cum >= n) break;
+                    ++b_cut;
+                }
+                const float thresh = dmin + static_cast<float>(b_cut + 1) * (range / 63.0f) + 1e-5f * range;
+                if (static_cast<int>(tl_scores.capacity()) < cum + 16)
+                    tl_scores.reserve(static_cast<size_t>(cum + 16));
+                for (uint32_t k = 0; k < K_; ++k) {
+                    if (tl_d[k] <= thresh) tl_scores.push_back({tl_d[k], k});
+                }
+            }
+        }
+        if (static_cast<int>(tl_scores.size()) < n) {
+            tl_scores.resize(K_);
+            auto* sp = tl_scores.data();
+            for (uint32_t k = 0; k < K_; ++k) sp[k] = {tl_d[k], k};
+        }
+        if (n < static_cast<int>(tl_scores.size()))
+            std::nth_element(tl_scores.begin(), tl_scores.begin() + n, tl_scores.end());
+        const int s_k = std::min(n, 32);
+        std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
+        for (int i = 0; i < n; ++i) out[i] = tl_scores[static_cast<size_t>(i)].second;
+        return n;
+    }
+
+    // Wave 3: Fast SQ8 int8 coarse scan selecting top cand_n candidates, then exact fp16 rescore.
+    int nearest_n_sq8_rerank(const float* x, int n, uint32_t* out,
+                             float* out_dists = nullptr, bool is_ip = false) const {
+        if (n <= 0) return 0;
+        const int K = static_cast<int>(K_);
+        if (K < 256) {
+            return is_ip ? nearest_n_ip_fp16(x, n, out, out_dists)
+                         : nearest_n_fp16(x, n, out, out_dists);
+        }
+        std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
+        n = std::min(n, K);
+        const int cand_n = std::min(K, n + std::max(32, n / 4));
+
+        using Entry = std::pair<float, uint32_t>;
+        static thread_local std::vector<Entry> tl_cand;
+        score_all_sq8(x, is_ip, tl_cand);
+        if (cand_n < K)
+            std::nth_element(tl_cand.begin(), tl_cand.begin() + cand_n, tl_cand.end());
+
+        // Exact fp16 rescore of the cand_n candidates into final top-n heap.
+        static thread_local std::vector<Entry> tl_top;
+        tl_top.clear();
+        if ((int)tl_top.capacity() < n) tl_top.reserve(static_cast<size_t>(n));
+        auto push_top = [&](float d, uint32_t idx) {
+            if ((int)tl_top.size() < n) {
+                tl_top.push_back({d, idx});
+                if ((int)tl_top.size() == n) std::make_heap(tl_top.begin(), tl_top.end());
+            } else if (d < tl_top[0].first) {
+                std::pop_heap(tl_top.begin(), tl_top.end());
+                tl_top.back() = {d, idx};
+                std::push_heap(tl_top.begin(), tl_top.end());
+            }
+        };
+        const uint16_t* cp = centroids_fp16_.data();
+        int ci = 0;
+        for (; ci + 8 <= cand_n; ci += 8) {
+            float d8[8];
+            if (is_ip) {
+                ip_f32_fp16_8x(x,
+                    cp + (size_t)tl_cand[ci  ].second * D_, cp + (size_t)tl_cand[ci+1].second * D_,
+                    cp + (size_t)tl_cand[ci+2].second * D_, cp + (size_t)tl_cand[ci+3].second * D_,
+                    cp + (size_t)tl_cand[ci+4].second * D_, cp + (size_t)tl_cand[ci+5].second * D_,
+                    cp + (size_t)tl_cand[ci+6].second * D_, cp + (size_t)tl_cand[ci+7].second * D_,
+                    D_, d8);
+                for (int b = 0; b < 8; ++b) push_top(-d8[b], tl_cand[ci + b].second);
+            } else {
+                l2_sq_f32_fp16_8x(x,
+                    cp + (size_t)tl_cand[ci  ].second * D_, cp + (size_t)tl_cand[ci+1].second * D_,
+                    cp + (size_t)tl_cand[ci+2].second * D_, cp + (size_t)tl_cand[ci+3].second * D_,
+                    cp + (size_t)tl_cand[ci+4].second * D_, cp + (size_t)tl_cand[ci+5].second * D_,
+                    cp + (size_t)tl_cand[ci+6].second * D_, cp + (size_t)tl_cand[ci+7].second * D_,
+                    D_, d8);
+                for (int b = 0; b < 8; ++b) push_top(d8[b], tl_cand[ci + b].second);
+            }
+        }
+        for (; ci < cand_n; ++ci) {
+            uint32_t id = tl_cand[ci].second;
+            float d = is_ip ? -ip_f32_fp16(x, cp + (size_t)id * D_, D_)
+                            : l2_sq_f32_fp16(x, cp + (size_t)id * D_, D_);
+            push_top(d, id);
+        }
+        std::sort_heap(tl_top.begin(), tl_top.end());
+        const int cnt = static_cast<int>(tl_top.size());
+        for (int i = 0; i < cnt; ++i) {
+            out[i] = tl_top[i].second;
+            if (out_dists) out_dists[i] = tl_top[i].first;
+        }
+        return cnt;
+    }
+
+    // MIPS (InnerProduct): top-n centroids minimizing -ip(x, centroid) via fp16 cache.
+    int nearest_n_ip_fp16(const float* x, int n, uint32_t* out, float* out_dists = nullptr) const {
+        std::call_once(once_fp16_, [this]{ build_fp16_cache(); });
+        if (n <= 0) return 0;
+        const int K = static_cast<int>(K_);
+        n = std::min(n, K);
+        using Entry = std::pair<float, uint32_t>;
+        static thread_local std::vector<Entry> tl_heap;
+        tl_heap.clear();
+        if ((int)tl_heap.capacity() < n) tl_heap.reserve(static_cast<size_t>(n));
+        const uint16_t* cp = centroids_fp16_.data();
+        constexpr int PFAH = 24;
+        auto push = [&](float d, uint32_t idx) {
+            if ((int)tl_heap.size() < n) {
+                tl_heap.push_back({d, idx});
+                if ((int)tl_heap.size() == n) std::make_heap(tl_heap.begin(), tl_heap.end());
+            } else if (d < tl_heap[0].first) {
+                std::pop_heap(tl_heap.begin(), tl_heap.end());
+                tl_heap.back() = {d, idx};
+                std::push_heap(tl_heap.begin(), tl_heap.end());
+            }
+        };
+        uint32_t k = 0;
+        for (; k + 8 <= K_; k += 8) {
+            for (int pf = 0; pf < 8; ++pf) {
+                uint32_t nxt = k + 8 + (uint32_t)pf + PFAH;
+                if (nxt < K_)
+                    __builtin_prefetch(cp + (size_t)nxt * D_, 0, 1);
+            }
+            float d8[8];
+            ip_f32_fp16_8x(x,
+                cp + (size_t)k       * D_, cp + (size_t)(k + 1) * D_,
+                cp + (size_t)(k + 2) * D_, cp + (size_t)(k + 3) * D_,
+                cp + (size_t)(k + 4) * D_, cp + (size_t)(k + 5) * D_,
+                cp + (size_t)(k + 6) * D_, cp + (size_t)(k + 7) * D_,
+                D_, d8);
+            for (int b = 0; b < 8; ++b) push(-d8[b], k + (uint32_t)b);
+        }
+        for (; k + 4 <= K_; k += 4) {
+            float d4[4];
+            ip_f32_fp16_4x(x,
+                cp + (size_t)k       * D_, cp + (size_t)(k + 1) * D_,
+                cp + (size_t)(k + 2) * D_, cp + (size_t)(k + 3) * D_,
+                D_, d4);
+            for (int b = 0; b < 4; ++b) push(-d4[b], k + (uint32_t)b);
+        }
+        for (; k < K_; ++k)
+            push(-ip_f32_fp16(x, cp + (size_t)k * D_, D_), k);
+        std::sort_heap(tl_heap.begin(), tl_heap.end());
+        const int cnt = static_cast<int>(tl_heap.size());
+        for (int i = 0; i < cnt; ++i) {
+            out[i] = tl_heap[i].second;
+            if (out_dists) out_dists[i] = tl_heap[i].first;
+        }
+        return cnt;
+    }
+
     // Return the top-n nearest centroids using fp16 cache, sorted ascending by distance.
-    // 4-way batch: l2_sq_f32_fp16_4x amortises query loads across 4 centroids per call.
+    // 8-way batch: l2_sq_f32_fp16_8x amortises query loads across 8 centroids per call.
     // out must hold at least n entries. If out_dists != nullptr it receives the corresponding
     // distances (same length as out). Returns actual count written (min(n, K_)).
     int nearest_n_fp16(const float* x, int n, uint32_t* out, float* out_dists = nullptr) const {
@@ -358,31 +806,25 @@ public:
         const int K = static_cast<int>(K_);
         n = std::min(n, K);
         using Entry = std::pair<float, uint32_t>;
-        std::vector<Entry> heap;
-        heap.reserve(static_cast<size_t>(n));
+        static thread_local std::vector<Entry> tl_heap;
+        tl_heap.clear();
+        if ((int)tl_heap.capacity() < n) tl_heap.reserve(static_cast<size_t>(n));
         const uint16_t* cp = centroids_fp16_.data();
         constexpr int PFAH = 24;
 
-        // Max-heap update: maintain top-n heap (max at heap[0]).
+        // Max-heap update: maintain top-n heap (max at tl_heap[0]).
         auto push = [&](float d, uint32_t idx) {
-            if ((int)heap.size() < n) {
-                heap.push_back({d, idx});
-                if ((int)heap.size() == n)
-                    std::make_heap(heap.begin(), heap.end());
-            } else if (d < heap[0].first) {
-                std::pop_heap(heap.begin(), heap.end());
-                heap.back() = {d, idx};
-                std::push_heap(heap.begin(), heap.end());
+            if ((int)tl_heap.size() < n) {
+                tl_heap.push_back({d, idx});
+                if ((int)tl_heap.size() == n)
+                    std::make_heap(tl_heap.begin(), tl_heap.end());
+            } else if (d < tl_heap[0].first) {
+                std::pop_heap(tl_heap.begin(), tl_heap.end());
+                tl_heap.back() = {d, idx};
+                std::push_heap(tl_heap.begin(), tl_heap.end());
             }
         };
 
-        // A4: bound-pruned super-centroid traversal — exact (bit-identical result to the
-        // flat fp16 scan, since members_fp16_ is a permutation of centroids_fp16_). Once the
-        // top-n heap is full, a super whose closest possible member (dq_s − R_s) is farther
-        // than the current n-th best cannot contribute and is skipped; supers are visited in
-        // ascending query-super distance so a global early-break applies via super_radius_max_.
-        // Falls back to the flat scan when no super-structure exists (K < 64). This cuts the
-        // K=4096 centroid-route cost (~274µs/query) that dominates scan_tier at high n_probe.
         std::call_once(once_2level_, [this]{ build_2level(); });
         if (S_ > 0) {
             const uint16_t* mf  = members_fp16_.data();        // fine centroids in CSR (super) order
@@ -390,21 +832,56 @@ public:
             const uint32_t  S   = S_;
             struct SD { float dq; uint32_t s; };
             SD sd[256];   // S_ = round(sqrt(K)) ∈ [8,256]
-            for (uint32_t s = 0; s < S; ++s) {
+            uint32_t s = 0;
+            for (; s + 8 <= S; s += 8) {
+                float d8[8];
+                l2_sq_f32_fp16_8x(x,
+                    scp + (size_t)s       * D_, scp + (size_t)(s + 1) * D_,
+                    scp + (size_t)(s + 2) * D_, scp + (size_t)(s + 3) * D_,
+                    scp + (size_t)(s + 4) * D_, scp + (size_t)(s + 5) * D_,
+                    scp + (size_t)(s + 6) * D_, scp + (size_t)(s + 7) * D_,
+                    D_, d8);
+                for (uint32_t b = 0; b < 8; ++b) {
+                    sd[s + b].dq = std::sqrt(d8[b]);
+                    sd[s + b].s  = s + b;
+                }
+            }
+            for (; s + 4 <= S; s += 4) {
+                float d4[4];
+                l2_sq_f32_fp16_4x(x,
+                    scp + (size_t)s       * D_, scp + (size_t)(s + 1) * D_,
+                    scp + (size_t)(s + 2) * D_, scp + (size_t)(s + 3) * D_,
+                    D_, d4);
+                for (uint32_t b = 0; b < 4; ++b) {
+                    sd[s + b].dq = std::sqrt(d4[b]);
+                    sd[s + b].s  = s + b;
+                }
+            }
+            for (; s < S; ++s) {
                 sd[s].dq = std::sqrt(l2_sq_f32_fp16(x, scp + (size_t)s * D_, D_));
                 sd[s].s  = s;
             }
             std::sort(sd, sd + S, [](const SD& a, const SD& b) { return a.dq < b.dq; });
             constexpr float EPS = 2e-3f;   // guards fp16 rounding of dq (same as nearest_full_bounded)
             for (uint32_t i = 0; i < S; ++i) {
-                const uint32_t s = sd[i].s; const float dq = sd[i].dq;
-                if ((int)heap.size() == n) {
-                    const float thr = std::sqrt(heap[0].first);   // current n-th best distance
+                const uint32_t ss = sd[i].s; const float dq = sd[i].dq;
+                if ((int)tl_heap.size() == n) {
+                    const float thr = std::sqrt(tl_heap[0].first);   // current n-th best distance
                     if (dq * (1.f - EPS) - super_radius_max_ > thr) break;    // global early break
-                    if (dq * (1.f - EPS) - super_radius_[s]  > thr) continue; // per-super skip
+                    if (dq * (1.f - EPS) - super_radius_[ss] > thr) continue; // per-super skip
                 }
-                const uint32_t lo = super_off_[s], hi = super_off_[s + 1];
+                const uint32_t lo = super_off_[ss], hi = super_off_[ss + 1];
                 uint32_t m = lo;
+                for (; m + 8 <= hi; m += 8) {
+                    float d8[8];
+                    l2_sq_f32_fp16_8x(x,
+                        mf + (size_t)m       * D_, mf + (size_t)(m + 1) * D_,
+                        mf + (size_t)(m + 2) * D_, mf + (size_t)(m + 3) * D_,
+                        mf + (size_t)(m + 4) * D_, mf + (size_t)(m + 5) * D_,
+                        mf + (size_t)(m + 6) * D_, mf + (size_t)(m + 7) * D_,
+                        D_, d8);
+                    for (uint32_t b = 0; b < 8; ++b) push(d8[b], super_members_[m + b]);
+                }
                 for (; m + 4 <= hi; m += 4) {
                     float d4[4];
                     l2_sq_f32_fp16_4x(x, mf + (size_t)m * D_,       mf + (size_t)(m + 1) * D_,
@@ -417,13 +894,22 @@ public:
             }
         } else {
             uint32_t k = 0;
-            // 4-way batch: amortise query loads across 4 fp16 centroids per call.
-            for (; k + 4 <= K_; k += 4) {
-                for (int pf = 0; pf < 4; ++pf) {
-                    uint32_t nxt = k + 4 + (uint32_t)pf + PFAH;
+            for (; k + 8 <= K_; k += 8) {
+                for (int pf = 0; pf < 8; ++pf) {
+                    uint32_t nxt = k + 8 + (uint32_t)pf + PFAH;
                     if (nxt < K_)
                         __builtin_prefetch(cp + (size_t)nxt * D_, 0, 1);
                 }
+                float d8[8];
+                l2_sq_f32_fp16_8x(x,
+                    cp + (size_t)k       * D_, cp + (size_t)(k + 1) * D_,
+                    cp + (size_t)(k + 2) * D_, cp + (size_t)(k + 3) * D_,
+                    cp + (size_t)(k + 4) * D_, cp + (size_t)(k + 5) * D_,
+                    cp + (size_t)(k + 6) * D_, cp + (size_t)(k + 7) * D_,
+                    D_, d8);
+                for (int b = 0; b < 8; ++b) push(d8[b], k + (uint32_t)b);
+            }
+            for (; k + 4 <= K_; k += 4) {
                 float d4[4];
                 l2_sq_f32_fp16_4x(x,
                     cp + (size_t)k * D_,
@@ -433,19 +919,15 @@ public:
                     D_, d4);
                 for (int b = 0; b < 4; ++b) push(d4[b], k + (uint32_t)b);
             }
-            // scalar tail
-            for (; k < K_; ++k) {
-                if (k + PFAH < K_)
-                    __builtin_prefetch(cp + (size_t)(k + PFAH) * D_, 0, 1);
+            for (; k < K_; ++k)
                 push(l2_sq_f32_fp16(x, cp + (size_t)k * D_, D_), k);
-            }
         }
 
-        std::sort_heap(heap.begin(), heap.end());
-        const int cnt = static_cast<int>(heap.size());
+        std::sort_heap(tl_heap.begin(), tl_heap.end());
+        const int cnt = static_cast<int>(tl_heap.size());
         for (int i = 0; i < cnt; ++i) {
-            out[i] = heap[i].second;
-            if (out_dists) out_dists[i] = heap[i].first;
+            out[i] = tl_heap[i].second;
+            if (out_dists) out_dists[i] = tl_heap[i].first;
         }
         return cnt;
     }
@@ -594,6 +1076,82 @@ private:
     mutable std::vector<uint16_t> members_fp16_;
     mutable std::once_flag        once_2level_;
     mutable std::once_flag        once_fp16_;
+    mutable std::once_flag        once_sq8_;
+    mutable int                   D_sq8_ = 0;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>> centroids_sq8_;
+    mutable std::vector<float>    centroids_sq8_scale_;
+    mutable std::vector<float>    centroids_sq8_isum_;
+    mutable std::vector<float>    centroids_sq8_normsq_;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>> super_sq8_;
+    mutable std::vector<float>    super_sq8_scale_;
+    mutable std::vector<float>    super_sq8_isum_;
+    mutable std::vector<float>    super_sq8_normsq_;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>> members_sq8_;
+    mutable std::vector<float>    members_sq8_scale_;
+    mutable std::vector<float>    members_sq8_isum_;
+    mutable std::vector<float>    members_sq8_normsq_;
+
+    static void quantize_sq8_rows(const float* src, uint32_t count, int D, int Ds,
+                                  std::vector<int8_t, AlignedAlloc<int8_t, 64>>& codes,
+                                  std::vector<float>& scales,
+                                  std::vector<float>& isums,
+                                  std::vector<float>& norms) {
+        codes.assign(static_cast<size_t>(count) * Ds, 0);
+        scales.assign(count, 1.0f);
+        isums.assign(count, 0.0f);
+        norms.assign(count, 0.0f);
+        for (uint32_t k = 0; k < count; ++k) {
+            const float* c = src + static_cast<size_t>(k) * D;
+            float mabs = 0.0f, n2 = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                float a = std::fabs(c[d]);
+                if (a > mabs) mabs = a;
+                n2 += c[d] * c[d];
+            }
+            const float sc  = (mabs > 1e-12f) ? (mabs / 127.0f) : 1.0f;
+            const float inv = 1.0f / sc;
+            int32_t isum = 0;
+            int8_t* dst = codes.data() + static_cast<size_t>(k) * Ds;
+            for (int d = 0; d < D; ++d) {
+                long q = std::lround(c[d] * inv);
+                int8_t qi = static_cast<int8_t>(q < -127 ? -127 : (q > 127 ? 127 : q));
+                dst[d] = qi;
+                isum += qi;
+            }
+            scales[k] = sc;
+            isums[k]  = sc * static_cast<float>(isum);
+            norms[k]  = n2;
+        }
+    }
+
+    void build_sq8_cache() const {
+        const int Ds = (D_ + 31) & ~31;
+        D_sq8_ = Ds;
+        quantize_sq8_rows(centroids_.data(), K_, D_, Ds,
+                          centroids_sq8_, centroids_sq8_scale_,
+                          centroids_sq8_isum_, centroids_sq8_normsq_);
+        if (K_ >= 1024) {
+            std::call_once(once_2level_, [this]{ build_2level(); });
+            if (S_ > 0 && super_members_.size() == K_) {
+                quantize_sq8_rows(super_centroids_.data(), S_, D_, Ds,
+                                  super_sq8_, super_sq8_scale_,
+                                  super_sq8_isum_, super_sq8_normsq_);
+                members_sq8_.assign(static_cast<size_t>(K_) * Ds, 0);
+                members_sq8_scale_.resize(K_);
+                members_sq8_isum_.resize(K_);
+                members_sq8_normsq_.resize(K_);
+                for (uint32_t p = 0; p < K_; ++p) {
+                    const uint32_t id = super_members_[p];
+                    std::memcpy(members_sq8_.data() + static_cast<size_t>(p) * Ds,
+                                centroids_sq8_.data() + static_cast<size_t>(id) * Ds,
+                                static_cast<size_t>(Ds));
+                    members_sq8_scale_[p]  = centroids_sq8_scale_[id];
+                    members_sq8_isum_[p]   = centroids_sq8_isum_[id];
+                    members_sq8_normsq_[p] = centroids_sq8_normsq_[id];
+                }
+            }
+        }
+    }
 
     // Build the fp16 centroid cache for nearest_fp16(). Called lazily on first fp16 lookup.
     // AVX-512F: _mm512_cvtps_ph converts 16 float32→float16 per instruction (~16x speedup).

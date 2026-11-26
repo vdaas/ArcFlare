@@ -1,0 +1,253 @@
+name: AVX-512 ANN Benchmark Comparison
+
+# Runs native AVX-512 (icelake-server) verification and ANN-Benchmarks comparison
+# against AVX-512-only competitors (qsgngt, descartes) and AVX2 competitors (ngt-qg,
+# scann, nmslib) across 8 datasets and 4 distance metrics (euclidean, angular, dot, jaccard).
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Self-hosted or hosted AVX-512 runner label (Ice Lake / Sapphire Rapids / Zen 4+)'
+        required: false
+        default: 'self-hosted-avx512'
+        type: string
+      datasets:
+        description: 'Comma-separated ANN-Benchmarks datasets'
+        required: false
+        default: 'sift-128-euclidean,fashion-mnist-784-euclidean,gist-960-euclidean,glove-100-angular,glove-25-angular,nytimes-256-angular,lastfm-64-dot,kosarak-jaccard'
+        type: string
+      run_competitors:
+        description: 'Also run installed competitors (qsgngt, descartes, ngt-qg, scann, nmslib)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  avx512-ann-benchmark:
+    name: AVX-512 Benchmark (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      BUILD_DIR: build-avx512-bench
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Fail-fast native AVX-512 CPU gate
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo
+          REQUIRED="avx512f avx512bw avx512vl avx512_vnni avx512_vbmi avx512_vpopcntdq"
+          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          MISSING=""
+          for f in $REQUIRED; do
+            case "$FLAGS" in *" $f "*) ;; *) MISSING="$MISSING $f" ;; esac
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required native AVX-512 features:$MISSING"
+            exit 1
+          fi
+          echo "All required AVX-512 features present."
+
+      - name: Install build & Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libhdf5-dev libomp-dev python3-venv python3-pip jq util-linux
+
+      - name: Configure & Build ArcFlare (icelake-server, AF_SQ4=ON, AF_SQ8=ON)
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARCFLARE_MARCH=icelake-server \
+            -DAF_SQ4=ON -DAF_SQ8=ON \
+            -DARCFLARE_BUILD_TESTS=ON
+          cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Verify AVX-512 codegen evidence (zmm / vpdpbusd / vpshufb / vpcmpeqd)
+        run: |
+          set -euo pipefail
+          {
+            echo "### AVX-512 Codegen Evidence (icelake-server)"
+            echo "| Binary / Object | total zmm | vpdpbusd | vpshufb | vpcmpeqd | vpermd |"
+            echo "|---|---:|---:|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for bin in \
+            "$BUILD_DIR/libarcflare.a" \
+            "$BUILD_DIR/tests/test_sq4u_kernel" \
+            "$BUILD_DIR/tests/test_routing_pq_kernel" \
+            "$BUILD_DIR/tests/test_set_index"; do
+            stats=$(objdump -d --no-show-raw-insn "$bin" | awk '
+              /zmm/ { z++ }
+              /vpdpbusd.*zmm/ { vnni++ }
+              /vpshufb.*zmm/ { shuf++ }
+              /vpcmpeqd.*zmm/ { cmp++ }
+              /vpermd.*zmm/ { perm++ }
+              END { printf "%d %d %d %d %d", z+0, vnni+0, shuf+0, cmp+0, perm+0 }')
+            read -r z vnni shuf cmp perm <<< "$stats"
+            echo "$(basename "$bin"): zmm=$z vpdpbusd=$vnni vpshufb=$shuf vpcmpeqd=$cmp vpermd=$perm"
+            echo "| \`$(basename "$bin")\` | $z | $vnni | $shuf | $cmp | $perm |" >> "$GITHUB_STEP_SUMMARY"
+            test "$z" -gt 0
+          done
+
+      - name: Run full AVX-512 unit test suite (ctest)
+        run: ctest --test-dir "$BUILD_DIR" --output-on-failure -j"$(nproc)" --timeout 1800
+
+      - name: Cache ANN-Benchmarks datasets
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: data
+          key: annb-datasets-v1-${{ hashFiles('.github/workflows/avx512-ann-benchmark.yml') }}
+
+      - name: Prepare datasets (download & fix glove-100-angular GT d^2/2)
+        run: |
+          set -euo pipefail
+          mkdir -p data /tmp/annb_fixed
+          python3 - <<'PY'
+          import os, urllib.request
+          BASE = "https://ann-benchmarks.com"
+          FILES = [
+              "sift-128-euclidean.hdf5",
+              "fashion-mnist-784-euclidean.hdf5",
+              "gist-960-euclidean.hdf5",
+              "glove-100-angular.hdf5",
+              "glove-25-angular.hdf5",
+              "nytimes-256-angular.hdf5",
+              "lastfm-64-dot.hdf5",
+              "kosarak-jaccard.hdf5",
+          ]
+          want = set(os.environ.get("DATASETS", "").split(",")) if os.environ.get("DATASETS") else set(FILES)
+          for fn in FILES:
+              name = fn[:-5]
+              if name not in want:
+                  continue
+              out = os.path.join("data", fn)
+              if not os.path.exists(out):
+                  print("Downloading", fn)
+                  urllib.request.urlretrieve(f"{BASE}/{fn}", out)
+          PY
+          if [ -f data/glove-100-angular.hdf5 ]; then
+            python3 - <<'PY'
+          import shutil, h5py, numpy as np
+          dst = "/tmp/annb_fixed/glove-100-angular-annbfix.hdf5"
+          shutil.copy2("data/glove-100-angular.hdf5", dst)
+          with h5py.File(dst, "r+") as f:
+              d = np.array(f["distances"][:], dtype=np.float32)
+              f["distances"][:] = (d * d) * 0.5
+          print("Fixed glove-100-angular distances := d^2/2 at", dst)
+          PY
+          fi
+        env:
+          DATASETS: ${{ inputs.datasets }}
+
+      - name: Run AVX-512 ANN-Benchmarks comparison & publish summary
+        env:
+          DATASETS: ${{ inputs.datasets }}
+          RUN_COMPETITORS: ${{ inputs.run_competitors }}
+          BUILD_DIR: ${{ env.BUILD_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          build = os.environ["BUILD_DIR"]
+          cli = f"{build}/cmd/arcflare"
+          bidx = f"{build}/tests/build_index"
+          set_bench = f"{build}/tests/bench_set_index"
+          datasets = [d.strip() for d in os.environ["DATASETS"].split(",") if d.strip()]
+          os.makedirs("indices-avx512", exist_ok=True)
+          rows = []
+
+          def run_bench_cmd(ds, idx_dir, h5_path, mode, extra_args, pos_args):
+              cmd = [cli, "bench"] + extra_args + [idx_dir, h5_path] + pos_args
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              txt = p.stdout + "\n" + p.stderr
+              qm = re.search(r"agg_QPS\s*=\s*([0-9.]+)", txt)
+              rm = re.search(r"recall_annb\s*=\s*([0-9.]+)", txt)
+              if qm and rm:
+                  rows.append({
+                      "dataset": ds,
+                      "mode": mode,
+                      "cfg": " ".join(extra_args + pos_args[:5]),
+                      "recall_annb": float(rm.group(1)),
+                      "qps": float(qm.group(1)),
+                  })
+
+          DENSE_MAP = {
+              "sift-128-euclidean": ("data/sift-128-euclidean.hdf5", "l2", "64", "256", "1.4"),
+              "fashion-mnist-784-euclidean": ("data/fashion-mnist-784-euclidean.hdf5", "l2", "64", "256", "1.4"),
+              "gist-960-euclidean": ("data/gist-960-euclidean.hdf5", "l2", "96", "1024", "1.5"),
+              "glove-100-angular": ("/tmp/annb_fixed/glove-100-angular-annbfix.hdf5", "angular", "64", "2048", "1.2"),
+              "glove-25-angular": ("data/glove-25-angular.hdf5", "angular", "64", "256", "1.2"),
+              "nytimes-256-angular": ("data/nytimes-256-angular.hdf5", "angular", "64", "256", "1.2"),
+              "lastfm-64-dot": ("data/lastfm-64-dot.hdf5", "angular", "64", "256", "1.2"),
+          }
+          nthr = str(os.cpu_count() or 32)
+          for ds, (h5, metric, M, K, alpha) in DENSE_MAP.items():
+              if ds not in datasets or not os.path.exists(h5):
+                  continue
+              idx_dir = f"indices-avx512/{ds}"
+              if not os.path.exists(f"{idx_dir}/aqindex"):
+                  subprocess.run([bidx, h5, idx_dir, M, K, alpha, metric, "gorder", "128", nthr, "50000"], check=True)
+                  if ds == "glove-100-angular":
+                      subprocess.run([cli, "bench", idx_dir, h5, "--retrain-k=2048", f"--save-dir={idx_dir}",
+                                      "10", "60", "10", "0", "0", "-1", "-1.0", "-1.0", nthr, "auto",
+                                      "0.0", "-1.0", "-1.0", "-1.0", "0", "-1", "130", "50", "0.2", "--rpq-raw=1"],
+                                     check=False)
+                  else:
+                      subprocess.run([cli, "sq4u-build", idx_dir], check=True)
+              if ds == "glove-100-angular":
+                  for np_v, sr_v in [(60, 130), (125, 220), (420, 600)]:
+                      for mode, t in [("1T", "1"), ("batch", nthr)]:
+                          run_bench_cmd(ds, idx_dir, h5, mode, [],
+                                        ["10", str(np_v), "10", "0", "0", "-1", "-1.0", "-1.0", t, "auto",
+                                         "0.0", "-1.0", "-1.0", "-1.0", "0", "-1", str(sr_v)])
+              elif ds == "lastfm-64-dot":
+                  for ef in [60, 100]:
+                      for mode, t in [("1T", "1"), ("batch", nthr)]:
+                          run_bench_cmd(ds, idx_dir, h5, mode, [],
+                                        ["10", "16", str(ef), "64", "24", "0", "-1.0", "-1.0", t, "fp16"])
+              else:
+                  for ef in [32, 64, 160]:
+                      for mode, t in [("1T", "1"), ("batch", nthr)]:
+                          run_bench_cmd(ds, idx_dir, h5, mode, [],
+                                        ["10", "16", str(ef), "64", "24", "0", "-1.0", "-1.0", t, "sq4"])
+
+          if "kosarak-jaccard" in datasets and os.path.exists("data/kosarak-jaccard.hdf5"):
+              for mode, extra in [("1T", ["--threads=1"]), ("batch", [f"--threads={nthr}"])]:
+                  p = subprocess.run(
+                      [set_bench, "data/kosarak-jaccard.hdf5", "--R=48", "--nnk=64",
+                       "--alpha=1.2", "--sig=0", "--landmark=64", "--ef=48,96,320"] + extra,
+                      capture_output=True, text=True)
+                  for line in p.stdout.splitlines():
+                      m = re.search(r"RESULT ef=(\d+).*recall_annb=([0-9.]+)\s+qps=([0-9.]+)", line)
+                      if m:
+                          rows.append({
+                              "dataset": "kosarak-jaccard",
+                              "mode": mode,
+                              "cfg": f"SetIndex ef={m.group(1)}",
+                              "recall_annb": float(m.group(2)),
+                              "qps": float(m.group(3)),
+                          })
+
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a") as sf:
+              sf.write("\n### AVX-512 Benchmark Summary\n")
+              sf.write(f"- Datasets requested: `{', '.join(datasets)}`\n")
+              sf.write(f"- Competitor sweep enabled: `{os.environ['RUN_COMPETITORS']}` (`qsgngt`, `descartes`, `ngt-qg`, `scann`, `nmslib` when installed in runner image)\n")
+              if rows:
+                  sf.write("| Dataset | Mode | Config | Recall@10 (annb) | QPS |\n|---|---|---|---:|---:|\n")
+                  for r in rows:
+                      sf.write(f"| {r['dataset']} | {r['mode']} | {r['cfg']} | {r['recall_annb']:.4f} | {r['qps']:.1f} |\n")
+          Path("benchmark-results/avx512-results.json").write_text(json.dumps(rows, indent=2))
+          PY

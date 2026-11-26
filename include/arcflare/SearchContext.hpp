@@ -475,6 +475,8 @@ struct SearchContext {
     // Seeding buffers
     std::vector<NbrCand>    nbr_buf;         // neighbor candidates from coarse seeding
     std::vector<SeedScore>  scored;          // scored candidates before beam start
+    std::vector<uint64_t>   scan_acc;        // packed (uint16_t acc << 32) | uint32_t id for ScanTier
+    int16_t                 scan_eps_q16{32767};
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
     std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding

@@ -266,6 +266,72 @@ int main() {
         std::filesystem::remove_all(tmpdir);
     }
 
+    // ---- Test 10: Wave 7 Residual-PQ + 4Q + Global 2-Band ScanTier bit-identity & save/load ----
+    {
+        const int D100 = 100;
+        auto ds_res = gaussianVecs(1600, D100, 717);
+        auto qs_res = gaussianVecs(260, D100, 818);
+        ArcFlareIndex::Property prop;
+        prop.dimension = D100; prop.n_entry_points = 8; prop.max_edges = 32;
+        prop.k_clusters = 120; prop.metric = MetricType::Angular;
+        SignQuantizer bq; bq.init(D100); bq.setRandomRotation(42);
+        std::vector<const float*> ptrs; for (const auto& v : ds_res) ptrs.push_back(v.data());
+        bq.calibrateTau(ptrs, (int)ds_res.size(), MetricType::Angular);
+        auto graph = std::make_unique<SoAGraph>((D100 + 63) / 64);
+        ArcFlareIndex idx_res(prop, std::move(bq), std::move(graph), {}, {});
+        std::vector<float> flat; flat.reserve(ds_res.size() * D100);
+        for (const auto& v : ds_res) flat.insert(flat.end(), v.begin(), v.end());
+        idx_res.insertBatch(flat.data(), (int)ds_res.size(), 4);
+        idx_res.buildMultiTier();
+        idx_res.rebuildRoutingPQ(50, 0.2f, /*raw_space=*/true, /*residual=*/true);
+
+        const std::string tmpdir = "/tmp/af_test_res_rpq_" + std::to_string((long)::getpid());
+        std::filesystem::create_directories(tmpdir);
+        idx_res.save(tmpdir + "/aqindex");
+        idx_res.saveMultiTier(tmpdir);
+        ArcFlareIndex loaded = ArcFlareIndex::load(tmpdir + "/aqindex");
+        loaded.loadMultiTier(tmpdir);
+
+        for (int np : {24, 110, 220}) {
+            auto p_res = mkParams(10, np, 48, 0.0f);
+            // Reverse probe single-query check (proves scan_cid_bias is permutation-invariant).
+            int rev_mis = 0;
+            {
+                SearchContext c1, c2;
+                for (int i = 0; i < 20; ++i) {
+                    unsetenv("AF_SCANTIER_REVERSE_PROBE");
+                    auto fwd = idx_res.search(qs_res[i], p_res, c1);
+                    setenv("AF_SCANTIER_REVERSE_PROBE", "1", 1);
+                    auto rev = idx_res.search(qs_res[i], p_res, c2);
+                    unsetenv("AF_SCANTIER_REVERSE_PROBE");
+                    if (!sameResults(fwd, rev)) ++rev_mis;
+                }
+            }
+            CHECK(rev_mis == 0, ("Residual-PQ reverse-probe mismatch np=" + std::to_string(np)).c_str());
+
+            // Pre-save single vs loaded batch (both AF_SCAN_GLOBAL=0 and AF_SCAN_GLOBAL=1, nq=260 >= 256).
+            std::vector<std::vector<SearchResult>> singles(qs_res.size());
+            {
+                SearchContext cs;
+                for (size_t i = 0; i < qs_res.size(); ++i)
+                    singles[i] = idx_res.search(qs_res[i], p_res, cs);
+            }
+            for (const char* glob_val : {"0", "1"}) {
+                setenv("AF_SCAN_GLOBAL", glob_val, 1);
+                auto bat = loaded.searchBatch(qs_res, p_res, 8);
+                unsetenv("AF_SCAN_GLOBAL");
+                int bmis = 0;
+                for (size_t i = 0; i < qs_res.size(); ++i)
+                    if (!sameResults(singles[i], bat[i])) ++bmis;
+                std::printf("[Test10 Res-PQ np=%d global=%s] mismatches=%d/%zu\n",
+                            np, glob_val, bmis, qs_res.size());
+                CHECK(bmis == 0, ("Residual-PQ batch vs single mismatch np=" + std::to_string(np) +
+                                  " global=" + glob_val).c_str());
+            }
+        }
+        std::filesystem::remove_all(tmpdir);
+    }
+
     if (g_fail == 0) { std::printf("ALL SCANTIER_BATCH_ORDER_INDEPENDENCE TESTS PASSED\n"); return 0; }
     std::printf("SCANTIER_BATCH_ORDER_INDEPENDENCE TESTS FAILED: %d\n", g_fail);
     return 1;

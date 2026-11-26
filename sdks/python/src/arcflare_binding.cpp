@@ -162,10 +162,11 @@ public:
 
     void rebuild_routing_pq(int routing_pq_m,
                             float avq_threshold = std::numeric_limits<float>::quiet_NaN(),
-                            bool raw_space = false)
+                            bool raw_space = false,
+                            bool residual = false)
     {
         if (!index_) throw std::runtime_error("index not loaded");
-        index_->rebuildRoutingPQ(routing_pq_m, avq_threshold, raw_space);
+        index_->rebuildRoutingPQ(routing_pq_m, avq_threshold, raw_space, residual);
     }
 
     void build_sq4_only()
@@ -656,7 +657,8 @@ NB_MODULE(arcflare_ext, m) {
         .def("rebuild_routing_pq", &PyArcFlare::rebuild_routing_pq,
              nb::arg("routing_pq_m") = 0,
              nb::arg("avq_threshold") = std::numeric_limits<float>::quiet_NaN(),
-             nb::arg("raw_space") = false)
+             nb::arg("raw_space") = false,
+             nb::arg("residual") = false)
         .def("build_sq4_only", &PyArcFlare::build_sq4_only)
         .def("build_sq4u", &PyArcFlare::build_sq4u)
         .def("enable_soar_secondary", &PyArcFlare::enable_soar_secondary,

@@ -465,7 +465,14 @@ int main() {
         auto valid32_of = [](int cnt) -> uint32_t {
             return (cnt >= 32) ? 0xFFFFFFFFu : ((1u << cnt) - 1u);
         };
-        for (int max_q : {63, 31, 15}) {
+        for (int max_q : {255, 127, 63, 31, 15}) {
+            auto run_dispatch = [&](int mq, auto fn) {
+                if      (mq == 15)  fn(std::integral_constant<int, 16>{});
+                else if (mq == 31)  fn(std::integral_constant<int, 8>{});
+                else if (mq == 63)  fn(std::integral_constant<int, 4>{});
+                else if (mq == 127) fn(std::integral_constant<int, 2>{});
+                else                fn(std::integral_constant<int, 1>{});
+            };
             for (int M : {1, 2, 13, 33, 50, 64, 128}) {
                 for (int trial = 0; trial < 20; ++trial) {
                     std::vector<float> ip0((size_t)M * 16), ip1((size_t)M * 16);
@@ -498,18 +505,12 @@ int main() {
                             uint32_t r1 = gpq4_scan_block32_q_scalar(b1.data(), lut, eq16, valid32_of(n1), sc1);
                             const __m256i veps = _mm256_set1_epi16(eq16);
                             __m256i g0_lo, g0_hi, g1_lo, g1_hi, d0_lo, d0_hi;
-                            uint32_t m1b = (max_q == 63)
-                                ? gpq4_scan_block32_q<4>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi)
-                                : ((max_q == 31)
-                                    ? gpq4_scan_block32_q<8>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi)
-                                    : gpq4_scan_block32_q<16>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi));
-                            uint32_t m2_0 = 0, m2_1 = 0;
-                            if (max_q == 63)
-                                gpq4_scan_2block32_q<4>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
-                            else if (max_q == 31)
-                                gpq4_scan_2block32_q<8>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
-                            else
-                                gpq4_scan_2block32_q<16>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            uint32_t m1b = 0, m2_0 = 0, m2_1 = 0;
+                            run_dispatch(max_q, [&](auto qtag) {
+                                constexpr int QC = decltype(qtag)::value;
+                                m1b = gpq4_scan_block32_q<QC>(b0.data(), lut, veps, valid32_of(n0), d0_lo, d0_hi);
+                                gpq4_scan_2block32_q<QC>(b0.data(), b1.data(), lut, eq16, valid32_of(n0), valid32_of(n1), m2_0, m2_1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            });
 
                             if (m1b != r0 || m2_0 != r0 || m2_1 != r1) {
                                 if (fails < 10) printf("1PASS Q%d MASK MISMATCH M=%d eq=%d m1=%08x r0=%08x m2=(%08x,%08x) exp1=%08x\n",
@@ -521,21 +522,26 @@ int main() {
                             _mm256_store_si256(reinterpret_cast<__m256i*>(ga0 + 16), g0_hi);
                             _mm256_store_si256(reinterpret_cast<__m256i*>(ga1),      g1_lo);
                             _mm256_store_si256(reinterpret_cast<__m256i*>(ga1 + 16), g1_hi);
-                            for (int n = 0; n < n0; ++n)
+                            if (m1b) {
+                                alignas(32) uint16_t da0[32];
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(da0),      d0_lo);
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(da0 + 16), d0_hi);
+                                for (int n = 0; n < n0; ++n)
+                                    if (da0[n] != sc0[n]) { if (fails < 10) printf("1PASS1 ACC MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, da0[n], sc0[n]); ++fails; }
+                            }
+                            if (m2_0) for (int n = 0; n < n0; ++n)
                                 if (ga0[n] != sc0[n]) { if (fails < 10) printf("1PASS ACC0 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga0[n], sc0[n]); ++fails; }
-                            for (int n = 0; n < n1; ++n)
+                            if (m2_1) for (int n = 0; n < n1; ++n)
                                 if (ga1[n] != sc1[n]) { if (fails < 10) printf("1PASS ACC1 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga1[n], sc1[n]); ++fails; }
 
                             // 2-query shared-block equivalence against two independent scalar calls.
                             const int16_t eq1_16 = (eq16 >= 10) ? static_cast<int16_t>(eq16 / 2) : eq16;
                             uint32_t rq1 = gpq4_scan_block32_q_scalar(b0.data(), lut1, eq1_16, valid32_of(n0), sc0_q1);
                             uint32_t s2q0 = 0, s2q1 = 0;
-                            if (max_q == 63)
-                                gpq4_scan_block32_2q<4>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
-                            else if (max_q == 31)
-                                gpq4_scan_block32_2q<8>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
-                            else
-                                gpq4_scan_block32_2q<16>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            run_dispatch(max_q, [&](auto qtag) {
+                                constexpr int QC = decltype(qtag)::value;
+                                gpq4_scan_block32_2q<QC>(b0.data(), lut, lut1, eq16, eq1_16, valid32_of(n0), s2q0, s2q1, g0_lo, g0_hi, g1_lo, g1_hi);
+                            });
                             if (s2q0 != r0 || s2q1 != rq1) {
                                 if (fails < 10) printf("2Q Q%d MASK MISMATCH M=%d s0=%08x/%08x s1=%08x/%08x\n", max_q, M, s2q0, r0, s2q1, rq1);
                                 ++fails;
@@ -544,14 +550,153 @@ int main() {
                             _mm256_store_si256(reinterpret_cast<__m256i*>(ga0 + 16), g0_hi);
                             _mm256_store_si256(reinterpret_cast<__m256i*>(ga1),      g1_lo);
                             _mm256_store_si256(reinterpret_cast<__m256i*>(ga1 + 16), g1_hi);
-                            for (int n = 0; n < n0; ++n)
-                                if (ga0[n] != sc0[n] || ga1[n] != sc0_q1[n]) {
-                                    if (fails < 10) printf("2Q ACC MISMATCH M=%d n=%d\n", M, n);
+                            if (s2q0) for (int n = 0; n < n0; ++n)
+                                if (ga0[n] != sc0[n]) {
+                                    if (fails < 10) printf("2Q ACC0 MISMATCH M=%d n=%d\n", M, n);
+                                    ++fails;
+                                }
+                            if (s2q1) for (int n = 0; n < n0; ++n)
+                                if (ga1[n] != sc0_q1[n]) {
+                                    if (fails < 10) printf("2Q ACC1 MISMATCH M=%d n=%d\n", M, n);
+                                    ++fails;
+                                }
+
+                            // 4-query shared-block equivalence against 4 independent scalar calls.
+                            std::vector<float> ip2((size_t)M * 16), ip3((size_t)M * 16);
+                            for (auto& x : ip2) x = uf(rng);
+                            for (auto& x : ip3) x = uf(rng);
+                            RoutingPQLUT lut2, lut3;
+                            gpq4_build_lut_q(ip2.data(), M, max_q, lut2);
+                            gpq4_build_lut_q(ip3.data(), M, max_q, lut3);
+                            const int16_t eq2_16 = (eq16 >= 3) ? static_cast<int16_t>((eq16 * 3) / 4) : eq16;
+                            const int16_t eq3_16 = -1;
+                            uint16_t sc0_q2[32], sc0_q3[32];
+                            uint32_t rq2 = gpq4_scan_block32_q_scalar(b0.data(), lut2, eq2_16, valid32_of(n0), sc0_q2);
+                            uint32_t rq3 = gpq4_scan_block32_q_scalar(b0.data(), lut3, eq3_16, valid32_of(n0), sc0_q3);
+                            uint32_t s4q0 = 0, s4q1 = 0, s4q2 = 0, s4q3 = 0;
+                            __m256i g2_lo, g2_hi, g3_lo, g3_hi;
+                            run_dispatch(max_q, [&](auto qtag) {
+                                constexpr int QC = decltype(qtag)::value;
+                                gpq4_scan_block32_4q<QC>(b0.data(), lut, lut1, lut2, lut3, eq16, eq1_16, eq2_16, eq3_16,
+                                                         valid32_of(n0), s4q0, s4q1, s4q2, s4q3,
+                                                         g0_lo, g0_hi, g1_lo, g1_hi, g2_lo, g2_hi, g3_lo, g3_hi);
+                            });
+                            if (s4q0 != r0 || s4q1 != rq1 || s4q2 != rq2 || s4q3 != rq3) {
+                                if (fails < 10) printf("4Q Q%d MASK MISMATCH M=%d\n", max_q, M);
+                                ++fails;
+                            }
+                            alignas(32) uint16_t ga2[32], ga3[32];
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga0),      g0_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga0 + 16), g0_hi);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga1),      g1_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga1 + 16), g1_hi);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga2),      g2_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga2 + 16), g2_hi);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga3),      g3_lo);
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(ga3 + 16), g3_hi);
+                            if (s4q0) for (int n = 0; n < n0; ++n)
+                                if (ga0[n] != sc0[n]) {
+                                    if (fails < 10) printf("4Q ACC0 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga0[n], sc0[n]);
+                                    ++fails;
+                                }
+                            if (s4q1) for (int n = 0; n < n0; ++n)
+                                if (ga1[n] != sc0_q1[n]) {
+                                    if (fails < 10) printf("4Q ACC1 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga1[n], sc0_q1[n]);
+                                    ++fails;
+                                }
+                            if (s4q2) for (int n = 0; n < n0; ++n)
+                                if (ga2[n] != sc0_q2[n]) {
+                                    if (fails < 10) printf("4Q ACC2 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga2[n], sc0_q2[n]);
+                                    ++fails;
+                                }
+                            if (s4q3) for (int n = 0; n < n0; ++n)
+                                if (ga3[n] != sc0_q3[n]) {
+                                    if (fails < 10) printf("4Q ACC3 MISMATCH M=%d n=%d got=%u exp=%u\n", M, n, ga3[n], sc0_q3[n]);
                                     ++fails;
                                 }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 4Q early-exit handoff stress test: cover 0/1/2/3/4 alive patterns across QChunk={16,8,4,2,1}
+    {
+        std::mt19937 rng4q(987654u);
+        const int max_qs[5] = {15, 31, 63, 127, 255};
+        for (int max_q : max_qs) {
+            const int M = 64;
+            std::vector<uint8_t> codes(32 * M), b32(((M + 1) / 2) * 32);
+            for (auto& c : codes) c = static_cast<uint8_t>(rng4q() & 15u);
+            gpq4_pack_block32(codes.data(), M, 32, b32.data());
+            std::uniform_real_distribution<float> uf(0.f, 1.f);
+            std::vector<float> ip0((size_t)M * 16), ip1((size_t)M * 16), ip2((size_t)M * 16), ip3((size_t)M * 16);
+            for (int i = 0; i < M * 16; ++i) {
+                ip0[i] = uf(rng4q); ip1[i] = uf(rng4q); ip2[i] = uf(rng4q); ip3[i] = uf(rng4q);
+            }
+            RoutingPQLUT l0, l1, l2, l3;
+            gpq4_build_lut_q(ip0.data(), M, max_q, l0);
+            gpq4_build_lut_q(ip1.data(), M, max_q, l1);
+            gpq4_build_lut_q(ip2.data(), M, max_q, l2);
+            gpq4_build_lut_q(ip3.data(), M, max_q, l3);
+            uint16_t sref0[32], sref1[32], sref2[32], sref3[32];
+            gpq4_batch32_i16_scalar(b32.data(), l0, sref0);
+            gpq4_batch32_i16_scalar(b32.data(), l1, sref1);
+            gpq4_batch32_i16_scalar(b32.data(), l2, sref2);
+            gpq4_batch32_i16_scalar(b32.data(), l3, sref3);
+            auto min_of = [](const uint16_t* a) {
+                uint16_t m = a[0];
+                for (int i = 1; i < 32; ++i) if (a[i] < m) m = a[i];
+                return m;
+            };
+            const uint16_t mins[4] = {min_of(sref0), min_of(sref1), min_of(sref2), min_of(sref3)};
+            auto run_dispatch = [](int mq, auto&& fn) {
+                if      (mq <= 15)  fn(std::integral_constant<int, 16>{});
+                else if (mq <= 31)  fn(std::integral_constant<int, 8>{});
+                else if (mq <= 63)  fn(std::integral_constant<int, 4>{});
+                else if (mq <= 127) fn(std::integral_constant<int, 2>{});
+                else                fn(std::integral_constant<int, 1>{});
+            };
+            for (int pat = 0; pat < 16; ++pat) {
+                const int16_t es[4] = {
+                    (pat & 1) ? static_cast<int16_t>(mins[0]) : static_cast<int16_t>(mins[0] / 3),
+                    (pat & 2) ? static_cast<int16_t>(mins[1]) : static_cast<int16_t>(mins[1] / 3),
+                    (pat & 4) ? static_cast<int16_t>(mins[2]) : static_cast<int16_t>(mins[2] / 3),
+                    (pat & 8) ? static_cast<int16_t>(mins[3]) : static_cast<int16_t>(mins[3] / 3),
+                };
+                uint16_t sc0[32], sc1[32], sc2[32], sc3[32];
+                const uint32_t r0 = gpq4_scan_block32_q_scalar(b32.data(), l0, es[0], 0xFFFFFFFFu, sc0);
+                const uint32_t r1 = gpq4_scan_block32_q_scalar(b32.data(), l1, es[1], 0xFFFFFFFFu, sc1);
+                const uint32_t r2 = gpq4_scan_block32_q_scalar(b32.data(), l2, es[2], 0xFFFFFFFFu, sc2);
+                const uint32_t r3 = gpq4_scan_block32_q_scalar(b32.data(), l3, es[3], 0xFFFFFFFFu, sc3);
+                uint32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                __m256i a0l, a0h, a1l, a1h, a2l, a2h, a3l, a3h;
+                run_dispatch(max_q, [&](auto qtag) {
+                    constexpr int QC = decltype(qtag)::value;
+                    gpq4_scan_block32_4q<QC>(b32.data(), l0, l1, l2, l3,
+                                             es[0], es[1], es[2], es[3], 0xFFFFFFFFu,
+                                             q0, q1, q2, q3,
+                                             a0l, a0h, a1l, a1h, a2l, a2h, a3l, a3h);
+                });
+                if (q0 != r0 || q1 != r1 || q2 != r2 || q3 != r3) {
+                    if (fails < 10) printf("4Q EE Q%d pat=%d MASK MISMATCH (%08x,%08x,%08x,%08x) vs (%08x,%08x,%08x,%08x)\n",
+                                           max_q, pat, q0, q1, q2, q3, r0, r1, r2, r3);
+                    ++fails;
+                }
+                alignas(32) uint16_t ga[4][32];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[0]),      a0l);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[0] + 16), a0h);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[1]),      a1l);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[1] + 16), a1h);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[2]),      a2l);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[2] + 16), a2h);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[3]),      a3l);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ga[3] + 16), a3h);
+                if (q0) for (int n = 0; n < 32; ++n) if (ga[0][n] != sc0[n]) { ++fails; break; }
+                if (q1) for (int n = 0; n < 32; ++n) if (ga[1][n] != sc1[n]) { ++fails; break; }
+                if (q2) for (int n = 0; n < 32; ++n) if (ga[2][n] != sc2[n]) { ++fails; break; }
+                if (q3) for (int n = 0; n < 32; ++n) if (ga[3][n] != sc3[n]) { ++fails; break; }
             }
         }
     }

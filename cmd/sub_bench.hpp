@@ -34,7 +34,7 @@ inline int run_bench(int argc, char** argv) {
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_retrain_k = 0, contend = 0, cli_batch = -1;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_rpq_res = 0, cli_retrain_k = 0, contend = 0, cli_batch = -1;
     std::string cli_save_dir;
     {
         bool arg_err = false;
@@ -91,6 +91,7 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--rerank-factor", cli_rerank_factor)) continue;
             else if (parse_int_flag(a, "--rerank-n", cli_rerank_n)) continue;
             else if (parse_int_flag(a, "--rpq-raw", cli_rpq_raw)) continue;
+            else if (parse_int_flag(a, "--rpq-res", cli_rpq_res)) continue;
             else if (parse_int_flag(a, "--retrain-k", cli_retrain_k)) continue;
             else if (parse_str_flag(a, "--save-dir", cli_save_dir)) continue;
             else if (parse_int_flag(a, "--contend",   contend))       continue;
@@ -193,12 +194,15 @@ inline int run_bench(int argc, char** argv) {
         fprintf(stderr, "[RetrainK] retrainKMeans(k=%d) ...\n", cli_retrain_k);
         idx.retrainKMeans(cli_retrain_k);
     }
-    if (rpq_m_retrain > 0 || cli_rpq_raw > 0) {
+    if (rpq_m_retrain > 0 || cli_rpq_raw > 0 || cli_rpq_res > 0) {
         const float avq_thr = (avq_arg > 0.0f) ? avq_arg
                                                : std::numeric_limits<float>::quiet_NaN();
-        fprintf(stderr, "[Retrain] rebuildRoutingPQ(m=%d, avq_threshold=%s%.3f, raw=%d) ...\n",
-                rpq_m_retrain, (avq_arg > 0.0f ? "T=" : "NaN "), avq_arg > 0.0f ? avq_arg : 0.0f, cli_rpq_raw != 0);
-        idx.rebuildRoutingPQ(rpq_m_retrain, avq_thr, cli_rpq_raw != 0);
+        const bool use_raw = (cli_rpq_raw != 0) || (cli_rpq_res != 0);
+        const bool use_res = (cli_rpq_res != 0);
+        fprintf(stderr, "[Retrain] rebuildRoutingPQ(m=%d, avq_threshold=%s%.3f, raw=%d, res=%d) ...\n",
+                rpq_m_retrain, (avq_arg > 0.0f ? "T=" : "NaN "), avq_arg > 0.0f ? avq_arg : 0.0f,
+                use_raw ? 1 : 0, use_res ? 1 : 0);
+        idx.rebuildRoutingPQ(rpq_m_retrain, avq_thr, use_raw, use_res);
     }
     if (enable_soar > 0) {
         fprintf(stderr, "[SOAR] enableSoarSecondary(orthogonal=%d) ...\n", enable_soar == 2);

@@ -444,7 +444,8 @@ public:
     // raw_space = true: skip SRHT/BAPQ/SAQ and encode padded raw vectors directly (D_sub = ceil(D/M)).
     void rebuildRoutingPQ(int new_routing_pq_m = 0,
                           float avq_threshold = std::numeric_limits<float>::quiet_NaN(),
-                          bool raw_space = false);
+                          bool raw_space = false,
+                          bool residual = false);
     // Re-train KMeans centroids (spherical when is_angular_) and reassign live centroid IDs.
     void retrainKMeans(int new_k_clusters);
 
@@ -503,6 +504,8 @@ private:
     // ensureClusterTables() and verified kmeans_/cluster_local_blocks_ are non-empty.
     void scanTierPrepare(const std::vector<float>& query, const SearchParameters& params,
                          SearchContext& ctx) const;
+    void scanTierPrepareNormRot(const std::vector<float>& query, SearchContext& ctx) const;
+    void scanTierPreparePostRoute(const SearchParameters& params, SearchContext& ctx) const;
 
     // Step 1 refactor: scans partition `cid`'s primary (cluster_local_blocks_[cid]) then,
     // if SOAR secondary tables exist, its secondary (cluster_secondary_local_blocks_[cid])
@@ -516,8 +519,13 @@ private:
     // per-query call order).
     void scanTierScanPartition(uint32_t cid, const SearchParameters& params,
                                SearchContext& ctx) const;
+    void scanTierScanPartitionImpl(uint32_t cid, const SearchParameters& params,
+                                   SearchContext& ctx, int pf_mode) const;
     void scanTierScanPartition2Q(uint32_t cid, const SearchParameters& params,
                                  SearchContext& ctx0, SearchContext& ctx1) const;
+    void scanTierScanPartition4Q(uint32_t cid, const SearchParameters& params,
+                                 SearchContext& ctx0, SearchContext& ctx1,
+                                 SearchContext& ctx2, SearchContext& ctx3) const;
 
     // Step 1 refactor: finalizes a query after all its partitions have been scanned via
     // scanTierScanPartition -- id-sorts survivors (F1/Step0), fp16-exact-reranks them
@@ -568,6 +576,9 @@ private:
         scan_sec_flat_blocks32_.clear();
         scan_sec_flat_off32_.clear();
         scan_sec_flat_n32_.clear();
+        sq4u_nbr_once_ = std::make_unique<std::once_flag>();
+        sq4u_nbr_blocks_.clear();
+        rpq_raw_centroids_fp16_.clear();
     }
 
     // Concurrency model:
@@ -663,7 +674,12 @@ private:
     // 0 = inherit m_pq_ (backward-compatible with indices built without this field).
     int                  routing_pq_m_ = 0;
     bool                 rpq_raw_space_ = false;
+    bool                 rpq_residual_ = false;
     int                  routing_pq_d_sub_ = 0;
+    // [K][D] cluster centroids in padded raw space (D = routingPQM * routing_pq_d_sub_)
+    // when rpq_residual_ is enabled; persisted in mt_rpq_res.bin.
+    std::vector<float>   rpq_raw_centroids_;
+    mutable std::vector<uint16_t> rpq_raw_centroids_fp16_;
     // [routing_pq_m_][16][D_sub] row-major codebook (SRHT-rotated space).
     std::vector<float>   routing_pq_codebook_;
     // [routing_pq_m_][D_sub][16] transposed for fast per-query LUT build.
@@ -776,7 +792,17 @@ private:
     std::vector<float>   sq4u_lo_;
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4u_rec_;
     const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
-    void clearSQ4U() { has_sq4u_ = false; sq4u_stride_ = 0; sq4u_step_ = 0.f; sq4u_lo_.clear(); sq4u_rec_.clear(); }
+    void clearSQ4U() {
+        has_sq4u_ = false; sq4u_stride_ = 0; sq4u_step_ = 0.f;
+        sq4u_lo_.clear(); sq4u_rec_.clear();
+        sq4u_nbr_once_ = std::make_unique<std::once_flag>();
+        sq4u_nbr_blocks_.clear();
+        rpq_raw_centroids_fp16_.clear();
+    }
+    // Part 7C-1: co-located SQ4U neighbor blocks [edge_total * sq4u_stride_] for L1/L2 sequential beam scan.
+    void ensureSq4uNbrBlocks() const;
+    mutable std::unique_ptr<std::once_flag>                  sq4u_nbr_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  sq4u_nbr_blocks_;
     float sq4uDist1(uint32_t id, const int8_t* qperm, int32_t qq2) const {
         return sq4u::dist_from_S(sq4u::S_kernel(sq4uAt(id), qperm, sq4u_stride_), qq2, sq4u_step_);
     }

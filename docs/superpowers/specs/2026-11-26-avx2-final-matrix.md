@@ -6,6 +6,8 @@
 - **Metric Integrity:** `recall_annb` = ANN-Benchmarks epsilon recall@10 (`<= d_k + 1e-3`); `glove-100-angular` uses `/tmp/annb_fixed/glove-100-angular-annbfix.hdf5` (`1 - cos`).
 - **Competitor ISA Caveat:** `qsgngt` (`exit 132 SIGILL` on Zen 2) and `descartes(01AI)` (`4,637 zmm`) are AVX-512-only and deferred to Wave 6 GitHub Actions AVX-512 CI (`avx512-ann-benchmark.yml`). Local benchmarks compare against same-machine AVX2 competitors (`NGT-QG 2.8.3`, `SCaNN 1.4.2`, `nmslib`, `pynndescent`).
 
+> **Superseded on `glove-25-angular` and `glove-100-angular` by [2026-11-27-wave10-72of72-final.md](2026-11-27-wave10-72of72-final.md) — **72 / 72 cells #1** achieved.**
+
 ## Regression & Correctness Gates (DoD-2 & DoD-4)
 
 - **DoD-2 Unit Tests (`build-avx2`, `AF_SQ4=ON AF_SQ8=ON`):** **44 / 44 PASSED** (`test_qcb_regression` golden regenerated after intentional Wave 1-3 `KMeansCentering::train()` fp16 Lloyd + `ScanTier` 6-bit FastScan + `T-m13-dup` dedup changes; verified deterministic across 2 runs).

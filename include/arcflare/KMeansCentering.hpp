@@ -50,7 +50,8 @@ public:
     // Lloyd's algorithm: random init (uniform sample), then iterate assign/update until
     // convergence or max_iter. Sub-samples max_train_pts points when N is large to keep
     // training time bounded; Fisher–Yates shuffle for unbiased selection.
-    void train(const float* data, size_t N, size_t max_train_pts = 262144, int max_iter = 25, bool spherical = false) {
+    void train(const float* data, size_t N, size_t max_train_pts = 262144, int max_iter = 25,
+               bool spherical = false, float balance_alpha = 0.0f) {
         size_t n = std::min(N, max_train_pts);
         std::vector<size_t> idx(N);
         std::iota(idx.begin(), idx.end(), 0);
@@ -74,7 +75,8 @@ public:
         std::vector<float>    new_centroids((size_t)K_ * D_);
         std::vector<uint32_t> counts(K_);
         std::vector<uint16_t> cent_fp16((size_t)K_ * D_);
-        auto nearest_fp16_local = [&](const float* x, const uint16_t* cp) -> uint32_t {
+        std::vector<float>    bal_pen((balance_alpha > 0.0f) ? K_ : 0, 0.0f);
+        auto nearest_fp16_local = [&](const float* x, const uint16_t* cp, const float* pen) -> uint32_t {
             float best_sq = std::numeric_limits<float>::max();
             uint32_t best = 0;
             uint32_t k = 0;
@@ -88,11 +90,19 @@ public:
                     cp + static_cast<size_t>(k)     * D_, cp + static_cast<size_t>(k + 1) * D_,
                     cp + static_cast<size_t>(k + 2) * D_, cp + static_cast<size_t>(k + 3) * D_,
                     D_, d4);
-                for (int b = 0; b < 4; ++b)
-                    if (d4[b] < best_sq) { best_sq = d4[b]; best = k + static_cast<uint32_t>(b); }
+                if (pen) {
+                    for (int b = 0; b < 4; ++b) {
+                        const float d = d4[b] + pen[k + static_cast<uint32_t>(b)];
+                        if (d < best_sq) { best_sq = d; best = k + static_cast<uint32_t>(b); }
+                    }
+                } else {
+                    for (int b = 0; b < 4; ++b)
+                        if (d4[b] < best_sq) { best_sq = d4[b]; best = k + static_cast<uint32_t>(b); }
+                }
             }
             for (; k < K_; ++k) {
                 float d = l2_sq_f32_fp16(x, cp + static_cast<size_t>(k) * D_, D_);
+                if (pen) d += pen[k];
                 if (d < best_sq) { best_sq = d; best = k; }
             }
             return best;
@@ -102,10 +112,18 @@ public:
             const size_t ctot = static_cast<size_t>(K_) * D_;
             for (size_t i = 0; i < ctot; ++i) cent_fp16[i] = float_to_fp16(centroids_[i]);
 
+            const float* pen_ptr = nullptr;
+            if (balance_alpha > 0.0f && iter >= 1) {
+                const float avg_cnt = static_cast<float>(n) / static_cast<float>(K_);
+                for (uint32_t k = 0; k < K_; ++k)
+                    bal_pen[k] = balance_alpha * (static_cast<float>(counts[k]) / avg_cnt - 1.0f);
+                pen_ptr = bal_pen.data();
+            }
+
             int any_changed = 0;
 #pragma omp parallel for schedule(static) reduction(|:any_changed)
             for (size_t i = 0; i < n; ++i) {
-                uint32_t best = nearest_fp16_local(data + idx[i] * D_, cent_fp16.data());
+                uint32_t best = nearest_fp16_local(data + idx[i] * D_, cent_fp16.data(), pen_ptr);
                 if (best != assignments[i]) { assignments[i] = best; any_changed = 1; }
             }
             if (!any_changed && iter > 0) break;
@@ -423,8 +441,8 @@ public:
         return best;
     }
 
-    static uint8_t* quantize_query_u8(const float* __restrict x, int D, int Ds,
-                                      float& q_step, float& q_min) {
+    static void quantize_query_u8_to(const float* __restrict x, int D, int Ds,
+                                    float& q_step, float& q_min, uint8_t* __restrict u_q) {
         float qmin = x[0], qmax = x[0];
         for (int d = 1; d < D; ++d) {
             if (x[d] < qmin) qmin = x[d];
@@ -433,15 +451,19 @@ public:
         q_min = qmin;
         q_step = (qmax - qmin > 1e-12f) ? ((qmax - qmin) / 127.0f) : 1.0f;
         const float q_inv = 1.0f / q_step;
-        static thread_local std::vector<uint8_t> tl_uq;
-        if ((int)tl_uq.size() < Ds) tl_uq.resize(static_cast<size_t>(Ds), 0);
-        uint8_t* u_q = tl_uq.data();
         for (int d = 0; d < D; ++d) {
             int v = static_cast<int>((x[d] - qmin) * q_inv + 0.5f);
             u_q[d] = static_cast<uint8_t>(v < 0 ? 0 : (v > 127 ? 127 : v));
         }
         for (int d = D; d < Ds; ++d) u_q[d] = 0;
-        return u_q;
+    }
+
+    static uint8_t* quantize_query_u8(const float* __restrict x, int D, int Ds,
+                                      float& q_step, float& q_min) {
+        static thread_local std::vector<uint8_t> tl_uq;
+        if ((int)tl_uq.size() < Ds) tl_uq.resize(static_cast<size_t>(Ds), 0);
+        quantize_query_u8_to(x, D, Ds, q_step, q_min, tl_uq.data());
+        return tl_uq.data();
     }
 
     // 4-way AVX-512VNNI / AVX2 SQ8 block scorer: computes L2^2 or -IP across `cnt` contiguous int8 rows.
@@ -666,6 +688,216 @@ public:
         const int s_k = std::min(n, 32);
         std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
         for (int i = 0; i < n; ++i) out[i] = tl_scores[static_cast<size_t>(i)].second;
+        return n;
+    }
+
+    // 4-query shared-centroid SQ8 block scorer: loads each centroid row once for 4 queries.
+    void score_sq8_block_4q(const uint8_t* const u_q[4],
+                            const float q_step[4], const float q_min[4], bool is_ip,
+                            const int8_t* __restrict cbase, const float* __restrict csc,
+                            const float* __restrict cisum, const float* __restrict cnorm,
+                            uint32_t cnt, float* const out_d[4]) const {
+        const int Ds = D_sq8_;
+        uint32_t k = 0;
+#if (defined(__AVX512VNNI__) && defined(__AVX512BW__)) || defined(__AVX2__)
+        const __m128 vqstep4 = _mm_loadu_ps(q_step);
+        const __m128 vqmin4  = _mm_loadu_ps(q_min);
+        const __m128 vm2     = _mm_set1_ps(-2.0f);
+        auto store_row = [&](uint32_t kk, __m128i dot4) __attribute__((always_inline)) {
+            const __m128 f4   = _mm_cvtepi32_ps(dot4);
+            const __m128 ip4  = _mm_fmadd_ps(_mm_mul_ps(vqstep4, _mm_set1_ps(csc[kk])), f4,
+                                             _mm_mul_ps(vqmin4,  _mm_set1_ps(cisum[kk])));
+            const __m128 d4   = is_ip ? _mm_sub_ps(_mm_setzero_ps(), ip4)
+                                      : _mm_fmadd_ps(vm2, ip4, _mm_set1_ps(cnorm[kk]));
+            alignas(16) float tmp[4];
+            _mm_store_ps(tmp, d4);
+            out_d[0][kk] = tmp[0];
+            out_d[1][kk] = tmp[1];
+            out_d[2][kk] = tmp[2];
+            out_d[3][kk] = tmp[3];
+        };
+#endif
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        const __m256i ones = _mm256_set1_epi16(1);
+        auto fold512 = [](__m512i v) __attribute__((always_inline)) -> __m256i {
+            return _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+        };
+        auto hsum4_256 = [](__m256i x0, __m256i x1, __m256i x2, __m256i x3) __attribute__((always_inline)) -> __m128i {
+            __m256i s01   = _mm256_hadd_epi32(x0, x1);
+            __m256i s23   = _mm256_hadd_epi32(x2, x3);
+            __m256i s0123 = _mm256_hadd_epi32(s01, s23);
+            return _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
+        };
+        for (; k + 2 <= cnt; k += 2) {
+            if (k + 12 < cnt) {
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 10) * Ds, 0, 1);
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 11) * Ds, 0, 1);
+            }
+            const int8_t* p0 = cbase + static_cast<size_t>(k)     * Ds;
+            const int8_t* p1 = cbase + static_cast<size_t>(k + 1) * Ds;
+            __m512i z00 = _mm512_setzero_si512(), z01 = _mm512_setzero_si512(),
+                    z02 = _mm512_setzero_si512(), z03 = _mm512_setzero_si512();
+            __m512i z10 = _mm512_setzero_si512(), z11 = _mm512_setzero_si512(),
+                    z12 = _mm512_setzero_si512(), z13 = _mm512_setzero_si512();
+            int d = 0;
+            for (; d + 64 <= Ds; d += 64) {
+                const __m512i c0 = _mm512_loadu_si512(reinterpret_cast<const void*>(p0 + d));
+                const __m512i c1 = _mm512_loadu_si512(reinterpret_cast<const void*>(p1 + d));
+                const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[0] + d));
+                z00 = _mm512_dpbusd_epi32(z00, q0, c0); z10 = _mm512_dpbusd_epi32(z10, q0, c1);
+                const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[1] + d));
+                z01 = _mm512_dpbusd_epi32(z01, q1, c0); z11 = _mm512_dpbusd_epi32(z11, q1, c1);
+                const __m512i q2 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[2] + d));
+                z02 = _mm512_dpbusd_epi32(z02, q2, c0); z12 = _mm512_dpbusd_epi32(z12, q2, c1);
+                const __m512i q3 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[3] + d));
+                z03 = _mm512_dpbusd_epi32(z03, q3, c0); z13 = _mm512_dpbusd_epi32(z13, q3, c1);
+            }
+            __m256i a00 = fold512(z00), a01 = fold512(z01), a02 = fold512(z02), a03 = fold512(z03);
+            __m256i a10 = fold512(z10), a11 = fold512(z11), a12 = fold512(z12), a13 = fold512(z13);
+            if (d + 32 <= Ds) {
+                const __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + d));
+                const __m256i c1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + d));
+                auto tail32 = [&](const uint8_t* uq, __m256i& x0, __m256i& x1) {
+                    const __m256i qu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + d));
+                    x0 = _mm256_add_epi32(x0, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, c0), ones));
+                    x1 = _mm256_add_epi32(x1, _mm256_madd_epi16(_mm256_maddubs_epi16(qu, c1), ones));
+                };
+                tail32(u_q[0], a00, a10);
+                tail32(u_q[1], a01, a11);
+                tail32(u_q[2], a02, a12);
+                tail32(u_q[3], a03, a13);
+            }
+            store_row(k,     hsum4_256(a00, a01, a02, a03));
+            store_row(k + 1, hsum4_256(a10, a11, a12, a13));
+        }
+#elif defined(__AVX2__)
+        const __m256i ones = _mm256_set1_epi16(1);
+        auto hsum4_256 = [](__m256i x0, __m256i x1, __m256i x2, __m256i x3) __attribute__((always_inline)) -> __m128i {
+            __m256i s01   = _mm256_hadd_epi32(x0, x1);
+            __m256i s23   = _mm256_hadd_epi32(x2, x3);
+            __m256i s0123 = _mm256_hadd_epi32(s01, s23);
+            return _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
+        };
+        for (; k + 2 <= cnt; k += 2) {
+            if (k + 12 < cnt) {
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 10) * Ds, 0, 1);
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 11) * Ds, 0, 1);
+            }
+            const int8_t* p0 = cbase + static_cast<size_t>(k)     * Ds;
+            const int8_t* p1 = cbase + static_cast<size_t>(k + 1) * Ds;
+            __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256(),
+                    a02 = _mm256_setzero_si256(), a03 = _mm256_setzero_si256();
+            __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256(),
+                    a12 = _mm256_setzero_si256(), a13 = _mm256_setzero_si256();
+            for (int d = 0; d < Ds; d += 32) {
+                const __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + d));
+                const __m256i c1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + d));
+                const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q[0] + d));
+                a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(q0, c0), ones));
+                a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(q0, c1), ones));
+                const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q[1] + d));
+                a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(q1, c0), ones));
+                a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(q1, c1), ones));
+                const __m256i q2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q[2] + d));
+                a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(q2, c0), ones));
+                a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(q2, c1), ones));
+                const __m256i q3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_q[3] + d));
+                a03 = _mm256_add_epi32(a03, _mm256_madd_epi16(_mm256_maddubs_epi16(q3, c0), ones));
+                a13 = _mm256_add_epi32(a13, _mm256_madd_epi16(_mm256_maddubs_epi16(q3, c1), ones));
+            }
+            store_row(k,     hsum4_256(a00, a01, a02, a03));
+            store_row(k + 1, hsum4_256(a10, a11, a12, a13));
+        }
+#endif
+        for (; k < cnt; ++k) {
+            const int8_t* ck = cbase + static_cast<size_t>(k) * Ds;
+            for (int q = 0; q < 4; ++q) {
+                const uint8_t* uqq = u_q[q];
+                int32_t dot = 0;
+                for (int d = 0; d < D_; ++d) dot += static_cast<int32_t>(uqq[d]) * static_cast<int32_t>(ck[d]);
+                float ip = q_step[q] * csc[k] * static_cast<float>(dot) + q_min[q] * cisum[k];
+                out_d[q][k] = is_ip ? -ip : (cnorm[k] - 2.0f * ip);
+            }
+        }
+    }
+
+    // 4-query batched SQ8 coarse routing (bit-identical to 4x nearest_n_sq8).
+    int nearest_n_sq8_4q(const float* const x[4], int n, uint32_t* const out[4],
+                         bool is_ip = false) const {
+        if (n <= 0) return 0;
+        const int K = static_cast<int>(K_);
+        static const int use_2l_env = []() { const char* s = getenv("AF_ROUTE_2L"); return s ? atoi(s) : 0; }();
+        if (K < 256 || (use_2l_env != 0 && S_ > 0 && !super_sq8_.empty() && !members_sq8_.empty() && n <= K / 3)) {
+            int ret = 0;
+            for (int q = 0; q < 4; ++q) ret = nearest_n_sq8(x[q], n, out[q], is_ip, false);
+            return ret;
+        }
+        std::call_once(once_sq8_, [this]{ build_sq8_cache(); });
+        n = std::min(n, K);
+        static thread_local std::vector<uint8_t> tl_uq4;
+        static thread_local std::vector<float>   tl_d4;
+        if ((int)tl_uq4.size() < 4 * D_sq8_) tl_uq4.resize(static_cast<size_t>(4) * D_sq8_, 0);
+        if (tl_d4.size() < static_cast<size_t>(4) * K_) tl_d4.resize(static_cast<size_t>(4) * K_);
+        float q_step[4], q_min[4];
+        const uint8_t* uq_ptrs[4];
+        float* d_ptrs[4];
+        for (int q = 0; q < 4; ++q) {
+            uint8_t* dst_u = tl_uq4.data() + static_cast<size_t>(q) * D_sq8_;
+            quantize_query_u8_to(x[q], D_, D_sq8_, q_step[q], q_min[q], dst_u);
+            uq_ptrs[q] = dst_u;
+            d_ptrs[q] = tl_d4.data() + static_cast<size_t>(q) * K_;
+        }
+        score_sq8_block_4q(uq_ptrs, q_step, q_min, is_ip,
+                           centroids_sq8_.data(), centroids_sq8_scale_.data(),
+                           centroids_sq8_isum_.data(), centroids_sq8_normsq_.data(),
+                           K_, d_ptrs);
+
+        using Entry = std::pair<float, uint32_t>;
+        static thread_local std::vector<Entry> tl_scores;
+        for (int q = 0; q < 4; ++q) {
+            const float* td = d_ptrs[q];
+            tl_scores.clear();
+            if (K >= 512 && n < K / 2) {
+                float dmin = td[0], dmax = td[0];
+                for (int k = 1; k < K; ++k) {
+                    if (td[k] < dmin) dmin = td[k];
+                    if (td[k] > dmax) dmax = td[k];
+                }
+                const float range = dmax - dmin;
+                if (range > 1e-12f) {
+                    const float inv_w = 63.0f / range;
+                    int bins[64] = {};
+                    for (int k = 0; k < K; ++k) {
+                        int b = static_cast<int>((td[static_cast<size_t>(k)] - dmin) * inv_w);
+                        if (b < 0) b = 0;
+                        else if (b > 63) b = 63;
+                        ++bins[b];
+                    }
+                    int cum = 0, b_cut = 0;
+                    while (b_cut < 63) {
+                        cum += bins[b_cut];
+                        if (cum >= n) break;
+                        ++b_cut;
+                    }
+                    const float thresh = dmin + static_cast<float>(b_cut + 1) * (range / 63.0f) + 1e-5f * range;
+                    if (static_cast<int>(tl_scores.capacity()) < cum + 16)
+                        tl_scores.reserve(static_cast<size_t>(cum + 16));
+                    for (uint32_t k = 0; k < K_; ++k) {
+                        if (td[k] <= thresh) tl_scores.push_back({td[k], k});
+                    }
+                }
+            }
+            if (static_cast<int>(tl_scores.size()) < n) {
+                tl_scores.resize(K_);
+                auto* sp = tl_scores.data();
+                for (uint32_t k = 0; k < K_; ++k) sp[k] = {td[k], k};
+            }
+            if (n < static_cast<int>(tl_scores.size()))
+                std::nth_element(tl_scores.begin(), tl_scores.begin() + n, tl_scores.end());
+            const int s_k = std::min(n, 32);
+            std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
+            for (int i = 0; i < n; ++i) out[q][i] = tl_scores[static_cast<size_t>(i)].second;
+        }
         return n;
     }
 

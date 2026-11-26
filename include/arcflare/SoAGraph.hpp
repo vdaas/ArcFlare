@@ -282,6 +282,11 @@ public:
         if (static_cast<size_t>(node_id) + 1 >= offsets_.size()) return 0;
         return offsets_[node_id + 1] - offsets_[node_id];
     }
+    uint32_t edgeOffset(uint32_t node_id) const {
+        return (static_cast<size_t>(node_id) + 1 < offsets_.size()) ? offsets_[node_id] : 0u;
+    }
+    size_t edgeCount() const { return edge_ids_.size(); }
+    const uint32_t* edgeIdsData() const { return edge_ids_.data(); }
 
     // ---- Overflow adjacency (online-insert backlinks) ----
     // CSR edge lists are dense, so extending a mid-graph node's neighbor list via

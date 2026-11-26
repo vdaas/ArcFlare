@@ -95,16 +95,28 @@ struct BeamPool {
     // Fast-rejects all 8 with a single worst-check before sorting.
     // data_ is allocated with capacity_+1 slots (see reset()), giving safe shift headroom.
     inline void insert8(const uint32_t* __restrict__ ids, const float* __restrict__ dists) {
-        // Fast reject: all 8 worse than current pool worst (SIMD comparison)
+        // Fast reject / single-survivor shortcut (SIMD comparison)
         if (size_ == capacity_) {
             const float worst = data_[size_ - 1].dist;
 #if defined(__AVX2__)
-            if (!_mm256_movemask_ps(_mm256_cmp_ps(
-                    _mm256_loadu_ps(dists), _mm256_set1_ps(worst), _CMP_LT_OQ))) return;
+            const int mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                    _mm256_loadu_ps(dists), _mm256_set1_ps(worst), _CMP_LT_OQ));
+            if (!mask) return;
+            if ((mask & (mask - 1)) == 0) {
+                const int idx = __builtin_ctz(mask);
+                insert(ids[idx], dists[idx]);
+                return;
+            }
 #else
-            int any = 0;
-            for (int i = 0; i < 8; ++i) any |= (dists[i] < worst);
-            if (!any) return;
+            int mask = 0;
+            for (int i = 0; i < 8; ++i)
+                if (dists[i] < worst) mask |= (1 << i);
+            if (!mask) return;
+            if ((mask & (mask - 1)) == 0) {
+                const int idx = __builtin_ctz(mask);
+                insert(ids[idx], dists[idx]);
+                return;
+            }
 #endif
         }
         // Build local array and sort with Batcher's odd-even merge network (19 comparators)
@@ -475,8 +487,9 @@ struct SearchContext {
     // Seeding buffers
     std::vector<NbrCand>    nbr_buf;         // neighbor candidates from coarse seeding
     std::vector<SeedScore>  scored;          // scored candidates before beam start
-    std::vector<uint64_t>   scan_acc;        // packed (uint16_t acc << 32) | uint32_t id for ScanTier
-    int16_t                 scan_eps_q16{32767};
+    std::vector<uint64_t>   scan_acc;        // packed (uint32_t score << 32) | uint32_t id for ScanTier
+    int32_t                 scan_eps_q32{0x7FFFFFFF};
+    std::vector<int32_t>    scan_cid_bias;   // [K] per-cluster quantized centroid bias for residual RPQ
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
     std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding

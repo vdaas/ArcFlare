@@ -144,11 +144,11 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr/local
             cmake --build /tmp/ngt-src/build -j"$(nproc)"
-            sudo cmake --install /tmp/ngt-src/build
-            sudo ldconfig
 
             mkdir -p /tmp/ngt-cache-install /tmp/ngt-cache-wheels
             cmake --install /tmp/ngt-src/build --prefix /tmp/ngt-cache-install
+            sudo cp -r /tmp/ngt-cache-install/* /usr/local/
+            sudo ldconfig
 
             pushd /tmp/ngt-src/python >/dev/null
             "$VENV_PY" setup.py bdist_wheel

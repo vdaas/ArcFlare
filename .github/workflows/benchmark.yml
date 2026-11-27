@@ -179,19 +179,28 @@ jobs:
           path: |
             /tmp/ngt-cache-install
             /tmp/ngt-cache-wheels
-          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.isa_key }}-v1
+          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.isa_key }}-v2
 
       - name: Build & Install NGT v2.8.3 (with QG + ngtpy)
         if: contains(needs.plan.outputs.engines, 'ngt-qg')
+        env:
+          ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
         run: |
           set -euo pipefail
           VENV_PY="$(pwd)/.venv-bench/bin/python"
           if [ "${{ steps.ngt-cache.outputs.cache-hit }}" != "true" ]; then
             rm -rf /tmp/ngt-src /tmp/ngt-cache-install /tmp/ngt-cache-wheels
             git clone --depth=1 --branch v2.8.3 https://github.com/NGT-labs/NGT.git /tmp/ngt-src
-            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=/usr/local
+            NGT_CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local)
+            if [ "$ISA_KEY" = "avx2" ]; then
+              # GitHub-hosted VMs vary by CPU generation; keep cached AVX2 NGT portable across all AVX2 runners.
+              NGT_CMAKE_FLAGS+=(-DNGT_AVX2=ON)
+              sed -i 's/-march=native/-march=haswell/g' /tmp/ngt-src/python/setup.py
+            else
+              NGT_CMAKE_FLAGS+=(-DNGT_MARCH_NATIVE_DISABLED=ON -DCMAKE_CXX_FLAGS="-O3 -ffast-math -march=icelake-server -DNDEBUG")
+              sed -i 's/-march=native/-march=icelake-server/g' /tmp/ngt-src/python/setup.py
+            fi
+            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build "${NGT_CMAKE_FLAGS[@]}"
             cmake --build /tmp/ngt-src/build -j"$(nproc)"
 
             mkdir -p /tmp/ngt-cache-install /tmp/ngt-cache-wheels

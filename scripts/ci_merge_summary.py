@@ -81,6 +81,20 @@ def fmt_ratio(af: float | None, comp: float | None) -> str:
     return f"**{af / comp:.2f}x**"
 
 
+def fmt_isa(sys_info: dict[str, Any]) -> str:
+    if sys_info.get("has_avx512"):
+        march = sys_info.get("target_march") or "icelake-server"
+        return f"AVX-512 ({march})"
+    if sys_info.get("has_avx2"):
+        march = sys_info.get("target_march") or "haswell"
+        return f"AVX2 ({march})"
+    return "scalar"
+
+
+def fmt_zmm(val: Any) -> str:
+    return f"{val:,}" if isinstance(val, int) else "-"
+
+
 def collect_results(results_dir: Path) -> list[dict[str, Any]]:
     loaded: dict[str, dict[str, Any]] = {}
     for p in sorted(results_dir.rglob("*.json")):
@@ -112,13 +126,26 @@ def build_summary(datasets: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
         "",
     ]
     if sys_info:
-        isa_str = "AVX-512" if sys_info.get("has_avx512") else ("AVX2" if sys_info.get("has_avx2") else "scalar")
         lines.extend([
-            f"- **Runner CPU:** `{sys_info.get('cpu_model', 'unknown')}` (`{isa_str}`, `{sys_info.get('cpus', '?')}` vCPUs, `{sys_info.get('mem_gib', 0):.1f}` GiB RAM)",
             f"- **Metric:** Exact ANN-Benchmarks epsilon `recall_annb` @10 (`<= d_k + 1e-3`; `glove-100-angular` uses corrected `d^2 / 2` cosine ground truth)",
             f"- **Engines:** ArcFlare (`{engine_versions.get('arcflare', 'n/a')}`), NGT-QG (`{engine_versions.get('ngt-qg', 'n/a')}`), SCaNN (`{engine_versions.get('scann', 'n/a')}`)",
             "",
+            "### Runner Hardware & AVX-512 Codegen Verification",
+            "",
+            "| Dataset | Runner CPU | ISA / Target | vCPUs / RAM | ArcFlare `zmm` | NGT `zmm` |",
+            "| --- | --- | --- | ---: | ---: | ---: |",
         ])
+        for ds_obj in datasets:
+            ds_sys = ds_obj.get("system", {})
+            ds_eng = ds_obj.get("engines", {})
+            af_zmm = ds_eng.get("arcflare", {}).get("zmm_count")
+            nq_zmm = ds_eng.get("ngt-qg", {}).get("zmm_count")
+            lines.append(
+                f"| `{ds_obj['dataset']}` | `{ds_sys.get('cpu_model', 'unknown')}` | "
+                f"`{fmt_isa(ds_sys)}` | {ds_sys.get('cpus', '?')}C / {ds_sys.get('mem_gib', 0):.1f} GiB | "
+                f"{fmt_zmm(af_zmm)} | {fmt_zmm(nq_zmm)} |"
+            )
+        lines.append("")
 
     summary_json: dict[str, Any] = {
         "system": sys_info,
@@ -140,9 +167,12 @@ def build_summary(datasets: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
         metric = ds_obj.get("metric", "")
         shape = ds_obj.get("shape", "")
         eng_map = ds_obj.get("engines", {})
+        ds_sys = ds_obj.get("system", {})
 
-        ds_summary: dict[str, Any] = {"metric": metric, "shape": shape, "modes": {}}
-        detail_sections.append(f"### {ds_name} (`{metric}`, `{shape}`)")
+        ds_summary: dict[str, Any] = {"metric": metric, "shape": shape, "system": ds_sys, "modes": {}}
+        detail_sections.append(
+            f"### {ds_name} (`{metric}`, `{shape}`, `{ds_sys.get('cpu_model', 'unknown')}`, `{fmt_isa(ds_sys)}`)"
+        )
         detail_sections.append("")
 
         for mode_key, mode_label in MODES:

@@ -22,6 +22,15 @@ on:
         required: false
         default: 'ubuntu-24.04'
         type: string
+      isa:
+        description: 'Target SIMD ISA profile (auto prefers native AVX-512 icelake-server if present)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - avx512
+          - avx2
       profile:
         description: 'Benchmark sweep profile'
         required: false
@@ -46,6 +55,7 @@ jobs:
       datasets: ${{ steps.resolve.outputs.datasets }}
       engines: ${{ steps.resolve.outputs.engines }}
       runner: ${{ steps.resolve.outputs.runner }}
+      isa: ${{ steps.resolve.outputs.isa }}
       profile: ${{ steps.resolve.outputs.profile }}
     steps:
       - name: Validate and resolve inputs
@@ -55,6 +65,7 @@ jobs:
           IN_DATASETS: ${{ inputs.datasets }}
           IN_ENGINES: ${{ inputs.engines }}
           IN_RUNNER: ${{ inputs.runner }}
+          IN_ISA: ${{ inputs.isa }}
           IN_PROFILE: ${{ inputs.profile }}
         run: |
           python3 - <<'PY'
@@ -77,11 +88,13 @@ jobs:
               engines_raw = os.environ.get("IN_ENGINES") or "arcflare,ngt-qg,scann"
               engines = [e.strip().lower() for e in engines_raw.split(",") if e.strip()]
               runner = (os.environ.get("IN_RUNNER") or "ubuntu-24.04").strip()
+              isa = (os.environ.get("IN_ISA") or "auto").strip()
               profile = (os.environ.get("IN_PROFILE") or "full").strip()
           else:
               datasets = ["fashion-mnist-784-euclidean", "lastfm-64-dot", "nytimes-256-angular"]
               engines = ["arcflare", "ngt-qg", "scann"]
               runner = "ubuntu-24.04"
+              isa = "auto"
               profile = "quick"
 
           invalid_ds = [d for d in datasets if d not in ALLOWED_DS]
@@ -90,6 +103,8 @@ jobs:
           invalid_eng = [e for e in engines if e not in ALLOWED_ENG]
           if invalid_eng or not engines:
               raise SystemExit(f"Invalid or empty engine selection: {invalid_eng or engines}")
+          if isa not in ("auto", "avx512", "avx2"):
+              raise SystemExit(f"Invalid isa profile: {isa}")
           if profile not in ("quick", "full"):
               raise SystemExit(f"Invalid profile: {profile}")
 
@@ -97,6 +112,7 @@ jobs:
               out.write(f"datasets={json.dumps(datasets)}\n")
               out.write(f"engines={','.join(engines)}\n")
               out.write(f"runner={runner}\n")
+              out.write(f"isa={isa}\n")
               out.write(f"profile={profile}\n")
           PY
 
@@ -117,39 +133,72 @@ jobs:
 
       - name: Detect CPU ISA & runner specs
         id: cpu
+        env:
+          REQUESTED_ISA: ${{ needs.plan.outputs.isa }}
         run: |
           set -euo pipefail
           grep -m1 'model name' /proc/cpuinfo || true
           nproc
           free -h
           FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
-          REQ="avx512f avx512bw avx512vl avx512_vnni avx512_vbmi avx512_vpopcntdq"
-          ISA="avx512"
+          REQ="avx512f avx512bw avx512vl avx512_vnni avx512vbmi avx512_vpopcntdq"
+          HAS_AVX512="true"
+          MISSING=""
           for f in $REQ; do
-            case "$FLAGS" in *" $f "*) ;; *) ISA="avx2"; break ;; esac
+            case "$FLAGS" in *" $f "*) ;; *) HAS_AVX512="false"; MISSING="$MISSING $f" ;; esac
           done
+          echo "Native AVX-512 supported: $HAS_AVX512 (missing:$MISSING)"
+          if [ "$REQUESTED_ISA" = "avx512" ]; then
+            if [ "$HAS_AVX512" != "true" ]; then
+              echo "::error::Requested isa=avx512 but runner lacks required AVX-512 flags:$MISSING"
+              exit 1
+            fi
+            ISA="avx512"
+            MARCH="icelake-server"
+          elif [ "$REQUESTED_ISA" = "avx2" ]; then
+            ISA="avx2"
+            MARCH="haswell"
+          elif [ "$HAS_AVX512" = "true" ]; then
+            ISA="avx512"
+            MARCH="icelake-server"
+          else
+            ISA="avx2"
+            MARCH="haswell"
+          fi
           echo "isa_key=$ISA" >> "$GITHUB_OUTPUT"
-          echo "Detected ISA profile: $ISA"
+          echo "march=$MARCH" >> "$GITHUB_OUTPUT"
+          echo "Selected ISA profile: $ISA (march=$MARCH)"
 
       - name: Install build & Python dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build build-essential git ca-certificates \
+            cmake ninja-build build-essential git ca-certificates binutils \
             libhdf5-dev libomp-dev libblas-dev liblapack-dev \
             python3-venv python3-dev
 
-      - name: Configure & Build ArcFlare
+      - name: Configure & Build ArcFlare (${{ steps.cpu.outputs.march }})
+        env:
+          TARGET_MARCH: ${{ steps.cpu.outputs.march }}
+          ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
         run: |
+          set -euo pipefail
           cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DARCFLARE_MARCH=native \
+            -DARCFLARE_MARCH="$TARGET_MARCH" \
             -DAF_SQ4=ON -DAF_SQ8=ON \
             -DARCFLARE_BUILD_TESTS=ON
           cmake --build "$BUILD_DIR" --target arcflare_cli build_index graft_hnsw_graph -j"$(nproc)"
           test -x "$BUILD_DIR/cmd/arcflare"
           test -x "$BUILD_DIR/tests/build_index"
           test -x "$BUILD_DIR/tests/graft_hnsw_graph"
+          if [ "$ISA_KEY" = "avx512" ]; then
+            z_lib=$(objdump -d --no-show-raw-insn "$BUILD_DIR/libarcflare.a" | grep -c zmm || true)
+            z_cli=$(objdump -d --no-show-raw-insn "$BUILD_DIR/cmd/arcflare" | grep -c zmm || true)
+            echo "AVX-512 codegen verified: libarcflare.a zmm=$z_lib, arcflare zmm=$z_cli"
+            test "$z_lib" -gt 0
+            test "$z_cli" -gt 0
+          fi
 
       - name: Setup Python benchmark environment
         env:
@@ -179,7 +228,7 @@ jobs:
           path: |
             /tmp/ngt-cache-install
             /tmp/ngt-cache-wheels
-          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.isa_key }}-v2
+          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.isa_key }}-v3
 
       - name: Build & Install NGT v2.8.3 (with QG + ngtpy)
         if: contains(needs.plan.outputs.engines, 'ngt-qg')
@@ -197,8 +246,7 @@ jobs:
               NGT_CMAKE_FLAGS+=(-DNGT_AVX2=ON)
               sed -i 's/-march=native/-march=haswell/g' /tmp/ngt-src/python/setup.py
             else
-              NGT_CMAKE_FLAGS+=(-DNGT_MARCH_NATIVE_DISABLED=ON -DCMAKE_CXX_FLAGS="-O3 -ffast-math -march=icelake-server -DNDEBUG")
-              sed -i 's/-march=native/-march=icelake-server/g' /tmp/ngt-src/python/setup.py
+              sed -i 's/-march=native/-march=icelake-server/g' /tmp/ngt-src/CMakeLists.txt /tmp/ngt-src/python/setup.py
             fi
             cmake -S /tmp/ngt-src -B /tmp/ngt-src/build "${NGT_CMAKE_FLAGS[@]}"
             cmake --build /tmp/ngt-src/build -j"$(nproc)"
@@ -218,6 +266,11 @@ jobs:
           fi
           "$VENV_PY" -m pip install --no-deps --force-reinstall /tmp/ngt-cache-wheels/ngt-*.whl
           command -v ngt qbg
+          if [ "$ISA_KEY" = "avx512" ]; then
+            z_ngt=$(objdump -d --no-show-raw-insn /usr/local/lib/libngt.so | grep -c zmm || true)
+            echo "NGT AVX-512 codegen verified: libngt.so zmm=$z_ngt"
+            test "$z_ngt" -gt 0
+          fi
           LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" "$VENV_PY" -c "import ngtpy; assert hasattr(ngtpy, 'QuantizedIndex'); print('ngtpy QuantizedIndex ready')"
 
       - name: Cache ANN-Benchmarks dataset
@@ -231,6 +284,7 @@ jobs:
           ENGINES: ${{ needs.plan.outputs.engines }}
           PROFILE: ${{ needs.plan.outputs.profile }}
           DATASET: ${{ matrix.dataset }}
+          ARCFLARE_MARCH: ${{ steps.cpu.outputs.march }}
         run: |
           set -euo pipefail
           mkdir -p results work data

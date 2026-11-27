@@ -131,14 +131,34 @@ def detect_system_info() -> dict[str, Any]:
     except OSError:
         pass
 
-    avx512_req = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512_vbmi", "avx512_vpopcntdq"}
+    avx512_req = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi", "avx512_vpopcntdq"}
+    avx512_flags = sorted(f for f in flags if f.startswith("avx512"))
     return {
         "cpu_model": cpu_model,
         "cpus": os.cpu_count() or 1,
         "mem_gib": round(mem_gib, 2),
         "has_avx2": "avx2" in flags,
         "has_avx512": avx512_req.issubset(flags),
+        "avx512_flags": avx512_flags,
+        "target_march": os.environ.get("ARCFLARE_MARCH", "native"),
     }
+
+
+def count_zmm_instructions(binary_path: Path | None) -> int | None:
+    if binary_path is None or not binary_path.exists() or not shutil.which("objdump"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["objdump", "-d", "--no-show-raw-insn", str(binary_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            return None
+        return sum(1 for line in proc.stdout.splitlines() if "zmm" in line)
+    except Exception:
+        return None
 
 
 def allowed_cores() -> list[int]:
@@ -448,6 +468,7 @@ def benchmark_arcflare(
         "version": git_ver,
         "build_s": round(build_s, 2),
         "batch_threads": nthr,
+        "zmm_count": count_zmm_instructions(cli),
         "rows": rows,
         "error": None,
     }
@@ -666,10 +687,14 @@ def benchmark_ngtqg(
     except Exception:
         pass
 
+    libngt_candidates = [Path("/usr/local/lib/libngt.so"), Path("/usr/local/lib64/libngt.so")]
+    libngt_path = next((p.resolve() for p in libngt_candidates if p.exists()), None)
+
     return {
         "version": ver,
         "build_s": round(build_s, 2),
         "batch_threads": batch_procs if batch_procs >= 2 else None,
+        "zmm_count": count_zmm_instructions(libngt_path),
         "rows": rows,
         "error": None,
     }

@@ -355,7 +355,8 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
                  : (prop_.n_search_threads > 0) ? prop_.n_search_threads
                  : omp_get_max_threads();
 
-    const bool scan_mode = params.scan_reorder > 0 && hasRoutingPQ() && !raw_flat_.empty();
+    const bool has_rpq_codes = has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
+    const bool scan_mode = params.scan_reorder > 0 && has_rpq_codes && !raw_flat_.empty();
     if (scan_mode && searchConfig().scan_batch != 0) {
         static const int env_chunk = []() -> int {
             const char* s = getenv("AF_SCAN_CHUNK");
@@ -591,7 +592,7 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
     // so they form a navigable subgraph. Without this, the first batch gets 0 edges
     // (no pre-existing nodes to link to) and all subsequent beam searches dead-end at
     // entry_points_ that have no outgoing edges, producing a disconnected graph.
-    if (graph_->size() == 0) {
+    if (graph_->size() == 0 && prop_.max_edges > 0) {
         const int BOOT = std::min(n, 2000);
         for (int i = 0; i < BOOT; ++i) {
             std::vector<float> v(flat + static_cast<size_t>(i) * D,
@@ -659,6 +660,7 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
     }
 
     if (base_id == 0 && n <= 1) return;  // first node has no neighbors
+    if (prop_.max_edges <= 0) return;    // vector-only ingest (for HNSW graft or ScanTier-only)
 
     // Phase 3: parallel beam search, one per new node (shared lock).
     // std::shared_mutex allows multiple concurrent readers; all OMP threads run
@@ -1856,7 +1858,8 @@ PrefetchTuneResult ArcFlareIndex::optimizePrefetch(
 
     // Which axes does the calibration workload actually exercise? Measuring dead axes is
     // safe (no gain → default) but wastes time, so tune only the active path.
-    const bool scan_mode = (base.scan_reorder > 0) && hasRoutingPQ() && !raw_flat_.empty();
+    const bool has_rpq_codes = has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
+    const bool scan_mode = (base.scan_reorder > 0) && has_rpq_codes && !raw_flat_.empty();
     const bool cap_fp16  = fp16_beam_build && !raw_flat_.empty();
     const bool cap_sq8   = sq8_routing_build && hasSQ8();
     bool ax_beam = false, ax_sq8 = false, ax_sq4 = false, ax_sq2 = false, ax_scan = false;
@@ -1984,7 +1987,7 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 
     // WS-A / A3: partition-scan search mode (ScanTier.cpp). Bypasses the graph beam
     // entirely — centroid route → gpq4 LUT16 dist-mode scan → dynamic-ε top-N → fp16 rerank.
-    if (params.scan_reorder > 0 && hasRoutingPQ() && !raw_flat_.empty())
+    if (params.scan_reorder > 0 && has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty() && !raw_flat_.empty())
         return searchScanTier(query, params, ctx);
 
     AF_T0();
@@ -5692,6 +5695,14 @@ void ArcFlareIndex::replaceGraphEdges(const std::vector<std::vector<uint32_t>>& 
         throw std::runtime_error("replaceGraphEdges: adj.size() != graph size");
     hnsw_upper_.clear();   // B1: graft_hnsw re-attaches the matching hierarchy after this call
 
+    if (prop_.max_edges <= 0) {
+        size_t max_deg = 0;
+        for (const auto& nbrs : adj) {
+            if (nbrs.size() > max_deg) max_deg = nbrs.size();
+        }
+        prop_.max_edges = static_cast<int>(max_deg);
+    }
+
     graph_->resetEdges(adj);   // clears edge_lens_, invalidates rpq/packed overlays
     graph_->finalizeCSR();
 
@@ -6686,7 +6697,8 @@ void ArcFlareIndex::buildMultiTier() {
     // Step 9: Build contiguous routing PQ neighbor-code store in graph
     if (build_routing_pq) {
         graph_->buildRoutingPQ(routing_pq_m_, routing_pq_codes_.data(), routing_pq_norm_sq_.data());
-        has_routing_pq_ = graph_->hasRoutingPQ();
+        // Preserve per-node RoutingPQ availability even when graph has 0 edges prior to HNSW graft / ScanTier.
+        has_routing_pq_ = !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
     } else {
         has_routing_pq_ = false;
     }
@@ -6914,7 +6926,7 @@ void ArcFlareIndex::rebuildRoutingPQ(int new_routing_pq_m, float avq_threshold,
 
     // Rebuild the contiguous neighbor-code store in the graph.
     graph_->buildRoutingPQ(routing_pq_m_, routing_pq_codes_.data(), routing_pq_norm_sq_.data());
-    has_routing_pq_ = graph_->hasRoutingPQ();
+    has_routing_pq_ = !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
 
     // cluster_local_blocks_ depends on routing_pq_codes_: invalidate so it is
     // rebuilt on the next search call with the updated codes.
@@ -7272,7 +7284,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
                     global_pq_norm_sq_.size() * sizeof(float));
         }
     }
-    const bool save_routing_pq = has_routing_pq_ && graph_ && graph_->hasRoutingPQ();
+    const bool save_routing_pq = has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
     if (save_routing_pq) {
         {
             std::ofstream f(dir + "/mt_routing_pq_codebook.bin", std::ios::binary);
@@ -7288,7 +7300,7 @@ void ArcFlareIndex::saveMultiTier(const std::string& dir) const {
             f.write(reinterpret_cast<const char*>(routing_pq_norm_sq_.data()),
                     routing_pq_norm_sq_.size() * sizeof(float));
         }
-        graph_->saveRoutingPQ(dir + "/mt_routing_pq_store.bin");
+        if (graph_) graph_->saveRoutingPQ(dir + "/mt_routing_pq_store.bin");
     }
     if (has_sq8_ && !sq8_codes_.empty()) {
         std::ofstream f(dir + "/sq8.bin", std::ios::binary);
@@ -7564,7 +7576,7 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 }
             }
             bool store_ok = graph_->loadRoutingPQ(dir + "/mt_routing_pq_store.bin");
-            has_routing_pq_ = (fc.good() || fc.eof()) && codes_ok && store_ok && graph_->hasRoutingPQ();
+            has_routing_pq_ = (fc.good() || fc.eof()) && codes_ok && store_ok && !routing_pq_codes_.empty();
         }
     }
     {

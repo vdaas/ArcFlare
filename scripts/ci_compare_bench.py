@@ -305,6 +305,7 @@ def build_hnsw_graft_if_needed(
     hdf5_path: Path,
     metric: str,
     nthr: int,
+    hnsw_m: int = 32,
 ) -> None:
     if (idx_dir / "mt_hnsw_upper.bin").exists():
         return
@@ -327,7 +328,7 @@ def build_hnsw_graft_if_needed(
     n_pts, dim = train.shape
     hnsw_bin = idx_dir / "hnsw_level0.bin"
     p = hnswlib.Index(space=space, dim=dim)
-    p.init_index(max_elements=n_pts, ef_construction=400, M=32, random_seed=42)
+    p.init_index(max_elements=n_pts, ef_construction=400, M=hnsw_m, random_seed=42)
     p.set_num_threads(nthr)
     p.add_items(train, np.arange(n_pts, dtype=np.int64))
     p.save_index(str(hnsw_bin))
@@ -366,20 +367,25 @@ def benchmark_arcflare(
     idx_dir = work_dir / "indices" / f"af-{ds_name}"
     idx_dir.mkdir(parents=True, exist_ok=True)
 
+    mode = af_cfg["mode"]
+    skip_vamana = mode in ("sq4u", "fp16_hs", "glove25_sq4u", "scantier_res")
+    build_m = 0 if skip_vamana else af_cfg["M"]
+    build_reorder = "none" if skip_vamana else af_cfg["reorder"]
+
     t_build0 = time.perf_counter()
     if not (idx_dir / "aqindex").exists():
         subprocess.run(
             [
                 str(bidx), str(hdf5_path), str(idx_dir),
-                str(af_cfg["M"]), str(af_cfg["K"]), str(af_cfg["alpha"]),
-                af_cfg["metric"], af_cfg["reorder"], "0", str(nthr), "50000",
+                str(build_m), str(af_cfg["K"]), str(af_cfg["alpha"]),
+                af_cfg["metric"], build_reorder, "0", str(nthr), "50000",
             ],
             check=True,
         )
 
-    mode = af_cfg["mode"]
     if mode in ("sq4u", "fp16_hs", "glove25_sq4u"):
-        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr)
+        hnsw_m = 24 if af_cfg["M"] == 48 else 32
+        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m)
         if mode in ("sq4u", "glove25_sq4u") and not (idx_dir / "mt_sq4u.bin").exists():
             subprocess.run([str(cli), "sq4u-build", str(idx_dir)], check=True)
     elif mode == "scantier_res":

@@ -8,14 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       datasets:
-        description: 'Comma-separated datasets (fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular,sift-128-euclidean,glove-100-angular,glove-25-angular,gist-960-euclidean)'
+        description: 'Comma-separated datasets (9 datasets across 4 metrics: L2, Dot, Angular, Jaccard)'
         required: false
-        default: 'fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular'
+        default: 'fashion-mnist-784-euclidean,mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular,sift-128-euclidean,glove-25-angular,glove-100-angular,gist-960-euclidean,kosarak-jaccard'
         type: string
       engines:
-        description: 'Comma-separated engines (arcflare,ngt-qg,scann)'
+        description: 'Comma-separated engines (arcflare,ngt-qg,scann,glass,usearch,faiss-hnsw,hnswlib,nmslib)'
         required: false
-        default: 'arcflare,ngt-qg,scann'
+        default: 'arcflare,ngt-qg,scann,glass,usearch,faiss-hnsw,hnswlib,nmslib'
         type: string
       runner:
         description: 'GitHub Actions runner label (e.g. ubuntu-24.04 or custom AVX-512 runner)'
@@ -23,22 +23,22 @@ on:
         default: 'ubuntu-24.04'
         type: string
       isa:
-        description: 'Target SIMD ISA profile (auto prefers native AVX-512 icelake-server if present)'
+        description: 'Target SIMD ISA profile (avx512 enforces icelake-server ZMM execution; auto supports mixed runners)'
         required: false
-        default: 'auto'
+        default: 'avx512'
         type: choice
         options:
-          - auto
           - avx512
+          - auto
           - avx2
       profile:
         description: 'Benchmark sweep profile'
         required: false
-        default: 'full'
+        default: 'quick'
         type: choice
         options:
-          - full
           - quick
+          - full
 
 permissions:
   contents: read
@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   plan:
-    name: Resolve Benchmark Matrix
+    name: Resolve 2D Benchmark Matrix
     runs-on: ubuntu-24.04
     outputs:
       datasets: ${{ steps.resolve.outputs.datasets }}
@@ -57,8 +57,10 @@ jobs:
       runner: ${{ steps.resolve.outputs.runner }}
       isa: ${{ steps.resolve.outputs.isa }}
       profile: ${{ steps.resolve.outputs.profile }}
+      build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      bench_matrix: ${{ steps.resolve.outputs.bench_matrix }}
     steps:
-      - name: Validate and resolve inputs
+      - name: Validate and build 2D matrix
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -73,26 +75,38 @@ jobs:
 
           ALLOWED_DS = [
               "fashion-mnist-784-euclidean",
+              "mnist-784-euclidean",
               "lastfm-64-dot",
               "nytimes-256-angular",
               "sift-128-euclidean",
               "glove-100-angular",
               "glove-25-angular",
               "gist-960-euclidean",
+              "kosarak-jaccard",
           ]
-          ALLOWED_ENG = {"arcflare", "ngt-qg", "scann"}
+          SET_DS = {"kosarak-jaccard"}
+          ALLOWED_ENG = {
+              "arcflare",
+              "ngt-qg",
+              "scann",
+              "glass",
+              "usearch",
+              "faiss-hnsw",
+              "hnswlib",
+              "nmslib",
+          }
 
           if os.environ.get("EVENT_NAME") == "workflow_dispatch":
-              raw_ds = os.environ.get("IN_DATASETS") or "fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular"
+              raw_ds = os.environ.get("IN_DATASETS") or ",".join(ALLOWED_DS)
               datasets = [d.strip() for d in raw_ds.split(",") if d.strip()]
-              engines_raw = os.environ.get("IN_ENGINES") or "arcflare,ngt-qg,scann"
-              engines = [e.strip().lower() for e in engines_raw.split(",") if e.strip()]
+              raw_eng = os.environ.get("IN_ENGINES") or "arcflare,ngt-qg,scann,glass,usearch,faiss-hnsw,hnswlib,nmslib"
+              engines = [e.strip().lower() for e in raw_eng.split(",") if e.strip()]
               runner = (os.environ.get("IN_RUNNER") or "ubuntu-24.04").strip()
-              isa = (os.environ.get("IN_ISA") or "auto").strip()
-              profile = (os.environ.get("IN_PROFILE") or "full").strip()
+              isa = (os.environ.get("IN_ISA") or "avx512").strip()
+              profile = (os.environ.get("IN_PROFILE") or "quick").strip()
           else:
-              datasets = ["fashion-mnist-784-euclidean", "lastfm-64-dot", "nytimes-256-angular"]
-              engines = ["arcflare", "ngt-qg", "scann"]
+              datasets = ["fashion-mnist-784-euclidean", "sift-128-euclidean"]
+              engines = ["arcflare", "ngt-qg", "scann", "glass", "usearch", "faiss-hnsw", "hnswlib"]
               runner = "ubuntu-24.04"
               isa = "auto"
               profile = "quick"
@@ -108,30 +122,201 @@ jobs:
           if profile not in ("quick", "full"):
               raise SystemExit(f"Invalid profile: {profile}")
 
+          build_matrix = []
+          if isa in ("avx512", "auto"):
+              build_matrix.append({"isa": "avx512", "march": "icelake-server"})
+          if isa in ("avx2", "auto"):
+              build_matrix.append({"isa": "avx2", "march": "haswell"})
+
+          bench_matrix = []
+          for ds in datasets:
+              for eng in engines:
+                  if ds in SET_DS and eng not in ("arcflare", "nmslib"):
+                      continue
+                  if ds not in SET_DS and eng == "nmslib":
+                      continue
+                  bench_matrix.append({"dataset": ds, "engine": eng})
+
+          if not bench_matrix:
+              raise SystemExit("No valid (dataset, engine) combinations remain after metric compatibility filter")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"datasets={json.dumps(datasets)}\n")
               out.write(f"engines={','.join(engines)}\n")
               out.write(f"runner={runner}\n")
               out.write(f"isa={isa}\n")
               out.write(f"profile={profile}\n")
+              out.write(f"build_matrix={json.dumps(build_matrix)}\n")
+              out.write(f"bench_matrix={json.dumps(bench_matrix)}\n")
           PY
 
-  benchmark:
-    name: Compare (${{ matrix.dataset }})
+  build-binaries:
+    name: Build Binaries & Wheels (${{ matrix.target.isa }})
     needs: plan
     runs-on: ${{ needs.plan.outputs.runner }}
     strategy:
       fail-fast: false
       matrix:
-        dataset: ${{ fromJson(needs.plan.outputs.datasets) }}
-    timeout-minutes: 120
+        target: ${{ fromJson(needs.plan.outputs.build_matrix) }}
+    timeout-minutes: 30
     env:
-      BUILD_DIR: build-ci
-
+      ISA_KEY: ${{ matrix.target.isa }}
+      TARGET_MARCH: ${{ matrix.target.march }}
+      ENGINES: ${{ needs.plan.outputs.engines }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Detect CPU ISA & runner specs
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build build-essential git ca-certificates binutils \
+            libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
+            python3-venv python3-dev
+
+      - name: Configure & Build ArcFlare (${{ matrix.target.march }})
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARCFLARE_MARCH="$TARGET_MARCH" \
+            -DAF_SQ4=ON -DAF_SQ8=ON \
+            -DARCFLARE_BUILD_TESTS=ON
+          cmake --build build-ci --target arcflare_cli build_index graft_hnsw_graph bench_set_index -j"$(nproc)"
+          mkdir -p "prebuilt/${ISA_KEY}/build/cmd" "prebuilt/${ISA_KEY}/build/tests" "prebuilt/${ISA_KEY}/wheels" "prebuilt/${ISA_KEY}/ngt-install"
+          cp build-ci/cmd/arcflare "prebuilt/${ISA_KEY}/build/cmd/arcflare"
+          cp build-ci/tests/build_index build-ci/tests/graft_hnsw_graph build-ci/tests/bench_set_index "prebuilt/${ISA_KEY}/build/tests/"
+          chmod +x "prebuilt/${ISA_KEY}/build/cmd/arcflare" "prebuilt/${ISA_KEY}/build/tests/"*
+          if [ "$ISA_KEY" = "avx512" ]; then
+            z_lib=$(objdump -d --no-show-raw-insn build-ci/libarcflare.a | grep -c zmm || true)
+            z_cli=$(objdump -d --no-show-raw-insn "prebuilt/${ISA_KEY}/build/cmd/arcflare" | grep -c zmm || true)
+            z_set=$(objdump -d --no-show-raw-insn "prebuilt/${ISA_KEY}/build/tests/bench_set_index" | grep -c zmm || true)
+            echo "AVX-512 codegen verified: libarcflare.a zmm=$z_lib, arcflare zmm=$z_cli, bench_set_index zmm=$z_set"
+            test "$z_lib" -gt 0
+            test "$z_cli" -gt 0
+          fi
+
+      - name: Setup wheel builder venv
+        run: |
+          python3 -m venv .venv-build
+          .venv-build/bin/python -m pip install --upgrade pip wheel setuptools "pybind11>=2.12.0" numpy
+
+      - name: Cache NGT v2.8.3 build & wheel
+        id: ngt-cache
+        if: contains(needs.plan.outputs.engines, 'ngt-qg')
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            /tmp/ngt-cache-install
+            /tmp/ngt-cache-wheels
+          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target.isa }}-v4
+
+      - name: Build NGT v2.8.3 (${{ matrix.target.march }})
+        if: contains(needs.plan.outputs.engines, 'ngt-qg')
+        run: |
+          set -euo pipefail
+          VENV_PY="$(pwd)/.venv-build/bin/python"
+          if [ "${{ steps.ngt-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf /tmp/ngt-src /tmp/ngt-cache-install /tmp/ngt-cache-wheels
+            git clone --depth=1 --branch v2.8.3 https://github.com/NGT-labs/NGT.git /tmp/ngt-src
+            NGT_CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local)
+            if [ "$ISA_KEY" = "avx2" ]; then
+              NGT_CMAKE_FLAGS+=(-DNGT_AVX2=ON)
+              sed -i 's/-march=native/-march=haswell/g' /tmp/ngt-src/python/setup.py
+            else
+              sed -i 's/-march=native/-march=icelake-server/g' /tmp/ngt-src/CMakeLists.txt /tmp/ngt-src/python/setup.py
+            fi
+            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build "${NGT_CMAKE_FLAGS[@]}"
+            cmake --build /tmp/ngt-src/build -j"$(nproc)"
+            mkdir -p /tmp/ngt-cache-install /tmp/ngt-cache-wheels
+            cmake --install /tmp/ngt-src/build --prefix /tmp/ngt-cache-install
+            sudo cp -r /tmp/ngt-cache-install/* /usr/local/
+            sudo ldconfig
+            pushd /tmp/ngt-src/python >/dev/null
+            "$VENV_PY" setup.py bdist_wheel
+            cp dist/ngt-*.whl /tmp/ngt-cache-wheels/
+            popd >/dev/null
+          fi
+          cp -r /tmp/ngt-cache-install/* "prebuilt/${ISA_KEY}/ngt-install/"
+          cp /tmp/ngt-cache-wheels/ngt-*.whl "prebuilt/${ISA_KEY}/wheels/"
+          if [ "$ISA_KEY" = "avx512" ]; then
+            z_ngt=$(objdump -d --no-show-raw-insn "prebuilt/${ISA_KEY}/ngt-install/lib/libngt.so" | grep -c zmm || true)
+            echo "NGT AVX-512 codegen verified: libngt.so zmm=$z_ngt"
+            test "$z_ngt" -gt 0
+          fi
+
+      - name: Cache PyGlass wheel (d2296ec)
+        id: glass-cache
+        if: contains(needs.plan.outputs.engines, 'glass')
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /tmp/glass-cache-wheels
+          key: pyglass-d2296ec-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target.isa }}-py312-v1
+
+      - name: Build PyGlass wheel (${{ matrix.target.march }})
+        if: contains(needs.plan.outputs.engines, 'glass')
+        run: |
+          set -euo pipefail
+          VENV_PY="$(pwd)/.venv-build/bin/python"
+          if [ "${{ steps.glass-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf /tmp/pyglass-src /tmp/glass-cache-wheels
+            git clone https://github.com/zilliztech/pyglass.git /tmp/pyglass-src
+            git -C /tmp/pyglass-src checkout d2296ec
+            sed -i "s/-march=native/-march=${TARGET_MARCH}/g" /tmp/pyglass-src/python/build_extension.py
+            mkdir -p /tmp/glass-cache-wheels
+            pushd /tmp/pyglass-src/python >/dev/null
+            "$VENV_PY" setup.py bdist_wheel
+            cp dist/glass-*.whl /tmp/glass-cache-wheels/
+            popd >/dev/null
+          fi
+          cp /tmp/glass-cache-wheels/glass-*.whl "prebuilt/${ISA_KEY}/wheels/"
+
+      - name: Cache HNSWlib 0.8.0 wheel
+        id: hnswlib-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /tmp/hnswlib-cache-wheels
+          key: hnswlib-0.8.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target.isa }}-py312-v1
+
+      - name: Build HNSWlib 0.8.0 wheel (${{ matrix.target.march }})
+        run: |
+          set -euo pipefail
+          VENV_PY="$(pwd)/.venv-build/bin/python"
+          if [ "${{ steps.hnswlib-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf /tmp/hnswlib-src /tmp/hnswlib-cache-wheels
+            mkdir -p /tmp/hnswlib-src /tmp/hnswlib-cache-wheels
+            "$VENV_PY" -m pip download --no-binary hnswlib --no-deps hnswlib==0.8.0 -d /tmp/hnswlib-src
+            tar -xzf /tmp/hnswlib-src/hnswlib-*.tar.gz -C /tmp/hnswlib-src
+            SRC_DIR=$(find /tmp/hnswlib-src -maxdepth 1 -mindepth 1 -type d | head -n1)
+            sed -i "s/-march=native/-march=${TARGET_MARCH}/g" "$SRC_DIR/setup.py"
+            pushd "$SRC_DIR" >/dev/null
+            "$VENV_PY" setup.py bdist_wheel
+            cp dist/hnswlib-*.whl /tmp/hnswlib-cache-wheels/
+            popd >/dev/null
+          fi
+          cp /tmp/hnswlib-cache-wheels/hnswlib-*.whl "prebuilt/${ISA_KEY}/wheels/"
+
+      - name: Upload prebuilt ISA bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: prebuilt-${{ matrix.target.isa }}
+          path: prebuilt/${{ matrix.target.isa }}
+          retention-days: 1
+
+  benchmark:
+    name: ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}
+    needs: [plan, build-binaries]
+    runs-on: ${{ needs.plan.outputs.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        pair: ${{ fromJson(needs.plan.outputs.bench_matrix) }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Verify CPU ISA on runner
         id: cpu
         env:
           REQUESTED_ISA: ${{ needs.plan.outputs.isa }}
@@ -167,227 +352,162 @@ jobs:
           fi
           echo "isa_key=$ISA" >> "$GITHUB_OUTPUT"
           echo "march=$MARCH" >> "$GITHUB_OUTPUT"
-          echo "Selected ISA profile: $ISA (march=$MARCH)"
 
-      - name: Install build & Python dependencies
+      - name: Install runtime libraries
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build build-essential git ca-certificates binutils \
-            libhdf5-dev libomp-dev libblas-dev liblapack-dev \
+            binutils ca-certificates curl \
+            libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
             python3-venv python3-dev
 
-      - name: Configure & Build ArcFlare (${{ steps.cpu.outputs.march }})
+      - name: Download prebuilt binaries & wheels (${{ steps.cpu.outputs.isa_key }})
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prebuilt-${{ steps.cpu.outputs.isa_key }}
+          path: prebuilt/${{ steps.cpu.outputs.isa_key }}
+
+      - name: Install prebuilt runtime artifacts
         env:
-          TARGET_MARCH: ${{ steps.cpu.outputs.march }}
           ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
+          ENGINE: ${{ matrix.pair.engine }}
         run: |
           set -euo pipefail
-          cmake -S . -B "$BUILD_DIR" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DARCFLARE_MARCH="$TARGET_MARCH" \
-            -DAF_SQ4=ON -DAF_SQ8=ON \
-            -DARCFLARE_BUILD_TESTS=ON
-          cmake --build "$BUILD_DIR" --target arcflare_cli build_index graft_hnsw_graph -j"$(nproc)"
-          test -x "$BUILD_DIR/cmd/arcflare"
-          test -x "$BUILD_DIR/tests/build_index"
-          test -x "$BUILD_DIR/tests/graft_hnsw_graph"
-          if [ "$ISA_KEY" = "avx512" ]; then
-            z_lib=$(objdump -d --no-show-raw-insn "$BUILD_DIR/libarcflare.a" | grep -c zmm || true)
-            z_cli=$(objdump -d --no-show-raw-insn "$BUILD_DIR/cmd/arcflare" | grep -c zmm || true)
-            echo "AVX-512 codegen verified: libarcflare.a zmm=$z_lib, arcflare zmm=$z_cli"
-            test "$z_lib" -gt 0
-            test "$z_cli" -gt 0
+          chmod +x "prebuilt/${ISA_KEY}/build/cmd/arcflare" "prebuilt/${ISA_KEY}/build/tests/"*
+          if [ "$ENGINE" = "ngt-qg" ]; then
+            sudo cp -r "prebuilt/${ISA_KEY}/ngt-install/"* /usr/local/
+            sudo ldconfig
           fi
 
-      - name: Setup Python benchmark environment
-        env:
-          ENGINES: ${{ needs.plan.outputs.engines }}
-        run: |
-          python3 -m venv .venv-bench
-          .venv-bench/bin/python -m pip install --upgrade pip wheel setuptools
-          PKGS=(h5py "pybind11>=2.12.0" hnswlib==0.8.0)
-          case ",$ENGINES," in
-            *,scann,*)
-              PKGS+=(scann==1.4.2)
-              ;;
-          esac
-          .venv-bench/bin/python -m pip install "${PKGS[@]}"
-          .venv-bench/bin/python -c "import numpy, h5py, hnswlib; print('numpy:', numpy.__version__)"
-          case ",$ENGINES," in
-            *,scann,*)
-              .venv-bench/bin/python -c "import scann; print('SCaNN version:', getattr(scann, '__version__', '1.4.2'))"
-              ;;
-          esac
-
-      - name: Cache NGT v2.8.3 build & wheel
-        id: ngt-cache
-        if: contains(needs.plan.outputs.engines, 'ngt-qg')
+      - name: Cache pip packages
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: |
-            /tmp/ngt-cache-install
-            /tmp/ngt-cache-wheels
-          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.isa_key }}-v3
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ matrix.pair.engine }}-${{ steps.cpu.outputs.isa_key }}-v1
 
-      - name: Build & Install NGT v2.8.3 (with QG + ngtpy)
-        if: contains(needs.plan.outputs.engines, 'ngt-qg')
+      - name: Setup minimal Python venv for ${{ matrix.pair.engine }}
         env:
           ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
+          ENGINE: ${{ matrix.pair.engine }}
         run: |
           set -euo pipefail
-          VENV_PY="$(pwd)/.venv-bench/bin/python"
-          if [ "${{ steps.ngt-cache.outputs.cache-hit }}" != "true" ]; then
-            rm -rf /tmp/ngt-src /tmp/ngt-cache-install /tmp/ngt-cache-wheels
-            git clone --depth=1 --branch v2.8.3 https://github.com/NGT-labs/NGT.git /tmp/ngt-src
-            NGT_CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local)
-            if [ "$ISA_KEY" = "avx2" ]; then
-              # GitHub-hosted VMs vary by CPU generation; keep cached AVX2 NGT portable across all AVX2 runners.
-              NGT_CMAKE_FLAGS+=(-DNGT_AVX2=ON)
-              sed -i 's/-march=native/-march=haswell/g' /tmp/ngt-src/python/setup.py
-            else
-              sed -i 's/-march=native/-march=icelake-server/g' /tmp/ngt-src/CMakeLists.txt /tmp/ngt-src/python/setup.py
-            fi
-            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build "${NGT_CMAKE_FLAGS[@]}"
-            cmake --build /tmp/ngt-src/build -j"$(nproc)"
-
-            mkdir -p /tmp/ngt-cache-install /tmp/ngt-cache-wheels
-            cmake --install /tmp/ngt-src/build --prefix /tmp/ngt-cache-install
-            sudo cp -r /tmp/ngt-cache-install/* /usr/local/
-            sudo ldconfig
-
-            pushd /tmp/ngt-src/python >/dev/null
-            "$VENV_PY" setup.py bdist_wheel
-            cp dist/ngt-*.whl /tmp/ngt-cache-wheels/
-            popd >/dev/null
-          else
-            sudo cp -r /tmp/ngt-cache-install/* /usr/local/
-            sudo ldconfig
-          fi
-          "$VENV_PY" -m pip install --no-deps --force-reinstall /tmp/ngt-cache-wheels/ngt-*.whl
-          command -v ngt qbg
-          if [ "$ISA_KEY" = "avx512" ]; then
-            z_ngt=$(objdump -d --no-show-raw-insn /usr/local/lib/libngt.so | grep -c zmm || true)
-            echo "NGT AVX-512 codegen verified: libngt.so zmm=$z_ngt"
-            test "$z_ngt" -gt 0
-          fi
-          LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" "$VENV_PY" -c "import ngtpy; assert hasattr(ngtpy, 'QuantizedIndex'); print('ngtpy QuantizedIndex ready')"
+          python3 -m venv .venv-bench
+          VENV_PY=".venv-bench/bin/python"
+          "$VENV_PY" -m pip install --upgrade pip wheel
+          "$VENV_PY" -m pip install numpy h5py
+          case "$ENGINE" in
+            arcflare)
+              "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"hnswlib-*.whl
+              ;;
+            ngt-qg)
+              "$VENV_PY" -m pip install --no-deps "prebuilt/${ISA_KEY}/wheels/"ngt-*.whl
+              ;;
+            scann)
+              "$VENV_PY" -m pip install scann==1.4.2
+              ;;
+            glass)
+              "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"glass-*.whl
+              ;;
+            usearch)
+              "$VENV_PY" -m pip install usearch==2.26.6
+              ;;
+            faiss-hnsw)
+              "$VENV_PY" -m pip install faiss-cpu==1.16.0
+              ;;
+            hnswlib)
+              "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"hnswlib-*.whl
+              ;;
+            nmslib)
+              "$VENV_PY" -m pip install nmslib==2.1.2
+              ;;
+            *)
+              echo "Unsupported engine: $ENGINE" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Cache ANN-Benchmarks dataset
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: data/${{ matrix.dataset }}.hdf5
-          key: annb-ds-v1-${{ matrix.dataset }}
+          path: data/${{ matrix.pair.dataset }}.hdf5
+          key: annb-ds-v1-${{ matrix.pair.dataset }}
 
-      - name: Run comparison benchmark (ArcFlare vs NGT-QG vs SCaNN)
+      - name: Run benchmark (${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }})
         env:
-          ENGINES: ${{ needs.plan.outputs.engines }}
-          PROFILE: ${{ needs.plan.outputs.profile }}
-          DATASET: ${{ matrix.dataset }}
+          ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
           ARCFLARE_MARCH: ${{ steps.cpu.outputs.march }}
+          DATASET: ${{ matrix.pair.dataset }}
+          ENGINE: ${{ matrix.pair.engine }}
+          PROFILE: ${{ needs.plan.outputs.profile }}
         run: |
           set -euo pipefail
           mkdir -p results work data
-          .venv-bench/bin/python scripts/ci_compare_bench.py \
+          LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" .venv-bench/bin/python scripts/ci_compare_bench.py \
             --dataset "$DATASET" \
-            --engines "$ENGINES" \
+            --engines "$ENGINE" \
             --profile "$PROFILE" \
-            --build-dir "$BUILD_DIR" \
+            --build-dir "prebuilt/${ISA_KEY}/build" \
             --data-dir data \
             --work-dir work \
-            --out-json "results/${DATASET}.json" \
-            --out-md "results/${DATASET}.md"
-          cat "results/${DATASET}.md" >> "$GITHUB_STEP_SUMMARY"
+            --out-json "results/${DATASET}__${ENGINE}.json" \
+            --out-md "results/${DATASET}__${ENGINE}.md"
+          cat "results/${DATASET}__${ENGINE}.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload per-dataset result
+      - name: Upload cell result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: bench-result-${{ matrix.dataset }}
-          path: results/
-          if-no-files-found: warn
+          name: bench-result-${{ matrix.pair.dataset }}--${{ matrix.pair.engine }}
+          path: results/${{ matrix.pair.dataset }}__${{ matrix.pair.engine }}.*
+          retention-days: 7
+          if-no-files-found: ignore
 
   summarize:
-    name: Publish Comparison Summary
+    name: Merge Comparison Report
     needs: [plan, benchmark]
     if: always()
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: write
-
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Download benchmark artifacts
+      - name: Download all cell results
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: bench-result-*
           merge-multiple: true
-          path: all-results
+          path: results
 
-      - name: Merge comparison results
+      - name: Merge & publish summary
         run: |
           set -euo pipefail
+          mkdir -p merged-report
+          shopt -s nullglob
+          jsons=(results/*.json)
+          if [ "${#jsons[@]}" -eq 0 ]; then
+            echo "::warning::No benchmark JSON files were uploaded."
+            echo "# Benchmark Summary: No JSON results collected" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           python3 scripts/ci_merge_summary.py \
-            --results-dir all-results \
-            --out-json benchmark-comparison.json \
-            --out-md benchmark-comparison.md
-          cat benchmark-comparison.md >> "$GITHUB_STEP_SUMMARY"
+            --inputs "results/*.json" \
+            --out-md merged-report/SUMMARY.md \
+            --out-json merged-report/summary.json
+          cat merged-report/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+          cat merged-report/SUMMARY.md
 
-      - name: Upload merged comparison report
+      - name: Upload merged report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: benchmark-comparison-${{ github.sha }}
+          name: benchmark-comparison-${{ needs.plan.outputs.profile }}-${{ needs.plan.outputs.isa }}
           path: |
-            benchmark-comparison.json
-            benchmark-comparison.md
+            merged-report/SUMMARY.md
+            merged-report/summary.json
+            results/*.json
+          retention-days: 30
 
-      - name: Post / update PR comment
-        if: |
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          script: |
-            const fs = require('fs');
-            if (!fs.existsSync('benchmark-comparison.md')) {
-              console.log('No benchmark-comparison.md found; skipping PR comment.');
-              return;
-            }
-            const body = fs.readFileSync('benchmark-comparison.md', 'utf8');
-            const MARKER = '<!-- arcflare-remote-bench -->';
-            const trimmed = body.length > 64000
-              ? body.slice(0, 64000) + '\n\n_(Truncated to fit GitHub comment limit; see workflow artifact for full table.)_\n'
-              : body;
-
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-            const existing = comments.find(
-              c => c.user.type === 'Bot' && c.body && c.body.includes(MARKER)
-            );
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body: trimmed,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body: trimmed,
-              });
-            }
-
-      - name: Enforce matrix benchmark outcome
+      - name: Enforce benchmark matrix success
         if: needs.benchmark.result != 'success'
         run: |
-          echo "::error::Matrix benchmark job finished with status=${{ needs.benchmark.result }}"
+          echo "::error::Benchmark matrix status: ${{ needs.benchmark.result }}"
           exit 1

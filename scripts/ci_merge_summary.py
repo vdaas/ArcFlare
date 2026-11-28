@@ -1,289 +1,369 @@
 #!/usr/bin/env python3
-"""Merge per-dataset CI benchmark JSONs into unified JSON & Markdown comparison tables."""
+"""Merge multi-dataset / 2D-matrix CI benchmark JSON results into a unified Markdown summary."""
+from __future__ import annotations
+
 import argparse
+import glob
 import json
-import math
 from pathlib import Path
 from typing import Any
 
-BANDS = [0.90, 0.95, 0.99]
-MODES = [("qps_solo_1t", "Solo 1T"), ("qps_batch", "Batch (All Cores)")]
-ENGINE_ORDER = ["arcflare", "ngt-qg", "scann"]
-ENGINE_LABELS = {
-    "arcflare": "ArcFlare",
-    "ngt-qg": "NGT-QG (v2.8.3)",
-    "scann": "SCaNN (1.4.2)",
-}
 DATASET_ORDER = [
     "fashion-mnist-784-euclidean",
+    "mnist-784-euclidean",
     "lastfm-64-dot",
     "nytimes-256-angular",
     "sift-128-euclidean",
     "glove-100-angular",
     "glove-25-angular",
     "gist-960-euclidean",
+    "kosarak-jaccard",
 ]
 
+ENGINE_ORDER = [
+    "arcflare",
+    "glass",
+    "ngt-qg",
+    "scann",
+    "usearch",
+    "faiss-hnsw",
+    "hnswlib",
+    "nmslib",
+]
 
-def pareto_frontier(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Return Pareto-optimal (recall, qps) frontier sorted ascending by recall."""
-    valid = [(float(r), float(q)) for r, q in points if r is not None and q is not None and q > 0]
-    if not valid:
-        return []
-    valid.sort(key=lambda x: (-x[0], -x[1]))
-    front: list[tuple[float, float]] = []
-    best_q = -1.0
-    for r, q in valid:
-        if q > best_q:
-            front.append((r, q))
-            best_q = q
-    front.reverse()
-    return front
+ENGINE_LABELS = {
+    "arcflare": "ArcFlare",
+    "glass": "Glass",
+    "ngt-qg": "NGT-QG",
+    "scann": "SCaNN",
+    "usearch": "USearch",
+    "faiss-hnsw": "FAISS-HNSW",
+    "hnswlib": "HNSWlib",
+    "nmslib": "NMSLIB",
+}
+
+TARGETS = [0.99, 0.95, 0.90]
 
 
-def interp_qps(points: list[tuple[float, float]], target: float) -> float | None:
-    """Log-linear QPS interpolation over Pareto frontier without extrapolation."""
-    front = pareto_frontier(points)
-    if not front:
+def pick_best_at_recall(rows: list[dict[str, Any]], target: float) -> dict[str, Any] | None:
+    """Return the fastest qualifying row (highest Solo 1T QPS) at recall_annb >= target."""
+    qualifying = [r for r in rows if float(r.get("recall_annb", 0.0)) >= target]
+    if not qualifying:
         return None
-    max_r = front[-1][0]
-    min_r = front[0][0]
-    if target > max_r + 1e-6:
-        return None
-    if target <= min_r:
-        return front[0][1]
-    for (r0, q0), (r1, q1) in zip(front[:-1], front[1:]):
-        if r0 - 1e-9 <= target <= r1 + 1e-9:
-            if abs(r1 - r0) < 1e-12:
-                return max(q0, q1)
-            t = (target - r0) / (r1 - r0)
-            return math.exp(math.log(q0) * (1.0 - t) + math.log(q1) * t)
-    return front[-1][1] if abs(max_r - target) <= 1e-4 else None
+    return max(qualifying, key=lambda r: (float(r.get("qps_solo_1t", 0.0)), float(r.get("recall_annb", 0.0))))
 
 
-def fmt_qps(val: float | None, max_rec: float | None = None, err: str | None = None) -> str:
-    if val is None:
-        if err:
-            return "ERR"
-        if max_rec is not None:
-            return f"N/R (max {max_rec:.3f})"
+def fmt_qps(val: float | None) -> str:
+    if val is None or val <= 0:
         return "-"
-    if val >= 10000:
-        return f"{val:,.0f}"
-    if val >= 100:
-        return f"{val:,.1f}"
-    return f"{val:.2f}"
+    return f"{val:,.0f}" if val >= 100 else f"{val:,.1f}"
 
 
-def fmt_ratio(af: float | None, comp: float | None) -> str:
-    if af is None or comp is None or comp <= 0:
+def fmt_ratio(af: float | None, other: float | None) -> str:
+    if af is None or other is None or af <= 0 or other <= 0:
         return "-"
-    return f"**{af / comp:.2f}x**"
+    r = af / other
+    return f"**{r:.2f}x**" if r >= 1.0 else f"{r:.2f}x"
 
 
-def fmt_isa(sys_info: dict[str, Any]) -> str:
-    if sys_info.get("has_avx512"):
-        march = sys_info.get("target_march") or "icelake-server"
-        return f"AVX-512 ({march})"
-    if sys_info.get("has_avx2"):
-        march = sys_info.get("target_march") or "haswell"
-        return f"AVX2 ({march})"
-    return "scalar"
+def _dataset_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, str]:
+    ds_name = item[0]
+    try:
+        return (DATASET_ORDER.index(ds_name), ds_name)
+    except ValueError:
+        return (len(DATASET_ORDER), ds_name)
 
 
-def fmt_zmm(val: Any) -> str:
-    return f"{val:,}" if isinstance(val, int) else "-"
+def merge_results(raw_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge per-(dataset, engine) or per-dataset JSON payloads into one record per dataset."""
+    by_ds: dict[str, dict[str, Any]] = {}
+    for rec in raw_results:
+        ds_name = rec.get("dataset", "unknown")
+        if ds_name not in by_ds:
+            by_ds[ds_name] = {
+                "dataset": ds_name,
+                "metric": rec.get("metric", ""),
+                "shape": rec.get("shape", ""),
+                "profile": rec.get("profile", ""),
+                "system": rec.get("system", {}),
+                "engine_systems": {},
+                "engines": {},
+            }
+        dst = by_ds[ds_name]
+        if rec.get("system") and rec.get("engines"):
+            for eng_name in rec["engines"]:
+                dst["engine_systems"][eng_name] = rec["system"]
+        for eng_name, eng_data in (rec.get("engines") or {}).items():
+            dst["engines"][eng_name] = eng_data
+        # Prefer ArcFlare's runner system as top-level default when present
+        if "arcflare" in (rec.get("engines") or {}) and rec.get("system"):
+            dst["system"] = rec["system"]
+
+    return [v for _, v in sorted(by_ds.items(), key=_dataset_sort_key)]
 
 
-def collect_results(results_dir: Path) -> list[dict[str, Any]]:
-    loaded: dict[str, dict[str, Any]] = {}
-    for p in sorted(results_dir.rglob("*.json")):
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(data, dict) and "dataset" in data and "engines" in data:
-            loaded[data["dataset"]] = data
-    ordered = [loaded[ds] for ds in DATASET_ORDER if ds in loaded]
-    for ds in sorted(loaded):
-        if ds not in DATASET_ORDER:
-            ordered.append(loaded[ds])
+def _active_engines(results: list[dict[str, Any]]) -> list[str]:
+    present = {
+        eng
+        for r in results
+        for eng in (r.get("engines") or {})
+        if not (r["engines"][eng] or {}).get("skipped")
+    }
+    ordered = [e for e in ENGINE_ORDER if e in present]
+    for e in sorted(present):
+        if e not in ordered:
+            ordered.append(e)
     return ordered
 
 
-def build_summary(datasets: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
-    sys_info = datasets[0].get("system", {}) if datasets else {}
-    engine_versions: dict[str, str] = {}
-    for ds_obj in datasets:
-        for eng, payload in ds_obj.get("engines", {}).items():
-            ver = payload.get("version")
-            if ver and eng not in engine_versions:
-                engine_versions[eng] = str(ver)
+def _competitor_engines(active: list[str]) -> list[str]:
+    return [e for e in active if e != "arcflare"]
+
+
+def _format_engine_cell(eng_data: dict[str, Any] | None, target: float, field: str) -> str:
+    if not eng_data or eng_data.get("skipped"):
+        return "-"
+    if eng_data.get("error"):
+        return "ERR"
+    best = pick_best_at_recall(eng_data.get("rows", []), target)
+    if not best:
+        return "<thr"
+    return fmt_qps(best.get(field))
+
+
+def build_summary(raw_results: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
+    results = merge_results(raw_results)
+    active = _active_engines(results)
+    competitors = _competitor_engines(active)
 
     lines: list[str] = [
-        "<!-- arcflare-remote-bench -->",
-        "## Remote ANN-Benchmarks Comparison: ArcFlare vs NGT-QG vs SCaNN",
+        "# ArcFlare Multi-Algorithm AVX-512 ANN-Benchmarks Report",
         "",
+        "Metric basis: `recall_annb` (`<= d_k + 1e-3`, ANN-Benchmarks epsilon definition), "
+        "Solo 1T (pinned to 1 core), Batch (all runner vCPUs).",
+        "",
+        "## Hardware & AVX-512 Verification",
+        "",
+        "| Engine | CPUs Observed | AVX-512 Verified | Target `-march` | `zmm` Instr | Mean Build (s) |",
+        "|---|---|---|---|---|---|",
     ]
-    if sys_info:
-        lines.extend([
-            f"- **Metric:** Exact ANN-Benchmarks epsilon `recall_annb` @10 (`<= d_k + 1e-3`; `glove-100-angular` uses corrected `d^2 / 2` cosine ground truth)",
-            f"- **Engines:** ArcFlare (`{engine_versions.get('arcflare', 'n/a')}`), NGT-QG (`{engine_versions.get('ngt-qg', 'n/a')}`), SCaNN (`{engine_versions.get('scann', 'n/a')}`)",
-            "",
-            "### Runner Hardware & AVX-512 Codegen Verification",
-            "",
-            "| Dataset | Runner CPU | ISA / Target | vCPUs / RAM | ArcFlare `zmm` | NGT `zmm` |",
-            "| --- | --- | --- | ---: | ---: | ---: |",
-        ])
-        for ds_obj in datasets:
-            ds_sys = ds_obj.get("system", {})
-            ds_eng = ds_obj.get("engines", {})
-            af_zmm = ds_eng.get("arcflare", {}).get("zmm_count")
-            nq_zmm = ds_eng.get("ngt-qg", {}).get("zmm_count")
-            lines.append(
-                f"| `{ds_obj['dataset']}` | `{ds_sys.get('cpu_model', 'unknown')}` | "
-                f"`{fmt_isa(ds_sys)}` | {ds_sys.get('cpus', '?')}C / {ds_sys.get('mem_gib', 0):.1f} GiB | "
-                f"{fmt_zmm(af_zmm)} | {fmt_zmm(nq_zmm)} |"
-            )
-        lines.append("")
 
-    summary_json: dict[str, Any] = {
-        "system": sys_info,
-        "engine_versions": engine_versions,
-        "datasets": {},
-    }
+    non_avx512_alerts: list[str] = []
+    per_cell_hw_rows: list[str] = []
 
-    lines.extend([
-        "### Summary Speedup Overview (Interpolated QPS on Pareto Frontier)",
-        "",
-        "| Dataset | Metric | Mode | Band | ArcFlare QPS | NGT-QG QPS | SCaNN QPS | AF / NGT-QG | AF / SCaNN |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ])
-
-    detail_sections: list[str] = []
-
-    for ds_obj in datasets:
-        ds_name = ds_obj["dataset"]
-        metric = ds_obj.get("metric", "")
-        shape = ds_obj.get("shape", "")
-        eng_map = ds_obj.get("engines", {})
-        ds_sys = ds_obj.get("system", {})
-
-        ds_summary: dict[str, Any] = {"metric": metric, "shape": shape, "system": ds_sys, "modes": {}}
-        detail_sections.append(
-            f"### {ds_name} (`{metric}`, `{shape}`, `{ds_sys.get('cpu_model', 'unknown')}`, `{fmt_isa(ds_sys)}`)"
-        )
-        detail_sections.append("")
-
-        for mode_key, mode_label in MODES:
-            mode_summary: dict[str, Any] = {}
-            band_vals: dict[str, dict[float, float | None]] = {}
-            max_recs: dict[str, float | None] = {}
-
-            detail_sections.append(f"#### {mode_label}")
-            detail_sections.append("")
-            detail_sections.append("| Engine | Build (s) | Threads | Max Recall | @0.90 QPS | @0.95 QPS | @0.99 QPS |")
-            detail_sections.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-
-            for eng in ENGINE_ORDER:
-                if eng not in eng_map:
-                    continue
-                payload = eng_map[eng]
-                rows = payload.get("rows", [])
-                err = payload.get("error")
-                pts = [
-                    (r.get("recall_annb"), r.get(mode_key))
-                    for r in rows
-                    if r.get("recall_annb") is not None and r.get(mode_key) is not None
-                ]
-                max_r = max((r for r, _ in pts), default=None)
-                max_recs[eng] = max_r
-                vals = {b: interp_qps(pts, b) for b in BANDS}
-                band_vals[eng] = vals
-                thr = 1 if mode_key == "qps_solo_1t" else payload.get("batch_threads", "-")
-                build_s = payload.get("build_s")
-                build_str = f"{build_s:.1f}" if isinstance(build_s, (int, float)) else "-"
-                max_r_str = f"{max_r:.4f}" if max_r is not None else ("ERR" if err else "-")
-
-                detail_sections.append(
-                    f"| {ENGINE_LABELS.get(eng, eng)} | {build_str} | {thr} | {max_r_str} | "
-                    f"{fmt_qps(vals[0.90], max_r, err)} | {fmt_qps(vals[0.95], max_r, err)} | {fmt_qps(vals[0.99], max_r, err)} |"
-                )
-                if err:
-                    detail_sections.append(f"| _{ENGINE_LABELS.get(eng, eng)} note_ | colspan | - | - | `{err[:80]}` | - | - |")
-
-                mode_summary[eng] = {
-                    "build_s": build_s,
-                    "threads": thr,
-                    "max_recall": max_r,
-                    "qps_at_recall": {str(b): vals[b] for b in BANDS},
-                    "error": err,
-                }
-
-            af_vals = band_vals.get("arcflare", {})
-            nq_vals = band_vals.get("ngt-qg", {})
-            sc_vals = band_vals.get("scann", {})
-
-            for b in BANDS:
-                af_q = af_vals.get(b)
-                nq_q = nq_vals.get(b)
-                sc_q = sc_vals.get(b)
-                lines.append(
-                    f"| `{ds_name}` | `{metric}` | {mode_label} | {b:.2f} | "
-                    f"{fmt_qps(af_q, max_recs.get('arcflare'))} | "
-                    f"{fmt_qps(nq_q, max_recs.get('ngt-qg'))} | "
-                    f"{fmt_qps(sc_q, max_recs.get('scann'))} | "
-                    f"{fmt_ratio(af_q, nq_q)} | {fmt_ratio(af_q, sc_q)} |"
-                )
-
-            ds_summary["modes"][mode_key] = mode_summary
-            detail_sections.append("")
-
-        detail_sections.append("<details>")
-        detail_sections.append(f"<summary>Raw sweep points for {ds_name}</summary>")
-        detail_sections.append("")
-        detail_sections.append("| Engine | Params | Recall@10 | Solo 1T QPS | Batch QPS |")
-        detail_sections.append("| --- | --- | ---: | ---: | ---: |")
-        for eng in ENGINE_ORDER:
-            if eng not in eng_map:
+    for eng in active:
+        cpus: list[str] = []
+        marches: list[str] = []
+        zmms: list[int] = []
+        builds: list[float] = []
+        avx_ok = 0
+        avx_tot = 0
+        for ds_res in results:
+            eng_data = (ds_res.get("engines") or {}).get(eng)
+            if not eng_data or eng_data.get("skipped"):
                 continue
-            for r in eng_map[eng].get("rows", []):
-                detail_sections.append(
-                    f"| {ENGINE_LABELS.get(eng, eng)} | `{r.get('cfg', '')}` | "
-                    f"{r.get('recall_annb', 0.0):.4f} | "
-                    f"{fmt_qps(r.get('qps_solo_1t'))} | "
-                    f"{fmt_qps(r.get('qps_batch'))} |"
-                )
-        detail_sections.append("")
-        detail_sections.append("</details>")
-        detail_sections.append("")
+            sys_info = (ds_res.get("engine_systems") or {}).get(eng) or ds_res.get("system") or {}
+            cpu = sys_info.get("cpu_model", "unknown")
+            if cpu not in cpus:
+                cpus.append(cpu)
+            march = sys_info.get("target_march", "unknown")
+            if march not in marches:
+                marches.append(march)
+            has_512 = bool(sys_info.get("has_avx512", False))
+            avx_tot += 1
+            if has_512:
+                avx_ok += 1
+            else:
+                non_avx512_alerts.append(f"`{ds_res['dataset']}` / `{ENGINE_LABELS.get(eng, eng)}` ran on `{cpu}` (non-AVX-512)")
+            if isinstance(eng_data.get("zmm_count"), int):
+                zmms.append(eng_data["zmm_count"])
+            if isinstance(eng_data.get("build_s"), (int, float)):
+                builds.append(float(eng_data["build_s"]))
+            zmm_cell = f"{eng_data['zmm_count']:,}" if isinstance(eng_data.get("zmm_count"), int) else "wheel"
+            per_cell_hw_rows.append(
+                f"| `{ds_res['dataset']}` | {ENGINE_LABELS.get(eng, eng)} | `{cpu}` ({sys_info.get('cpus', '?')} vCPU) "
+                f"| {'yes' if has_512 else '**no**'} | `{march}` | {zmm_cell} | {eng_data.get('build_s', '-')} |"
+            )
 
-        summary_json["datasets"][ds_name] = ds_summary
-
-    if not datasets:
-        lines.append("| _none_ | - | - | - | - | - | - | - | - |")
+        cpu_str = ", ".join(f"`{c}`" for c in cpus[:2]) + (f" (+{len(cpus) - 2})" if len(cpus) > 2 else "")
+        avx_str = f"{avx_ok}/{avx_tot}" if avx_tot else "-"
+        march_str = ", ".join(f"`{m}`" for m in marches) if marches else "-"
+        zmm_str = f"{max(zmms):,}" if zmms else "wheel"
+        build_str = f"{sum(builds) / len(builds):.1f}s" if builds else "-"
+        lines.append(
+            f"| **{ENGINE_LABELS.get(eng, eng)}** | {cpu_str or '-'} | {avx_str} | {march_str} | {zmm_str} | {build_str} |"
+        )
 
     lines.append("")
-    lines.extend(detail_sections)
-    return summary_json, "\n".join(lines) + "\n"
+    if non_avx512_alerts:
+        lines.append("> [!WARNING]")
+        lines.append("> Non-AVX-512 runner cells detected: " + "; ".join(non_avx512_alerts[:6]))
+        lines.append("")
+
+    if per_cell_hw_rows:
+        lines.extend([
+            "<details>",
+            "<summary>Per-(Dataset, Engine) Runner & Telemetry Details</summary>",
+            "",
+            "| Dataset | Engine | Runner CPU | AVX-512 | Target `-march` | `zmm` Instr | Build (s) |",
+            "|---|---|---|---|---|---|---|",
+            *per_cell_hw_rows,
+            "",
+            "</details>",
+            "",
+        ])
+
+    leaderboard: dict[str, list[dict[str, Any]]] = {}
+
+    for target in TARGETS:
+        t_key = f"{target:.2f}"
+        leaderboard[t_key] = []
+        lines.extend([f"## Leaderboard Overview (Recall >= {target:.2f})", ""])
+
+        comp_headers = " | ".join(ENGINE_LABELS.get(e, e) for e in competitors)
+        sep_cols = " | ".join("---:" for _ in competitors)
+        lines.append(f"| Dataset | Metric | Mode | ArcFlare | Best Comp | AF / Best | {comp_headers} |")
+        lines.append(f"|---|---|---|---:|---|---:|{sep_cols}|")
+
+        for r in results:
+            ds_name = r["dataset"]
+            metric = r.get("metric", "")
+            engines = r.get("engines", {})
+
+            af_best = None
+            if "arcflare" in engines and not engines["arcflare"].get("error") and not engines["arcflare"].get("skipped"):
+                af_best = pick_best_at_recall(engines["arcflare"].get("rows", []), target)
+
+            comp_bests: dict[str, dict[str, Any] | None] = {}
+            for eng in competitors:
+                ed = engines.get(eng)
+                if ed and not ed.get("error") and not ed.get("skipped"):
+                    comp_bests[eng] = pick_best_at_recall(ed.get("rows", []), target)
+                else:
+                    comp_bests[eng] = None
+
+            entry_modes: dict[str, Any] = {}
+            for mode_label, field in [("Solo 1T", "qps_solo_1t"), ("Batch", "qps_batch")]:
+                af_q = af_best.get(field) if af_best else None
+
+                best_comp_eng = None
+                best_comp_q: float | None = None
+                for eng in competitors:
+                    cb = comp_bests.get(eng)
+                    q = cb.get(field) if cb else None
+                    if q is not None and q > 0 and (best_comp_q is None or q > best_comp_q):
+                        best_comp_q = q
+                        best_comp_eng = eng
+
+                best_comp_cell = (
+                    f"{ENGINE_LABELS.get(best_comp_eng, best_comp_eng)}: {fmt_qps(best_comp_q)}"
+                    if best_comp_eng
+                    else "-"
+                )
+                ratio_cell = fmt_ratio(af_q, best_comp_q)
+                comp_cells = " | ".join(_format_engine_cell(engines.get(eng), target, field) for eng in competitors)
+                ds_col = f"`{ds_name}`" if mode_label == "Solo 1T" else ""
+                m_col = metric if mode_label == "Solo 1T" else ""
+                lines.append(
+                    f"| {ds_col} | {m_col} | {mode_label} | {fmt_qps(af_q)} | {best_comp_cell} | {ratio_cell} | {comp_cells} |"
+                )
+
+                entry_modes[mode_label] = {
+                    "arcflare_qps": af_q,
+                    "best_competitor": best_comp_eng,
+                    "best_competitor_qps": best_comp_q,
+                    "af_vs_best": (af_q / best_comp_q) if (af_q and best_comp_q and best_comp_q > 0) else None,
+                    "engines": {
+                        eng: (comp_bests[eng].get(field) if comp_bests.get(eng) else None)
+                        for eng in active
+                        if eng == "arcflare" or eng in comp_bests
+                    },
+                }
+
+            leaderboard[t_key].append({"dataset": ds_name, "metric": metric, "modes": entry_modes})
+        lines.append("")
+
+    lines.append("## Per-Dataset Details")
+    lines.append("")
+    for r in results:
+        ds_name = r["dataset"]
+        shape = r.get("shape", "")
+        metric = r.get("metric", "")
+        lines.extend([
+            f"### `{ds_name}` ({shape}, {metric})",
+            "",
+            "| Engine | Version | Recall >= 0.99 (Solo 1T / Batch) | Recall >= 0.95 (Solo 1T / Batch) | Recall >= 0.90 (Solo 1T / Batch) | Build (s) | Status |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for eng in active:
+            ed = (r.get("engines") or {}).get(eng)
+            if not ed or ed.get("skipped"):
+                continue
+            label = ENGINE_LABELS.get(eng, eng)
+            ver = ed.get("version") or "-"
+            build_s = f"{ed['build_s']:.2f}" if isinstance(ed.get("build_s"), (int, float)) else "-"
+            status = f"ERR: {str(ed['error'])[:80]}" if ed.get("error") else "OK"
+            b_thr = ed.get("batch_threads") or "?"
+            cells: list[str] = []
+            for target in TARGETS:
+                best = None if ed.get("error") else pick_best_at_recall(ed.get("rows", []), target)
+                if best:
+                    cells.append(f"{fmt_qps(best.get('qps_solo_1t'))} / {fmt_qps(best.get('qps_batch'))} (`{best['cfg']}`, {b_thr}T)")
+                else:
+                    cells.append("below threshold" if not ed.get("error") else "error")
+            lines.append(f"| **{label}** | `{ver}` | {cells[0]} | {cells[1]} | {cells[2]} | {build_s} | {status} |")
+
+        lines.append("")
+        lines.append("<details>")
+        lines.append(f"<summary>Raw sweep points for `{ds_name}`</summary>")
+        lines.append("")
+        lines.append("| Engine | Config | `recall_annb` | Solo 1T QPS | Batch QPS |")
+        lines.append("|---|---|---:|---:|---:|")
+        for eng in active:
+            ed = (r.get("engines") or {}).get(eng)
+            if not ed or ed.get("error") or ed.get("skipped"):
+                continue
+            label = ENGINE_LABELS.get(eng, eng)
+            for row in ed.get("rows", []):
+                lines.append(
+                    f"| {label} | `{row['cfg']}` | {row['recall_annb']:.4f} | {fmt_qps(row.get('qps_solo_1t'))} | {fmt_qps(row.get('qps_batch'))} |"
+                )
+        lines.extend(["", "</details>", ""])
+
+    payload = {"datasets": results, "active_engines": active, "leaderboard": leaderboard}
+    return payload, "\n".join(lines)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Merge per-dataset CI benchmark JSON files.")
-    ap.add_argument("--results-dir", required=True)
-    ap.add_argument("--out-json", required=True)
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Merge CI benchmark JSON files into Markdown and JSON reports.")
+    ap.add_argument("--inputs", nargs="+", required=True, help="JSON files or glob patterns")
     ap.add_argument("--out-md", required=True)
+    ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
-    datasets = collect_results(Path(args.results_dir))
-    summary_json, md_text = build_summary(datasets)
+    paths: list[Path] = []
+    for pat in args.inputs:
+        matched = sorted(glob.glob(pat, recursive=True))
+        if matched:
+            paths.extend(Path(m) for m in matched)
+        elif Path(pat).exists():
+            paths.append(Path(pat))
 
-    Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out_json).write_text(json.dumps(summary_json, indent=2), encoding="utf-8")
-    Path(args.out_md).write_text(md_text, encoding="utf-8")
-    print(f"Merged {len(datasets)} dataset(s) -> {args.out_md} / {args.out_json}")
+    if not paths:
+        raise SystemExit(f"No input JSON files matched: {args.inputs}")
+
+    raw_results = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+    payload, md_text = build_summary(raw_results)
+
+    out_md = Path(args.out_md)
+    out_json = Path(args.out_json)
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_md.write_text(md_text, encoding="utf-8")
+    out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"Merged {len(paths)} JSON files across {len(payload['datasets'])} datasets -> {out_md}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

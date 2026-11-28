@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Self-contained CI benchmark runner comparing ArcFlare, NGT-QG, and SCaNN on identical hardware & recall_annb."""
+"""Self-contained CI benchmark runner comparing ArcFlare against top ANN-Benchmarks engines."""
 import argparse
+import importlib.metadata
 import json
 import multiprocessing as mp
 import os
@@ -11,7 +12,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import h5py
 import numpy as np
@@ -33,6 +34,17 @@ DATASETS: dict[str, dict[str, Any]] = {
         "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
                "sweeps_quick": [8, 12, 16, 24, 48, 96], "sweeps_full": [8, 12, 16, 24, 32, 48, 64, 96, 128]},
     },
+    "mnist-784-euclidean": {
+        "hdf5": "mnist-784-euclidean.hdf5",
+        "metric": "euclidean",
+        "angular": False,
+        "shape": "60K x 784D",
+        "ngt": {"metric": "2", "ang": False, "dsub": 2, "anng_edge": 100, "anng_search_edge": 40, "anng_eps": 0.1},
+        "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
+                  "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
+        "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
+               "sweeps_quick": [8, 12, 16, 24, 48, 96], "sweeps_full": [8, 12, 16, 24, 32, 48, 64, 96, 128]},
+    },
     "lastfm-64-dot": {
         "hdf5": "lastfm-64-dot.hdf5",
         "metric": "dot (65D angular transform)",
@@ -40,7 +52,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "shape": "292K x 65D",
         "ngt": {"metric": "2", "ang": True, "norm_l2": True, "dsub": 1, "anng_edge": 64, "anng_search_edge": 30, "anng_eps": 0.08},
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 1000, "avq": 0.2, "dpb": 1,
-                  "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (600, 2000)]},
+                  "sweeps_quick": [(60, 200), (200, 700), (400, 1400), (700, 2500)],
+                  "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (700, 2500)]},
         "af": {"mode": "fp16_hs", "M": 64, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
                "sweeps_quick": [24, 48, 80, 140], "sweeps_full": [20, 36, 60, 100, 160, 260]},
     },
@@ -51,7 +64,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "shape": "290K x 256D",
         "ngt": {"metric": "E", "ang": True, "replace_zeros": True, "dsub": 2, "anng_edge": 20, "anng_search_edge": 20, "anng_eps": 0.05},
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 2000, "avq": 0.2, "dpb": 2,
-                  "sweeps": [(120, 400), (220, 700), (400, 1200), (700, 2000), (1000, 3000), (1400, 4500)]},
+                  "sweeps_quick": [(120, 400), (400, 1200), (1000, 3000), (1600, 5000)],
+                  "sweeps": [(120, 400), (220, 700), (400, 1200), (700, 2000), (1000, 3000), (1600, 5000)]},
         "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
                "sweeps_quick": [64, 160, 320, 700, 1300], "sweeps_full": [48, 64, 128, 220, 480, 900, 1300]},
     },
@@ -74,6 +88,7 @@ DATASETS: dict[str, dict[str, Any]] = {
         "shape": "1.18M x 100D",
         "ngt": {"metric": "E", "ang": True, "dsub": 2, "anng_edge": 20, "anng_search_edge": 20, "anng_eps": 0.05},
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 2000, "avq": 0.2, "dpb": 2,
+                  "sweeps_quick": [(130, 150), (310, 300), (500, 500), (800, 1000)],
                   "sweeps": [(60, 110), (130, 150), (170, 200), (310, 300), (500, 500), (800, 1000)]},
         "af": {"mode": "scantier_res", "M": 64, "K": 2048, "alpha": 1.2, "metric": "angular", "reorder": "gorder",
                "sweeps_quick": [(50, 100), (108, 190), (220, 260), (405, 310), (500, 400)],
@@ -101,6 +116,15 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps": [(50, 360), (100, 800), (250, 2000), (400, 3000), (600, 5000)]},
         "af": {"mode": "sq4u", "M": 96, "K": 1024, "alpha": 1.5, "metric": "l2", "reorder": "gorder",
                "sweeps_quick": [64, 160, 320, 560], "sweeps_full": [64, 96, 160, 280, 420, 560]},
+    },
+    "kosarak-jaccard": {
+        "hdf5": "kosarak-jaccard.hdf5",
+        "metric": "jaccard (set)",
+        "angular": False,
+        "is_set": True,
+        "shape": "74.9K sets",
+        "af": {"R": 48, "nnk": 64, "alpha": 1.2, "sig": 0, "landmark": 64,
+               "sweeps_quick": [16, 32, 48, 96, 192, 320], "sweeps_full": [16, 24, 32, 48, 64, 96, 140, 192, 320]},
     },
 }
 
@@ -159,6 +183,26 @@ def count_zmm_instructions(binary_path: Path | None) -> int | None:
         return sum(1 for line in proc.stdout.splitlines() if "zmm" in line)
     except Exception:
         return None
+
+
+def find_module_zmm(mod: Any) -> int | None:
+    """Count AVX-512 zmm instructions across compiled .so extensions inside an imported module."""
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file:
+        return None
+    p = Path(mod_file)
+    candidates: list[Path] = [p] if p.suffix == ".so" else sorted(p.parent.rglob("*.so"))
+    if not candidates:
+        return None
+    totals = [c for path in candidates if (c := count_zmm_instructions(path)) is not None]
+    return sum(totals) if totals else None
+
+
+def safe_pkg_version(dist_name: str, mod: Any = None, default: str = "unknown") -> str:
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return str(getattr(mod, "__version__", default)) if mod is not None else default
 
 
 def allowed_cores() -> list[int]:
@@ -742,7 +786,11 @@ def benchmark_scann(
     build_s = time.perf_counter() - t0
     print(f"[SCaNN] {ds_name} build_s={build_s:.2f}", flush=True)
 
-    sweeps = sc_cfg["sweeps"][:4] if profile == "quick" else sc_cfg["sweeps"]
+    sweeps = (
+        sc_cfg.get("sweeps_quick", sc_cfg["sweeps"][:4])
+        if profile == "quick"
+        else sc_cfg["sweeps"]
+    )
     nq = len(tq)
     rows: list[dict[str, Any]] = []
 
@@ -778,8 +826,390 @@ def benchmark_scann(
     }
 
 
+def _load_dense_dataset(hdf5_path: Path, normalize_unit: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    with h5py.File(hdf5_path, "r") as f:
+        train = np.ascontiguousarray(f["train"][:], dtype=np.float32)
+        test = np.ascontiguousarray(f["test"][:], dtype=np.float32)
+        gt_dist = np.ascontiguousarray(f["distances"][:], dtype=np.float32)
+
+    if not normalize_unit:
+        return train, test, gt_dist, train, test
+
+    def _unit_norm(arr: np.ndarray, seed: int) -> np.ndarray:
+        out = arr.copy()
+        norms = np.linalg.norm(out, axis=1)
+        zeros = norms == 0
+        if np.any(zeros):
+            rng = np.random.default_rng(seed)
+            rz = rng.standard_normal((int(np.sum(zeros)), out.shape[1])).astype(np.float32)
+            rz /= np.linalg.norm(rz, axis=1, keepdims=True)
+            out[zeros] = rz
+            norms = np.linalg.norm(out, axis=1)
+        out /= norms[:, np.newaxis]
+        return np.ascontiguousarray(out, dtype=np.float32)
+
+    return train, test, gt_dist, _unit_norm(train, 42), _unit_norm(test, 43)
+
+
+def _eval_inproc_sweeps(
+    tag: str,
+    ds_name: str,
+    sweeps: list[int],
+    cores: list[int],
+    train: np.ndarray,
+    test: np.ndarray,
+    tq: np.ndarray,
+    gt_dist: np.ndarray,
+    is_angular: bool,
+    set_ef_fn: Callable[[int], None],
+    search_1t_fn: Callable[[np.ndarray], Any],
+    search_batch_fn: Callable[[np.ndarray, int], Any],
+    prep_1t_fn: Callable[[], None] | None = None,
+    prep_batch_fn: Callable[[int], None] | None = None,
+) -> list[dict[str, Any]]:
+    nthr = len(cores)
+    nq = len(tq)
+    rows: list[dict[str, Any]] = []
+    for ef in sweeps:
+        set_ef_fn(ef)
+        set_affinity_safe({cores[0]})
+        if prep_1t_fn:
+            prep_1t_fn()
+        for qi in range(min(200, nq)):
+            search_1t_fn(tq[qi])
+        res = np.full((nq, _K), -1, dtype=np.int64)
+        t_1 = time.perf_counter()
+        for qi in range(nq):
+            ids = np.asarray(search_1t_fn(tq[qi]), dtype=np.int64).reshape(-1)
+            n_got = min(_K, len(ids))
+            res[qi, :n_got] = ids[:n_got]
+        dt_1 = time.perf_counter() - t_1
+        qps_1t = nq / dt_1
+        rec = compute_recall_annb(train, test, gt_dist, res, _K, is_angular)
+
+        set_affinity_safe(set(cores))
+        if prep_batch_fn:
+            prep_batch_fn(nthr)
+        warm = tq[:min(500, nq)]
+        search_batch_fn(warm, nthr)
+        t_b = time.perf_counter()
+        search_batch_fn(tq, nthr)
+        qps_b = nq / (time.perf_counter() - t_b)
+
+        rows.append({"cfg": f"ef={ef}", "recall_annb": rec, "qps_solo_1t": qps_1t, "qps_batch": qps_b})
+        print(f"[{tag}] {ds_name} ef={ef} rec={rec:.4f} 1t={qps_1t:.1f} b{nthr}={qps_b:.1f}", flush=True)
+        if len(rows) >= 3 and (rec >= 0.9985 or dt_1 > 45.0):
+            break
+    return rows
+
+
+def _ef_list(profile: str) -> list[int]:
+    return [16, 32, 64, 128, 256, 512] if profile == "quick" else [12, 20, 32, 48, 64, 96, 128, 192, 256, 384, 512]
+
+
+def benchmark_glass(ds_name: str, cfg: dict[str, Any], hdf5_path: Path, profile: str) -> dict[str, Any]:
+    import glass
+
+    cores = allowed_cores()
+    nthr = len(cores)
+    is_ang = bool(cfg["angular"])
+    metric = "IP" if is_ang else "L2"
+    train, test, gt_dist, X, tq = _load_dense_dataset(hdf5_path, normalize_unit=is_ang)
+
+    t0 = time.perf_counter()
+    glass.set_num_threads(nthr)
+    graph = glass.Index("HNSW", metric, "FP32", 32, 200).build(X)
+    searcher = glass.Searcher(graph, X, metric, "SQ8U", "FP16")
+    searcher.optimize(nthr)
+    build_s = time.perf_counter() - t0
+    print(f"[Glass] {ds_name} build_s={build_s:.2f}", flush=True)
+
+    rows = _eval_inproc_sweeps(
+        "Glass", ds_name, _ef_list(profile), cores, train, test, tq, gt_dist, is_ang,
+        set_ef_fn=searcher.set_ef,
+        search_1t_fn=lambda q: searcher.search(q, _K)[0],
+        search_batch_fn=lambda qs, t: searcher.batch_search(qs, _K, num_threads=t)[0],
+        prep_1t_fn=lambda: glass.set_num_threads(1),
+        prep_batch_fn=glass.set_num_threads,
+    )
+    return {
+        "version": safe_pkg_version("glass", glass, "2.1.0"),
+        "build_s": round(build_s, 2),
+        "batch_threads": nthr,
+        "zmm_count": find_module_zmm(glass),
+        "rows": rows,
+        "error": None,
+    }
+
+
+def benchmark_usearch(ds_name: str, cfg: dict[str, Any], hdf5_path: Path, profile: str) -> dict[str, Any]:
+    import usearch
+    from usearch.index import Index
+
+    cores = allowed_cores()
+    nthr = len(cores)
+    is_ang = bool(cfg["angular"])
+    metric = "cos" if is_ang else "l2sq"
+    train, test, gt_dist, X, tq = _load_dense_dataset(hdf5_path, normalize_unit=is_ang)
+
+    t0 = time.perf_counter()
+    idx = Index(ndim=X.shape[1], metric=metric, dtype="f16", connectivity=32, expansion_add=200)
+    idx.add(np.arange(len(X), dtype=np.uint64), X, threads=nthr)
+    build_s = time.perf_counter() - t0
+    print(f"[USearch] {ds_name} build_s={build_s:.2f}", flush=True)
+
+    def _set_ef(ef: int) -> None:
+        idx.expansion_search = ef
+
+    rows = _eval_inproc_sweeps(
+        "USearch", ds_name, _ef_list(profile), cores, train, test, tq, gt_dist, is_ang,
+        set_ef_fn=_set_ef,
+        search_1t_fn=lambda q: idx.search(q, _K, threads=1).keys,
+        search_batch_fn=lambda qs, t: idx.search(qs, _K, threads=t).keys,
+    )
+    return {
+        "version": safe_pkg_version("usearch", usearch),
+        "build_s": round(build_s, 2),
+        "batch_threads": nthr,
+        "zmm_count": find_module_zmm(usearch),
+        "rows": rows,
+        "error": None,
+    }
+
+
+def benchmark_faiss_hnsw(ds_name: str, cfg: dict[str, Any], hdf5_path: Path, profile: str) -> dict[str, Any]:
+    import faiss
+
+    cores = allowed_cores()
+    nthr = len(cores)
+    is_ang = bool(cfg["angular"])
+    metric = faiss.METRIC_INNER_PRODUCT if is_ang else faiss.METRIC_L2
+    train, test, gt_dist, X, tq = _load_dense_dataset(hdf5_path, normalize_unit=is_ang)
+
+    t0 = time.perf_counter()
+    faiss.omp_set_num_threads(nthr)
+    idx = faiss.IndexHNSWFlat(X.shape[1], 32, metric)
+    idx.hnsw.efConstruction = 200
+    idx.add(X)
+    build_s = time.perf_counter() - t0
+    print(f"[FAISS-HNSW] {ds_name} build_s={build_s:.2f}", flush=True)
+
+    def _set_ef(ef: int) -> None:
+        idx.hnsw.efSearch = ef
+
+    rows = _eval_inproc_sweeps(
+        "FAISS-HNSW", ds_name, _ef_list(profile), cores, train, test, tq, gt_dist, is_ang,
+        set_ef_fn=_set_ef,
+        search_1t_fn=lambda q: idx.search(q.reshape(1, -1), _K)[1][0],
+        search_batch_fn=lambda qs, _: idx.search(qs, _K)[1],
+        prep_1t_fn=lambda: faiss.omp_set_num_threads(1),
+        prep_batch_fn=faiss.omp_set_num_threads,
+    )
+    return {
+        "version": safe_pkg_version("faiss-cpu", faiss),
+        "build_s": round(build_s, 2),
+        "batch_threads": nthr,
+        "zmm_count": find_module_zmm(faiss),
+        "rows": rows,
+        "error": None,
+    }
+
+
+def benchmark_hnswlib(ds_name: str, cfg: dict[str, Any], hdf5_path: Path, profile: str) -> dict[str, Any]:
+    import hnswlib
+
+    cores = allowed_cores()
+    nthr = len(cores)
+    is_ang = bool(cfg["angular"])
+    space = "cosine" if is_ang else "l2"
+    train, test, gt_dist, X, tq = _load_dense_dataset(hdf5_path, normalize_unit=is_ang)
+
+    t0 = time.perf_counter()
+    p = hnswlib.Index(space=space, dim=X.shape[1])
+    p.init_index(max_elements=len(X), ef_construction=200, M=32, random_seed=42)
+    p.set_num_threads(nthr)
+    p.add_items(X, np.arange(len(X), dtype=np.int64))
+    build_s = time.perf_counter() - t0
+    print(f"[HNSWlib] {ds_name} build_s={build_s:.2f}", flush=True)
+
+    rows = _eval_inproc_sweeps(
+        "HNSWlib", ds_name, _ef_list(profile), cores, train, test, tq, gt_dist, is_ang,
+        set_ef_fn=p.set_ef,
+        search_1t_fn=lambda q: p.knn_query(q, k=_K)[0],
+        search_batch_fn=lambda qs, _: p.knn_query(qs, k=_K)[0],
+        prep_1t_fn=lambda: p.set_num_threads(1),
+        prep_batch_fn=p.set_num_threads,
+    )
+    return {
+        "version": safe_pkg_version("hnswlib", hnswlib),
+        "build_s": round(build_s, 2),
+        "batch_threads": nthr,
+        "zmm_count": find_module_zmm(hnswlib),
+        "rows": rows,
+        "error": None,
+    }
+
+
+def _parse_set_results(output: str) -> dict[int, tuple[float, float]]:
+    by_ef: dict[int, tuple[float, float]] = {}
+    for m in re.finditer(r"RESULT\s+ef=(\d+)\b.*?recall_annb=([0-9.]+)\s+qps=([0-9.]+)", output):
+        by_ef[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
+    return by_ef
+
+
+def benchmark_arcflare_jaccard(
+    ds_name: str,
+    cfg: dict[str, Any],
+    hdf5_path: Path,
+    build_dir: Path,
+    work_dir: Path,
+    profile: str,
+) -> dict[str, Any]:
+    bench_set = build_dir / "tests" / "bench_set_index"
+    if not bench_set.exists():
+        raise FileNotFoundError(f"Missing ArcFlare set benchmark binary: {bench_set}")
+
+    af_cfg = cfg["af"]
+    cores = allowed_cores()
+    nthr = len(cores)
+    single_core = str(cores[0])
+    all_cores = ",".join(str(c) for c in cores)
+    cache_dir = work_dir / "indices" / f"af-{ds_name}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    efs = af_cfg["sweeps_quick"] if profile == "quick" else af_cfg["sweeps_full"]
+    ef_csv = ",".join(str(e) for e in efs)
+
+    base_args = [
+        str(bench_set),
+        str(hdf5_path),
+        f"--R={af_cfg['R']}",
+        f"--nnk={af_cfg['nnk']}",
+        f"--alpha={af_cfg['alpha']}",
+        f"--sig={af_cfg['sig']}",
+        f"--landmark={af_cfg['landmark']}",
+        f"--nt={nthr}",
+        f"--k={_K}",
+        f"--ef={ef_csv}",
+        "--min_s=2",
+        f"--cache={cache_dir}",
+    ]
+    p1 = subprocess.run(["taskset", "-c", single_core] + base_args + ["--threads=1"], capture_output=True, text=True, check=True)
+    m_build = re.search(r"\[build\]\s+\S+\s+([0-9.]+)s", p1.stderr)
+    build_s = float(m_build.group(1)) if m_build else 0.0
+    pb = subprocess.run(["taskset", "-c", all_cores] + base_args + [f"--threads={nthr}"], capture_output=True, text=True, check=True)
+
+    r1 = _parse_set_results(p1.stdout)
+    rb = _parse_set_results(pb.stdout)
+    rows: list[dict[str, Any]] = []
+    for ef in efs:
+        if ef not in r1 or ef not in rb:
+            raise RuntimeError(f"Missing bench_set_index RESULT for ef={ef}")
+        rec, q1 = r1[ef]
+        _, qb = rb[ef]
+        rows.append({"cfg": f"SetIndex ef={ef}", "recall_annb": rec, "qps_solo_1t": q1, "qps_batch": qb})
+        print(f"[ArcFlare-Set] {ds_name} ef={ef} rec={rec:.4f} 1t={q1:.1f} b{nthr}={qb:.1f}", flush=True)
+
+    git_ver = "unknown"
+    try:
+        git_ver = subprocess.check_output(
+            ["git", "-C", str(Path(__file__).resolve().parent.parent), "rev-parse", "--short", "HEAD"],
+            text=True,
+        ).strip()
+    except Exception:
+        pass
+
+    return {
+        "version": git_ver,
+        "build_s": round(build_s, 2),
+        "batch_threads": nthr,
+        "zmm_count": count_zmm_instructions(bench_set),
+        "rows": rows,
+        "error": None,
+    }
+
+
+def benchmark_nmslib_jaccard(ds_name: str, cfg: dict[str, Any], hdf5_path: Path, profile: str) -> dict[str, Any]:
+    import nmslib
+
+    cores = allowed_cores()
+    nthr = len(cores)
+    with h5py.File(hdf5_path, "r") as f:
+        tr_flat = f["train"][:]
+        tr_sz = f["size_train"][:]
+        te_flat = f["test"][:]
+        te_sz = f["size_test"][:]
+        gt_dist = f["distances"][:].astype(np.float32)
+
+    def _unpack_csr(flat: np.ndarray, sizes: np.ndarray) -> tuple[list[str], list[frozenset[int]]]:
+        off = np.concatenate(([0], np.cumsum(sizes, dtype=np.int64)))
+        strs: list[str] = []
+        sets: list[frozenset[int]] = []
+        for i in range(len(sizes)):
+            sl = flat[off[i]:off[i + 1]]
+            strs.append(" ".join(str(int(x)) for x in sl))
+            sets.append(frozenset(int(x) for x in sl))
+        return strs, sets
+
+    tr_strs, tr_sets = _unpack_csr(tr_flat, tr_sz)
+    te_strs, te_sets = _unpack_csr(te_flat, te_sz)
+
+    t0 = time.perf_counter()
+    idx = nmslib.init(method="hnsw", space="jaccard_sparse", data_type=nmslib.DataType.OBJECT_AS_STRING)
+    idx.addDataPointBatch(tr_strs)
+    idx.createIndex({"M": 32, "efConstruction": 200, "indexThreadQty": nthr, "post": 0}, print_progress=False)
+    build_s = time.perf_counter() - t0
+    print(f"[NMSLIB] {ds_name} build_s={build_s:.2f}", flush=True)
+
+    sweeps = [16, 32, 64, 128, 256, 512] if profile == "quick" else [12, 24, 48, 96, 160, 256, 384, 512]
+    nq = len(te_strs)
+    rows: list[dict[str, Any]] = []
+    for ef in sweeps:
+        idx.setQueryTimeParams([f"efSearch={ef}"])
+        set_affinity_safe({cores[0]})
+        for qi in range(min(200, nq)):
+            idx.knnQuery(te_strs[qi], k=_K)
+        res_ids: list[Any] = []
+        t_1 = time.perf_counter()
+        for qi in range(nq):
+            ids, _ = idx.knnQuery(te_strs[qi], k=_K)
+            res_ids.append(ids)
+        qps_1t = nq / (time.perf_counter() - t_1)
+
+        hits = 0
+        for qi, ids in enumerate(res_ids):
+            thr = float(gt_dist[qi, _K - 1]) + 1e-3
+            qset = te_sets[qi]
+            for doc_id in ids[:_K]:
+                aset = tr_sets[int(doc_id)]
+                u = len(qset | aset)
+                d = 1.0 - (len(qset & aset) / u if u else 0.0)
+                if d <= thr:
+                    hits += 1
+        rec = hits / (nq * _K)
+
+        set_affinity_safe(set(cores))
+        idx.knnQueryBatch(te_strs[:min(500, nq)], k=_K, num_threads=nthr)
+        t_b = time.perf_counter()
+        idx.knnQueryBatch(te_strs, k=_K, num_threads=nthr)
+        qps_b = nq / (time.perf_counter() - t_b)
+
+        rows.append({"cfg": f"ef={ef}", "recall_annb": rec, "qps_solo_1t": qps_1t, "qps_batch": qps_b})
+        print(f"[NMSLIB] {ds_name} ef={ef} rec={rec:.4f} 1t={qps_1t:.1f} b{nthr}={qps_b:.1f}", flush=True)
+        if len(rows) >= 3 and rec >= 0.9985:
+            break
+
+    return {
+        "version": safe_pkg_version("nmslib", nmslib),
+        "build_s": round(build_s, 2),
+        "batch_threads": nthr,
+        "zmm_count": find_module_zmm(nmslib),
+        "rows": rows,
+        "error": None,
+    }
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run ArcFlare vs NGT-QG vs SCaNN benchmark on one dataset.")
+    ap = argparse.ArgumentParser(description="Run ANN-Benchmarks comparison on one dataset.")
     ap.add_argument("--dataset", required=True, choices=sorted(DATASETS))
     ap.add_argument("--engines", default="arcflare,ngt-qg,scann")
     ap.add_argument("--profile", default="full", choices=["quick", "full"])
@@ -798,6 +1228,7 @@ def main() -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     hdf5_path = ensure_dataset_hdf5(args.dataset, cfg, data_dir, work_dir)
+    is_set = bool(cfg.get("is_set"))
     result: dict[str, Any] = {
         "dataset": args.dataset,
         "metric": cfg["metric"],
@@ -809,12 +1240,33 @@ def main() -> int:
 
     for eng in engines:
         try:
+            if is_set and eng not in ("arcflare", "nmslib"):
+                result["engines"][eng] = {"skipped": True, "version": None, "build_s": None, "batch_threads": None, "rows": [], "error": None}
+                continue
+            if not is_set and eng == "nmslib":
+                result["engines"][eng] = {"skipped": True, "version": None, "build_s": None, "batch_threads": None, "rows": [], "error": None}
+                continue
+
             if eng == "arcflare":
-                result["engines"][eng] = benchmark_arcflare(args.dataset, cfg, hdf5_path, build_dir, work_dir, args.profile)
+                result["engines"][eng] = (
+                    benchmark_arcflare_jaccard(args.dataset, cfg, hdf5_path, build_dir, work_dir, args.profile)
+                    if is_set
+                    else benchmark_arcflare(args.dataset, cfg, hdf5_path, build_dir, work_dir, args.profile)
+                )
             elif eng == "ngt-qg":
                 result["engines"][eng] = benchmark_ngtqg(args.dataset, cfg, hdf5_path, work_dir, args.profile)
             elif eng == "scann":
                 result["engines"][eng] = benchmark_scann(args.dataset, cfg, hdf5_path, args.profile)
+            elif eng == "glass":
+                result["engines"][eng] = benchmark_glass(args.dataset, cfg, hdf5_path, args.profile)
+            elif eng == "usearch":
+                result["engines"][eng] = benchmark_usearch(args.dataset, cfg, hdf5_path, args.profile)
+            elif eng == "faiss-hnsw":
+                result["engines"][eng] = benchmark_faiss_hnsw(args.dataset, cfg, hdf5_path, args.profile)
+            elif eng == "hnswlib":
+                result["engines"][eng] = benchmark_hnswlib(args.dataset, cfg, hdf5_path, args.profile)
+            elif eng == "nmslib":
+                result["engines"][eng] = benchmark_nmslib_jaccard(args.dataset, cfg, hdf5_path, args.profile)
             else:
                 raise ValueError(f"Unknown engine: {eng}")
         except Exception as exc:
@@ -833,7 +1285,8 @@ def main() -> int:
 
     if "arcflare" in result["engines"] and result["engines"]["arcflare"].get("error"):
         return 1
-    if all(v.get("error") for v in result["engines"].values()):
+    non_skipped = [v for v in result["engines"].values() if not v.get("skipped")]
+    if non_skipped and all(v.get("error") for v in non_skipped):
         return 1
     return 0
 

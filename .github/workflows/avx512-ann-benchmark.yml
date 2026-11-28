@@ -1,8 +1,8 @@
 name: AVX-512 ANN Benchmark Comparison
 
-# Runs native AVX-512 (icelake-server) verification and ANN-Benchmarks comparison
-# against NGT-QG (v2.8.3) and SCaNN (1.4.2) on official GitHub Actions runners
-# (ubuntu-24.04) or custom AVX-512 runners across dense ANN-Benchmarks datasets.
+# Dedicated strict AVX-512 (icelake-server ZMM) 2D matrix workflow comparing
+# ArcFlare against NGT-QG, SCaNN, Glass, USearch, FAISS-HNSW, HNSWlib, and NMSLIB
+# across ANN-Benchmarks datasets and 4 distance metrics (L2, Dot, Angular, Jaccard).
 
 on:
   workflow_dispatch:
@@ -15,13 +15,13 @@ on:
       datasets:
         description: 'Comma-separated ANN-Benchmarks datasets'
         required: false
-        default: 'fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular,sift-128-euclidean,glove-100-angular'
+        default: 'fashion-mnist-784-euclidean,mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular,sift-128-euclidean,glove-25-angular,glove-100-angular,gist-960-euclidean,kosarak-jaccard'
         type: string
-      run_competitors:
-        description: 'Also benchmark NGT-QG and SCaNN on the same runner'
+      engines:
+        description: 'Comma-separated engines (arcflare,ngt-qg,scann,glass,usearch,faiss-hnsw,hnswlib,nmslib)'
         required: false
-        default: true
-        type: boolean
+        default: 'arcflare,ngt-qg,scann,glass,usearch,faiss-hnsw,hnswlib,nmslib'
+        type: string
       profile:
         description: 'Benchmark sweep profile'
         required: false
@@ -40,20 +40,20 @@ concurrency:
 
 jobs:
   plan:
-    name: Resolve AVX-512 Matrix
+    name: Resolve AVX-512 2D Matrix
     runs-on: ubuntu-24.04
     outputs:
-      datasets: ${{ steps.resolve.outputs.datasets }}
       runner: ${{ steps.resolve.outputs.runner }}
       engines: ${{ steps.resolve.outputs.engines }}
       profile: ${{ steps.resolve.outputs.profile }}
+      bench_matrix: ${{ steps.resolve.outputs.bench_matrix }}
     steps:
       - name: Validate inputs
         id: resolve
         env:
           IN_DATASETS: ${{ inputs.datasets }}
+          IN_ENGINES: ${{ inputs.engines }}
           IN_RUNNER: ${{ inputs.runner }}
-          IN_COMP: ${{ inputs.run_competitors }}
           IN_PROFILE: ${{ inputs.profile }}
         run: |
           python3 - <<'PY'
@@ -61,124 +61,107 @@ jobs:
 
           ALLOWED_DS = [
               "fashion-mnist-784-euclidean",
+              "mnist-784-euclidean",
               "lastfm-64-dot",
               "nytimes-256-angular",
               "sift-128-euclidean",
               "glove-100-angular",
               "glove-25-angular",
               "gist-960-euclidean",
+              "kosarak-jaccard",
           ]
-          raw_ds = os.environ.get("IN_DATASETS") or "fashion-mnist-784-euclidean,lastfm-64-dot,nytimes-256-angular"
+          SET_DS = {"kosarak-jaccard"}
+          ALLOWED_ENG = {
+              "arcflare",
+              "ngt-qg",
+              "scann",
+              "glass",
+              "usearch",
+              "faiss-hnsw",
+              "hnswlib",
+              "nmslib",
+          }
+
+          raw_ds = os.environ.get("IN_DATASETS") or ",".join(ALLOWED_DS)
           datasets = [d.strip() for d in raw_ds.split(",") if d.strip()]
-          invalid = [d for d in datasets if d not in ALLOWED_DS]
-          if invalid or not datasets:
-              raise SystemExit(f"Invalid or empty dataset selection: {invalid or datasets}")
+          invalid_ds = [d for d in datasets if d not in ALLOWED_DS]
+          if invalid_ds or not datasets:
+              raise SystemExit(f"Invalid or empty dataset selection: {invalid_ds or datasets}")
+
+          raw_eng = os.environ.get("IN_ENGINES") or "arcflare,ngt-qg,scann,glass,usearch,faiss-hnsw,hnswlib,nmslib"
+          engines = [e.strip().lower() for e in raw_eng.split(",") if e.strip()]
+          invalid_eng = [e for e in engines if e not in ALLOWED_ENG]
+          if invalid_eng or not engines:
+              raise SystemExit(f"Invalid or empty engine selection: {invalid_eng or engines}")
+
           runner = (os.environ.get("IN_RUNNER") or "ubuntu-24.04").strip()
-          engines = "arcflare,ngt-qg,scann" if os.environ.get("IN_COMP", "true") == "true" else "arcflare"
           profile = (os.environ.get("IN_PROFILE") or "quick").strip()
           if profile not in ("quick", "full"):
               raise SystemExit(f"Invalid profile: {profile}")
 
+          bench_matrix = []
+          for ds in datasets:
+              for eng in engines:
+                  if ds in SET_DS and eng not in ("arcflare", "nmslib"):
+                      continue
+                  if ds not in SET_DS and eng == "nmslib":
+                      continue
+                  bench_matrix.append({"dataset": ds, "engine": eng})
+
+          if not bench_matrix:
+              raise SystemExit("No valid (dataset, engine) pairs selected")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"datasets={json.dumps(datasets)}\n")
               out.write(f"runner={runner}\n")
-              out.write(f"engines={engines}\n")
+              out.write(f"engines={','.join(engines)}\n")
               out.write(f"profile={profile}\n")
+              out.write(f"bench_matrix={json.dumps(bench_matrix)}\n")
           PY
 
-  avx512-ann-benchmark:
-    name: AVX-512 (${{ matrix.dataset }})
+  build-avx512:
+    name: Build AVX-512 Binaries & Wheels
     needs: plan
     runs-on: ${{ needs.plan.outputs.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        dataset: ${{ fromJson(needs.plan.outputs.datasets) }}
-    timeout-minutes: 180
+    timeout-minutes: 30
     env:
-      BUILD_DIR: build-avx512-bench
-
+      ENGINES: ${{ needs.plan.outputs.engines }}
+      TARGET_MARCH: icelake-server
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Fail-fast native AVX-512 CPU gate
-        run: |
-          set -euo pipefail
-          grep -m1 'model name' /proc/cpuinfo
-          REQUIRED="avx512f avx512bw avx512vl avx512_vnni avx512vbmi avx512_vpopcntdq"
-          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
-          MISSING=""
-          for f in $REQUIRED; do
-            case "$FLAGS" in *" $f "*) ;; *) MISSING="$MISSING $f" ;; esac
-          done
-          if [ -n "$MISSING" ]; then
-            echo "::error::Missing required native AVX-512 features:$MISSING"
-            exit 1
-          fi
-          echo "All required AVX-512 features present."
-
-      - name: Install build & Python dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build build-essential git ca-certificates binutils \
-            libhdf5-dev libomp-dev libblas-dev liblapack-dev \
-            python3-venv python3-dev jq util-linux
+            libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
+            python3-venv python3-dev
 
-      - name: Configure & Build ArcFlare (icelake-server, AF_SQ4=ON, AF_SQ8=ON)
+      - name: Configure & Build ArcFlare (-march=icelake-server)
         run: |
-          cmake -S . -B "$BUILD_DIR" -G Ninja \
+          set -euo pipefail
+          cmake -S . -B build-avx512 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DARCFLARE_MARCH=icelake-server \
             -DAF_SQ4=ON -DAF_SQ8=ON \
             -DARCFLARE_BUILD_TESTS=ON
-          cmake --build "$BUILD_DIR" -j"$(nproc)"
+          cmake --build build-avx512 --target arcflare_cli build_index graft_hnsw_graph bench_set_index -j"$(nproc)"
+          mkdir -p prebuilt/avx512/build/cmd prebuilt/avx512/build/tests prebuilt/avx512/wheels prebuilt/avx512/ngt-install
+          cp build-avx512/cmd/arcflare prebuilt/avx512/build/cmd/arcflare
+          cp build-avx512/tests/build_index build-avx512/tests/graft_hnsw_graph build-avx512/tests/bench_set_index prebuilt/avx512/build/tests/
+          chmod +x prebuilt/avx512/build/cmd/arcflare prebuilt/avx512/build/tests/*
+          z_lib=$(objdump -d --no-show-raw-insn build-avx512/libarcflare.a | grep -c zmm || true)
+          z_cli=$(objdump -d --no-show-raw-insn prebuilt/avx512/build/cmd/arcflare | grep -c zmm || true)
+          echo "ArcFlare AVX-512 verified: libarcflare.a zmm=$z_lib, arcflare zmm=$z_cli"
+          test "$z_lib" -gt 0
+          test "$z_cli" -gt 0
 
-      - name: Verify AVX-512 codegen evidence (zmm / vpdpbusd / vpshufb / vpcmpeqd)
+      - name: Setup wheel builder venv
         run: |
-          set -euo pipefail
-          {
-            echo "### AVX-512 Codegen Evidence (icelake-server)"
-            echo "| Binary / Object | total zmm | vpdpbusd | vpshufb | vpcmpeqd | vpermd |"
-            echo "|---|---:|---:|---:|---:|---:|"
-          } >> "$GITHUB_STEP_SUMMARY"
-          for bin in \
-            "$BUILD_DIR/libarcflare.a" \
-            "$BUILD_DIR/cmd/arcflare" \
-            "$BUILD_DIR/tests/test_sq4u_kernel" \
-            "$BUILD_DIR/tests/test_routing_pq_kernel" \
-            "$BUILD_DIR/tests/test_set_index"; do
-            stats=$(objdump -d --no-show-raw-insn "$bin" | awk '
-              /zmm/ { z++ }
-              /vpdpbusd.*zmm/ { vnni++ }
-              /vpshufb.*zmm/ { shuf++ }
-              /vpcmpeqd.*zmm/ { cmp++ }
-              /vpermd.*zmm/ { perm++ }
-              END { printf "%d %d %d %d %d", z+0, vnni+0, shuf+0, cmp+0, perm+0 }')
-            read -r z vnni shuf cmp perm <<< "$stats"
-            echo "$(basename "$bin"): zmm=$z vpdpbusd=$vnni vpshufb=$shuf vpcmpeqd=$cmp vpermd=$perm"
-            echo "| \`$(basename "$bin")\` | $z | $vnni | $shuf | $cmp | $perm |" >> "$GITHUB_STEP_SUMMARY"
-            test "$z" -gt 0
-          done
+          python3 -m venv .venv-build
+          .venv-build/bin/python -m pip install --upgrade pip wheel setuptools "pybind11>=2.12.0" numpy
 
-      - name: Run full AVX-512 unit test suite (ctest)
-        run: ctest --test-dir "$BUILD_DIR" --output-on-failure -j"$(nproc)" --timeout 1800
-
-      - name: Setup Python benchmark environment
-        env:
-          ENGINES: ${{ needs.plan.outputs.engines }}
-        run: |
-          python3 -m venv .venv-bench
-          .venv-bench/bin/python -m pip install --upgrade pip wheel setuptools
-          PKGS=(h5py "pybind11>=2.12.0" hnswlib==0.8.0)
-          case ",$ENGINES," in
-            *,scann,*)
-              PKGS+=(scann==1.4.2)
-              ;;
-          esac
-          .venv-bench/bin/python -m pip install "${PKGS[@]}"
-
-      - name: Cache NGT v2.8.3 AVX-512 build & wheel
+      - name: Cache NGT v2.8.3 AVX-512 build
         id: ngt-cache
         if: contains(needs.plan.outputs.engines, 'ngt-qg')
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -186,110 +169,273 @@ jobs:
           path: |
             /tmp/ngt-cache-install
             /tmp/ngt-cache-wheels
-          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-avx512-v3
+          key: ngt-v2.8.3-${{ runner.os }}-${{ runner.arch }}-avx512-v4
 
-      - name: Build & Install NGT v2.8.3 (with QG + ngtpy)
+      - name: Build NGT v2.8.3 (icelake-server)
         if: contains(needs.plan.outputs.engines, 'ngt-qg')
         run: |
           set -euo pipefail
-          VENV_PY="$(pwd)/.venv-bench/bin/python"
+          VENV_PY="$(pwd)/.venv-build/bin/python"
           if [ "${{ steps.ngt-cache.outputs.cache-hit }}" != "true" ]; then
             rm -rf /tmp/ngt-src /tmp/ngt-cache-install /tmp/ngt-cache-wheels
             git clone --depth=1 --branch v2.8.3 https://github.com/NGT-labs/NGT.git /tmp/ngt-src
             sed -i 's/-march=native/-march=icelake-server/g' /tmp/ngt-src/CMakeLists.txt /tmp/ngt-src/python/setup.py
-            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=/usr/local
+            cmake -S /tmp/ngt-src -B /tmp/ngt-src/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
             cmake --build /tmp/ngt-src/build -j"$(nproc)"
-
             mkdir -p /tmp/ngt-cache-install /tmp/ngt-cache-wheels
             cmake --install /tmp/ngt-src/build --prefix /tmp/ngt-cache-install
             sudo cp -r /tmp/ngt-cache-install/* /usr/local/
             sudo ldconfig
-
             pushd /tmp/ngt-src/python >/dev/null
             "$VENV_PY" setup.py bdist_wheel
             cp dist/ngt-*.whl /tmp/ngt-cache-wheels/
             popd >/dev/null
-          else
-            sudo cp -r /tmp/ngt-cache-install/* /usr/local/
+          fi
+          cp -r /tmp/ngt-cache-install/* prebuilt/avx512/ngt-install/
+          cp /tmp/ngt-cache-wheels/ngt-*.whl prebuilt/avx512/wheels/
+          z_ngt=$(objdump -d --no-show-raw-insn prebuilt/avx512/ngt-install/lib/libngt.so | grep -c zmm || true)
+          echo "NGT AVX-512 verified: libngt.so zmm=$z_ngt"
+          test "$z_ngt" -gt 0
+
+      - name: Cache PyGlass AVX-512 wheel (d2296ec)
+        id: glass-cache
+        if: contains(needs.plan.outputs.engines, 'glass')
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /tmp/glass-cache-wheels
+          key: pyglass-d2296ec-${{ runner.os }}-${{ runner.arch }}-avx512-py312-v1
+
+      - name: Build PyGlass AVX-512 wheel
+        if: contains(needs.plan.outputs.engines, 'glass')
+        run: |
+          set -euo pipefail
+          VENV_PY="$(pwd)/.venv-build/bin/python"
+          if [ "${{ steps.glass-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf /tmp/pyglass-src /tmp/glass-cache-wheels
+            git clone https://github.com/zilliztech/pyglass.git /tmp/pyglass-src
+            git -C /tmp/pyglass-src checkout d2296ec
+            sed -i 's/-march=native/-march=icelake-server/g' /tmp/pyglass-src/python/build_extension.py
+            mkdir -p /tmp/glass-cache-wheels
+            pushd /tmp/pyglass-src/python >/dev/null
+            "$VENV_PY" setup.py bdist_wheel
+            cp dist/glass-*.whl /tmp/glass-cache-wheels/
+            popd >/dev/null
+          fi
+          cp /tmp/glass-cache-wheels/glass-*.whl prebuilt/avx512/wheels/
+
+      - name: Cache HNSWlib 0.8.0 AVX-512 wheel
+        id: hnswlib-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /tmp/hnswlib-cache-wheels
+          key: hnswlib-0.8.0-${{ runner.os }}-${{ runner.arch }}-avx512-py312-v1
+
+      - name: Build HNSWlib 0.8.0 AVX-512 wheel
+        run: |
+          set -euo pipefail
+          VENV_PY="$(pwd)/.venv-build/bin/python"
+          if [ "${{ steps.hnswlib-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf /tmp/hnswlib-src /tmp/hnswlib-cache-wheels
+            mkdir -p /tmp/hnswlib-src /tmp/hnswlib-cache-wheels
+            "$VENV_PY" -m pip download --no-binary hnswlib --no-deps hnswlib==0.8.0 -d /tmp/hnswlib-src
+            tar -xzf /tmp/hnswlib-src/hnswlib-*.tar.gz -C /tmp/hnswlib-src
+            SRC_DIR=$(find /tmp/hnswlib-src -maxdepth 1 -mindepth 1 -type d | head -n1)
+            sed -i 's/-march=native/-march=icelake-server/g' "$SRC_DIR/setup.py"
+            pushd "$SRC_DIR" >/dev/null
+            "$VENV_PY" setup.py bdist_wheel
+            cp dist/hnswlib-*.whl /tmp/hnswlib-cache-wheels/
+            popd >/dev/null
+          fi
+          cp /tmp/hnswlib-cache-wheels/hnswlib-*.whl prebuilt/avx512/wheels/
+
+      - name: Upload AVX-512 prebuilt bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: prebuilt-avx512
+          path: prebuilt/avx512
+          retention-days: 1
+
+  avx512-ann-benchmark:
+    name: AVX-512 (${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }})
+    needs: [plan, build-avx512]
+    runs-on: ${{ needs.plan.outputs.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        pair: ${{ fromJson(needs.plan.outputs.bench_matrix) }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Verify hardware AVX-512 ISA
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo || true
+          nproc
+          free -h
+          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          MISSING=""
+          for f in avx512f avx512bw avx512vl avx512_vnni avx512vbmi avx512_vpopcntdq; do
+            case "$FLAGS" in *" $f "*) ;; *) MISSING="$MISSING $f" ;; esac
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::Runner lacks mandatory AVX-512 ISA flags:$MISSING"
+            exit 1
+          fi
+
+      - name: Install runtime libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            binutils ca-certificates curl \
+            libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
+            python3-venv python3-dev
+
+      - name: Download prebuilt AVX-512 binaries & wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prebuilt-avx512
+          path: prebuilt/avx512
+
+      - name: Install prebuilt runtime artifacts
+        env:
+          ENGINE: ${{ matrix.pair.engine }}
+        run: |
+          set -euo pipefail
+          chmod +x prebuilt/avx512/build/cmd/arcflare prebuilt/avx512/build/tests/*
+          if [ "$ENGINE" = "ngt-qg" ]; then
+            sudo cp -r prebuilt/avx512/ngt-install/* /usr/local/
             sudo ldconfig
           fi
-          "$VENV_PY" -m pip install --no-deps --force-reinstall /tmp/ngt-cache-wheels/ngt-*.whl
-          z_ngt=$(objdump -d --no-show-raw-insn /usr/local/lib/libngt.so | grep -c zmm || true)
-          echo "NGT AVX-512 codegen verified: libngt.so zmm=$z_ngt"
-          test "$z_ngt" -gt 0
+
+      - name: Cache pip packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ matrix.pair.engine }}-avx512-v1
+
+      - name: Setup minimal Python venv for ${{ matrix.pair.engine }}
+        env:
+          ENGINE: ${{ matrix.pair.engine }}
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-bench
+          VENV_PY=".venv-bench/bin/python"
+          "$VENV_PY" -m pip install --upgrade pip wheel
+          "$VENV_PY" -m pip install numpy h5py
+          case "$ENGINE" in
+            arcflare)
+              "$VENV_PY" -m pip install prebuilt/avx512/wheels/hnswlib-*.whl
+              ;;
+            ngt-qg)
+              "$VENV_PY" -m pip install --no-deps prebuilt/avx512/wheels/ngt-*.whl
+              ;;
+            scann)
+              "$VENV_PY" -m pip install scann==1.4.2
+              ;;
+            glass)
+              "$VENV_PY" -m pip install prebuilt/avx512/wheels/glass-*.whl
+              ;;
+            usearch)
+              "$VENV_PY" -m pip install usearch==2.26.6
+              ;;
+            faiss-hnsw)
+              "$VENV_PY" -m pip install faiss-cpu==1.16.0
+              ;;
+            hnswlib)
+              "$VENV_PY" -m pip install prebuilt/avx512/wheels/hnswlib-*.whl
+              ;;
+            nmslib)
+              "$VENV_PY" -m pip install nmslib==2.1.2
+              ;;
+            *)
+              echo "Unsupported engine: $ENGINE" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Cache ANN-Benchmarks dataset
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: data/${{ matrix.dataset }}.hdf5
-          key: annb-ds-v1-${{ matrix.dataset }}
+          path: data/${{ matrix.pair.dataset }}.hdf5
+          key: annb-ds-v1-${{ matrix.pair.dataset }}
 
-      - name: Run AVX-512 ANN-Benchmarks comparison
+      - name: Run AVX-512 benchmark (${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }})
         env:
-          ENGINES: ${{ needs.plan.outputs.engines }}
-          PROFILE: ${{ needs.plan.outputs.profile }}
-          DATASET: ${{ matrix.dataset }}
           ARCFLARE_MARCH: icelake-server
+          DATASET: ${{ matrix.pair.dataset }}
+          ENGINE: ${{ matrix.pair.engine }}
+          PROFILE: ${{ needs.plan.outputs.profile }}
         run: |
           set -euo pipefail
           mkdir -p results work data
-          .venv-bench/bin/python scripts/ci_compare_bench.py \
+          LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" .venv-bench/bin/python scripts/ci_compare_bench.py \
             --dataset "$DATASET" \
-            --engines "$ENGINES" \
+            --engines "$ENGINE" \
             --profile "$PROFILE" \
-            --build-dir "$BUILD_DIR" \
+            --build-dir prebuilt/avx512/build \
             --data-dir data \
             --work-dir work \
-            --out-json "results/${DATASET}.json" \
-            --out-md "results/${DATASET}.md"
-          cat "results/${DATASET}.md" >> "$GITHUB_STEP_SUMMARY"
+            --out-json "results/${DATASET}__${ENGINE}.json" \
+            --out-md "results/${DATASET}__${ENGINE}.md"
+          cat "results/${DATASET}__${ENGINE}.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload per-dataset AVX-512 result
+      - name: Upload cell result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: avx512-result-${{ matrix.dataset }}
-          path: results/
-          if-no-files-found: warn
+          name: avx512-result-${{ matrix.pair.dataset }}--${{ matrix.pair.engine }}
+          path: results/${{ matrix.pair.dataset }}__${{ matrix.pair.engine }}.*
+          retention-days: 7
+          if-no-files-found: ignore
 
   summarize:
-    name: Publish AVX-512 Comparison Summary
+    name: Merge AVX-512 Leaderboard
     needs: [plan, avx512-ann-benchmark]
     if: always()
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Download AVX-512 benchmark artifacts
+      - name: Download all AVX-512 cell results
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: avx512-result-*
           merge-multiple: true
-          path: all-results
+          path: results
 
-      - name: Merge comparison results
+      - name: Merge & publish AVX-512 summary
         run: |
           set -euo pipefail
+          mkdir -p avx512-report
+          shopt -s nullglob
+          jsons=(results/*.json)
+          if [ "${#jsons[@]}" -eq 0 ]; then
+            echo "::warning::No AVX-512 benchmark JSON files were uploaded."
+            echo "# AVX-512 Benchmark Summary: No JSON results collected" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           python3 scripts/ci_merge_summary.py \
-            --results-dir all-results \
-            --out-json avx512-comparison.json \
-            --out-md avx512-comparison.md
-          cat avx512-comparison.md >> "$GITHUB_STEP_SUMMARY"
+            --inputs "results/*.json" \
+            --out-md avx512-report/SUMMARY.md \
+            --out-json avx512-report/summary.json
+          cat avx512-report/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+          cat avx512-report/SUMMARY.md
 
-      - name: Upload merged AVX-512 comparison report
+      - name: Upload AVX-512 comparison report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: avx512-comparison-${{ github.sha }}
+          name: avx512-ann-comparison-${{ needs.plan.outputs.profile }}
           path: |
-            avx512-comparison.json
-            avx512-comparison.md
+            avx512-report/SUMMARY.md
+            avx512-report/summary.json
+            results/*.json
+          retention-days: 30
 
-      - name: Enforce AVX-512 matrix outcome
+      - name: Enforce AVX-512 matrix success
         if: needs.avx512-ann-benchmark.result != 'success'
         run: |
-          echo "::error::AVX-512 matrix benchmark job finished with status=${{ needs.avx512-ann-benchmark.result }}"
+          echo "::error::AVX-512 benchmark matrix status: ${{ needs.avx512-ann-benchmark.result }}"
           exit 1

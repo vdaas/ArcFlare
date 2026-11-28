@@ -108,9 +108,10 @@ DATASETS: dict[str, dict[str, Any]] = {
         "ngt": {"metric": "E", "ang": True, "dsub": 1, "anng_edge": 100, "anng_search_edge": 40, "anng_eps": 0.1},
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 2000, "avq": 0.2, "dpb": 1,
                   "sweeps": [(20, 60), (40, 100), (80, 160), (140, 250), (220, 400), (400, 700)]},
-        "af": {"mode": "glove25_sq4u", "M": 48, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "bfs",
-               "sweeps_quick": [(19, 18, 0.30), (24, 20, 0.30), (28, 24, 0.30), (38, 30, -1.0), (68, 52, 0.32), (105, 76, -1.0)],
-               "sweeps_full": [(19, 18, 0.30), (24, 20, 0.30), (28, 24, 0.30), (38, 30, -1.0), (44, 36, -1.0), (68, 52, 0.32), (105, 76, -1.0), (110, 80, -1.0)]},
+        "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "bfs",
+               "graft_reorder": "bfs", "pf2hop": 0, "implicit_rerank": 0, "rerank_n": 19,
+               "sweeps_quick": [(21, 19, -1.0), (22, 20, -1.0), (32, 26, -1.0), (33, 26, -1.0), (75, 56, -1.0), (80, 60, -1.0)],
+               "sweeps_full": [(21, 19, -1.0), (22, 20, -1.0), (26, 22, -1.0), (32, 26, -1.0), (33, 26, -1.0), (50, 40, -1.0), (75, 56, -1.0), (80, 60, -1.0), (105, 76, -1.0)]},
     },
     "gist-960-euclidean": {
         "hdf5": "gist-960-euclidean.hdf5",
@@ -502,6 +503,7 @@ def benchmark_arcflare(
         else None
     )
     rn_cfg = int(af_cfg.get("rerank_n", 0))
+    use_pf2 = bool(int(af_cfg.get("pf2hop", 1)))
 
     for sw in sweeps:
         if mode == "sq4u":
@@ -512,10 +514,10 @@ def benchmark_arcflare(
                 sw_env = {"AF_IMPLICIT_RERANK": str(int(sw[3]))} if len(sw) > 3 else cfg_env
             else:
                 ef, rn, teps, sw_env = int(sw), rn_cfg, -1.0, cfg_env
-            flags = ["--hnsw-seed=1", "--sq4u=1", "--pf2hop=1"] + ([f"--rerank-n={rn}"] if rn > 0 else [])
+            flags = ["--hnsw-seed=1", "--sq4u=1"] + (["--pf2hop=1"] if use_pf2 else []) + ([f"--rerank-n={rn}"] if rn > 0 else [])
             q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=1, beam_mode="sq4", teps=teps), single_core, sw_env)
             qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=nthr, beam_mode="sq4", teps=teps), all_cores, sw_env)
-            label = f"sq4u_hs_pf2 ef={ef}" + (f" rn={rn}" if rn > 0 else "") + (f" teps={teps:g}" if teps >= 0 else "")
+            label = ("sq4u_hs_pf2" if use_pf2 else "sq4u_hs") + f" ef={ef}" + (f" rn={rn}" if rn > 0 else "") + (f" teps={teps:g}" if teps >= 0 else "")
         elif mode == "fp16_hs":
             ef = int(sw)
             flags = ["--hnsw-seed=1"]

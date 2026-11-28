@@ -338,11 +338,6 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
 #if !defined(__AVX512VNNI__)
     const __m512i ones5 = _mm512_set1_epi16(1);
 #endif
-    auto hsum128 = [](__m128i s) __attribute__((always_inline)) -> int32_t {
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
-        return _mm_cvtsi128_si32(s);
-    };
     if (stride == 16) {
         const __m512i qe = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm)));
         const __m512i qo = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm + 16)));
@@ -360,10 +355,12 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, qo));
         const __m512i p = _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
 #endif
-        out[0] = hsum128(_mm512_castsi512_si128(p));
-        out[1] = hsum128(_mm512_extracti32x4_epi32(p, 1));
-        out[2] = hsum128(_mm512_extracti32x4_epi32(p, 2));
-        out[3] = hsum128(_mm512_extracti32x4_epi32(p, 3));
+        const __m256i p_lo = _mm512_castsi512_si256(p);
+        const __m256i p_hi = _mm512_extracti64x4_epi64(p, 1);
+        const __m256i h1   = _mm256_hadd_epi32(p_lo, p_hi);
+        const __m256i h2   = _mm256_hadd_epi32(h1, h1);
+        const __m128i vs   = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), vs);
         return;
     }
     auto eval64 = [&](const uint8_t* rp, __m512i qe, __m512i qo, __m512i acc) __attribute__((always_inline)) -> __m512i {

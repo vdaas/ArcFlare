@@ -33,8 +33,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
         "af": {"mode": "sq4u", "M": 48, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "implicit_rerank": 0, "rerank_n": 20,
-               "sweeps_quick": [8, 12, 16, 26, 32, 64], "sweeps_full": [8, 12, 16, 24, 26, 32, 48, 64, 96, 128]},
+               "graft_reorder": "bfs", "implicit_rerank": 0, "rerank_n": 18,
+               "sweeps_quick": [(8, 18, -1.0), (12, 18, -1.0), (16, 18, -1.0), (25, 18, 0.25), (26, 18, 0.25), (32, 20, -1.0)],
+               "sweeps_full": [(8, 18, -1.0), (12, 18, -1.0), (16, 18, -1.0), (24, 18, -1.0), (25, 18, 0.25), (26, 18, 0.25), (32, 20, -1.0), (48, 20, -1.0), (64, 20, -1.0), (96, 20, -1.0)]},
     },
     "mnist-784-euclidean": {
         "hdf5": "mnist-784-euclidean.hdf5",
@@ -80,8 +81,10 @@ DATASETS: dict[str, dict[str, Any]] = {
         "ngt": {"metric": "2", "ang": False, "dsub": 2, "anng_edge": 100, "anng_search_edge": 40, "anng_eps": 0.1},
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 600, "avq": 0.2, "dpb": 2,
                   "sweeps": [(9, 78), (16, 120), (30, 180), (50, 360), (70, 500), (100, 800)]},
-        "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "sweeps_quick": [22, 34, 48, 96, 160], "sweeps_full": [22, 24, 34, 48, 64, 96, 128, 200]},
+        "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
+               "graft_reorder": "bfs", "implicit_rerank": 0, "rerank_n": 20,
+               "sweeps_quick": [(22, 20, -1.0), (23, 20, -1.0), (34, 32, -1.0), (35, 32, -1.0), (90, 64, -1.0), (140, 80, -1.0)],
+               "sweeps_full": [(22, 20, -1.0), (23, 20, -1.0), (28, 24, -1.0), (34, 32, -1.0), (35, 32, -1.0), (48, 40, -1.0), (90, 64, -1.0), (128, 80, -1.0), (160, 80, -1.0)]},
     },
     "glove-100-angular": {
         "hdf5": "glove-100-angular.hdf5",
@@ -384,6 +387,7 @@ def build_hnsw_graft_if_needed(
     nthr: int,
     hnsw_m: int = 32,
     ef_construction: int = 400,
+    graft_reorder: str = "none",
 ) -> None:
     if (idx_dir / "mt_hnsw_upper.bin").exists():
         return
@@ -416,7 +420,10 @@ def build_hnsw_graft_if_needed(
     grafted_dir = idx_dir.with_name(idx_dir.name + ".grafting")
     if grafted_dir.exists():
         shutil.rmtree(grafted_dir)
-    subprocess.run([str(graft_bin), str(idx_dir), str(hnsw_bin), str(grafted_dir)], check=True)
+    graft_cmd = [str(graft_bin), str(idx_dir), str(hnsw_bin), str(grafted_dir)]
+    if graft_reorder and graft_reorder != "none":
+        graft_cmd.append(graft_reorder)
+    subprocess.run(graft_cmd, check=True)
     hnsw_bin.unlink(missing_ok=True)
     # Copy grafted files into idx_dir atomically enough for single-job scratch
     for item in grafted_dir.iterdir():
@@ -466,7 +473,8 @@ def benchmark_arcflare(
     if mode in ("sq4u", "fp16_hs", "glove25_sq4u"):
         hnsw_m = int(af_cfg.get("hnsw_m", 24 if af_cfg["M"] == 48 else 32))
         ef_con = int(af_cfg.get("ef_construction", 400))
-        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m, ef_construction=ef_con)
+        graft_reorder = str(af_cfg.get("graft_reorder", "none"))
+        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m, ef_construction=ef_con, graft_reorder=graft_reorder)
         if mode in ("sq4u", "glove25_sq4u") and not (idx_dir / "mt_sq4u.bin").exists():
             subprocess.run([str(cli), "sq4u-build", str(idx_dir)], check=True)
     elif mode == "scantier_res":
@@ -497,11 +505,17 @@ def benchmark_arcflare(
 
     for sw in sweeps:
         if mode == "sq4u":
-            ef = int(sw)
-            flags = ["--hnsw-seed=1", "--sq4u=1", "--pf2hop=1"] + ([f"--rerank-n={rn_cfg}"] if rn_cfg > 0 else [])
-            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=1, beam_mode="sq4"), single_core, cfg_env)
-            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=nthr, beam_mode="sq4"), all_cores, cfg_env)
-            label = f"sq4u_hs_pf2 ef={ef}" + (f" rn={rn_cfg}" if rn_cfg > 0 else "")
+            if isinstance(sw, (tuple, list)):
+                ef = int(sw[0])
+                rn = int(sw[1]) if len(sw) > 1 else rn_cfg
+                teps = float(sw[2]) if len(sw) > 2 else -1.0
+                sw_env = {"AF_IMPLICIT_RERANK": str(int(sw[3]))} if len(sw) > 3 else cfg_env
+            else:
+                ef, rn, teps, sw_env = int(sw), rn_cfg, -1.0, cfg_env
+            flags = ["--hnsw-seed=1", "--sq4u=1", "--pf2hop=1"] + ([f"--rerank-n={rn}"] if rn > 0 else [])
+            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=1, beam_mode="sq4", teps=teps), single_core, sw_env)
+            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=nthr, beam_mode="sq4", teps=teps), all_cores, sw_env)
+            label = f"sq4u_hs_pf2 ef={ef}" + (f" rn={rn}" if rn > 0 else "") + (f" teps={teps:g}" if teps >= 0 else "")
         elif mode == "fp16_hs":
             ef = int(sw)
             flags = ["--hnsw-seed=1"]

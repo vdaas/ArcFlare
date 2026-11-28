@@ -809,6 +809,20 @@ private:
     // 4-way interleaved kernel over n ids with scalar tail.
     void sq4uDistN(const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
         int k = 0;
+#if defined(__AVX2__)
+        const float h = sq4u_step_ * 0.5f;
+        const __m128 vh2 = _mm_set1_ps(h * h);
+        const __m128i vqq2 = _mm_set1_epi32(qq2);
+        for (; k + 4 <= n; k += 4) {
+            alignas(16) int32_t s4[4];
+            sq4u::S4x_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
+                             sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+                             qperm, sq4u_stride_, s4);
+            const __m128i vs  = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
+            const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
+            _mm_storeu_ps(out + k, _mm_mul_ps(vh2, _mm_cvtepi32_ps(arg)));
+        }
+#else
         for (; k + 4 <= n; k += 4) {
             int32_t s4[4];
             sq4u::S4x_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
@@ -816,6 +830,7 @@ private:
                              qperm, sq4u_stride_, s4);
             for (int j = 0; j < 4; ++j) out[k + j] = sq4u::dist_from_S(s4[j], qq2, sq4u_step_);
         }
+#endif
         for (; k < n; ++k) out[k] = sq4uDist1(ids[k], qperm, qq2);
     }
 

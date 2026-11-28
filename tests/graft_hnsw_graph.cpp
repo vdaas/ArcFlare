@@ -30,9 +30,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Usage: %s <arcflare_idx_dir> <hnswlib_bin> <out_idx_dir>\n", argv[0]);
         return 1;
     }
-    const std::string in_dir  = argv[1];
-    const std::string hnsw_bin = argv[2];
-    const std::string out_dir = argv[3];
+    const std::string in_dir      = argv[1];
+    const std::string hnsw_bin    = argv[2];
+    const std::string out_dir     = argv[3];
+    const std::string reorder_str = (argc > 4) ? argv[4] : "none";
 
     double t0 = now_sec();
     fprintf(stderr, "[Load] aqindex from %s\n", in_dir.c_str());
@@ -55,6 +56,21 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         fprintf(stderr, "[FATAL] %s\n", e.what());
         return 2;
+    }
+
+    if (reorder_str != "none") {
+        ArcFlare::ArcFlareIndex::ReorderMode rmode = ArcFlare::ArcFlareIndex::ReorderMode::BFS;
+        if (reorder_str == "gorder") rmode = ArcFlare::ArcFlareIndex::ReorderMode::GORDER;
+        else if (reorder_str == "rcm") rmode = ArcFlare::ArcFlareIndex::ReorderMode::RCM;
+        else if (reorder_str != "bfs") {
+            fprintf(stderr, "[FATAL] unknown reorder mode '%s' (expected bfs|gorder|rcm|none)\n",
+                    reorder_str.c_str());
+            return 1;
+        }
+        t0 = now_sec();
+        fprintf(stderr, "[graft] reorderForLocality mode=%s...\n", reorder_str.c_str());
+        idx.reorderForLocality(rmode);
+        fprintf(stderr, "  reorder done in %.2fs\n", now_sec() - t0);
     }
 
     // ---- Save ----

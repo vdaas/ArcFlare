@@ -379,14 +379,25 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         return _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5));
 #endif
     };
+    auto fold256 = [](__m512i a) __attribute__((always_inline)) -> __m256i {
+        return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
+    };
+    auto hsum4_256 = [](__m256i b0, __m256i b1, __m256i b2, __m256i b3, int32_t out4[4]) __attribute__((always_inline)) {
+        const __m256i h01 = _mm256_hadd_epi32(b0, b1);
+        const __m256i h23 = _mm256_hadd_epi32(b2, b3);
+        const __m256i h   = _mm256_hadd_epi32(h01, h23);
+        const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4), res);
+    };
     if (stride == 64) {
         const __m512i qe = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm));
         const __m512i qo = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 64));
         const __m512i z  = _mm512_setzero_si512();
-        out[0] = _mm512_reduce_add_epi32(eval64(r0, qe, qo, z));
-        out[1] = _mm512_reduce_add_epi32(eval64(r1, qe, qo, z));
-        out[2] = _mm512_reduce_add_epi32(eval64(r2, qe, qo, z));
-        out[3] = _mm512_reduce_add_epi32(eval64(r3, qe, qo, z));
+        const __m512i a0 = eval64(r0, qe, qo, z);
+        const __m512i a1 = eval64(r1, qe, qo, z);
+        const __m512i a2 = eval64(r2, qe, qo, z);
+        const __m512i a3 = eval64(r3, qe, qo, z);
+        hsum4_256(fold256(a0), fold256(a1), fold256(a2), fold256(a3), out);
         return;
     }
     __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
@@ -434,10 +445,11 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         t2 = _mm256_add_epi32(t2, eval16t(r2 + o));
         t3 = _mm256_add_epi32(t3, eval16t(r3 + o));
     }
-    out[0] = _mm512_reduce_add_epi32(a0) + hsum_i32(t0);
-    out[1] = _mm512_reduce_add_epi32(a1) + hsum_i32(t1);
-    out[2] = _mm512_reduce_add_epi32(a2) + hsum_i32(t2);
-    out[3] = _mm512_reduce_add_epi32(a3) + hsum_i32(t3);
+    hsum4_256(_mm256_add_epi32(fold256(a0), t0),
+              _mm256_add_epi32(fold256(a1), t1),
+              _mm256_add_epi32(fold256(a2), t2),
+              _mm256_add_epi32(fold256(a3), t3),
+              out);
 #elif defined(__AVX2__)
     const __m256i m0F = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1);
     auto eval32 = [&](const uint8_t* rp, __m256i qe, __m256i qo) __attribute__((always_inline)) -> __m256i {

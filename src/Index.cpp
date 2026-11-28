@@ -1611,6 +1611,7 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
                 for (uint32_t u : nb) push(u);
             }
         } else {
+            if (hnsw_upper_.entry < N) push(hnsw_upper_.entry);
             for (uint32_t ep : entry_points_) if (ep < N) push(ep);
             if (next_id == 0) push(0);
             for (size_t head = 0; head < queue.size(); ++head) {
@@ -2490,8 +2491,41 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
             return sq4_dist1(id);
         };
         HnswUpper::DescendResult r;
-        if (use_fp16_beam)     r = hnsw_upper_.descend(fp16_d1, alive);
-        else if (sq4u_active)  r = hnsw_upper_.descend([&](uint32_t id) { return sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2); }, alive);
+        if (use_fp16_beam) {
+            const int fp16_cl = std::min(4, (Draw * 2 + 63) / 64);
+            auto pf_fp16 = [&](uint32_t id) {
+                if ((size_t)id * Draw + Draw <= raw_flat_.size()) {
+                    const uint16_t* p = raw_flat_.data() + (size_t)id * Draw;
+                    for (int cl = 0; cl < fp16_cl; ++cl) __builtin_prefetch(p + 32 * cl, 0, 1);
+                }
+            };
+            auto fp16_dN = [&](const uint32_t* ids, int cnt, float* out) {
+                int k = 0;
+                for (; k + 4 <= cnt; k += 4) {
+                    eval_fp16_4x(q_ptr,
+                                 raw_flat_.data() + (size_t)ids[k]     * Draw,
+                                 raw_flat_.data() + (size_t)ids[k + 1] * Draw,
+                                 raw_flat_.data() + (size_t)ids[k + 2] * Draw,
+                                 raw_flat_.data() + (size_t)ids[k + 3] * Draw,
+                                 Draw, out + k);
+                }
+                for (; k < cnt; ++k) out[k] = fp16_d1(ids[k]);
+            };
+            r = hnsw_upper_.descendBatch(fp16_d1, fp16_dN, pf_fp16, alive);
+        } else if (sq4u_active) {
+            const int sq4u_cl = std::min(4, (sq4u_stride_ + 63) / 64);
+            auto pf_sq4u = [&](uint32_t id) {
+                if (id < N) {
+                    const uint8_t* p = sq4uAt(id);
+                    for (int cl = 0; cl < sq4u_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
+                }
+            };
+            auto sq4u_d1 = [&](uint32_t id) { return sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2); };
+            auto sq4u_dN = [&](const uint32_t* ids, int cnt, float* out) {
+                sq4uDistN(ids, cnt, ctx.q_sq4u.data(), q_sq4u_qq2, out);
+            };
+            r = hnsw_upper_.descendBatch(sq4u_d1, sq4u_dN, pf_sq4u, alive);
+        }
         else if (use_rpq_beam) r = hnsw_upper_.descend([&](uint32_t id) { return batch_dist1(id); }, alive);
         else                   r = hnsw_upper_.descend([&](uint32_t id) { return sq4_dist1(id); }, alive);
         ctx.stats.hnsw_seed_evals = r.evals;
@@ -5390,13 +5424,17 @@ post_dabs:
             // 8-way batch rerank: amortise query loads across 8 DB vectors per iteration.
             constexpr int RERANK_PF = 8;
             const bool rr_has_tomb = graph_->hasTombstones();
+            const int rr_cl = std::min(8, (Draw * 2 + 63) / 64);
+            auto pf_raw_rr = [&](uint32_t pid) __attribute__((always_inline)) {
+                if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
+                    const uint16_t* p = raw_flat_.data() + static_cast<size_t>(pid) * Draw;
+                    for (int cl = 0; cl < rr_cl; ++cl) __builtin_prefetch(p + 32 * cl, 0, 1);
+                }
+            };
             {
                 const int init_pf = std::min(nr, 16);
-                for (int pf = 0; pf < init_pf; ++pf) {
-                    const uint32_t pid = static_cast<uint32_t>(results[pf].second);
-                    if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size())
-                        __builtin_prefetch(raw_flat_.data() + static_cast<size_t>(pid) * Draw, 0, 1);
-                }
+                for (int pf = 0; pf < init_pf; ++pf)
+                    pf_raw_rr(static_cast<uint32_t>(results[pf].second));
             }
             int ri = 0;
             for (; ri + 8 <= nr; ri += 8) {
@@ -5408,11 +5446,7 @@ post_dabs:
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 8; ++pf) {
                     int pi = ri + 8 + pf + RERANK_PF;
-                    if (pi < nr) {
-                        uint32_t nxt = static_cast<uint32_t>(results[pi].second);
-                        if (static_cast<size_t>(nxt) * Draw + Draw <= raw_flat_.size())
-                            __builtin_prefetch(raw_flat_.data() + static_cast<size_t>(nxt) * Draw, 0, 1);
-                    }
+                    if (pi < nr) pf_raw_rr(static_cast<uint32_t>(results[pi].second));
                 }
                 // Collect 8 valid vectors; fall back to scalar for out-of-bounds/tombstone.
                 bool valid[8];
@@ -5468,11 +5502,7 @@ post_dabs:
                 // Prefetch 8 vectors ahead (covers the next batch + lookahead).
                 for (int pf = 0; pf < 4; ++pf) {
                     int pi = ri + 4 + pf + RERANK_PF;
-                    if (pi < nr) {
-                        uint32_t nxt = static_cast<uint32_t>(results[pi].second);
-                        if (static_cast<size_t>(nxt) * Draw + Draw <= raw_flat_.size())
-                            __builtin_prefetch(raw_flat_.data() + static_cast<size_t>(nxt) * Draw, 0, 1);
-                    }
+                    if (pi < nr) pf_raw_rr(static_cast<uint32_t>(results[pi].second));
                 }
                 // Collect 4 valid vectors; fall back to scalar for out-of-bounds/tombstone.
                 bool valid[4];

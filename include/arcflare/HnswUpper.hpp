@@ -74,6 +74,47 @@ struct HnswUpper {
         return {cur, d, evals};
     }
 
+    // Batched + prefetched greedy upper-layer descent: bit-identical tie-breaking to descend()
+    // (strict `<` in neighbor-list order) while hiding DRAM latency and using 4-way SIMD distN.
+    template <class Dist1, class DistN, class Prefetch, class Alive>
+    DescendResult descendBatch(Dist1&& dist1, DistN&& distN, Prefetch&& pf, Alive&& alive) const {
+        uint32_t evals = 0;
+        uint32_t cur = entry;
+        if (cur == kNone) return {kNone, 0.f, 0};
+        if (!alive(cur)) {
+            cur = kNone;
+            for (uint32_t id = 0; id < off.size(); ++id)
+                if (off[id] != kNone && alive(id)) { cur = id; break; }
+            if (cur == kNone) return {kNone, 0.f, 0};
+        }
+        float d = dist1(cur); ++evals;
+        uint32_t ids[64];
+        float dists[64];
+        for (int l = maxlevel; l >= 1; --l) {
+            for (bool changed = true; changed;) {
+                changed = false;
+                const uint32_t* p; uint16_t n;
+                if (!nbrs(cur, l, p, n)) break;
+                for (uint16_t i = 0; i < n; ++i) pf(p[i]);
+                uint16_t pos = 0;
+                while (pos < n) {
+                    int cnt = 0;
+                    while (pos < n && cnt < 64) {
+                        const uint32_t nb = p[pos++];
+                        if (alive(nb)) ids[cnt++] = nb;
+                    }
+                    if (cnt == 0) break;
+                    distN(ids, cnt, dists);
+                    evals += static_cast<uint32_t>(cnt);
+                    for (int k = 0; k < cnt; ++k) {
+                        if (dists[k] < d) { d = dists[k]; cur = ids[k]; changed = true; }
+                    }
+                }
+            }
+        }
+        return {cur, d, evals};
+    }
+
     // Re-key ids (old -> new) into a node space of new_n ids. o2n[old] >= new_n (e.g. UINT32_MAX for a
     // compacted-away tombstone) drops that node and every link to it. If the entry is dropped the
     // highest-level surviving node (lowest id on ties) becomes the entry and maxlevel is recomputed;

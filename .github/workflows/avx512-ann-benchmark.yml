@@ -159,7 +159,7 @@ jobs:
       - name: Setup wheel builder venv
         run: |
           python3 -m venv .venv-build
-          .venv-build/bin/python -m pip install --upgrade pip wheel setuptools "pybind11>=2.12.0" numpy
+          .venv-build/bin/python -m pip install --upgrade pip wheel setuptools "pybind11==2.13.6" numpy
 
       - name: Cache NGT v2.8.3 AVX-512 build
         id: ngt-cache
@@ -335,7 +335,7 @@ jobs:
               "$VENV_PY" -m pip install scann==1.4.2
               ;;
             glass)
-              "$VENV_PY" -m pip install prebuilt/avx512/wheels/glass-*.whl
+              "$VENV_PY" -m pip install --no-deps prebuilt/avx512/wheels/glass-*.whl
               ;;
             usearch)
               "$VENV_PY" -m pip install usearch==2.26.6
@@ -393,7 +393,7 @@ jobs:
   summarize:
     name: Merge AVX-512 Leaderboard
     needs: [plan, avx512-ann-benchmark]
-    if: always()
+    if: ${{ always() && needs.avx512-ann-benchmark.result != 'skipped' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

@@ -332,10 +332,62 @@ static void testS4xExact() {
     }
 }
 
+static void testPrepareQueryExact() {
+    std::mt19937 rng(313);
+    for (int d : {32, 64, 128, 256, 512, 1024}) {
+        const int B = sq4u::stride_for(d);
+        const float step = 0.25f;
+        const float k = 2.f / step;
+        std::vector<float> lo((size_t)d), q((size_t)d);
+        for (int j = 0; j < d; ++j) lo[j] = -3.f + 0.25f * (float)(j % 17);
+        std::vector<int8_t> qq((size_t)d), qp((size_t)2 * B), qp_null((size_t)2 * B);
+        std::vector<int8_t> ref_qq((size_t)d), ref_qp((size_t)2 * B, 0);
+        for (int it = 0; it < 20; ++it) {
+            for (int j = 0; j < d; ++j) {
+                double t;
+                if (it == 0) {
+                    static const double edge_t[] = {-200.0, -112.5, -112.0, -2.5, -1.5, -0.5, 0.25, 0.5, 1.5, 2.5, 111.5, 112.25, 200.0};
+                    t = edge_t[j % (sizeof(edge_t) / sizeof(edge_t[0]))];
+                } else {
+                    t = ((int)(rng() % 521) - 260) * 0.5;
+                }
+                q[j] = lo[j] + static_cast<float>(t / (double)k);
+            }
+            int32_t qq2 = 0, qq2_null = 0, ref_qq2 = 0;
+            for (int j = 0; j < d; ++j) {
+                float v = std::floor((q[j] - lo[j]) * k + 0.5f);
+                v = std::min(112.f, std::max(-112.f, v));
+                ref_qq[j] = static_cast<int8_t>(static_cast<int>(v));
+                ref_qq2 += static_cast<int32_t>(ref_qq[j]) * ref_qq[j];
+            }
+            for (int o = 0; o < B;) {
+#if defined(__AVX512BW__)
+                const int w = (B - o >= 64) ? 64 : (B - o >= 32) ? 32 : 16;
+#else
+                const int w = (B - o >= 32) ? 32 : 16;
+#endif
+                for (int i = 0; i < w; ++i) {
+                    const int e = 2 * (o + i), od = e + 1;
+                    ref_qp[2 * o + i]     = e  < d ? ref_qq[e]  : int8_t(0);
+                    ref_qp[2 * o + w + i] = od < d ? ref_qq[od] : int8_t(0);
+                }
+                o += w;
+            }
+            sq4u::prepare_query(q.data(), d, lo.data(), step, B, qq.data(), qp.data(), &qq2);
+            sq4u::prepare_query(q.data(), d, lo.data(), step, B, nullptr, qp_null.data(), &qq2_null);
+            CHECK(qq == ref_qq, "prepare_query d=%d it=%d qq mismatch", d, it);
+            CHECK(qp == ref_qp, "prepare_query d=%d it=%d qperm mismatch", d, it);
+            CHECK(qp_null == ref_qp, "prepare_query(null) d=%d it=%d qperm mismatch", d, it);
+            CHECK(qq2 == ref_qq2 && qq2_null == ref_qq2, "prepare_query d=%d it=%d qq2 mismatch", d, it);
+        }
+    }
+}
+
 int main() {
     testKernelExact();
     testS4xExact();
     testClampBoundary();
+    testPrepareQueryExact();
     testTrainEncode();
     testTrainValues();
     testTrainRecall();

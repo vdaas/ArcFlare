@@ -81,15 +81,50 @@ inline void decode(const uint8_t* rec, const Codebook& cb, int d, float* out) {
     for (int j = 0; j < d; ++j) out[j] = cb.lo[j] + cb.step * (float)((rec[j >> 1] >> ((j & 1) * 4)) & 15);
 }
 
+#if defined(__AVX2__)
+inline int32_t hsum_i32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+#endif
+
 // Chunking shared by permute_query and the kernels: 64-byte chunks on AVX-512BW (else 32-byte),
 // then 32-byte and at most one 16-byte tail chunk.
 // qq (natural order, d entries; dims >= d are 0) -> qperm (2*stride bytes).
 inline void permute_query(const int8_t* qq, int d, int stride, int8_t* qperm) {
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+    alignas(64) static constexpr uint8_t kEvenIdx[64] = {
+          0,  2,  4,  6,  8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+         32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62,
+         64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94,
+         96, 98,100,102,104,106,108,110,112,114,116,118,120,122,124,126
+    };
+    alignas(64) static constexpr uint8_t kOddIdx[64] = {
+          1,  3,  5,  7,  9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+         33, 35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63,
+         65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91, 93, 95,
+         97, 99,101,103,105,107,109,111,113,115,117,119,121,123,125,127
+    };
+    const __m512i v_even_idx = _mm512_load_si512(kEvenIdx);
+    const __m512i v_odd_idx  = _mm512_load_si512(kOddIdx);
+#endif
     for (int o = 0; o < stride;) {
 #if defined(__AVX512BW__)
         const int w = (stride - o >= 64) ? 64 : (stride - o >= 32) ? 32 : 16;
 #else
         const int w = (stride - o >= 32) ? 32 : 16;
+#endif
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+        if (w == 64 && 2 * (o + 64) <= d) {
+            const __m512i a = _mm512_loadu_si512(reinterpret_cast<const void*>(qq + 2 * o));
+            const __m512i b = _mm512_loadu_si512(reinterpret_cast<const void*>(qq + 2 * o + 64));
+            _mm512_storeu_si512(reinterpret_cast<void*>(qperm + 2 * o),      _mm512_permutex2var_epi8(a, v_even_idx, b));
+            _mm512_storeu_si512(reinterpret_cast<void*>(qperm + 2 * o + 64), _mm512_permutex2var_epi8(a, v_odd_idx,  b));
+            o += 64;
+            continue;
+        }
 #endif
         for (int i = 0; i < w; ++i) {
             const int e = 2 * (o + i), od = e + 1;
@@ -103,12 +138,62 @@ inline void permute_query(const int8_t* qq, int d, int stride, int8_t* qperm) {
 // q_rot (d entries) -> qq (optional natural-order copy), qperm (2*stride), qq2 = sum qq^2.
 inline void prepare_query(const float* q_rot, int d, const float* lo, float step, int stride,
                           int8_t* qq_nat, int8_t* qperm, int32_t* qq2) {
+    alignas(64) int8_t stack_qq[2048];
     std::vector<int8_t> tmp;
     int8_t* qq = qq_nat;
-    if (!qq) { tmp.resize((size_t)d); qq = tmp.data(); }
+    if (!qq) {
+        if (d <= 2048) {
+            qq = stack_qq;
+        } else {
+            tmp.resize(static_cast<size_t>(d));
+            qq = tmp.data();
+        }
+    }
     const float k = 2.f / step;
     int32_t s2 = 0;
-    for (int j = 0; j < d; ++j) {
+    int j = 0;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    {
+        const __m512 vk    = _mm512_set1_ps(k);
+        const __m512 vhalf = _mm512_set1_ps(0.5f);
+        const __m512 vmin  = _mm512_set1_ps(-112.f);
+        const __m512 vmax  = _mm512_set1_ps(112.f);
+        __m512i vs2 = _mm512_setzero_si512();
+        for (; j + 16 <= d; j += 16) {
+            const __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(q_rot + j), _mm512_loadu_ps(lo + j));
+            const __m512 prod = _mm512_mul_ps(diff, vk);
+            const __m512 sh   = _mm512_add_ps(prod, vhalf);
+            const __m512 fl   = _mm512_floor_ps(sh);
+            const __m512 cl   = _mm512_min_ps(vmax, _mm512_max_ps(vmin, fl));
+            const __m512i vi  = _mm512_cvttps_epi32(cl);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(qq + j), _mm512_cvtepi32_epi8(vi));
+            vs2 = _mm512_add_epi32(vs2, _mm512_mullo_epi32(vi, vi));
+        }
+        s2 += _mm512_reduce_add_epi32(vs2);
+    }
+#elif defined(__AVX2__)
+    {
+        const __m256 vk    = _mm256_set1_ps(k);
+        const __m256 vhalf = _mm256_set1_ps(0.5f);
+        const __m256 vmin  = _mm256_set1_ps(-112.f);
+        const __m256 vmax  = _mm256_set1_ps(112.f);
+        __m256i vs2 = _mm256_setzero_si256();
+        for (; j + 8 <= d; j += 8) {
+            const __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(q_rot + j), _mm256_loadu_ps(lo + j));
+            const __m256 prod = _mm256_mul_ps(diff, vk);
+            const __m256 sh   = _mm256_add_ps(prod, vhalf);
+            const __m256 fl   = _mm256_floor_ps(sh);
+            const __m256 cl   = _mm256_min_ps(vmax, _mm256_max_ps(vmin, fl));
+            const __m256i vi  = _mm256_cvttps_epi32(cl);
+            const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(vi), _mm256_extracti128_si256(vi, 1));
+            const __m128i p8  = _mm_packs_epi16(p16, p16);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(qq + j), p8);
+            vs2 = _mm256_add_epi32(vs2, _mm256_mullo_epi32(vi, vi));
+        }
+        s2 += hsum_i32(vs2);
+    }
+#endif
+    for (; j < d; ++j) {
         float v = std::floor((q_rot[j] - lo[j]) * k + 0.5f);
         v = std::min(112.f, std::max(-112.f, v));
         qq[j] = (int8_t)(int)v;
@@ -136,15 +221,6 @@ inline float dist_from_S(int32_t S, int32_t qq2, float step) {
 inline float dist_ref(const uint8_t* rec, const int8_t* qq, int d, int32_t qq2, float step) {
     return dist_from_S(S_ref(rec, qq, d), qq2, step);
 }
-
-#if defined(__AVX2__)
-inline int32_t hsum_i32(__m256i v) {
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
-    return _mm_cvtsi128_si32(s);
-}
-#endif
 
 constexpr const char* kernel_isa() {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)

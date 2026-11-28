@@ -34,7 +34,7 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
         "af": {"mode": "sq4u", "M": 48, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
                "implicit_rerank": 0, "rerank_n": 20,
-               "sweeps_quick": [8, 12, 16, 24, 48, 96], "sweeps_full": [8, 12, 16, 24, 32, 48, 64, 96, 128]},
+               "sweeps_quick": [8, 12, 16, 26, 32, 64], "sweeps_full": [8, 12, 16, 24, 26, 32, 48, 64, 96, 128]},
     },
     "mnist-784-euclidean": {
         "hdf5": "mnist-784-euclidean.hdf5",
@@ -81,7 +81,7 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 600, "avq": 0.2, "dpb": 2,
                   "sweeps": [(9, 78), (16, 120), (30, 180), (50, 360), (70, 500), (100, 800)]},
         "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "sweeps_quick": [24, 48, 96, 160], "sweeps_full": [24, 32, 48, 64, 96, 128, 200]},
+               "sweeps_quick": [22, 34, 48, 96, 160], "sweeps_full": [22, 24, 34, 48, 64, 96, 128, 200]},
     },
     "glove-100-angular": {
         "hdf5": "glove-100-angular.hdf5",
@@ -94,8 +94,8 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps_quick": [(130, 150), (310, 300), (500, 500), (800, 1000)],
                   "sweeps": [(60, 110), (130, 150), (170, 200), (310, 300), (500, 500), (800, 1000)]},
         "af": {"mode": "scantier_res", "M": 64, "K": 2048, "alpha": 1.2, "metric": "angular", "reorder": "gorder",
-               "sweeps_quick": [(50, 100), (108, 190), (220, 260), (405, 310), (500, 400)],
-               "sweeps_full": [(40, 80), (50, 100), (80, 150), (108, 190), (220, 260), (405, 310), (500, 400)]},
+               "sweeps_quick": [(50, 100), (114, 195), (220, 260), (405, 310), (500, 400)],
+               "sweeps_full": [(40, 80), (50, 100), (80, 150), (114, 195), (220, 260), (405, 310), (500, 400)]},
     },
     "glove-25-angular": {
         "hdf5": "glove-25-angular.hdf5",

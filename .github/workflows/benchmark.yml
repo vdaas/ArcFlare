@@ -135,6 +135,8 @@ jobs:
                       continue
                   if ds not in SET_DS and eng == "nmslib":
                       continue
+                  if profile == "quick" and ds == "gist-960-euclidean" and eng == "ngt-qg":
+                      continue
                   bench_matrix.append({"dataset": ds, "engine": eng})
 
           if not bench_matrix:
@@ -182,10 +184,10 @@ jobs:
             -DARCFLARE_MARCH="$TARGET_MARCH" \
             -DAF_SQ4=ON -DAF_SQ8=ON \
             -DARCFLARE_BUILD_TESTS=ON
-          cmake --build build-ci --target arcflare_cli build_index graft_hnsw_graph bench_set_index test_sq4u_kernel test_l2_fp16 -j"$(nproc)"
+          cmake --build build-ci --target arcflare_cli build_index graft_hnsw_graph bench_set_index test_sq4u_kernel test_l2_fp16 test_srht -j"$(nproc)"
           mkdir -p "prebuilt/${ISA_KEY}/build/cmd" "prebuilt/${ISA_KEY}/build/tests" "prebuilt/${ISA_KEY}/wheels" "prebuilt/${ISA_KEY}/ngt-install"
           cp build-ci/cmd/arcflare "prebuilt/${ISA_KEY}/build/cmd/arcflare"
-          cp build-ci/tests/build_index build-ci/tests/graft_hnsw_graph build-ci/tests/bench_set_index build-ci/tests/test_sq4u_kernel build-ci/tests/test_l2_fp16 "prebuilt/${ISA_KEY}/build/tests/"
+          cp build-ci/tests/build_index build-ci/tests/graft_hnsw_graph build-ci/tests/bench_set_index build-ci/tests/test_sq4u_kernel build-ci/tests/test_l2_fp16 build-ci/tests/test_srht "prebuilt/${ISA_KEY}/build/tests/"
           chmod +x "prebuilt/${ISA_KEY}/build/cmd/arcflare" "prebuilt/${ISA_KEY}/build/tests/"*
           if [ "$ISA_KEY" = "avx512" ]; then
             z_lib=$(objdump -d --no-show-raw-insn build-ci/libarcflare.a | grep -c zmm || true)
@@ -377,7 +379,8 @@ jobs:
           if [ "$ENGINE" = "arcflare" ]; then
             "prebuilt/${ISA_KEY}/build/tests/test_sq4u_kernel" >/dev/null
             "prebuilt/${ISA_KEY}/build/tests/test_l2_fp16" >/dev/null
-            echo "Verified SIMD unit tests on runner (test_sq4u_kernel + test_l2_fp16)"
+            "prebuilt/${ISA_KEY}/build/tests/test_srht" >/dev/null
+            echo "Verified SIMD unit tests on runner (test_sq4u_kernel + test_l2_fp16 + test_srht)"
           fi
           if [ "$ENGINE" = "ngt-qg" ]; then
             chmod +x "prebuilt/${ISA_KEY}/ngt-install/bin/"*

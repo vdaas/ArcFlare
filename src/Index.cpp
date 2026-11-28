@@ -431,18 +431,22 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
     // Beam path (or AF_SCAN_BATCH=0 fallback): ordinary per-query loop, one SearchContext
     // per OpenMP worker thread, identical structure/scheduling to the existing python/C SDK
     // bindings' manual loops (arcflare_binding.cpp, arcflare_c.cpp).
+    if (!has_multi_tier_)
+        throw std::runtime_error("search: call buildIndex() first");
+    std::shared_lock<std::shared_mutex> batch_lock;
+    if (graph_) batch_lock = std::shared_lock<std::shared_mutex>(graph_->mutex());
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nt)
     {
         SearchContextGuard ctx_guard(*ctx_pool_);
-        #pragma omp for schedule(dynamic, 16)
+        #pragma omp for schedule(dynamic, 32)
         for (int qi = 0; qi < nq; ++qi)
-            out[static_cast<size_t>(qi)] = search(queries[static_cast<size_t>(qi)], params, *ctx_guard);
+            out[static_cast<size_t>(qi)] = searchImpl(queries[static_cast<size_t>(qi)], params, *ctx_guard, false);
     }
 #else
     SearchContextGuard ctx_guard(*ctx_pool_);
     for (int qi = 0; qi < nq; ++qi)
-        out[static_cast<size_t>(qi)] = search(queries[static_cast<size_t>(qi)], params, *ctx_guard);
+        out[static_cast<size_t>(qi)] = searchImpl(queries[static_cast<size_t>(qi)], params, *ctx_guard, false);
 #endif
     return out;
 }
@@ -1973,6 +1977,12 @@ PrefetchTuneResult ArcFlareIndex::optimizePrefetch(
 std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         const SearchParameters& params, SearchContext& ctx) const
 {
+    return searchImpl(query, params, ctx, true);
+}
+
+std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& query,
+        const SearchParameters& params, SearchContext& ctx, bool acquire_graph_lock) const
+{
     int   k             = params.k;
     float gamma_enq     = params.gamma_enq;
     float gamma_term    = params.gamma_term;
@@ -2167,7 +2177,10 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
         ctx.q_res_init.assign(ctx.q_res.begin(), ctx.q_res.end());
     const float q_norm_sq_initial = q_norm_sq;
 
-    std::shared_lock<std::shared_mutex> lock(graph_->mutex());
+    std::shared_lock<std::shared_mutex> lock;
+    if (acquire_graph_lock) {
+        lock = std::shared_lock<std::shared_mutex>(graph_->mutex());
+    }
     const size_t N = graph_->size();
 
     // sq4u_active is read under the shared lock: buildSQ4U()/clear take the unique lock, so the store (stride, lo,
@@ -3463,6 +3476,10 @@ seeds_done:
         //   tighter gate when routing PQ distances under-estimate true distances.
         const bool use_packed = graph_->hasPackedNodes();
         const bool has_tomb = graph_->hasTombstones();
+        const bool sq4u_coloc_active =
+            sq4u_active && !has_tomb && !graph_->hasAnyOverflow() &&
+            !sq4u_nbr_blocks_.empty() &&
+            sq4u_nbr_blocks_.size() == graph_->edgeCount() * static_cast<size_t>(sq4u_stride_);
         const float term_eps = params.term_eps;
         const float term_coeff = 1.0f + term_eps;
         float       term_coeff_cur = term_coeff;   // adaptive tightening (案B)
@@ -4089,11 +4106,7 @@ seeds_done:
                 const int U_PFAH = af_resolve_pfah(params.sq4_pfah, prefetch_tune_.sq4_pfah,
                                                    prefetch_tune_.active, 32);
                 const int8_t* uq = ctx.q_sq4u.data();
-                const bool use_sq4u_coloc =
-                    !has_tomb && !graph_->hasAnyOverflow() &&
-                    !sq4u_nbr_blocks_.empty() &&
-                    sq4u_nbr_blocks_.size() == graph_->edgeCount() * static_cast<size_t>(sq4u_stride_);
-                if (use_sq4u_coloc) {
+                if (sq4u_coloc_active) {
                     const uint8_t* u_blk =
                         sq4u_nbr_blocks_.data() + graph_->edgeOffset(x) * static_cast<size_t>(sq4u_stride_);
                     const size_t blk_bytes = u_cnt * static_cast<size_t>(sq4u_stride_);
@@ -4174,7 +4187,7 @@ seeds_done:
                         const char* s = getenv("AF_COLOC_VIS_PF");
                         return s ? std::max(0, atoi(s)) : -1;
                     }();
-                    const int coloc_vis_pf = (coloc_vis_pf_env >= 0) ? coloc_vis_pf_env : (N > 131072 ? 8 : 0);
+                    const int coloc_vis_pf = (coloc_vis_pf_env >= 0) ? coloc_vis_pf_env : (N > 4194304 ? 8 : 0);
 
                     auto flush_coloc = [&]() __attribute__((always_inline)) {
 #if defined(__AVX512BW__) || defined(__AVX2__)
@@ -4187,9 +4200,13 @@ seeds_done:
                                 const int mask = _mm256_movemask_ps(_mm256_cmp_ps(vd, vw, _CMP_LT_OQ));
                                 if (mask) {
                                     _mm256_store_ps(u_d32, vd);
-                                    if ((mask & (mask - 1)) == 0) {
-                                        const int idx = __builtin_ctz(mask);
-                                        lp.insert(u_batch[idx], u_d32[idx]);
+                                    if (__builtin_popcount(static_cast<unsigned>(mask)) <= 3) {
+                                        int m = mask;
+                                        while (m) {
+                                            const int idx = __builtin_ctz(m);
+                                            m &= m - 1;
+                                            lp.insert(u_batch[idx], u_d32[idx]);
+                                        }
                                     } else {
                                         lp.insert8(u_batch, u_d32);
                                     }
@@ -5444,11 +5461,12 @@ post_dabs:
             // 8-way batch rerank: amortise query loads across 8 DB vectors per iteration.
             constexpr int RERANK_PF = 8;
             const bool rr_has_tomb = graph_->hasTombstones();
-            const int rr_cl = std::min(8, (Draw * 2 + 63) / 64);
+            const size_t rr_bytes = static_cast<size_t>(Draw) * 2;
             auto pf_raw_rr = [&](uint32_t pid) __attribute__((always_inline)) {
                 if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
-                    const uint16_t* p = raw_flat_.data() + static_cast<size_t>(pid) * Draw;
-                    for (int cl = 0; cl < rr_cl; ++cl) __builtin_prefetch(p + 32 * cl, 0, 1);
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(raw_flat_.data() + static_cast<size_t>(pid) * Draw);
+                    const int ncl = std::min(8, static_cast<int>((((uintptr_t)p & 63) + rr_bytes + 63) / 64));
+                    for (int cl = 0; cl < ncl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
                 }
             };
             {

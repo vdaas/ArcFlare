@@ -58,8 +58,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 1000, "avq": 0.2, "dpb": 1,
                   "sweeps_quick": [(60, 200), (200, 700), (400, 1400), (700, 2500)],
                   "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (700, 2500)]},
-        "af": {"mode": "fp16_hs", "M": 32, "hnsw_m": 16, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
-               "sweeps_quick": [18, 28, 32, 48, 80, 105, 140], "sweeps_full": [18, 28, 32, 48, 80, 105, 140, 200]},
+        "af": {"mode": "fp16_hs", "M": 32, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
+               "graft_reorder": "bfs",
+               "sweeps_quick": [17, 18, 29, 32, 95, 105], "sweeps_full": [17, 18, 24, 29, 32, 48, 80, 95, 105, 140]},
     },
     "nytimes-256-angular": {
         "hdf5": "nytimes-256-angular.hdf5",
@@ -110,8 +111,8 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps": [(20, 60), (40, 100), (80, 160), (140, 250), (220, 400), (400, 700)]},
         "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "bfs",
                "graft_reorder": "bfs", "pf2hop": 0, "implicit_rerank": 0, "rerank_n": 19,
-               "sweeps_quick": [(21, 19, -1.0), (22, 20, -1.0), (32, 26, -1.0), (33, 26, -1.0), (75, 56, -1.0), (80, 60, -1.0)],
-               "sweeps_full": [(21, 19, -1.0), (22, 20, -1.0), (26, 22, -1.0), (32, 26, -1.0), (33, 26, -1.0), (50, 40, -1.0), (75, 56, -1.0), (80, 60, -1.0), (105, 76, -1.0)]},
+               "sweeps_quick": [(21, 19, -1.0), (22, 19, -1.0), (22, 20, -1.0), (32, 26, -1.0), (33, 26, -1.0), (75, 56, -1.0), (80, 60, -1.0)],
+               "sweeps_full": [(21, 19, -1.0), (22, 19, -1.0), (22, 20, -1.0), (26, 22, -1.0), (32, 26, -1.0), (33, 26, -1.0), (50, 40, -1.0), (75, 56, -1.0), (80, 60, -1.0), (105, 76, -1.0)]},
     },
     "gist-960-euclidean": {
         "hdf5": "gist-960-euclidean.hdf5",

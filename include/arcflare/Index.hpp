@@ -554,6 +554,10 @@ private:
                                    const SearchParameters& params,
                                    int n_threads,
                                    std::vector<std::vector<SearchResult>>& out) const;
+    std::vector<SearchResult> searchImpl(const std::vector<float>& query,
+                                         const SearchParameters& params,
+                                         SearchContext& ctx,
+                                         bool acquire_graph_lock) const;
 
     // Build cluster_members_ / cluster_neighbors_ / cluster_local_blocks_ (and SOAR
     // secondary tables) exactly once via cluster_members_once_. Called by both search()

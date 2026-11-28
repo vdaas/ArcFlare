@@ -345,10 +345,10 @@ inline int run_bench(int argc, char** argv) {
     if (contend > 0)   // let the background load reach steady state before measuring
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    const bool use_batch = (cli_batch > 0) || (cli_batch < 0 && n_threads > 1 && contend == 0 && params.scan_reorder > 0);
+    const bool use_batch = (cli_batch > 0) || (cli_batch < 0 && n_threads > 1 && contend == 0);
     double elapsed_s = 0.0;
     if (use_batch) {
-        const int nwarm = std::min(256, nq);
+        const int nwarm = std::min(512, nq);
         std::vector<std::vector<float>> warm_qs(queries.begin(), queries.begin() + nwarm);
         (void)idx.searchBatch(warm_qs, params, n_threads);
         const double t_start = now_us();

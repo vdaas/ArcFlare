@@ -31,7 +31,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "ngt": {"metric": "2", "ang": False, "dsub": 2, "anng_edge": 100, "anng_search_edge": 40, "anng_eps": 0.1},
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
-        "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
+        "af": {"mode": "sq4u", "M": 48, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
+               "implicit_rerank": 0, "rerank_n": 20,
                "sweeps_quick": [8, 12, 16, 24, 48, 96], "sweeps_full": [8, 12, 16, 24, 32, 48, 64, 96, 128]},
     },
     "mnist-784-euclidean": {
@@ -42,8 +43,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "ngt": {"metric": "2", "ang": False, "dsub": 2, "anng_edge": 100, "anng_search_edge": 40, "anng_eps": 0.1},
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
-        "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "sweeps_quick": [8, 12, 16, 24, 48, 96], "sweeps_full": [8, 12, 16, 24, 32, 48, 64, 96, 128]},
+        "af": {"mode": "sq4u", "M": 32, "hnsw_m": 16, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
+               "implicit_rerank": 0, "rerank_n": 20,
+               "sweeps_quick": [8, 13, 16, 28, 48, 96], "sweeps_full": [8, 13, 16, 24, 28, 48, 64, 96, 128]},
     },
     "lastfm-64-dot": {
         "hdf5": "lastfm-64-dot.hdf5",
@@ -54,8 +56,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 1000, "avq": 0.2, "dpb": 1,
                   "sweeps_quick": [(60, 200), (200, 700), (400, 1400), (700, 2500)],
                   "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (700, 2500)]},
-        "af": {"mode": "fp16_hs", "M": 64, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
-               "sweeps_quick": [24, 48, 80, 140], "sweeps_full": [20, 36, 60, 100, 160, 260]},
+        "af": {"mode": "fp16_hs", "M": 32, "hnsw_m": 16, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
+               "sweeps_quick": [18, 28, 32, 48, 80, 105, 140], "sweeps_full": [18, 28, 32, 48, 80, 105, 140, 200]},
     },
     "nytimes-256-angular": {
         "hdf5": "nytimes-256-angular.hdf5",
@@ -448,7 +450,7 @@ def benchmark_arcflare(
         )
 
     if mode in ("sq4u", "fp16_hs", "glove25_sq4u"):
-        hnsw_m = 24 if af_cfg["M"] == 48 else 32
+        hnsw_m = int(af_cfg.get("hnsw_m", 24 if af_cfg["M"] == 48 else 32))
         build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m)
         if mode in ("sq4u", "glove25_sq4u") and not (idx_dir / "mt_sq4u.bin").exists():
             subprocess.run([str(cli), "sq4u-build", str(idx_dir)], check=True)
@@ -467,19 +469,25 @@ def benchmark_arcflare(
     build_s = time.perf_counter() - t_build0
     sweeps = af_cfg["sweeps_quick"] if profile == "quick" else af_cfg["sweeps_full"]
     rows: list[dict[str, Any]] = []
+    cfg_env: dict[str, str] | None = (
+        {"AF_IMPLICIT_RERANK": str(int(af_cfg["implicit_rerank"]))}
+        if "implicit_rerank" in af_cfg
+        else None
+    )
+    rn_cfg = int(af_cfg.get("rerank_n", 0))
 
     for sw in sweeps:
         if mode == "sq4u":
             ef = int(sw)
-            flags = ["--hnsw-seed=1", "--sq4u=1", "--pf2hop=1"]
-            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=1, beam_mode="sq4"), single_core)
-            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=nthr, beam_mode="sq4"), all_cores)
-            label = f"sq4u_hs_pf2 ef={ef}"
+            flags = ["--hnsw-seed=1", "--sq4u=1", "--pf2hop=1"] + ([f"--rerank-n={rn_cfg}"] if rn_cfg > 0 else [])
+            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=1, beam_mode="sq4"), single_core, cfg_env)
+            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, threads=nthr, beam_mode="sq4"), all_cores, cfg_env)
+            label = f"sq4u_hs_pf2 ef={ef}" + (f" rn={rn_cfg}" if rn_cfg > 0 else "")
         elif mode == "fp16_hs":
             ef = int(sw)
             flags = ["--hnsw-seed=1"]
-            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, ncs=64, psm=24, threads=1, beam_mode="fp16"), single_core)
-            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, ncs=64, psm=24, threads=nthr, beam_mode="fp16"), all_cores)
+            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, ncs=64, psm=24, threads=1, beam_mode="fp16"), single_core, cfg_env)
+            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, ncs=64, psm=24, threads=nthr, beam_mode="fp16"), all_cores, cfg_env)
             label = f"fp16_hs ef={ef}"
         elif mode == "glove25_sq4u":
             ef, rn, teps = sw

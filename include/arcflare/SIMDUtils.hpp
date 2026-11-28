@@ -215,6 +215,16 @@ inline float l2_sq_f32_fp16(const float* __restrict__ a,
                        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
         s0 = _mm512_fmadd_ps(d, d, s0);
     }
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    if (i < D) {
+        const __mmask16 mask = (__mmask16)((1u << (D - i)) - 1);
+        const __m512 d = _mm512_sub_ps(
+            _mm512_maskz_loadu_ps(mask, a + i),
+            _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x + i)));
+        s0 = _mm512_fmadd_ps(d, d, s0);
+        i = D;
+    }
+#endif
     float r = _mm512_reduce_add_ps(
         _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
     for (; i < D; ++i) { float d = a[i] - fp16_to_float(x[i]); r += d * d; }
@@ -254,7 +264,7 @@ inline float l2_sq_f32_fp16(const float* __restrict__ a,
     s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
     float r = _mm_cvtss_f32(s);
-    for (; i < D; ++i) { float d=a[i]-fp16_to_float(x[i]); r+=d*d; }
+    for (; i < D; ++i) { float d = a[i] - _cvtsh_ss(x[i]); r += d * d; }
     return r;
 #else
     float r = 0.f;
@@ -508,6 +518,18 @@ inline void l2_sq_f32_fp16_4x(const float* __restrict__ q,
         d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x2 + i)))); s2 = _mm512_fmadd_ps(d, d, s2);
         d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x3 + i)))); s3 = _mm512_fmadd_ps(d, d, s3);
     }
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    if (i < D) {
+        const __mmask16 mask = (__mmask16)((1u << (D - i)) - 1);
+        const __m512 qv = _mm512_maskz_loadu_ps(mask, q + i);
+        __m512 d;
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x0 + i))); s0 = _mm512_fmadd_ps(d, d, s0);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x1 + i))); s1 = _mm512_fmadd_ps(d, d, s1);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x2 + i))); s2 = _mm512_fmadd_ps(d, d, s2);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x3 + i))); s3 = _mm512_fmadd_ps(d, d, s3);
+        i = D;
+    }
+#endif
     out[0] = _mm512_reduce_add_ps(s0);
     out[1] = _mm512_reduce_add_ps(s1);
     out[2] = _mm512_reduce_add_ps(s2);
@@ -553,10 +575,10 @@ inline void l2_sq_f32_fp16_4x(const float* __restrict__ q,
     out[3] = hsum256(_mm256_add_ps(s3a, s3b));
     for (; i < D; ++i) {
         float qa = q[i];
-        float e0 = qa - fp16_to_float(x0[i]); out[0] += e0 * e0;
-        float e1 = qa - fp16_to_float(x1[i]); out[1] += e1 * e1;
-        float e2 = qa - fp16_to_float(x2[i]); out[2] += e2 * e2;
-        float e3 = qa - fp16_to_float(x3[i]); out[3] += e3 * e3;
+        float e0 = qa - _cvtsh_ss(x0[i]); out[0] += e0 * e0;
+        float e1 = qa - _cvtsh_ss(x1[i]); out[1] += e1 * e1;
+        float e2 = qa - _cvtsh_ss(x2[i]); out[2] += e2 * e2;
+        float e3 = qa - _cvtsh_ss(x3[i]); out[3] += e3 * e3;
     }
 #else
     out[0] = out[1] = out[2] = out[3] = 0.f;
@@ -806,6 +828,22 @@ inline void l2_sq_f32_fp16_8x(const float* __restrict__ q,
         d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x6 + i)))); s6 = _mm512_fmadd_ps(d, d, s6);
         d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x7 + i)))); s7 = _mm512_fmadd_ps(d, d, s7);
     }
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    if (i < D) {
+        const __mmask16 mask = (__mmask16)((1u << (D - i)) - 1);
+        const __m512 qv = _mm512_maskz_loadu_ps(mask, q + i);
+        __m512 d;
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x0 + i))); s0 = _mm512_fmadd_ps(d, d, s0);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x1 + i))); s1 = _mm512_fmadd_ps(d, d, s1);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x2 + i))); s2 = _mm512_fmadd_ps(d, d, s2);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x3 + i))); s3 = _mm512_fmadd_ps(d, d, s3);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x4 + i))); s4 = _mm512_fmadd_ps(d, d, s4);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x5 + i))); s5 = _mm512_fmadd_ps(d, d, s5);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x6 + i))); s6 = _mm512_fmadd_ps(d, d, s6);
+        d = _mm512_sub_ps(qv, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, x7 + i))); s7 = _mm512_fmadd_ps(d, d, s7);
+        i = D;
+    }
+#endif
     out[0] = _mm512_reduce_add_ps(s0); out[1] = _mm512_reduce_add_ps(s1);
     out[2] = _mm512_reduce_add_ps(s2); out[3] = _mm512_reduce_add_ps(s3);
     out[4] = _mm512_reduce_add_ps(s4); out[5] = _mm512_reduce_add_ps(s5);
@@ -866,14 +904,14 @@ inline void l2_sq_f32_fp16_8x(const float* __restrict__ q,
     out[6] = hsum256(_mm256_add_ps(s6a, s6b)); out[7] = hsum256(_mm256_add_ps(s7a, s7b));
     for (; i < D; ++i) {
         float qa = q[i];
-        float e0 = qa - fp16_to_float(x0[i]); out[0] += e0 * e0;
-        float e1 = qa - fp16_to_float(x1[i]); out[1] += e1 * e1;
-        float e2 = qa - fp16_to_float(x2[i]); out[2] += e2 * e2;
-        float e3 = qa - fp16_to_float(x3[i]); out[3] += e3 * e3;
-        float e4 = qa - fp16_to_float(x4[i]); out[4] += e4 * e4;
-        float e5 = qa - fp16_to_float(x5[i]); out[5] += e5 * e5;
-        float e6 = qa - fp16_to_float(x6[i]); out[6] += e6 * e6;
-        float e7 = qa - fp16_to_float(x7[i]); out[7] += e7 * e7;
+        float e0 = qa - _cvtsh_ss(x0[i]); out[0] += e0 * e0;
+        float e1 = qa - _cvtsh_ss(x1[i]); out[1] += e1 * e1;
+        float e2 = qa - _cvtsh_ss(x2[i]); out[2] += e2 * e2;
+        float e3 = qa - _cvtsh_ss(x3[i]); out[3] += e3 * e3;
+        float e4 = qa - _cvtsh_ss(x4[i]); out[4] += e4 * e4;
+        float e5 = qa - _cvtsh_ss(x5[i]); out[5] += e5 * e5;
+        float e6 = qa - _cvtsh_ss(x6[i]); out[6] += e6 * e6;
+        float e7 = qa - _cvtsh_ss(x7[i]); out[7] += e7 * e7;
     }
 #else
     out[0] = out[1] = out[2] = out[3] = 0.f;

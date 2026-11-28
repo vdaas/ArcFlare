@@ -19,7 +19,7 @@ int main() {
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> U(-1.f, 1.f);
     // --- l2_sq_f32_fp16 scalar ---
-    for (int D : {1, 7, 13, 64, 128, 256, 784, 960, 1024}) {
+    for (int D : {1, 7, 13, 64, 65, 128, 256, 784, 960, 1024}) {
         std::vector<float> a(D), b(D); std::vector<uint16_t> bh(D);
         for (int i = 0; i < D; ++i){ a[i]=U(rng); b[i]=U(rng); bh[i]=float_to_fp16(b[i]); }
         float ref = 0.f;
@@ -29,17 +29,22 @@ int main() {
         printf("l2_sq D=%4d ref=%.6f got=%.6f rel=%.2e\n", D, ref, got, rel);
         CHECK_REL(rel, "l2_sq_f32_fp16 mismatch vs scalar reference");
     }
-    // --- l2_sq_f32_fp16_8x ---
-    for (int D : {64, 128, 256, 960}) {
+    // --- l2_sq_f32_fp16_4x & 8x ---
+    for (int D : {64, 65, 128, 256, 960}) {
         std::vector<float> q(D);
         std::vector<std::vector<uint16_t>> xh(8, std::vector<uint16_t>(D));
         for (int i = 0; i < D; ++i) q[i] = U(rng);
         for (int v = 0; v < 8; ++v)
             for (int i = 0; i < D; ++i) xh[v][i] = float_to_fp16(U(rng));
-        // reference: call l2_sq_f32_fp16 per vector
         float ref[8];
         for (int v = 0; v < 8; ++v)
             ref[v] = l2_sq_f32_fp16(q.data(), xh[v].data(), D);
+        float got4[4];
+        l2_sq_f32_fp16_4x(q.data(), xh[0].data(), xh[1].data(), xh[2].data(), xh[3].data(), D, got4);
+        for (int v = 0; v < 4; ++v) {
+            float rel = std::fabs(got4[v]-ref[v])/(ref[v]+1e-9f);
+            CHECK_REL(rel, "l2_sq_f32_fp16_4x mismatch vs scalar reference");
+        }
         float got[8];
         l2_sq_f32_fp16_8x(q.data(),
                            xh[0].data(), xh[1].data(), xh[2].data(), xh[3].data(),

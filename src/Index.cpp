@@ -434,15 +434,15 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nt)
     {
-        SearchContext ctx;
-        #pragma omp for schedule(dynamic, 4)
+        SearchContextGuard ctx_guard(*ctx_pool_);
+        #pragma omp for schedule(dynamic, 16)
         for (int qi = 0; qi < nq; ++qi)
-            out[static_cast<size_t>(qi)] = search(queries[static_cast<size_t>(qi)], params, ctx);
+            out[static_cast<size_t>(qi)] = search(queries[static_cast<size_t>(qi)], params, *ctx_guard);
     }
 #else
-    SearchContext ctx;
+    SearchContextGuard ctx_guard(*ctx_pool_);
     for (int qi = 0; qi < nq; ++qi)
-        out[static_cast<size_t>(qi)] = search(queries[static_cast<size_t>(qi)], params, ctx);
+        out[static_cast<size_t>(qi)] = search(queries[static_cast<size_t>(qi)], params, *ctx_guard);
 #endif
     return out;
 }
@@ -4071,16 +4071,25 @@ seeds_done:
                     int u_bcnt = 0;
                     alignas(32) float u_d32[32];
 
-#if defined(__AVX2__) && !defined(__AVX512BW__)
+#if defined(__AVX512BW__) || defined(__AVX2__)
                     const bool s16_fast = (sq4u_stride_ == 16);
                     const int flush_thr = s16_fast ? 8 : 32;
+                    const float   s16_h    = sq4u_step_ * 0.5f;
+                    const __m128  s16_vh2  = _mm_set1_ps(s16_h * s16_h);
+                    const __m128i s16_vqq2 = _mm_set1_epi32(q_sq4u_qq2);
+#if defined(__AVX512BW__)
+                    auto s16_eval4 = [&](int k) __attribute__((always_inline)) -> __m128 {
+                        alignas(16) int32_t s4[4];
+                        sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3], uq, 16, s4);
+                        const __m128i vs  = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
+                        const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
+                        return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
+                    };
+#else
                     const __m256i s16_m0F  = _mm256_set1_epi8(0x0F);
                     const __m256i s16_ones = _mm256_set1_epi16(1);
                     const __m256i s16_qe   = s16_fast ? _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq)))      : _mm256_setzero_si256();
                     const __m256i s16_qo   = s16_fast ? _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq + 16))) : _mm256_setzero_si256();
-                    const float   s16_h    = sq4u_step_ * 0.5f;
-                    const __m128  s16_vh2  = _mm_set1_ps(s16_h * s16_h);
-                    const __m128i s16_vqq2 = _mm_set1_epi32(q_sq4u_qq2);
                     auto s16_eval4 = [&](int k) __attribute__((always_inline)) -> __m128 {
                         const __m256i v01 = _mm256_inserti128_si256(
                             _mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k]))),
@@ -4103,6 +4112,7 @@ seeds_done:
                         const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
                         return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
                     };
+#endif
 #else
                     constexpr int flush_thr = 32;
 #endif
@@ -4112,7 +4122,7 @@ seeds_done:
                     }();
 
                     auto flush_coloc = [&]() __attribute__((always_inline)) {
-#if defined(__AVX2__) && !defined(__AVX512BW__)
+#if defined(__AVX512BW__) || defined(__AVX2__)
                         if (s16_fast) {
                             const __m128 d_lo = s16_eval4(0);
                             const __m128 d_hi = s16_eval4(4);
@@ -4174,7 +4184,7 @@ seeds_done:
                     auto tail_coloc = [&]() __attribute__((always_inline)) {
                         if (u_bcnt == 0) return;
                         int k = 0;
-#if defined(__AVX2__) && !defined(__AVX512BW__)
+#if defined(__AVX512BW__) || defined(__AVX2__)
                         if (s16_fast) {
                             int m4_skip = -1;
                             if (u_bcnt >= 4) {
@@ -4318,11 +4328,15 @@ seeds_done:
                     n_sq4u += (uint64_t)u_bcnt; n_sq4u_beam += (uint64_t)u_bcnt;
                     u_bcnt = 0;
                 };
-                for (int pf = 0; pf < U_PFAH && (size_t)pf < u_cnt; ++pf)
+                const int rec_cl = std::max(1, (sq4u_stride_ + 63) / 64);
+                const int eff_pfah = (params.sq4_pfah > 0 || prefetch_tune_.active)
+                                         ? U_PFAH
+                                         : std::max(4, 32 / rec_cl);
+                for (int pf = 0; pf < eff_pfah && (size_t)pf < u_cnt; ++pf)
                     prefetch_u(u_ids[pf]);
                 for (size_t ni = 0; ni < u_cnt; ++ni) {
-                    if ((size_t)(ni + U_PFAH) < u_cnt)
-                        prefetch_u(u_ids[ni + U_PFAH]);
+                    if ((size_t)(ni + eff_pfah) < u_cnt)
+                        prefetch_u(u_ids[ni + eff_pfah]);
                     uint32_t u = u_ids[ni];
                     if (u >= N) [[unlikely]] continue;
                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
@@ -4338,7 +4352,8 @@ seeds_done:
                     auto pf_records_u = [&](uint32_t f) {
                         if (f >= N) return;
                         const SoAGraph::NeighborView v = graph_->getNeighbors(f);
-                        for (size_t i = 0; i < v.size(); ++i) prefetch_u(v.data[i]);
+                        const size_t pf_lim = std::min<size_t>(v.size(), (size_t)std::max(8, 32 / rec_cl));
+                        for (size_t i = 0; i < pf_lim; ++i) prefetch_u(v.data[i]);
                     };
                     const uint32_t nf = BeamPool::rawid(lp.data_[lp.cur_].id);
                     if (nf != pf2_pred) graph_->prefetchNeighborsFull(nf);

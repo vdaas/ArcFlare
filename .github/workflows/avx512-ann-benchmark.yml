@@ -145,10 +145,10 @@ jobs:
             -DARCFLARE_MARCH=icelake-server \
             -DAF_SQ4=ON -DAF_SQ8=ON \
             -DARCFLARE_BUILD_TESTS=ON
-          cmake --build build-avx512 --target arcflare_cli build_index graft_hnsw_graph bench_set_index -j"$(nproc)"
+          cmake --build build-avx512 --target arcflare_cli build_index graft_hnsw_graph bench_set_index test_sq4u_kernel test_l2_fp16 -j"$(nproc)"
           mkdir -p prebuilt/avx512/build/cmd prebuilt/avx512/build/tests prebuilt/avx512/wheels prebuilt/avx512/ngt-install
           cp build-avx512/cmd/arcflare prebuilt/avx512/build/cmd/arcflare
-          cp build-avx512/tests/build_index build-avx512/tests/graft_hnsw_graph build-avx512/tests/bench_set_index prebuilt/avx512/build/tests/
+          cp build-avx512/tests/build_index build-avx512/tests/graft_hnsw_graph build-avx512/tests/bench_set_index build-avx512/tests/test_sq4u_kernel build-avx512/tests/test_l2_fp16 prebuilt/avx512/build/tests/
           chmod +x prebuilt/avx512/build/cmd/arcflare prebuilt/avx512/build/tests/*
           z_lib=$(objdump -d --no-show-raw-insn build-avx512/libarcflare.a | grep -c zmm || true)
           z_cli=$(objdump -d --no-show-raw-insn prebuilt/avx512/build/cmd/arcflare | grep -c zmm || true)
@@ -304,6 +304,11 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x prebuilt/avx512/build/cmd/arcflare prebuilt/avx512/build/tests/*
+          if [ "$ENGINE" = "arcflare" ]; then
+            prebuilt/avx512/build/tests/test_sq4u_kernel >/dev/null
+            prebuilt/avx512/build/tests/test_l2_fp16 >/dev/null
+            echo "Verified AVX-512 kernel unit tests (test_sq4u_kernel + test_l2_fp16)"
+          fi
           if [ "$ENGINE" = "ngt-qg" ]; then
             chmod +x prebuilt/avx512/ngt-install/bin/*
             sudo cp -r prebuilt/avx512/ngt-install/* /usr/local/

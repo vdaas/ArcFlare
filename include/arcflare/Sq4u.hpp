@@ -81,11 +81,16 @@ inline void decode(const uint8_t* rec, const Codebook& cb, int d, float* out) {
     for (int j = 0; j < d; ++j) out[j] = cb.lo[j] + cb.step * (float)((rec[j >> 1] >> ((j & 1) * 4)) & 15);
 }
 
-// Chunking shared by permute_query and the kernels: 32-byte chunks, then at most one 16-byte tail chunk.
+// Chunking shared by permute_query and the kernels: 64-byte chunks on AVX-512BW (else 32-byte),
+// then 32-byte and at most one 16-byte tail chunk.
 // qq (natural order, d entries; dims >= d are 0) -> qperm (2*stride bytes).
 inline void permute_query(const int8_t* qq, int d, int stride, int8_t* qperm) {
     for (int o = 0; o < stride;) {
+#if defined(__AVX512BW__)
+        const int w = (stride - o >= 64) ? 64 : (stride - o >= 32) ? 32 : 16;
+#else
         const int w = (stride - o >= 32) ? 32 : 16;
+#endif
         for (int i = 0; i < w; ++i) {
             const int e = 2 * (o + i), od = e + 1;
             qperm[2 * o + i]     = e  < d ? qq[e]  : int8_t(0);
@@ -166,10 +171,8 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const __m512i v  = _mm512_loadu_si512(reinterpret_cast<const void*>(rec + o));
         const __m512i lo = _mm512_and_si512(v, m0F5);
         const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
-        const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o));
-        const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o + 64));
-        const __m512i qe = _mm512_shuffle_i64x2(q0, q1, 0x44);
-        const __m512i qo = _mm512_shuffle_i64x2(q0, q1, 0xEE);
+        const __m512i qe = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o));
+        const __m512i qo = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o + 64));
 #if defined(__AVX512VNNI__)
         acc5 = _mm512_dpbusd_epi32(acc5, lo, _mm512_sub_epi8(lo, qe));
         acc5 = _mm512_dpbusd_epi32(acc5, hi, _mm512_sub_epi8(hi, qo));
@@ -301,10 +304,8 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
 #endif
     };
     if (stride == 64) {
-        const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm));
-        const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 64));
-        const __m512i qe = _mm512_shuffle_i64x2(q0, q1, 0x44);
-        const __m512i qo = _mm512_shuffle_i64x2(q0, q1, 0xEE);
+        const __m512i qe = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm));
+        const __m512i qo = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 64));
         const __m512i z  = _mm512_setzero_si512();
         out[0] = _mm512_reduce_add_epi32(eval64(r0, qe, qo, z));
         out[1] = _mm512_reduce_add_epi32(eval64(r1, qe, qo, z));
@@ -316,10 +317,8 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
     __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
     int o = 0;
     for (; o + 64 <= stride; o += 64) {
-        const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o));
-        const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o + 64));
-        const __m512i qe = _mm512_shuffle_i64x2(q0, q1, 0x44);
-        const __m512i qo = _mm512_shuffle_i64x2(q0, q1, 0xEE);
+        const __m512i qe = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o));
+        const __m512i qo = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o + 64));
         a0 = eval64(r0 + o, qe, qo, a0);
         a1 = eval64(r1 + o, qe, qo, a1);
         a2 = eval64(r2 + o, qe, qo, a2);

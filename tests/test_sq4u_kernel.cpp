@@ -60,6 +60,19 @@ static void testKernelExact() {
                   "d=%d it=%d dist bits differ", d, it);
             CHECK(sq4u::dist_from_S(Sk, qq2, step) >= 0.f, "negative distance d=%d it=%d", d, it);
         }
+        std::vector<uint8_t> recs[4] = {std::vector<uint8_t>(B), std::vector<uint8_t>(B), std::vector<uint8_t>(B), std::vector<uint8_t>(B)};
+        for (int it = 0; it < 40; ++it) {
+            for (int r = 0; r < 4; ++r)
+                for (int i = 0; i < d / 2; ++i) recs[r][i] = (uint8_t)((rng() % 16) | ((rng() % 16) << 4));
+            for (int i = 0; i < d; ++i) qq[i] = (int8_t)((int)(rng() % 225) - 112);
+            sq4u::permute_query(qq.data(), d, B, qperm.data());
+            int32_t out4[4] = {};
+            sq4u::S4x_kernel(recs[0].data(), recs[1].data(), recs[2].data(), recs[3].data(), qperm.data(), B, out4);
+            for (int r = 0; r < 4; ++r) {
+                const int32_t Sr = sq4u::S_ref(recs[r].data(), qq.data(), d);
+                CHECK(out4[r] == Sr, "d=%d S4x[%d]=%d S_ref=%d", d, r, out4[r], Sr);
+            }
+        }
     }
 }
 

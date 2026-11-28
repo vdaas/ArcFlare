@@ -1131,7 +1131,7 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
     }
 
     // Deduplicate SOAR duplicates BEFORE fp16 rerank only when secondary partitions exist.
-    const bool have_secondary = !cluster_secondary_local_blocks_.empty();
+    const bool have_secondary = !secondary_cluster_members_.empty() || !cluster_secondary_local_blocks_.empty();
     if (have_secondary) {
         std::sort(heap.begin(), heap.end(),
                   [](const SeedScore& a, const SeedScore& b) { return a.id < b.id; });

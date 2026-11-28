@@ -33,9 +33,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
         "af": {"mode": "sq4u", "M": 48, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "graft_reorder": "bfs", "implicit_rerank": 0, "rerank_n": 18,
-               "sweeps_quick": [(8, 18, -1.0), (12, 18, -1.0), (16, 18, -1.0), (25, 18, 0.25), (26, 18, 0.25), (32, 20, -1.0)],
-               "sweeps_full": [(8, 18, -1.0), (12, 18, -1.0), (16, 18, -1.0), (24, 18, -1.0), (25, 18, 0.25), (26, 18, 0.25), (32, 20, -1.0), (48, 20, -1.0), (64, 20, -1.0), (96, 20, -1.0)]},
+               "graft_reorder": "bfs", "pca_dim": 256, "implicit_rerank": 0, "rerank_n": 48,
+               "sweeps_quick": [(10, 32, -1.0), (14, 48, -1.0), (16, 48, -1.0), (20, 48, -1.0), (28, 64, -1.0), (32, 64, -1.0)],
+               "sweeps_full": [(10, 32, -1.0), (12, 48, -1.0), (14, 48, -1.0), (16, 48, -1.0), (20, 48, -1.0), (26, 64, -1.0), (28, 64, -1.0), (32, 64, -1.0), (40, 64, -1.0)]},
     },
     "mnist-784-euclidean": {
         "hdf5": "mnist-784-euclidean.hdf5",
@@ -46,8 +46,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
         "af": {"mode": "sq4u", "M": 32, "hnsw_m": 16, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "implicit_rerank": 0, "rerank_n": 20,
-               "sweeps_quick": [8, 13, 16, 28, 48, 96], "sweeps_full": [8, 13, 16, 24, 28, 48, 64, 96, 128]},
+               "graft_reorder": "bfs", "pca_dim": 128, "implicit_rerank": 0, "rerank_n": 48,
+               "sweeps_quick": [(12, 32, -1.0), (14, 48, -1.0), (17, 48, -1.0), (22, 48, -1.0), (32, 64, -1.0), (36, 64, -1.0)],
+               "sweeps_full": [(10, 32, -1.0), (12, 32, -1.0), (14, 48, -1.0), (17, 48, -1.0), (20, 48, -1.0), (28, 64, -1.0), (32, 64, -1.0), (36, 64, -1.0), (48, 64, -1.0)]},
     },
     "lastfm-64-dot": {
         "hdf5": "lastfm-64-dot.hdf5",
@@ -71,8 +72,10 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 2000, "avq": 0.2, "dpb": 2,
                   "sweeps_quick": [(120, 400), (400, 1200), (1000, 3000), (1600, 5000)],
                   "sweeps": [(120, 400), (220, 700), (400, 1200), (700, 2000), (1000, 3000), (1600, 5000)]},
-        "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
-               "sweeps_quick": [64, 170, 320, 700, 1300], "sweeps_full": [48, 64, 128, 170, 220, 480, 900, 1300]},
+        "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
+               "graft_reorder": "bfs", "implicit_rerank": 0, "rerank_n": 48,
+               "sweeps_quick": [(48, 32, -1.0), (56, 32, -1.0), (170, 48, -1.0), (320, 64, -1.0), (1050, 96, -1.0), (1250, 96, -1.0)],
+               "sweeps_full": [(48, 32, -1.0), (56, 32, -1.0), (96, 48, -1.0), (170, 48, -1.0), (320, 64, -1.0), (600, 80, -1.0), (960, 96, -1.0), (1050, 96, -1.0), (1300, 96, -1.0)]},
     },
     "sift-128-euclidean": {
         "hdf5": "sift-128-euclidean.hdf5",
@@ -123,8 +126,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 2000, "avq": 0.2, "dpb": 4,
                   "sweeps": [(50, 360), (100, 800), (250, 2000), (400, 3000), (600, 5000)]},
         "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "ef_construction": 200, "K": 256, "alpha": 1.5, "metric": "l2", "reorder": "gorder",
-               "implicit_rerank": 0, "rerank_n": 32,
-               "sweeps_quick": [96, 180, 360, 800], "sweeps_full": [64, 96, 128, 180, 240, 360, 560, 800]},
+               "graft_reorder": "bfs", "pca_dim": 256, "implicit_rerank": 0, "rerank_n": 64,
+               "sweeps_quick": [(64, 48, -1.0), (120, 64, -1.0), (240, 80, -1.0), (500, 96, -1.0), (900, 128, -1.0)],
+               "sweeps_full": [(64, 48, -1.0), (96, 64, -1.0), (120, 64, -1.0), (180, 80, -1.0), (240, 80, -1.0), (360, 96, -1.0), (500, 96, -1.0), (900, 128, -1.0)]},
     },
     "kosarak-jaccard": {
         "hdf5": "kosarak-jaccard.hdf5",
@@ -133,7 +137,7 @@ DATASETS: dict[str, dict[str, Any]] = {
         "is_set": True,
         "shape": "74.9K sets",
         "af": {"R": 48, "nnk": 64, "alpha": 1.2, "sig": 0, "landmark": 64,
-               "sweeps_quick": [16, 32, 48, 96, 192, 320], "sweeps_full": [16, 24, 32, 48, 64, 96, 140, 192, 320]},
+               "sweeps_quick": [32, 48, 72, 96, 320, 400], "sweeps_full": [16, 24, 32, 48, 64, 72, 96, 140, 192, 320, 400]},
     },
 }
 
@@ -346,11 +350,12 @@ def make_arcflare_pos(
     scan_reorder: int = -1,
     rpqm: int = 0,
     avq: float = -1.0,
+    enable_soar: int = 0,
     teps: float = -1.0,
 ) -> list[str]:
     vals = [
         k, np_, ef, ncs, psm, 0, -1.0, -1.0, threads, beam_mode,
-        0.0, -1.0, -1.0, -1.0, 0, -1, scan_reorder, rpqm, avq, 0, teps, -1.0, 0, 0,
+        0.0, -1.0, -1.0, -1.0, 0, -1, scan_reorder, rpqm, avq, enable_soar, teps, -1.0, 0, 0,
     ]
     return [str(v) for v in vals]
 
@@ -478,17 +483,27 @@ def benchmark_arcflare(
         graft_reorder = str(af_cfg.get("graft_reorder", "none"))
         build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m, ef_construction=ef_con, graft_reorder=graft_reorder)
         if mode in ("sq4u", "glove25_sq4u") and not (idx_dir / "mt_sq4u.bin").exists():
-            subprocess.run([str(cli), "sq4u-build", str(idx_dir)], check=True)
+            pca_dim = int(af_cfg.get("pca_dim", 0))
+            sq_cmd = [str(cli), "sq4u-build", str(idx_dir)] + ([f"--pca-dim={pca_dim}"] if pca_dim > 0 else [])
+            subprocess.run(sq_cmd, check=True)
     elif mode == "scantier_res":
         marker = idx_dir / ".scantier_res_ready"
+        retrain_k = int(af_cfg.get("retrain_k", af_cfg.get("K", 2048)))
+        rpq_m = int(af_cfg.get("rpq_m", 50))
+        soar_mode = int(af_cfg.get("soar", 0))
+        soar_lambda = af_cfg.get("soar_lambda")
         if not marker.exists():
+            retrain_env = os.environ.copy()
+            if soar_lambda is not None:
+                retrain_env["AF_SOAR_LAMBDA"] = str(soar_lambda)
             proc = subprocess.run(
                 [
                     str(cli), "bench", str(idx_dir), str(hdf5_path),
-                    "--retrain-k=2048", "--rpq-res=1", f"--save-dir={idx_dir}",
-                ] + make_arcflare_pos(np_=50, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=100, rpqm=50, avq=0.2),
+                    f"--retrain-k={retrain_k}", "--rpq-res=1", f"--save-dir={idx_dir}",
+                ] + make_arcflare_pos(np_=50, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=100, rpqm=rpq_m, avq=0.2, enable_soar=soar_mode),
                 capture_output=True,
                 text=True,
+                env=retrain_env,
             )
             txt = proc.stdout + "\n" + proc.stderr
             if proc.returncode not in (0, 1) or "agg_QPS" not in txt:
@@ -534,8 +549,9 @@ def benchmark_arcflare(
             label = f"sq4u_m48 ef={ef} rn={rn}"
         elif mode == "scantier_res":
             np_v, sr_v = sw
-            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, [], make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=1, scan_reorder=sr_v), single_core)
-            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, [], make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=sr_v), all_cores)
+            soar_flags = ["--soar-on=1"] if int(af_cfg.get("soar", 0)) > 0 else []
+            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, soar_flags, make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=1, scan_reorder=sr_v), single_core)
+            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, soar_flags, make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=sr_v), all_cores)
             label = f"scantier_res np={np_v} sr={sr_v}"
         else:
             raise ValueError(f"Unknown ArcFlare mode: {mode}")
@@ -1137,10 +1153,10 @@ def benchmark_arcflare_jaccard(
         "--min_s=2",
         f"--cache={cache_dir}",
     ]
-    p1 = subprocess.run(["taskset", "-c", single_core] + base_args + ["--threads=1"], capture_output=True, text=True, check=True)
-    m_build = re.search(r"\[build\]\s+\S+\s+([0-9.]+)s", p1.stderr)
-    build_s = float(m_build.group(1)) if m_build else 0.0
     pb = subprocess.run(["taskset", "-c", all_cores] + base_args + [f"--threads={nthr}"], capture_output=True, text=True, check=True)
+    p1 = subprocess.run(["taskset", "-c", single_core] + base_args + ["--threads=1"], capture_output=True, text=True, check=True)
+    m_build = re.search(r"\[build\]\s+\S+\s+([0-9.]+)s", pb.stderr) or re.search(r"\[build\]\s+\S+\s+([0-9.]+)s", p1.stderr)
+    build_s = float(m_build.group(1)) if m_build else 0.0
 
     r1 = _parse_set_results(p1.stdout)
     rb = _parse_set_results(pb.stdout)

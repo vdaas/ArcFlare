@@ -268,10 +268,11 @@ public:
     // was built without AF_SQ4/AF_SQ2. Requires hasSQ8(). Faster than full rebuild.
     void buildSQ4SQ2Only();
 
-    // SQ4U (opt-in, see sq4u_rec_): train a global codebook on a deterministic <=100k live-row sample of xrot
-    // (recovered from the SQ8 store, so it also works on an existing index) and encode every live row.
-    // Takes the graph unique lock. Throws if SQ8 is absent. buildMultiTier() invalidates the result.
-    void buildSQ4U();
+    // SQ4U (opt-in, see sq4u_rec_): when pca_dim==0, train a global codebook on a deterministic <=100k live-row
+    // sample of xrot (recovered from SQ8) and encode every live row. When pca_dim>0 (power-of-2 in [16, D]), fit
+    // PCA on a deterministic <=32768 sample of raw_flat_ and compose M = SRHT(pca_dim)*P_topk, encoding into
+    // stride_for(pca_dim) bytes/record (ver=5 mt_sq4u.bin). Takes the graph unique lock.
+    void buildSQ4U(int pca_dim = 0);
     // Writes ONLY the optional sidecar <dir>/mt_sq4u.bin (also called by saveMultiTier()). No-op without a store.
     void saveSQ4U(const std::string& dir) const;
     // 64-bit hash of the SQ8 store (codes in id order + per-node max) binding a sidecar to the node order/content it
@@ -477,6 +478,10 @@ public:
     // Invalidates the cluster tables so the next search rebuilds primary+secondary blocks.
     // Defined in src/ScanTier.cpp.
     void enableSoarSecondary(bool orthogonal = false);
+    void setSoarEnabled(bool on) {
+        has_soar_ = on && !secondary_cid_.empty();
+        invalidateClusterTables();
+    }
 
 private:
     // Assemble a SearchParameters from searchConfig() and per-index member values.
@@ -792,13 +797,18 @@ private:
     // Never built automatically on load.
     bool                 has_sq4u_ = false;
     int                  sq4u_stride_ = 0;
+    int                  sq4u_dim_ = 0;
+    bool                 has_sq4u_proj_ = false;
     float                sq4u_step_ = 0.f;
     std::vector<float>   sq4u_lo_;
+    std::vector<float, AlignedAlloc<float, 64>> sq4u_proj_mat_;
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4u_rec_;
     const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
+    int sq4uDim() const { return (has_sq4u_proj_ && sq4u_dim_ > 0) ? sq4u_dim_ : dEff(); }
+    void sq4uProjectQuery(const float* q_in, float* out) const;
     void clearSQ4U() {
-        has_sq4u_ = false; sq4u_stride_ = 0; sq4u_step_ = 0.f;
-        sq4u_lo_.clear(); sq4u_rec_.clear();
+        has_sq4u_ = false; sq4u_stride_ = 0; sq4u_dim_ = 0; has_sq4u_proj_ = false; sq4u_step_ = 0.f;
+        sq4u_lo_.clear(); sq4u_proj_mat_.clear(); sq4u_rec_.clear();
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
         rpq_raw_centroids_fp16_.clear();

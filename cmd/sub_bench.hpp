@@ -34,7 +34,7 @@ inline int run_bench(int argc, char** argv) {
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_rpq_res = 0, cli_retrain_k = 0, contend = 0, cli_batch = -1;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_rpq_res = 0, cli_retrain_k = 0, cli_soar_on = 0, contend = 0, cli_batch = -1;
     std::string cli_save_dir;
     {
         bool arg_err = false;
@@ -93,6 +93,7 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--rpq-raw", cli_rpq_raw)) continue;
             else if (parse_int_flag(a, "--rpq-res", cli_rpq_res)) continue;
             else if (parse_int_flag(a, "--retrain-k", cli_retrain_k)) continue;
+            else if (parse_int_flag(a, "--soar-on", cli_soar_on)) continue;
             else if (parse_str_flag(a, "--save-dir", cli_save_dir)) continue;
             else if (parse_int_flag(a, "--contend",   contend))       continue;
             else if (parse_int_flag(a, "--batch",     cli_batch))     continue;
@@ -207,6 +208,8 @@ inline int run_bench(int argc, char** argv) {
     if (enable_soar > 0) {
         fprintf(stderr, "[SOAR] enableSoarSecondary(orthogonal=%d) ...\n", enable_soar == 2);
         idx.enableSoarSecondary(enable_soar == 2);
+    } else if (cli_soar_on > 0) {
+        idx.setSoarEnabled(true);
     }
     if (!cli_save_dir.empty()) {
         std::filesystem::create_directories(cli_save_dir);

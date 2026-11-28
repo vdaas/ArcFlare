@@ -1590,11 +1590,25 @@ inline uint32_t gpq4_scan_block32_q4_et(
     return gpq4_scan_block32_q4_et_avx2(block32, lut, thr, valid_mask32);
 }
 
+inline int gpq4_scan_ee_min_planes() {
+    static const int v = []() {
+        const char* s = std::getenv("AF_SCAN_EE_MIN_PLANES");
+        return s ? std::max(1, std::atoi(s)) : 24;
+    }();
+    return v;
+}
+
 // Bitmask of lanes where acc16 <= eps_q (valid_mask32-masked).
 inline uint32_t gpq4_cmp_mask32(__m256i lo, __m256i hi, __m256i veps, uint32_t valid_mask32) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const uint32_t m_lo = static_cast<uint32_t>(_mm256_cmpgt_epi16_mask(lo, veps));
+    const uint32_t m_hi = static_cast<uint32_t>(_mm256_cmpgt_epi16_mask(hi, veps));
+    return (~(m_lo | (m_hi << 16))) & valid_mask32;
+#else
     __m256i rej8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(
         _mm256_cmpgt_epi16(lo, veps), _mm256_cmpgt_epi16(hi, veps)), 0xD8);
     return (~static_cast<uint32_t>(_mm256_movemask_epi8(rej8))) & valid_mask32;
+#endif
 }
 
 // Continue scanning a single block from p_start..planes when a sibling exited early.
@@ -1655,7 +1669,7 @@ inline uint32_t gpq4_scan_block32_q_avx2(
     const int planes = (lut.M + 1) / 2;
     const uint8_t* lp = lut.planes.data();
     const __m256i mask0F = _mm256_set1_epi8(0x0f);
-    const bool chk = (static_cast<uint32_t>(_mm256_cvtsi256_si32(veps_q)) != 0x7FFF7FFFu) && (planes >= 40);
+    const bool chk = (static_cast<uint32_t>(_mm256_cvtsi256_si32(veps_q)) != 0x7FFF7FFFu) && (planes >= gpq4_scan_ee_min_planes());
     __m256i acc16_lo = _mm256_setzero_si256();
     __m256i acc16_hi = _mm256_setzero_si256();
     auto fold32 = [](__m256i& t, __m256i u) __attribute__((always_inline)) {
@@ -1716,7 +1730,7 @@ inline void gpq4_scan_2block32_q_avx2(
     const uint8_t* lp = lut.planes.data();
     const __m256i mask0F = _mm256_set1_epi8(0x0f);
     const __m256i veps_q = _mm256_set1_epi16(eps_q);
-    const bool chk = (eps_q < 32767) && (planes >= 40);
+    const bool chk = (eps_q < 32767) && (planes >= gpq4_scan_ee_min_planes());
     __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
     __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
     auto fold32 = [](__m256i& t, __m256i u) __attribute__((always_inline)) {
@@ -1781,7 +1795,7 @@ inline void gpq4_finish_block32_2q_avx2(
     const __m256i mask0F = _mm256_set1_epi8(0x0f);
     const __m256i veps0 = _mm256_set1_epi16(eps0);
     const __m256i veps1 = _mm256_set1_epi16(eps1);
-    const bool chk0 = (eps0 < 32767) && (planes >= 40), chk1 = (eps1 < 32767) && (planes >= 40);
+    const bool chk0 = (eps0 < 32767) && (planes >= gpq4_scan_ee_min_planes()), chk1 = (eps1 < 32767) && (planes >= gpq4_scan_ee_min_planes());
     auto fold32 = [](__m256i& t, __m256i u) __attribute__((always_inline)) {
         t = _mm256_adds_epu16(t, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(u)),
@@ -2011,7 +2025,7 @@ inline uint32_t gpq4_scan_block32_q_avx512(
     const uint8_t* lp = lut.planes.data();
     const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
-    const bool chk = (static_cast<uint32_t>(_mm256_cvtsi256_si32(veps_q)) != 0x7FFF7FFFu) && (planes >= 40);
+    const bool chk = (static_cast<uint32_t>(_mm256_cvtsi256_si32(veps_q)) != 0x7FFF7FFFu) && (planes >= gpq4_scan_ee_min_planes());
     __m256i acc16_lo = _mm256_setzero_si256();
     __m256i acc16_hi = _mm256_setzero_si256();
     auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
@@ -2072,7 +2086,7 @@ inline void gpq4_scan_2block32_q_avx512(
     const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
     const __m256i veps_q = _mm256_set1_epi16(eps_q);
-    const bool chk = (eps_q < 32767) && (planes >= 40);
+    const bool chk = (eps_q < 32767) && (planes >= gpq4_scan_ee_min_planes());
     __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
     __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
     auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
@@ -2156,7 +2170,7 @@ inline void gpq4_finish_block32_2q_avx512(
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
     const __m256i veps0 = _mm256_set1_epi16(eps0);
     const __m256i veps1 = _mm256_set1_epi16(eps1);
-    const bool chk0 = (eps0 < 32767) && (planes >= 40), chk1 = (eps1 < 32767) && (planes >= 40);
+    const bool chk0 = (eps0 < 32767) && (planes >= gpq4_scan_ee_min_planes()), chk1 = (eps1 < 32767) && (planes >= gpq4_scan_ee_min_planes());
     auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
         const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
         const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));

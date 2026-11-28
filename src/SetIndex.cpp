@@ -102,8 +102,41 @@ static uint32_t intersectAvx2(const uint32_t* a, uint32_t la, const uint32_t* b,
 #endif
 
 #if defined(__AVX512F__)
-// 16x16 all-pairs block merge using AVX-512 mask comparisons + lane rotations; tail falls through to AVX2/SSE/scalar.
+// Small-set + 16x16 all-pairs AVX-512 merge; tail falls through to AVX2/SSE/scalar.
+// Caller guarantees la <= lb and la > 0.
 static uint32_t intersectAvx512(const uint32_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    if (lb <= 16) {
+        const __mmask16 mb = static_cast<__mmask16>(lb == 16 ? 0xFFFFu : ((1u << lb) - 1u));
+        const __m512i vb = _mm512_maskz_loadu_epi32(mb, b);
+        uint32_t c = 0;
+        for (uint32_t i = 0; i < la; ++i) {
+            c += (_mm512_mask_cmpeq_epi32_mask(mb, _mm512_set1_epi32(static_cast<int>(a[i])), vb) != 0);
+        }
+        return c;
+    }
+    if (la <= 8) {
+        const uint32_t amin = a[0], amax = a[la - 1];
+        uint32_t j = 0, c = 0;
+        while (j + 16 <= lb) {
+            if (b[j] > amax) return c;
+            if (b[j + 15] >= amin) {
+                const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + j));
+                for (uint32_t i = 0; i < la; ++i) {
+                    c += (_mm512_cmpeq_epi32_mask(_mm512_set1_epi32(static_cast<int>(a[i])), vb) != 0);
+                }
+            }
+            j += 16;
+        }
+        const uint32_t rem = lb - j;
+        if (rem > 0 && b[j] <= amax) {
+            const __mmask16 mb = static_cast<__mmask16>((1u << rem) - 1u);
+            const __m512i vb = _mm512_maskz_loadu_epi32(mb, b + j);
+            for (uint32_t i = 0; i < la; ++i) {
+                c += (_mm512_mask_cmpeq_epi32_mask(mb, _mm512_set1_epi32(static_cast<int>(a[i])), vb) != 0);
+            }
+        }
+        return c;
+    }
     const __m512i rot1 = _mm512_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0);
     uint32_t i = 0, j = 0, c = 0;
     while (i + 16 <= la && j + 16 <= lb) {
@@ -268,6 +301,22 @@ struct SetData {
     const uint32_t* row(uint32_t i) const { return items.data() + off[i]; }
     uint32_t len(uint32_t i) const { return (uint32_t)(off[i + 1] - off[i]); }
     float dist(uint32_t a, uint32_t b) const { return setJaccardDist(row(a), len(a), row(b), len(b)); }
+
+    // Runtime BFS-ordered view with co-located neighbor Bloom/length metadata (not serialized).
+    uint32_t medoid_r = 0;
+    uint32_t max_item_r = 0;
+    std::vector<uint32_t> landmarks_r;
+    std::vector<uint32_t> perm_new_to_orig;
+    std::vector<uint64_t> off_r;
+    std::vector<uint32_t> len_r;
+    std::vector<uint32_t, Aligned64<uint32_t>> items_r;
+    std::vector<uint32_t, Aligned64<uint32_t>> adj_r;
+    std::vector<uint64_t, Aligned64<uint64_t>> sig_r;
+    std::vector<uint64_t, Aligned64<uint64_t>> nsig_r;
+    std::vector<uint64_t, Aligned64<uint64_t>> bloom_r;
+    std::vector<uint64_t, Aligned64<uint64_t>> nbr_bloom;
+    std::vector<uint16_t, Aligned64<uint16_t>> nbr_len;
+    const uint32_t* rowR(uint32_t i) const { return items_r.data() + off_r[i]; }
 };
 
 }  // namespace
@@ -279,21 +328,29 @@ namespace {
 // Per-thread search scratch. `epoch` only grows, so stale `vis` entries (even from another
 // index) are always < the current epoch.
 struct Scratch {
-    std::vector<uint32_t> vis;
-    uint32_t epoch = 0;
+    std::vector<uint16_t> vis;
+    uint16_t epoch = 0;
     std::vector<uint32_t> q;
     struct C { float d; uint32_t id; bool done; };
     std::vector<C> pool;
     std::vector<std::pair<float, uint32_t>> lm;
     std::vector<uint64_t> qsig;
+    std::vector<uint64_t> qbits;
     // Insert into the ascending bounded pool; returns the insert position or SIZE_MAX if rejected.
     size_t add(size_t ef, uint32_t id, float d) {
-        if (pool.size() >= ef && d >= pool.back().d) return SIZE_MAX;
-        size_t pos = pool.size();
-        while (pos > 0 && pool[pos - 1].d > d) --pos;
-        pool.insert(pool.begin() + pos, {d, id, false});
-        if (pool.size() > ef) pool.pop_back();
-        return pos;
+        const size_t n = pool.size();
+        if (n >= ef && d >= pool.back().d) return SIZE_MAX;
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            const size_t mid = (lo + hi) >> 1;
+            if (pool[mid].d > d) hi = mid; else lo = mid + 1;
+        }
+        const size_t new_n = (n < ef) ? (n + 1) : ef;
+        pool.resize(new_n);
+        if (lo + 1 < new_n)
+            std::memmove(pool.data() + lo + 1, pool.data() + lo, (new_n - lo - 1) * sizeof(C));
+        pool[lo] = {d, id, false};
+        return lo;
     }
 };
 thread_local Scratch tls;
@@ -518,6 +575,117 @@ void buildGraph(SetData& I, int nt) {
     }
 }
 
+void buildRuntimeView(SetData& I, int nt) {
+    const uint32_t n = I.n, R = I.p.R, W = I.W;
+    if (n == 0) {
+        I.medoid_r = 0; I.max_item_r = 0;
+        I.landmarks_r.clear(); I.perm_new_to_orig.clear();
+        I.off_r.assign(1, 0); I.len_r.clear(); I.items_r.clear();
+        I.adj_r.clear(); I.sig_r.clear(); I.nsig_r.clear();
+        I.bloom_r.clear(); I.nbr_bloom.clear(); I.nbr_len.clear();
+        return;
+    }
+    std::vector<uint32_t> o2n(n, kNone);
+    I.perm_new_to_orig.resize(n);
+    uint32_t next = 0;
+    auto push_bfs = [&](uint32_t orig) {
+        if (o2n[orig] != kNone) return;
+        o2n[orig] = next;
+        I.perm_new_to_orig[next++] = orig;
+    };
+    push_bfs(I.medoid);
+    for (size_t h = 0; h < next; ++h) {
+        const uint32_t uo = I.perm_new_to_orig[h];
+        const uint32_t* a = I.adj.data() + (size_t)uo * R;
+        for (uint32_t j = 0; j < R && a[j] != kNone; ++j) push_bfs(a[j]);
+    }
+    for (uint32_t s = 0; s < n; ++s) {
+        if (o2n[s] != kNone) continue;
+        size_t h = next;
+        push_bfs(s);
+        for (; h < next; ++h) {
+            const uint32_t uo = I.perm_new_to_orig[h];
+            const uint32_t* a = I.adj.data() + (size_t)uo * R;
+            for (uint32_t j = 0; j < R && a[j] != kNone; ++j) push_bfs(a[j]);
+        }
+    }
+
+    I.medoid_r = o2n[I.medoid];
+    I.landmarks_r.resize(I.landmarks.size());
+    for (size_t i = 0; i < I.landmarks.size(); ++i) I.landmarks_r[i] = o2n[I.landmarks[i]];
+
+    I.off_r.assign((size_t)n + 1, 0);
+    I.len_r.resize(n);
+    I.bloom_r.assign(n, 0ULL);
+    for (uint32_t ni = 0; ni < n; ++ni) {
+        const uint32_t orig = I.perm_new_to_orig[ni];
+        const uint32_t l = I.len(orig);
+        I.len_r[ni] = l;
+        I.off_r[ni + 1] = I.off_r[ni] + l;
+    }
+    I.items_r.assign(I.off_r[n], 0);
+    uint32_t max_it = 0;
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static) reduction(max:max_it)
+    for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+        const uint32_t u = (uint32_t)ni;
+        const uint32_t orig = I.perm_new_to_orig[u];
+        const uint32_t l = I.len_r[u];
+        const uint32_t* src = I.row(orig);
+        uint32_t* dst = I.items_r.data() + I.off_r[u];
+        uint64_t bm = 0;
+        for (uint32_t k = 0; k < l; ++k) {
+            const uint32_t x = src[k];
+            dst[k] = x;
+            bm |= (1ULL << (fmix32(x) & 63));
+            if (x > max_it) max_it = x;
+        }
+        I.bloom_r[u] = bm;
+    }
+    I.max_item_r = max_it;
+
+    I.adj_r.assign((size_t)n * R, kNone);
+    // +8 zero-pad so 8-wide 512-bit neighbor Bloom loads stay strictly in bounds even when R % 8 != 0.
+    I.nbr_bloom.assign((size_t)n * R + 8, 0ULL);
+    I.nbr_len.assign((size_t)n * R, uint16_t(0));
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
+    for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+        const uint32_t u = (uint32_t)ni;
+        const uint32_t orig = I.perm_new_to_orig[u];
+        const uint32_t* src_a = I.adj.data() + (size_t)orig * R;
+        uint32_t* dst_a = I.adj_r.data() + (size_t)u * R;
+        uint64_t* dst_bm = I.nbr_bloom.data() + (size_t)u * R;
+        uint16_t* dst_ln = I.nbr_len.data() + (size_t)u * R;
+        for (uint32_t j = 0; j < R; ++j) {
+            if (src_a[j] == kNone) break;
+            const uint32_t vn = o2n[src_a[j]];
+            dst_a[j] = vn;
+            dst_bm[j] = I.bloom_r[vn];
+            const uint32_t lv = I.len_r[vn];
+            dst_ln[j] = (uint16_t)(lv >= 65535u ? 65535u : lv);
+        }
+    }
+
+    if (W) {
+        I.sig_r.assign((size_t)n * W, 0ULL);
+        I.nsig_r.assign((size_t)n * R * W, 0ULL);
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
+        for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+            const uint32_t u = (uint32_t)ni;
+            std::memcpy(&I.sig_r[(size_t)u * W], &I.sig[(size_t)I.perm_new_to_orig[u] * W], (size_t)W * 8);
+        }
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
+        for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+            const uint32_t u = (uint32_t)ni;
+            const uint32_t* a = I.adj_r.data() + (size_t)u * R;
+            for (uint32_t j = 0; j < R && a[j] != kNone; ++j)
+                std::memcpy(&I.nsig_r[((size_t)u * R + j) * W], &I.sig_r[(size_t)a[j] * W], (size_t)W * 8);
+        }
+    } else {
+        I.sig_r.clear();
+        I.nsig_r.clear();
+    }
+}
+
 }  // namespace
 
 void SetIndex::validateParams(const SetIndexParams& p) {
@@ -556,6 +724,7 @@ void SetIndex::build(const uint64_t* offsets, const uint32_t* items, uint32_t n,
     L.medoid = pickMedoid(L);
     pickLandmarks(L, nt);
     if (L.p.sig_bits) buildSigs(L, nt);
+    buildRuntimeView(L, nt);
     *impl_ = std::move(L);
 }
 
@@ -574,15 +743,68 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
     const uint32_t* qp = S.q.data();
     const uint32_t ql = (uint32_t)S.q.size();
 
-    if (S.vis.size() < I.n) S.vis.resize(I.n, 0);
-    if (++S.epoch == 0) { std::fill(S.vis.begin(), S.vis.end(), 0u); S.epoch = 1; }
-    const uint32_t ep = S.epoch;
+    if (S.vis.size() < I.n) S.vis.assign(I.n, uint16_t(0));
+    if (++S.epoch == 0) { std::fill(S.vis.begin(), S.vis.end(), uint16_t(0)); S.epoch = 1; }
+    const uint16_t ep = S.epoch;
     const size_t ef = std::max(sp.ef, kk);
     auto& pool = S.pool;
     pool.clear();
     pool.reserve(ef + 1);
 
-    auto exactTo = [&](uint32_t id) { return setJaccardDist(qp, ql, I.row(id), I.len(id)); };
+    // Per-query L1 bitset for small-universe exact intersection (<= 32 KB; cleared per-word on exit).
+    const bool use_qbits = (I.max_item_r < 262144u && ql > 0);
+    struct QBitsGuard {
+        std::vector<uint64_t>* bits = nullptr;
+        const uint32_t* qp = nullptr;
+        uint32_t n = 0;
+        ~QBitsGuard() {
+            if (bits) {
+                for (uint32_t i = 0; i < n; ++i)
+                    (*bits)[qp[i] >> 6] = 0ULL;
+            }
+        }
+    } qb_guard;
+    if (use_qbits) {
+        const size_t need_words = (static_cast<size_t>(I.max_item_r) >> 6) + 1;
+        if (S.qbits.size() < need_words) S.qbits.assign(need_words, 0ULL);
+        uint32_t active_q = 0;
+        for (uint32_t i = 0; i < ql; ++i) {
+            if (qp[i] > I.max_item_r) break;  // items > max_item_r never match any indexed set
+            S.qbits[qp[i] >> 6] |= (1ULL << (qp[i] & 63));
+            ++active_q;
+        }
+        qb_guard.bits = &S.qbits;
+        qb_guard.qp = qp;
+        qb_guard.n = active_q;
+    }
+
+    auto exactTo = [&](uint32_t id) -> float {
+        const uint32_t lv = I.len_r[id];
+        if (ql == 0 || lv == 0) return 1.0f;
+        const uint32_t* rv = I.rowR(id);
+        if (use_qbits && lv <= ql * 8 && (uint64_t)ql * 32u >= lv) {
+            if (rv[lv - 1] < qp[0] || qp[ql - 1] < rv[0]) return 1.0f;
+            const uint64_t* qb = S.qbits.data();
+            uint32_t c = 0, i = 0;
+            for (; i + 4 <= lv; i += 4) {
+                const uint32_t x0 = rv[i], x1 = rv[i + 1], x2 = rv[i + 2], x3 = rv[i + 3];
+                c += static_cast<uint32_t>((qb[x0 >> 6] >> (x0 & 63)) & 1ULL);
+                c += static_cast<uint32_t>((qb[x1 >> 6] >> (x1 & 63)) & 1ULL);
+                c += static_cast<uint32_t>((qb[x2 >> 6] >> (x2 & 63)) & 1ULL);
+                c += static_cast<uint32_t>((qb[x3 >> 6] >> (x3 & 63)) & 1ULL);
+            }
+            for (; i < lv; ++i) {
+                const uint32_t x = rv[i];
+                c += static_cast<uint32_t>((qb[x >> 6] >> (x & 63)) & 1ULL);
+            }
+            return 1.0f - (float)c / (float)(ql + lv - c);
+        }
+        return setJaccardDist(qp, ql, rv, lv);
+    };
+
+    uint64_t q_bloom = 0;
+    for (uint32_t i = 0; i < ql; ++i) q_bloom |= (1ULL << (fmix32(qp[i]) & 63));
+
     // Beam score: exact 1-J when there are no signatures, else Hamming distance of the signatures
     // (monotone in the estimated distance; the exact set is touched only in the final rerank).
     if (W) {
@@ -590,16 +812,16 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         minhashSig(qp, ql, I.p.sig_bits, I.p.seed, S.qsig.data());
     }
     auto seedTo = [&](uint32_t id) -> float {
-        return W ? (float)sigHamming(S.qsig.data(), &I.sig[(size_t)id * W], W) : exactTo(id);
+        return W ? (float)sigHamming(S.qsig.data(), &I.sig_r[(size_t)id * W], W) : exactTo(id);
     };
 
-    S.vis[I.medoid] = ep;
-    S.add(ef, I.medoid, seedTo(I.medoid));
+    S.vis[I.medoid_r] = ep;
+    S.add(ef, I.medoid_r, seedTo(I.medoid_r));
     {
         const uint32_t ne = sp.n_entry ? sp.n_entry : 4;
         auto& lm = S.lm;
         lm.clear();
-        for (uint32_t id : I.landmarks) lm.push_back({seedTo(id), id});
+        for (uint32_t id : I.landmarks_r) lm.push_back({seedTo(id), id});
         const size_t take = std::min<size_t>(ne, lm.size());
         std::partial_sort(lm.begin(), lm.begin() + take, lm.end());
         for (size_t i = 0; i < take; ++i)
@@ -616,15 +838,15 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         // Prefetch next unchecked frontier's adjacency list while expanding u.
         for (size_t np = cur + 1; np < pool.size(); ++np) {
             if (!pool[np].done) {
-                __builtin_prefetch(I.adj.data() + (size_t)pool[np].id * R, 0, 1);
+                __builtin_prefetch(I.adj_r.data() + (size_t)pool[np].id * R, 0, 1);
                 break;
             }
         }
-        const uint32_t* a = I.adj.data() + (size_t)u * R;
+        const uint32_t* a = I.adj_r.data() + (size_t)u * R;
         size_t minpos = cur;
         if (W) {
             // neighbor signatures of u are one contiguous block: no set data is touched here
-            const uint64_t* ns = &I.nsig[(size_t)u * R * W];
+            const uint64_t* ns = &I.nsig_r[(size_t)u * R * W];
             for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
                 const uint32_t v = a[j];
                 if (S.vis[v] == ep) continue;
@@ -634,20 +856,63 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                 if (pos != SIZE_MAX && pos < minpos) minpos = pos;
             }
         } else {
+            const uint64_t* nbm = I.nbr_bloom.data() + (size_t)u * R;
+            const uint16_t* nln = I.nbr_len.data() + (size_t)u * R;
+            const bool pool_full = (pool.size() >= ef);
+            uint32_t min_len = 0, max_len = UINT32_MAX;
+            if (pool_full && pool.back().d < 1.0f) {
+                const double smin = std::max(0.0, 1.0 - static_cast<double>(pool.back().d) - 1e-6);
+                if (smin > 0.0) {
+                    min_len = static_cast<uint32_t>(std::floor(static_cast<double>(ql) * smin));
+                    if (smin > 1e-6)
+                        max_len = static_cast<uint32_t>(std::ceil(static_cast<double>(ql) / smin));
+                }
+            }
             uint32_t cnt = 0;
-            for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
-                const uint32_t v = a[j];
-                if (S.vis[v] == ep) continue;
-                S.vis[v] = ep;
-                nb[cnt++] = v;  // R <= 512 is enforced in build()/load()
+            if (pool_full) {
+#if defined(__AVX512F__)
+                const __m512i vqb = _mm512_set1_epi64(static_cast<long long>(q_bloom));
+                for (uint32_t j = 0; j < R && a[j] != kNone; j += 8) {
+                    const __mmask8 hit = _mm512_test_epi64_mask(
+                        _mm512_loadu_si512(reinterpret_cast<const void*>(nbm + j)), vqb);
+                    const uint32_t lim = std::min<uint32_t>(8, R - j);
+                    for (uint32_t b = 0; b < lim; ++b) {
+                        const uint32_t v = a[j + b];
+                        if (v == kNone) break;
+                        if (S.vis[v] == ep) continue;
+                        S.vis[v] = ep;
+                        if (!((hit >> b) & 1u)) continue;
+                        const uint16_t nl = nln[j + b];
+                        if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+                        nb[cnt++] = v;
+                    }
+                }
+#else
+                for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                    const uint32_t v = a[j];
+                    if (S.vis[v] == ep) continue;
+                    S.vis[v] = ep;
+                    if ((q_bloom & nbm[j]) == 0ULL) continue;
+                    const uint16_t nl = nln[j];
+                    if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+                    nb[cnt++] = v;
+                }
+#endif
+            } else {
+                for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                    const uint32_t v = a[j];
+                    if (S.vis[v] == ep) continue;
+                    S.vis[v] = ep;
+                    nb[cnt++] = v;  // R <= 512 is enforced in build()/load()
+                }
             }
             constexpr uint32_t PFAH = 8;
             const uint32_t pf_init = std::min(PFAH, cnt);
             for (uint32_t p = 0; p < pf_init; ++p)
-                __builtin_prefetch(I.row(nb[p]), 0, 1);
+                __builtin_prefetch(I.rowR(nb[p]), 0, 1);
             for (uint32_t j = 0; j < cnt; ++j) {
                 if (j + PFAH < cnt)
-                    __builtin_prefetch(I.row(nb[j + PFAH]), 0, 1);
+                    __builtin_prefetch(I.rowR(nb[j + PFAH]), 0, 1);
                 const size_t pos = S.add(ef, nb[j], exactTo(nb[j]));
                 if (pos != SIZE_MAX && pos < minpos) minpos = pos;
             }
@@ -671,7 +936,10 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         for (size_t i = 0; pool.size() < kk && i < extra.size(); ++i) pool.push_back({extra[i].first, extra[i].second, true});
         std::stable_sort(pool.begin(), pool.end(), [](const Scratch::C& x, const Scratch::C& y) { return x.d < y.d; });
     }
-    for (uint32_t i = 0; i < kk; ++i) { out_ids[i] = pool[i].id; out_dist[i] = pool[i].d; }
+    for (uint32_t i = 0; i < kk; ++i) {
+        out_ids[i] = I.perm_new_to_orig[pool[i].id];
+        out_dist[i] = pool[i].d;
+    }
     return kk;
 }
 
@@ -858,6 +1126,7 @@ void SetIndex::load(const std::string& dir) {
     for (uint32_t lm : L.landmarks)
         if (lm >= h.n) throw std::runtime_error("SetIndex::load: landmark out of range");
     if (L.p.sig_bits) buildSigs(L, resolveThreads(0));  // deterministic from items + seed
+    buildRuntimeView(L, resolveThreads(0));
     *impl_ = std::move(L);
 }
 

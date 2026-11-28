@@ -788,6 +788,107 @@ static void testAngular() {
     CHECK(rec64 >= 0.90, "angular hnsw_seed+sq4u ef=64 recall %.3f < 0.90", rec64);
 }
 
+// ---------- PCA+SRHT Compressed SQ4U (v5, s32_fast coloc kernel) ----------
+static std::string forgePayloadHashV5(std::string b, size_t nlo, size_t nproj) {
+    const size_t loOff = SQ4U_HDR, projOff = loOff + 4 * nlo, recOff = projOff + 4 * nproj;
+    uint64_t h = 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)nlo << 32) ^ (uint64_t)(b.size() - recOff) ^ ((uint64_t)nproj << 17);
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32; };
+    uint64_t v;
+    for (size_t i = 0; i < 32; i += 8) { std::memcpy(&v, &b[i], 8); mix(v); }
+    v = 0; std::memcpy(&v, &b[32], 4); mix(v);
+    for (size_t i = 0; i < nlo; ++i) { v = 0; std::memcpy(&v, &b[loOff + 4 * i], 4); mix(v); }
+    for (size_t i = 0; i < nproj; ++i) { v = 0; std::memcpy(&v, &b[projOff + 4 * i], 4); mix(v); }
+    for (size_t i = 0; i + 8 <= b.size() - recOff; i += 8) { std::memcpy(&v, &b[recOff + i], 8); mix(v); }
+    std::memcpy(&b[36], &h, 8);
+    return b;
+}
+
+static void testPcaSq4u(const std::vector<std::vector<float>>& ds, const std::vector<std::vector<float>>& qs, int D) {
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    constexpr int kPcaDim = 64;
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U(kPcaDim);
+    CHECK(idx.hasSQ4U() && idx.has_sq4u_proj_ && idx.sq4u_dim_ == kPcaDim && idx.sq4u_stride_ == 32,
+          "PCA buildSQ4U failed (proj=%d dim=%d stride=%d)", (int)idx.has_sq4u_proj_, idx.sq4u_dim_, idx.sq4u_stride_);
+    CHECK(idx.sq4u_proj_mat_.size() == static_cast<size_t>(kPcaDim) * D, "proj_mat size mismatch");
+
+    // Verify s32_fast coloc kernel computes bit-identical distance to scalar ref on traced beam evals.
+    {
+        SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4; p.hnsw_seed = true; p.sq4u = true;
+        SearchContext ctx; std::vector<std::pair<uint32_t, float>> tr;
+        std::vector<float> qproj((size_t)kPcaDim);
+        std::vector<int8_t> qq((size_t)kPcaDim), qperm((size_t)64);
+        int32_t qq2 = 0;
+        size_t total_beam = 0;
+        for (const auto& q : qs) {
+            tr.clear(); setTrace(ctx, &tr);
+            (void)idx.search(q, p, ctx);
+            setTrace(ctx, static_cast<std::vector<std::pair<uint32_t, float>>*>(nullptr));
+            total_beam += tr.size();
+            idx.sq4uProjectQuery(q.data(), qproj.data());
+            sq4u::prepare_query(qproj.data(), kPcaDim, idx.sq4u_lo_.data(), idx.sq4u_step_, idx.sq4u_stride_,
+                                qq.data(), qperm.data(), &qq2);
+            for (const auto& [id, got] : tr) {
+                const float ref = sq4u::dist_ref(idx.sq4uAt(id), qq.data(), kPcaDim, qq2, idx.sq4u_step_);
+                CHECK(fbits(ref) == fbits(got), "PCA coloc s32_fast id=%u got=%g ref=%g", id, got, ref);
+            }
+        }
+        CHECK(total_beam > 1000, "PCA coloc beam trace too small (%zu)", total_beam);
+        CHECK(!idx.sq4u_nbr_blocks_.empty(), "coloc blocks should auto-enable for stride=32");
+    }
+
+    const Run on = run(idx, qs, true, true, BeamMode::SQ4, 64);
+    CHECK(recall(on.ids, qs, ds) >= 0.90, "PCA SQ4U recall %.3f < 0.90", recall(on.ids, qs, ds));
+
+    // Persistence v5 round-trip + proj_mat corruption checks.
+    const std::string dir = tmpdir(); CHECK(!dir.empty(), "mkdtemp"); if (dir.empty()) return;
+    idx.save(dir + "/aqindex"); idx.saveMultiTier(dir);
+    {
+        auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+        CHECK(a.hasSQ4U() && a.has_sq4u_proj_ && a.sq4u_dim_ == kPcaDim && a.sq4u_stride_ == 32, "v5 reload failed");
+        CHECK(a.sq4u_proj_mat_ == idx.sq4u_proj_mat_ && a.sq4u_lo_ == idx.sq4u_lo_ && a.sq4u_rec_ == idx.sq4u_rec_,
+              "v5 roundtrip bytes differ");
+        a.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+        CHECK(run(a, qs, true, true, BeamMode::SQ4, 64).ids == on.ids, "v5 search mismatch after reload");
+    }
+    const std::string sec = dir + "/mt_sq4u.bin";
+    std::ifstream ifs(sec, std::ios::binary);
+    const std::string good((std::istreambuf_iterator<char>(ifs)), {});
+    ifs.close();
+    auto put = [&](const std::string& s) { std::ofstream f(sec, std::ios::binary | std::ios::trunc); f.write(s.data(), (std::streamsize)s.size()); };
+    {
+        std::string b = good;
+        const size_t projOff = SQ4U_HDR + 4 * (size_t)kPcaDim;
+        b[projOff + 7] ^= 0x04;
+        put(b);
+        auto a = ArcFlareIndex::load(dir + "/aqindex");
+        const std::string e = capture_stderr([&] { a.loadMultiTier(dir); });
+        CHECK(!a.hasSQ4U() && e.find("mt_sq4u.bin") != std::string::npos, "flipped proj_mat accepted");
+    }
+    {
+        std::string b = good;
+        const size_t projOff = SQ4U_HDR + 4 * (size_t)kPcaDim;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(&b[projOff], &nan, 4);
+        put(forgePayloadHashV5(b, (size_t)kPcaDim, (size_t)kPcaDim * D));
+        auto a = ArcFlareIndex::load(dir + "/aqindex");
+        const std::string e = capture_stderr([&] { a.loadMultiTier(dir); });
+        CHECK(!a.hasSQ4U() && e.find("mt_sq4u.bin") != std::string::npos, "NaN proj_mat with valid hash accepted");
+    }
+    // Dynamic insert + reorder round-trip with PCA SQ4U.
+    {
+        auto nv = clusteredVecs(3, D, 888);
+        for (const auto& v : nv) idx.insert(v);
+        idx.reorderForLocality(ArcFlareIndex::ReorderMode::BFS);
+        idx.save(dir + "/aqindex"); idx.saveMultiTier(dir);
+        auto a = ArcFlareIndex::load(dir + "/aqindex"); a.loadMultiTier(dir);
+        CHECK(a.hasSQ4U() && a.has_sq4u_proj_ && a.sq4u_rec_.size() == (ds.size() + 3) * 32,
+              "v5 after insert+reorder failed");
+    }
+    removeDir(dir);
+}
+
 int main() {
     constexpr int D = 128, N = 600;
     auto ds = clusteredVecs(N, D, 42);
@@ -805,6 +906,7 @@ int main() {
     testPf2hop(ds, qs, D);
     testTrainingSample(ds, D);
     testAngular();
+    testPcaSq4u(ds, qs, D);
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <cstring>
 #include <random>
+#ifdef _OPENMP
+#  include <omp.h>
+#endif
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
 #endif
@@ -43,26 +46,86 @@ public:
         assert(N > (size_t)D_);
 
         std::fill(mean_.begin(), mean_.end(), 0.f);
+        std::vector<double> mean_d((size_t)D_, 0.0);
         for (size_t i = 0; i < N; ++i)
             for (int d = 0; d < D_; ++d)
-                mean_[d] += data[i*D_+d];
-        for (int d = 0; d < D_; ++d) mean_[d] /= (float)N;
+                mean_d[d] += (double)data[i * D_ + d];
+        for (int d = 0; d < D_; ++d) mean_[d] = (float)(mean_d[d] / (double)N);
+
+        // Transpose centered data to [D_ x N] so each covariance entry cov[a,b] = dot(row_a, row_b)
+        // streams sequentially across L1/L2 and parallelizes deterministically over `a`.
+        std::vector<float> X_T((size_t)D_ * N);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (N * (size_t)D_ >= 65536)
+#endif
+        for (int64_t ii = 0; ii < (int64_t)N; ++ii) {
+            const size_t i = static_cast<size_t>(ii);
+            const float* src = data + i * (size_t)D_;
+            for (int d = 0; d < D_; ++d)
+                X_T[(size_t)d * N + i] = src[d] - mean_[d];
+        }
 
         std::vector<double> cov((size_t)D_ * D_, 0.0);
-        for (size_t i = 0; i < N; ++i) {
-            for (int a = 0; a < D_; ++a) {
-                float xa = data[i*D_+a] - mean_[a];
-                for (int b = a; b < D_; ++b) {
-                    cov[a*D_+b] += xa * (double)(data[i*D_+b] - mean_[b]);
+        auto dot_f64_chunked = [](const float* a, const float* b, size_t n) -> double {
+            double total = 0.0;
+            constexpr size_t kChunk = 256;
+            for (size_t base = 0; base < n; base += kChunk) {
+                const size_t lim = std::min(n, base + kChunk);
+                size_t j = base;
+#if defined(__AVX512F__)
+                __m512 acc0 = _mm512_setzero_ps();
+                __m512 acc1 = _mm512_setzero_ps();
+                for (; j + 32 <= lim; j += 32) {
+                    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j),      _mm512_loadu_ps(b + j),      acc0);
+                    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j + 16), _mm512_loadu_ps(b + j + 16), acc1);
                 }
+                acc0 = _mm512_add_ps(acc0, acc1);
+                for (; j + 16 <= lim; j += 16)
+                    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j), _mm512_loadu_ps(b + j), acc0);
+                float sub = _mm512_reduce_add_ps(acc0);
+                for (; j < lim; ++j) sub += a[j] * b[j];
+                total += (double)sub;
+#elif defined(__AVX2__) && defined(__FMA__)
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                for (; j + 16 <= lim; j += 16) {
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j),     _mm256_loadu_ps(b + j),     acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), _mm256_loadu_ps(b + j + 8), acc1);
+                }
+                acc0 = _mm256_add_ps(acc0, acc1);
+                for (; j + 8 <= lim; j += 8)
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), acc0);
+                __m128 lo = _mm256_castps256_ps128(acc0);
+                __m128 hi = _mm256_extractf128_ps(acc0, 1);
+                __m128 s = _mm_add_ps(lo, hi);
+                s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                float sub = _mm_cvtss_f32(s);
+                for (; j < lim; ++j) sub += a[j] * b[j];
+                total += (double)sub;
+#else
+                double sub = 0.0;
+                for (; j < lim; ++j) sub += (double)a[j] * (double)b[j];
+                total += sub;
+#endif
+            }
+            return total;
+        };
+
+        const double inv_N = 1.0 / (double)N;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 4) if ((size_t)D_ * D_ * N >= 1000000ULL)
+#endif
+        for (int a = 0; a < D_; ++a) {
+            const float* ra = X_T.data() + (size_t)a * N;
+            for (int b = a; b < D_; ++b) {
+                const double c = dot_f64_chunked(ra, X_T.data() + (size_t)b * N, N) * inv_N;
+                cov[(size_t)a * D_ + b] = c;
             }
         }
-        double inv_N = 1.0 / N;
         for (int a = 0; a < D_; ++a)
-            for (int b = a; b < D_; ++b) {
-                cov[a*D_+b] *= inv_N;
-                cov[b*D_+a]  = cov[a*D_+b];
-            }
+            for (int b = a + 1; b < D_; ++b)
+                cov[(size_t)b * D_ + a] = cov[(size_t)a * D_ + b];
 
         std::mt19937_64 rng(seed_);
         std::vector<float> v(D_), Av(D_);

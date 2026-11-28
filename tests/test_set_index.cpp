@@ -1060,16 +1060,42 @@ static void test_intersect_disjoint_and_4x4() {
     const Set hi{41, 50, 60, 70, 80, 90, 100, 110, 120};
     CHECK(setIntersect(lo.data(), (uint32_t)lo.size(), hi.data(), (uint32_t)hi.size()) == 0, "disjoint lo<hi");
     CHECK(setIntersect(hi.data(), (uint32_t)hi.size(), lo.data(), (uint32_t)lo.size()) == 0, "disjoint hi>lo");
-    // Lengths 0..32 spanning 4x4 and 8x8+4x4 tails
-    for (uint32_t la = 0; la <= 32; ++la) {
-        for (uint32_t lb = 0; lb <= 32; ++lb) {
+    // Lengths 0..64 spanning small-set AVX-512, 8x8, 16x16 and tails
+    for (uint32_t la : {0u, 1u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 32u, 48u, 64u}) {
+        for (uint32_t lb : {0u, 1u, 4u, 8u, 12u, 16u, 20u, 32u, 48u, 64u}) {
             for (int rep = 0; rep < 5; ++rep) {
-                Set a = randSet(rng, la, 48);
-                Set b = randSet(rng, lb, 48);
+                Set a = randSet(rng, la, 96);
+                Set b = randSet(rng, lb, 96);
                 const uint32_t exp = setIntersectScalar(a.data(), (uint32_t)a.size(), b.data(), (uint32_t)b.size());
                 const uint32_t got = setIntersect(a.data(), (uint32_t)a.size(), b.data(), (uint32_t)b.size());
-                CHECK(got == exp, "4x4/tail mismatch la=%zu lb=%zu exp=%u got=%u", a.size(), b.size(), exp, got);
+                CHECK(got == exp, "small/mid intersect mismatch la=%zu lb=%zu exp=%u got=%u", a.size(), b.size(), exp, got);
             }
+        }
+    }
+}
+
+static void test_pruning_and_qbits() {
+    std::mt19937_64 rng(12345);
+    std::vector<Set> rows;
+    genData(rng, 600, rows);
+    // Mix in very short & long sets and query with items > max_item_r to stress length/Bloom/qbits guards.
+    for (uint32_t i = 0; i < 20; ++i) rows[i * 11] = Set{i % 5 + 1};
+    Csr c = toCsr(rows);
+    SetIndexParams p; p.R = 32; p.nn_k = 48; p.sig_bits = 0;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 2);
+    SetSearchParams sp; sp.ef = 24;
+    for (uint32_t qi = 0; qi < 30; ++qi) {
+        Set q = rows[qi * 13];
+        if (qi % 3 == 0) q.push_back(999999u);  // beyond max_item_r
+        if (qi % 5 == 0) q.clear();
+        uint32_t ids[10]; float ds[10];
+        const uint32_t got = idx.search(q.data(), (uint32_t)q.size(), 10, sp, ids, ds);
+        CHECK(got == 10, "got < 10");
+        for (uint32_t i = 0; i < got; ++i) {
+            CHECK(ids[i] < rows.size(), "id out of range");
+            if (i > 0) CHECK(ds[i - 1] <= ds[i], "distances not sorted");
+            CHECK(std::fabs(ds[i] - oracleDist(q, rows[ids[i]])) < 1e-6f, "exact dist mismatch with qbits/pruning");
         }
     }
 }
@@ -1133,6 +1159,7 @@ int main() {
         {"checksum_helper_matches_library", test_checksum_helper_matches_library},
         {"load_semantic_checks_behind_valid_checksum", test_load_semantic_checks_behind_valid_checksum},
         {"intersect_disjoint_and_4x4", test_intersect_disjoint_and_4x4},
+        {"pruning_and_qbits", test_pruning_and_qbits},
         {"search_batch", test_search_batch},
     };
     int failed_tests = 0;

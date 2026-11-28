@@ -10,17 +10,26 @@
 // to a read-only index.
 inline int run_sq4u_build(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <idx_dir> [out_dir=<idx_dir>]\n"
+        fprintf(stderr, "Usage: %s <idx_dir> [out_dir=<idx_dir>] [--pca-dim=N]\n"
                         "  Writes <out_dir>/mt_sq4u.bin (meta-less global-scale SQ4, opt-in via bench --sq4u=1).\n", argv[0]);
         return 1;
     }
     const std::string idx_dir = argv[1];
-    const std::string out_dir = argc > 2 ? argv[2] : idx_dir;
+    std::string out_dir = idx_dir;
+    int pca_dim = 0;
+    for (int i = 2; i < argc; ++i) {
+        std::string a(argv[i]);
+        if (a.rfind("--pca-dim=", 0) == 0) {
+            pca_dim = std::stoi(a.substr(10));
+        } else if (out_dir == idx_dir) {
+            out_dir = a;
+        }
+    }
     try {
         auto idx = ArcFlare::ArcFlareIndex::load(idx_dir + "/aqindex");
         idx.loadMultiTier(idx_dir);
         double t0 = now_sec();
-        idx.buildSQ4U();
+        idx.buildSQ4U(pca_dim);
         fprintf(stderr, "  buildSQ4U done in %.2fs\n", now_sec() - t0);
         idx.saveSQ4U(out_dir);
         fprintf(stderr, "[sq4u-build] wrote %s/mt_sq4u.bin\n", out_dir.c_str());

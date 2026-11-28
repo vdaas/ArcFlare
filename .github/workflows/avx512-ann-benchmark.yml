@@ -305,6 +305,7 @@ jobs:
           set -euo pipefail
           chmod +x prebuilt/avx512/build/cmd/arcflare prebuilt/avx512/build/tests/*
           if [ "$ENGINE" = "ngt-qg" ]; then
+            chmod +x prebuilt/avx512/ngt-install/bin/*
             sudo cp -r prebuilt/avx512/ngt-install/* /usr/local/
             sudo ldconfig
           fi

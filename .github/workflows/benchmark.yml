@@ -375,6 +375,7 @@ jobs:
           set -euo pipefail
           chmod +x "prebuilt/${ISA_KEY}/build/cmd/arcflare" "prebuilt/${ISA_KEY}/build/tests/"*
           if [ "$ENGINE" = "ngt-qg" ]; then
+            chmod +x "prebuilt/${ISA_KEY}/ngt-install/bin/"*
             sudo cp -r "prebuilt/${ISA_KEY}/ngt-install/"* /usr/local/
             sudo ldconfig
           fi

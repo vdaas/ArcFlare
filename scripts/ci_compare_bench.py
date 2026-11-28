@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Self-contained CI benchmark runner comparing ArcFlare against top ANN-Benchmarks engines."""
 import argparse
+import gc
 import importlib.metadata
 import json
 import multiprocessing as mp
@@ -69,7 +70,7 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps_quick": [(120, 400), (400, 1200), (1000, 3000), (1600, 5000)],
                   "sweeps": [(120, 400), (220, 700), (400, 1200), (700, 2000), (1000, 3000), (1600, 5000)]},
         "af": {"mode": "sq4u", "M": 64, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
-               "sweeps_quick": [64, 160, 320, 700, 1300], "sweeps_full": [48, 64, 128, 220, 480, 900, 1300]},
+               "sweeps_quick": [64, 170, 320, 700, 1300], "sweeps_full": [48, 64, 128, 170, 220, 480, 900, 1300]},
     },
     "sift-128-euclidean": {
         "hdf5": "sift-128-euclidean.hdf5",
@@ -105,8 +106,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 2000, "avq": 0.2, "dpb": 1,
                   "sweeps": [(20, 60), (40, 100), (80, 160), (140, 250), (220, 400), (400, 700)]},
         "af": {"mode": "glove25_sq4u", "M": 48, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "bfs",
-               "sweeps_quick": [(19, 18, 0.30), (28, 24, 0.30), (44, 36, 0.30), (68, 52, 0.32), (110, 80, -1.0)],
-               "sweeps_full": [(19, 18, 0.30), (28, 24, 0.30), (44, 36, 0.30), (68, 52, 0.32), (110, 80, -1.0)]},
+               "sweeps_quick": [(19, 18, 0.30), (24, 20, 0.30), (28, 24, 0.30), (38, 30, -1.0), (68, 52, 0.32), (105, 76, -1.0)],
+               "sweeps_full": [(19, 18, 0.30), (24, 20, 0.30), (28, 24, 0.30), (38, 30, -1.0), (44, 36, -1.0), (68, 52, 0.32), (105, 76, -1.0), (110, 80, -1.0)]},
     },
     "gist-960-euclidean": {
         "hdf5": "gist-960-euclidean.hdf5",
@@ -116,8 +117,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "ngt": {"metric": "2", "ang": False, "dsub": 2, "anng_edge": 20, "anng_search_edge": 20, "anng_eps": 0.05},
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 2000, "avq": 0.2, "dpb": 4,
                   "sweeps": [(50, 360), (100, 800), (250, 2000), (400, 3000), (600, 5000)]},
-        "af": {"mode": "sq4u", "M": 96, "K": 1024, "alpha": 1.5, "metric": "l2", "reorder": "gorder",
-               "sweeps_quick": [64, 160, 320, 560], "sweeps_full": [64, 96, 160, 280, 420, 560]},
+        "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "ef_construction": 200, "K": 256, "alpha": 1.5, "metric": "l2", "reorder": "gorder",
+               "implicit_rerank": 0, "rerank_n": 32,
+               "sweeps_quick": [96, 180, 360, 800], "sweeps_full": [64, 96, 128, 180, 240, 360, 560, 800]},
     },
     "kosarak-jaccard": {
         "hdf5": "kosarak-jaccard.hdf5",
@@ -305,17 +307,26 @@ def ensure_dataset_hdf5(ds_name: str, cfg: dict[str, Any], data_dir: Path, work_
             raise RuntimeError(f"Failed downloading {url}: {exc}") from exc
 
     if cfg.get("fix_glove100"):
-        fixed_path = work_dir / "glove-100-angular-annbfix.hdf5"
-        if not fixed_path.exists():
-            fixed_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_fixed = fixed_path.with_suffix(".tmp")
-            shutil.copy2(raw_path, tmp_fixed)
-            with h5py.File(tmp_fixed, "r+") as f:
-                d = np.array(f["distances"][:], dtype=np.float32)
-                f["distances"][:] = (d * d) * 0.5
-            os.replace(tmp_fixed, fixed_path)
-            print(f"[Data] Applied glove-100-angular GT fix (d^2/2) -> {fixed_path}", flush=True)
-        return fixed_path
+        with h5py.File(raw_path, "r") as f:
+            stored_d = float(f["distances"][0, 0])
+            nbr0 = int(f["neighbors"][0, 0])
+            tr0 = np.asarray(f["train"][nbr0], dtype=np.float64)
+            q0 = np.asarray(f["test"][0], dtype=np.float64)
+        denom = float(np.linalg.norm(tr0) * np.linalg.norm(q0))
+        ang_1mcos = 1.0 - (float(np.dot(tr0, q0)) / denom if denom > 0.0 else 0.0)
+        if abs((stored_d * stored_d) * 0.5 - ang_1mcos) < abs(stored_d - ang_1mcos):
+            fixed_path = work_dir / "glove-100-angular-annbfix.hdf5"
+            if not fixed_path.exists():
+                fixed_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_fixed = fixed_path.with_suffix(".tmp")
+                shutil.copy2(raw_path, tmp_fixed)
+                with h5py.File(tmp_fixed, "r+") as f:
+                    d = np.array(f["distances"][:], dtype=np.float32)
+                    f["distances"][:] = (d * d) * 0.5
+                os.replace(tmp_fixed, fixed_path)
+                print(f"[Data] Applied glove-100-angular GT fix (d^2/2) -> {fixed_path}", flush=True)
+            return fixed_path
+        print(f"[Data] {raw_path} already stores 1-cos GT (dist[0,0]={stored_d:.6f}); using verbatim", flush=True)
     return raw_path
 
 
@@ -372,6 +383,7 @@ def build_hnsw_graft_if_needed(
     metric: str,
     nthr: int,
     hnsw_m: int = 32,
+    ef_construction: int = 400,
 ) -> None:
     if (idx_dir / "mt_hnsw_upper.bin").exists():
         return
@@ -394,10 +406,12 @@ def build_hnsw_graft_if_needed(
     n_pts, dim = train.shape
     hnsw_bin = idx_dir / "hnsw_level0.bin"
     p = hnswlib.Index(space=space, dim=dim)
-    p.init_index(max_elements=n_pts, ef_construction=400, M=hnsw_m, random_seed=42)
+    p.init_index(max_elements=n_pts, ef_construction=ef_construction, M=hnsw_m, random_seed=42)
     p.set_num_threads(nthr)
     p.add_items(train, np.arange(n_pts, dtype=np.int64))
     p.save_index(str(hnsw_bin))
+    del train, p
+    gc.collect()
 
     grafted_dir = idx_dir.with_name(idx_dir.name + ".grafting")
     if grafted_dir.exists():
@@ -451,19 +465,24 @@ def benchmark_arcflare(
 
     if mode in ("sq4u", "fp16_hs", "glove25_sq4u"):
         hnsw_m = int(af_cfg.get("hnsw_m", 24 if af_cfg["M"] == 48 else 32))
-        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m)
+        ef_con = int(af_cfg.get("ef_construction", 400))
+        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m, ef_construction=ef_con)
         if mode in ("sq4u", "glove25_sq4u") and not (idx_dir / "mt_sq4u.bin").exists():
             subprocess.run([str(cli), "sq4u-build", str(idx_dir)], check=True)
     elif mode == "scantier_res":
         marker = idx_dir / ".scantier_res_ready"
         if not marker.exists():
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     str(cli), "bench", str(idx_dir), str(hdf5_path),
                     "--retrain-k=2048", "--rpq-res=1", f"--save-dir={idx_dir}",
                 ] + make_arcflare_pos(np_=50, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=100, rpqm=50, avq=0.2),
-                check=True,
+                capture_output=True,
+                text=True,
             )
+            txt = proc.stdout + "\n" + proc.stderr
+            if proc.returncode not in (0, 1) or "agg_QPS" not in txt:
+                raise RuntimeError(f"arcflare scantier_res retrain failed (rc={proc.returncode}):\n{txt[-1200:]}")
             marker.write_text("ok\n", encoding="utf-8")
 
     build_s = time.perf_counter() - t_build0

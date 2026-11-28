@@ -4116,10 +4116,11 @@ seeds_done:
 #else
                     constexpr int flush_thr = 32;
 #endif
-                    static const int coloc_vis_pf = []() -> int {
+                    static const int coloc_vis_pf_env = []() -> int {
                         const char* s = getenv("AF_COLOC_VIS_PF");
-                        return s ? std::max(0, atoi(s)) : 0;
+                        return s ? std::max(0, atoi(s)) : -1;
                     }();
+                    const int coloc_vis_pf = (coloc_vis_pf_env >= 0) ? coloc_vis_pf_env : (N > 131072 ? 8 : 0);
 
                     auto flush_coloc = [&]() __attribute__((always_inline)) {
 #if defined(__AVX512BW__) || defined(__AVX2__)
@@ -6439,17 +6440,15 @@ void ArcFlareIndex::buildMultiTier() {
             m_pq_, D_sub_t2);
     tier2_codebook_.resize((size_t)m_pq_ * 256 * D_sub_t2);
     {
-        std::vector<std::vector<float>> sub_data(m_pq_);
-        for (int s = 0; s < m_pq_; ++s) sub_data[s].resize((size_t)N * D_sub_t2);
-        for (size_t i = 0; i < N; ++i) {
-            const float* xr = all_rotated.data() + i * d_eff_;
-            for (int s = 0; s < m_pq_; ++s)
-                std::copy(xr + s * D_sub_t2, xr + (s+1) * D_sub_t2,
-                          sub_data[s].data() + i * D_sub_t2);
-        }
+        std::vector<float> sub_s((size_t)N * D_sub_t2);
         for (int s = 0; s < m_pq_; ++s) {
+            for (size_t i = 0; i < N; ++i) {
+                const float* xr = all_rotated.data() + i * d_eff_;
+                std::copy(xr + s * D_sub_t2, xr + (s + 1) * D_sub_t2,
+                          sub_s.data() + i * D_sub_t2);
+            }
             KMeansCentering km(256, D_sub_t2, (uint64_t)s);
-            km.train(sub_data[s].data(), N, 262144, 25);
+            km.train(sub_s.data(), N, 262144, 25);
             const float* c = km.centroids_data().data();
             std::copy(c, c + (size_t)256 * D_sub_t2,
                       tier2_codebook_.data() + (size_t)s * 256 * D_sub_t2);
@@ -6489,30 +6488,32 @@ void ArcFlareIndex::buildMultiTier() {
             routing_pq_m_, D_sub_rpq);
     routing_pq_codebook_.resize((size_t)routing_pq_m_ * ROUTING_PQ_K * D_sub_rpq);
     {
-        std::vector<std::vector<float>> sub_data(routing_pq_m_);
-        for (int s = 0; s < routing_pq_m_; ++s) sub_data[s].resize((size_t)N * D_sub_rpq);
-        for (size_t i = 0; i < N; ++i) {
-            const float* xr = all_rotated.data() + i * d_eff_;
-            for (int s = 0; s < routing_pq_m_; ++s) {
+        std::vector<float> sub_s((size_t)N * D_sub_rpq);
+        if (saq_build) {
+            saq_rots_.resize((size_t)routing_pq_m_ * D_sub_rpq * D_sub_rpq);
+        }
+        std::vector<float> tmp(saq_build ? D_sub_rpq : 0);
+        // AF_RPQ_ANISO_POWER > 0 uses per-sample weight = ||x_sub||^(2*power).
+        const float aniso_power = env_float("AF_RPQ_ANISO_POWER", 0.0f);
+        std::vector<float> wsub(aniso_power > 0.0f ? N : 0, 0.f);
+        for (int s = 0; s < routing_pq_m_; ++s) {
+            for (size_t i = 0; i < N; ++i) {
+                const float* xr = all_rotated.data() + i * d_eff_;
                 if (bapq_perm_.empty()) {
-                    std::copy(xr + s * D_sub_rpq, xr + (s+1) * D_sub_rpq,
-                              sub_data[s].data() + i * D_sub_rpq);
+                    std::copy(xr + s * D_sub_rpq, xr + (s + 1) * D_sub_rpq,
+                              sub_s.data() + i * D_sub_rpq);
                 } else {
-                    float* dst = sub_data[s].data() + i * D_sub_rpq;
+                    float* dst = sub_s.data() + i * D_sub_rpq;
                     for (int k = 0; k < D_sub_rpq; ++k)
                         dst[k] = xr[bapq_perm_[s * D_sub_rpq + k]];
                 }
             }
-        }
-        // SAQ: compute per-subspace PCA rotation (R^T) and rotate sub_data in-place
-        if (saq_build) {
-            saq_rots_.resize((size_t)routing_pq_m_ * D_sub_rpq * D_sub_rpq);
-            std::vector<float> tmp(D_sub_rpq);
-            for (int s = 0; s < routing_pq_m_; ++s) {
+            // SAQ: compute per-subspace PCA rotation (R^T) and rotate sub_s in-place
+            if (saq_build) {
                 float* R_T = saq_rots_.data() + (size_t)s * D_sub_rpq * D_sub_rpq;
-                pca_subspace(sub_data[s].data(), (int)N, D_sub_rpq, R_T);
+                pca_subspace(sub_s.data(), (int)N, D_sub_rpq, R_T);
                 for (size_t i = 0; i < N; ++i) {
-                    float* v = sub_data[s].data() + i * D_sub_rpq;
+                    float* v = sub_s.data() + i * D_sub_rpq;
                     for (int j = 0; j < D_sub_rpq; ++j) {
                         float acc = 0.f;
                         for (int k = 0; k < D_sub_rpq; ++k)
@@ -6522,16 +6523,9 @@ void ArcFlareIndex::buildMultiTier() {
                     std::copy(tmp.begin(), tmp.end(), v);
                 }
             }
-            fprintf(stderr, "[buildMultiTier] SAQ: per-subspace PCA rotation done (M=%d D_sub=%d)\n",
-                    routing_pq_m_, D_sub_rpq);
-        }
-        // AF_RPQ_ANISO_POWER > 0 uses per-sample weight = ||x_sub||^(2*power).
-        const float aniso_power = env_float("AF_RPQ_ANISO_POWER", 0.0f);
-        for (int s = 0; s < routing_pq_m_; ++s) {
             KMeansCentering km(ROUTING_PQ_K, D_sub_rpq, (uint64_t)(s + 1000));
-            const float* sd = sub_data[s].data();
+            const float* sd = sub_s.data();
             if (aniso_power > 0.0f) {
-                std::vector<float> wsub(N, 0.f);
                 for (size_t i = 0; i < N; ++i) {
                     float nrm2 = 0.f;
                     const float* v = sd + i * D_sub_rpq;
@@ -6541,12 +6535,15 @@ void ArcFlareIndex::buildMultiTier() {
                 }
                 km.train_weighted(sd, N, wsub.data(), 262144, 25);
             } else {
-                km.train(sub_data[s].data(), N, 262144, 25);
+                km.train(sd, N, 262144, 25);
             }
             const float* c = km.centroids_data().data();
             std::copy(c, c + (size_t)ROUTING_PQ_K * D_sub_rpq,
                       routing_pq_codebook_.data() + (size_t)s * ROUTING_PQ_K * D_sub_rpq);
         }
+        if (saq_build)
+            fprintf(stderr, "[buildMultiTier] SAQ: per-subspace PCA rotation done (M=%d D_sub=%d)\n",
+                    routing_pq_m_, D_sub_rpq);
         if (aniso_power > 0.0f)
             fprintf(stderr, "[buildMultiTier] RoutingPQ anisotropic (power=%.2f) done\n", aniso_power);
     }

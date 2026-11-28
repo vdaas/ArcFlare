@@ -113,6 +113,12 @@ int main(int argc, char** argv) {
     }
     fprintf(stderr, "  Insert done in %.2fs\n", now_sec() - t0);
 
+    // Free raw training buffers before buildMultiTier allocates PQ workspaces.
+    ptrs.clear();
+    ptrs.shrink_to_fit();
+    train.data.clear();
+    train.data.shrink_to_fit();
+
     // Build multi-tier ADC structures
     fprintf(stderr, "[buildMultiTier] training quantizers...\n");
     t0 = now_sec();

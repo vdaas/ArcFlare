@@ -312,7 +312,7 @@ jobs:
       max-parallel: 20
       matrix:
         pair: ${{ fromJson(needs.plan.outputs.bench_matrix) }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 

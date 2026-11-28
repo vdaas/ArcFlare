@@ -56,25 +56,40 @@ int main() {
             CHECK_REL(rel, "l2_sq_f32_fp16_8x mismatch vs scalar reference");
         }
     }
-    // --- ip_f32_fp16_8x ---
-    for (int D : {64, 128, 256, 960}) {
+    // --- ip_f32_fp16, ip_f32_fp16_4x, ip_f32_fp16_8x ---
+    for (int D : {1, 7, 13, 25, 64, 65, 128, 256, 784, 960}) {
         std::vector<float> q(D);
         std::vector<std::vector<uint16_t>> xh(8, std::vector<uint16_t>(D));
         for (int i = 0; i < D; ++i) q[i] = U(rng);
         for (int v = 0; v < 8; ++v)
             for (int i = 0; i < D; ++i) xh[v][i] = float_to_fp16(U(rng));
-        // reference: call ip_f32_fp16 per vector
-        float ref[8];
-        for (int v = 0; v < 8; ++v)
-            ref[v] = ip_f32_fp16(q.data(), xh[v].data(), D);
+        float ref[8], abs_sum[8];
+        for (int v = 0; v < 8; ++v) {
+            double s = 0.0, as = 0.0;
+            for (int i = 0; i < D; ++i) {
+                double prod = (double)q[i] * (double)fp16_to_float(xh[v][i]);
+                s += prod;
+                as += std::fabs(prod);
+            }
+            ref[v] = (float)s;
+            abs_sum[v] = (float)as + 1e-6f;
+            float got1 = ip_f32_fp16(q.data(), xh[v].data(), D);
+            float rel1 = std::fabs(got1 - ref[v]) / abs_sum[v];
+            CHECK_REL(rel1, "ip_f32_fp16 mismatch vs scalar reference");
+        }
+        float got4[4];
+        ip_f32_fp16_4x(q.data(), xh[0].data(), xh[1].data(), xh[2].data(), xh[3].data(), D, got4);
+        for (int v = 0; v < 4; ++v) {
+            float rel = std::fabs(got4[v] - ref[v]) / abs_sum[v];
+            CHECK_REL(rel, "ip_f32_fp16_4x mismatch vs scalar reference");
+        }
         float got[8];
         ip_f32_fp16_8x(q.data(),
                        xh[0].data(), xh[1].data(), xh[2].data(), xh[3].data(),
                        xh[4].data(), xh[5].data(), xh[6].data(), xh[7].data(),
                        D, got);
         for (int v = 0; v < 8; ++v) {
-            float denom = std::fabs(ref[v]) + 1e-9f;
-            float rel = std::fabs(got[v]-ref[v])/denom;
+            float rel = std::fabs(got[v] - ref[v]) / abs_sum[v];
             printf("ip_8x     D=%4d v=%d ref=%.6f got=%.6f rel=%.2e\n", D, v, ref[v], got[v], rel);
             CHECK_REL(rel, "ip_f32_fp16_8x mismatch vs scalar reference");
         }

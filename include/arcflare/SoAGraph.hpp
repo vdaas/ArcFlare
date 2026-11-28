@@ -589,11 +589,12 @@ public:
     // HW prefetcher does not help for random DRAM access; issue all lines explicitly.
     void prefetchNeighborsFull(uint32_t node_id) const {
         if (static_cast<size_t>(node_id) + 1 < offsets_.size()) {
-            const uint32_t* p = edge_ids_.data() + offsets_[node_id];
-            __builtin_prefetch(p,       0, 2);
-            __builtin_prefetch(p + 16,  0, 2);
-            __builtin_prefetch(p + 32,  0, 2);
-            __builtin_prefetch(p + 48,  0, 2);
+            const uint32_t begin = offsets_[node_id];
+            const uint32_t cnt   = offsets_[node_id + 1] - begin;
+            const uint32_t* p    = edge_ids_.data() + begin;
+            const size_t ncl     = std::min<size_t>(4, (static_cast<size_t>(cnt) * 4 + 63) / 64);
+            for (size_t c = 0; c < ncl; ++c)
+                __builtin_prefetch(p + 16 * c, 0, 2);
         }
     }
     void prefetchOffset(uint32_t node_id) const {

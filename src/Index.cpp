@@ -2074,13 +2074,18 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
     const float* q_ptr = ctx.q_padded.data();
 
     auto eval_fp16_1x = [&](const float* qp, const uint16_t* vp, int d) -> float {
-        return is_inner_product_ ? -ip_f32_fp16(qp, vp, d) : l2_sq_f32_fp16(qp, vp, d);
+        if (is_inner_product_) [[unlikely]] return -ip_f32_fp16(qp, vp, d);
+        if (is_angular_) return std::max(0.0f, 2.0f - 2.0f * ip_f32_fp16(qp, vp, d));
+        return l2_sq_f32_fp16(qp, vp, d);
     };
     auto eval_fp16_4x = [&](const float* qp, const uint16_t* v0, const uint16_t* v1,
                              const uint16_t* v2, const uint16_t* v3, int d, float* out) {
         if (is_inner_product_) [[unlikely]] {
             ip_f32_fp16_4x(qp, v0, v1, v2, v3, d, out);
             for (int i = 0; i < 4; ++i) out[i] = -out[i];
+        } else if (is_angular_) {
+            ip_f32_fp16_4x(qp, v0, v1, v2, v3, d, out);
+            for (int i = 0; i < 4; ++i) out[i] = std::max(0.0f, 2.0f - 2.0f * out[i]);
         } else {
             l2_sq_f32_fp16_4x(qp, v0, v1, v2, v3, d, out);
         }
@@ -2092,6 +2097,9 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
         if (is_inner_product_) [[unlikely]] {
             ip_f32_fp16_8x(qp, v0, v1, v2, v3, v4, v5, v6, v7, d, out);
             for (int i = 0; i < 8; ++i) out[i] = -out[i];
+        } else if (is_angular_) {
+            ip_f32_fp16_8x(qp, v0, v1, v2, v3, v4, v5, v6, v7, d, out);
+            for (int i = 0; i < 8; ++i) out[i] = std::max(0.0f, 2.0f - 2.0f * out[i]);
         } else {
             l2_sq_f32_fp16_8x(qp, v0, v1, v2, v3, v4, v5, v6, v7, d, out);
         }
@@ -3515,7 +3523,7 @@ seeds_done:
             if (lp.cur_ < lp.size_) {
                 uint32_t nxt = BeamPool::rawid(lp.data_[lp.cur_].id);
                 pf2_pred = nxt;
-                if (use_fp16_beam || (implicit_active && !raw_flat_.empty())) {
+                if (want_dxf && !raw_flat_.empty()) {
                     nxt_prefetched = nxt;
                     if ((size_t)nxt * Draw + Draw <= raw_flat_.size()) {
                         const uint16_t* p = raw_flat_.data() + (size_t)nxt * Draw;
@@ -3523,7 +3531,7 @@ seeds_done:
                         for (int cl = 0; cl < n_cl_f; ++cl)
                             __builtin_prefetch(p + 32 * cl, 0, 1);  // p is uint16_t*, +32 = +64B
                     }
-                } else if (!use_sq4_beam && !use_sq8_beam && !use_sq2_beam) {
+                } else if (!use_fp16_beam && !use_sq4_beam && !use_sq8_beam && !use_sq2_beam) {
                     // Coarse-only beam: prefetch RPQ blocks for next frontier(s).
                     // Skip for quantized beams (sq4/sq8/sq2): RPQ is unused during expansion,
                     // prefetching it wastes memory bandwidth.
@@ -3953,6 +3961,45 @@ seeds_done:
                             }
                         }
                         // batch_cnt == 0 here (drained by flush_batch); shared tail flush is a no-op.
+                    } else if (!finger_elens) {
+                        uint32_t unvis_ids[128];
+                        const uint16_t* unvis_ptrs[128];
+                        for (size_t chunk_start = 0; chunk_start < fp_cnt; chunk_start += 128) {
+                            const size_t chunk_end = std::min(fp_cnt, chunk_start + 128);
+                            int unvis_cnt = 0;
+                            for (size_t ni = chunk_start; ni < chunk_end; ++ni) {
+                                uint32_t u = fp_ids[ni];
+                                if (u >= N) [[unlikely]] continue;
+                                if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
+                                if (is_visited(u)) continue;
+                                mark_visited(u);
+                                if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
+                                    lp.insert(u, std::numeric_limits<float>::max());
+                                    continue;
+                                }
+                                unvis_ids[unvis_cnt]  = u;
+                                unvis_ptrs[unvis_cnt] = raw_flat_.data() + (size_t)u * Draw;
+                                ++unvis_cnt;
+                            }
+                            int ui = 0;
+                            for (; ui + 8 <= unvis_cnt; ui += 8) {
+                                eval_fp16_8x(q_ptr,
+                                    unvis_ptrs[ui],     unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
+                                    unvis_ptrs[ui + 4], unvis_ptrs[ui + 5], unvis_ptrs[ui + 6], unvis_ptrs[ui + 7],
+                                    Draw, d8);
+                                lp.insert8(unvis_ids + ui, d8);
+                            }
+                            if (ui + 4 <= unvis_cnt) {
+                                float d4[4];
+                                eval_fp16_4x(q_ptr,
+                                    unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
+                                    Draw, d4);
+                                for (int j = 0; j < 4; ++j) lp.insert(unvis_ids[ui + j], d4[j]);
+                                ui += 4;
+                            }
+                            for (; ui < unvis_cnt; ++ui)
+                                lp.insert(unvis_ids[ui], eval_fp16_1x(q_ptr, unvis_ptrs[ui], Draw));
+                        }
                     } else {
                     for (int pf = 0; pf < PFAH && (size_t)pf < fp_cnt; ++pf)
                         prefetch_vec(fp_ids[pf]);
@@ -3965,11 +4012,9 @@ seeds_done:
                         if (is_visited(u)) continue;
                         // FINGER gate: triangle inequality lower bound on d(q,u).
                         // Not marked visited when gated so the node can enter via another path.
-                        if (finger_elens) {
-                            float d_xu = fp16_to_float(finger_elens[ni]);
-                            float diff = sqrt_dx - std::sqrt(d_xu);
-                            if (diff * diff > finger_thresh) continue;
-                        }
+                        float d_xu = fp16_to_float(finger_elens[ni]);
+                        float diff = sqrt_dx - std::sqrt(d_xu);
+                        if (diff * diff > finger_thresh) continue;
                         mark_visited(u);
                         if ((size_t)u * Draw + Draw > raw_flat_.size()) [[unlikely]] {
                             lp.insert(u, std::numeric_limits<float>::max());
@@ -4006,7 +4051,7 @@ seeds_done:
                 if (lp.cur_ < lp.size_) {
                     uint32_t new_front = BeamPool::rawid(lp.data_[lp.cur_].id);
                     if (new_front != nxt_prefetched) {
-                        prefetch_vec(new_front);
+                        if (want_dxf) prefetch_vec(new_front);
                         graph_->prefetchNeighborsFull(new_front);
                         nxt_prefetched = new_front;
                     }
@@ -5410,6 +5455,36 @@ post_dabs:
     }
 #endif
     std::vector<SearchResult> final_results;
+    if (use_batch && !graph_->hasTombstones() &&
+        ((use_fp16_beam && rerank_factor <= 1) || implicit_active)) {
+        const size_t out_n_fast = std::min(static_cast<size_t>(k_out), results.size());
+        std::partial_sort(results.begin(), results.begin() + out_n_fast, results.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        final_results.reserve(out_n_fast);
+        for (size_t ri = 0; ri < out_n_fast; ++ri) {
+            const auto& [exact_d, id] = results[ri];
+            if (static_cast<size_t>(id) * Draw + Draw > raw_flat_.size()) [[unlikely]] continue;
+            final_results.push_back({id, exact_d, exact_d});
+        }
+        bool all_valid = (final_results.size() == out_n_fast);
+        for (size_t i = 0; all_valid && i < final_results.size(); ++i)
+            for (size_t j = i + 1; j < final_results.size(); ++j)
+                if (final_results[i].id == final_results[j].id) { all_valid = false; break; }
+        if (all_valid) [[likely]] {
+            if (!is_inner_product_)
+                for (auto& r : final_results) r.distance = std::sqrt(std::max(0.f, r.distance));
+            if (!id_to_external_.empty())
+                for (auto& r : final_results)
+                    if (r.id < id_to_external_.size()) r.id = id_to_external_[r.id];
+            AF_ADD(rerank);
+#ifdef AF_PROFILE
+            ++g_profiler.n;
+#endif
+            ctx.stats.exact_rerank = g_exact_n - exact_n0 - ctx.stats.exact_trav;
+            return final_results;
+        }
+        final_results.clear();
+    }
     final_results.reserve(results.size());
     {
         const int nr = static_cast<int>(results.size());
@@ -5667,10 +5742,26 @@ post_dabs:
 void ArcFlareIndex::setRawFlat(const float* data, int n, int d) {
     if (d != prop_.dimension)
         throw std::runtime_error("setRawFlat: dimension mismatch");
+    const bool norm_unit = (prop_.metric == ArcFlare::MetricType::Angular ||
+                            prop_.metric == ArcFlare::MetricType::Cosine);
     raw_flat_.resize(static_cast<size_t>(n) * d);
-    for (int i = 0; i < n; ++i)
-        for (int j = 0; j < d; ++j)
-            raw_flat_[static_cast<size_t>(i) * d + j] = float_to_fp16(data[static_cast<size_t>(i) * d + j]);
+    for (int i = 0; i < n; ++i) {
+        const float* src = data + static_cast<size_t>(i) * d;
+        uint16_t* dst = raw_flat_.data() + static_cast<size_t>(i) * d;
+        if (norm_unit) {
+            float ns = 0.f;
+            for (int j = 0; j < d; ++j) ns += src[j] * src[j];
+            if (ns < 1e-12f) {
+                for (int j = 0; j < d; ++j) dst[j] = 0u;
+            } else {
+                const float inv = 1.f / std::sqrt(ns);
+                for (int j = 0; j < d; ++j) dst[j] = float_to_fp16(src[j] * inv);
+            }
+        } else {
+            for (int j = 0; j < d; ++j)
+                dst[j] = float_to_fp16(src[j]);
+        }
+    }
 }
 
 // fixHoleTombstones

@@ -60,7 +60,7 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (700, 2500)]},
         "af": {"mode": "fp16_hs", "M": 32, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
                "graft_reorder": "bfs",
-               "sweeps_quick": [17, 18, 29, 32, 95, 105], "sweeps_full": [17, 18, 24, 29, 32, 48, 80, 95, 105, 140]},
+               "sweeps_quick": [17, 18, 29, 32, 97, 100, 105], "sweeps_full": [17, 18, 24, 29, 32, 48, 80, 97, 100, 105, 140]},
     },
     "nytimes-256-angular": {
         "hdf5": "nytimes-256-angular.hdf5",

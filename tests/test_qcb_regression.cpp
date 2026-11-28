@@ -30,6 +30,8 @@
 // Regenerated 2026-11-26 after Wave 1–3 optimizations: KMeansCentering::train() switched to fp16 Lloyd
 // assignment + dead-cluster re-seeding, ScanTier switched to 1-pass 6-bit FastScan + pure SQ8 routing,
 // and T-m13-dup added top-k deduplication; test_qcb_invariance / kernel tests verify invariants.
+// Regenerated 2026-11-29 after Wave 7 optimizations: parallel 4-way hsum4_ps reduction order in
+// l2_sq_f32_fp16_{4x,8x}/ip_f32_fp16_{4x,8x} and angular unit-sphere distance (2 - 2*ip) in eval_fp16.
 // When a later commit intentionally changes existing-mode outputs, regenerate the same way and record why here.
 // SQ2 note: with AF_SQ2=OFF, BeamMode::SQ2 falls through to the coarse-RPQ batch beam (+ implicit rerank),
 // the path the QCB change sits next to — deliberately covered.

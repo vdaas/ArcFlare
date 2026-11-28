@@ -317,163 +317,210 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: ./.github/actions/run-benchmark-cell
+        with:
+          dataset: ${{ matrix.pair.dataset }}
+          engine: ${{ matrix.pair.engine }}
+          requested_isa: ${{ needs.plan.outputs.isa }}
+          profile: ${{ needs.plan.outputs.profile }}
+          attempt: '1'
+          strict_isa: 'false'
 
-      - name: Verify CPU ISA on runner
-        id: cpu
-        env:
-          REQUESTED_ISA: ${{ needs.plan.outputs.isa }}
-        run: |
-          set -euo pipefail
-          grep -m1 'model name' /proc/cpuinfo || true
-          nproc
-          free -h
-          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
-          REQ="avx512f avx512bw avx512vl avx512_vnni avx512vbmi avx512_vpopcntdq"
-          HAS_AVX512="true"
-          MISSING=""
-          for f in $REQ; do
-            case "$FLAGS" in *" $f "*) ;; *) HAS_AVX512="false"; MISSING="$MISSING $f" ;; esac
-          done
-          echo "Native AVX-512 supported: $HAS_AVX512 (missing:$MISSING)"
-          if [ "$REQUESTED_ISA" = "avx512" ]; then
-            if [ "$HAS_AVX512" != "true" ]; then
-              echo "::error::Requested isa=avx512 but runner lacks required AVX-512 flags:$MISSING"
-              exit 1
-            fi
-            ISA="avx512"
-            MARCH="icelake-server"
-          elif [ "$REQUESTED_ISA" = "avx2" ]; then
-            ISA="avx2"
-            MARCH="haswell"
-          elif [ "$HAS_AVX512" = "true" ]; then
-            ISA="avx512"
-            MARCH="icelake-server"
-          else
-            ISA="avx2"
-            MARCH="haswell"
-          fi
-          echo "isa_key=$ISA" >> "$GITHUB_OUTPUT"
-          echo "march=$MARCH" >> "$GITHUB_OUTPUT"
-
-      - name: Install runtime libraries
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            binutils ca-certificates curl \
-            libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
-            python3-venv python3-dev
-
-      - name: Download prebuilt binaries & wheels (${{ steps.cpu.outputs.isa_key }})
+  resolve-retry-1:
+    name: Resolve Missing Cells (Retry 1)
+    needs: [plan, benchmark]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.isa == 'avx512' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      has_missing: ${{ steps.diff.outputs.has_missing }}
+      retry_matrix: ${{ steps.diff.outputs.retry_matrix }}
+    steps:
+      - name: Download completed cell artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
         with:
-          name: prebuilt-${{ steps.cpu.outputs.isa_key }}
-          path: prebuilt/${{ steps.cpu.outputs.isa_key }}
+          pattern: bench-result-*
+          merge-multiple: true
+          path: results
 
-      - name: Install prebuilt runtime artifacts
+      - name: Diff against planned bench_matrix
+        id: diff
         env:
-          ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
-          ENGINE: ${{ matrix.pair.engine }}
+          BENCH_MATRIX: ${{ needs.plan.outputs.bench_matrix }}
         run: |
-          set -euo pipefail
-          chmod +x "prebuilt/${ISA_KEY}/build/cmd/arcflare" "prebuilt/${ISA_KEY}/build/tests/"*
-          if [ "$ENGINE" = "arcflare" ]; then
-            "prebuilt/${ISA_KEY}/build/tests/test_sq4u_kernel" >/dev/null
-            "prebuilt/${ISA_KEY}/build/tests/test_l2_fp16" >/dev/null
-            "prebuilt/${ISA_KEY}/build/tests/test_srht" >/dev/null
-            echo "Verified SIMD unit tests on runner (test_sq4u_kernel + test_l2_fp16 + test_srht)"
-          fi
-          if [ "$ENGINE" = "ngt-qg" ]; then
-            chmod +x "prebuilt/${ISA_KEY}/ngt-install/bin/"*
-            sudo cp -r "prebuilt/${ISA_KEY}/ngt-install/"* /usr/local/
-            sudo ldconfig
-          fi
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
 
-      - name: Cache pip packages
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+          planned = json.loads(os.environ["BENCH_MATRIX"])
+          res_dir = Path("results")
+          missing = [
+              p for p in planned
+              if not (res_dir / f"{p['dataset']}__{p['engine']}.json").exists()
+          ]
+          print(f"Attempt 1 completed {len(planned) - len(missing)}/{len(planned)}; missing={len(missing)}:")
+          for p in missing:
+              print(f"  - {p['dataset']} / {p['engine']}")
+          has = "true" if missing else "false"
+          matrix = missing if missing else [{"dataset": "noop", "engine": "noop"}]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_missing={has}\n")
+              out.write(f"retry_matrix={json.dumps(matrix)}\n")
+          PY
+
+  benchmark-retry-1:
+    name: "Retry 1: ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}"
+    needs: [plan, build-binaries, resolve-retry-1]
+    if: ${{ !failure() && !cancelled() && needs.resolve-retry-1.outputs.has_missing == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        pair: ${{ fromJson(needs.resolve-retry-1.outputs.retry_matrix) }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: ./.github/actions/run-benchmark-cell
         with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-${{ matrix.pair.engine }}-${{ steps.cpu.outputs.isa_key }}-v1
+          dataset: ${{ matrix.pair.dataset }}
+          engine: ${{ matrix.pair.engine }}
+          requested_isa: ${{ needs.plan.outputs.isa }}
+          profile: ${{ needs.plan.outputs.profile }}
+          attempt: '2'
+          strict_isa: 'false'
 
-      - name: Setup minimal Python venv for ${{ matrix.pair.engine }}
+  resolve-retry-2:
+    name: Resolve Missing Cells (Retry 2)
+    needs: [plan, resolve-retry-1, benchmark-retry-1]
+    if: ${{ !failure() && !cancelled() && needs.resolve-retry-1.outputs.has_missing == 'true' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      has_missing: ${{ steps.diff.outputs.has_missing }}
+      retry_matrix: ${{ steps.diff.outputs.retry_matrix }}
+    steps:
+      - name: Download completed cell artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          pattern: bench-result-*
+          merge-multiple: true
+          path: results
+
+      - name: Diff against planned bench_matrix
+        id: diff
         env:
-          ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
-          ENGINE: ${{ matrix.pair.engine }}
+          BENCH_MATRIX: ${{ needs.plan.outputs.bench_matrix }}
         run: |
-          set -euo pipefail
-          python3 -m venv .venv-bench
-          VENV_PY=".venv-bench/bin/python"
-          "$VENV_PY" -m pip install --upgrade pip wheel
-          "$VENV_PY" -m pip install numpy h5py
-          case "$ENGINE" in
-            arcflare)
-              "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"hnswlib-*.whl
-              ;;
-            ngt-qg)
-              "$VENV_PY" -m pip install --no-deps "prebuilt/${ISA_KEY}/wheels/"ngt-*.whl
-              ;;
-            scann)
-              "$VENV_PY" -m pip install scann==1.4.2
-              ;;
-            glass)
-              "$VENV_PY" -m pip install --no-deps "prebuilt/${ISA_KEY}/wheels/"glass-*.whl
-              ;;
-            usearch)
-              "$VENV_PY" -m pip install usearch==2.26.6
-              ;;
-            faiss-hnsw)
-              "$VENV_PY" -m pip install faiss-cpu==1.16.0
-              ;;
-            hnswlib)
-              "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"hnswlib-*.whl
-              ;;
-            nmslib)
-              "$VENV_PY" -m pip install nmslib==2.1.2
-              ;;
-            *)
-              echo "Unsupported engine: $ENGINE" >&2
-              exit 1
-              ;;
-          esac
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
 
-      - name: Cache ANN-Benchmarks dataset
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+          planned = json.loads(os.environ["BENCH_MATRIX"])
+          res_dir = Path("results")
+          missing = [
+              p for p in planned
+              if not (res_dir / f"{p['dataset']}__{p['engine']}.json").exists()
+          ]
+          print(f"After Retry 1: {len(planned) - len(missing)}/{len(planned)}; missing={len(missing)}:")
+          for p in missing:
+              print(f"  - {p['dataset']} / {p['engine']}")
+          has = "true" if missing else "false"
+          matrix = missing if missing else [{"dataset": "noop", "engine": "noop"}]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_missing={has}\n")
+              out.write(f"retry_matrix={json.dumps(matrix)}\n")
+          PY
+
+  benchmark-retry-2:
+    name: "Retry 2: ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}"
+    needs: [plan, build-binaries, resolve-retry-2]
+    if: ${{ !failure() && !cancelled() && needs.resolve-retry-2.outputs.has_missing == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        pair: ${{ fromJson(needs.resolve-retry-2.outputs.retry_matrix) }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: ./.github/actions/run-benchmark-cell
         with:
-          path: data/${{ matrix.pair.dataset }}.hdf5
-          key: annb-ds-v1-${{ matrix.pair.dataset }}
+          dataset: ${{ matrix.pair.dataset }}
+          engine: ${{ matrix.pair.engine }}
+          requested_isa: ${{ needs.plan.outputs.isa }}
+          profile: ${{ needs.plan.outputs.profile }}
+          attempt: '3'
+          strict_isa: 'false'
 
-      - name: Run benchmark (${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }})
+  resolve-retry-3:
+    name: Resolve Missing Cells (Retry 3)
+    needs: [plan, resolve-retry-2, benchmark-retry-2]
+    if: ${{ !failure() && !cancelled() && needs.resolve-retry-2.outputs.has_missing == 'true' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      has_missing: ${{ steps.diff.outputs.has_missing }}
+      retry_matrix: ${{ steps.diff.outputs.retry_matrix }}
+    steps:
+      - name: Download completed cell artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          pattern: bench-result-*
+          merge-multiple: true
+          path: results
+
+      - name: Diff against planned bench_matrix
+        id: diff
         env:
-          ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
-          ARCFLARE_MARCH: ${{ steps.cpu.outputs.march }}
-          DATASET: ${{ matrix.pair.dataset }}
-          ENGINE: ${{ matrix.pair.engine }}
-          PROFILE: ${{ needs.plan.outputs.profile }}
+          BENCH_MATRIX: ${{ needs.plan.outputs.bench_matrix }}
         run: |
-          set -euo pipefail
-          mkdir -p results work data
-          LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" .venv-bench/bin/python scripts/ci_compare_bench.py \
-            --dataset "$DATASET" \
-            --engines "$ENGINE" \
-            --profile "$PROFILE" \
-            --build-dir "prebuilt/${ISA_KEY}/build" \
-            --data-dir data \
-            --work-dir work \
-            --out-json "results/${DATASET}__${ENGINE}.json" \
-            --out-md "results/${DATASET}__${ENGINE}.md"
-          cat "results/${DATASET}__${ENGINE}.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
 
-      - name: Upload cell result
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          planned = json.loads(os.environ["BENCH_MATRIX"])
+          res_dir = Path("results")
+          missing = [
+              p for p in planned
+              if not (res_dir / f"{p['dataset']}__{p['engine']}.json").exists()
+          ]
+          print(f"After Retry 2: {len(planned) - len(missing)}/{len(planned)}; missing={len(missing)}:")
+          for p in missing:
+              print(f"  - {p['dataset']} / {p['engine']}")
+          has = "true" if missing else "false"
+          matrix = missing if missing else [{"dataset": "noop", "engine": "noop"}]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_missing={has}\n")
+              out.write(f"retry_matrix={json.dumps(matrix)}\n")
+          PY
+
+  benchmark-retry-3:
+    name: "Retry 3 (Final): ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}"
+    needs: [plan, build-binaries, resolve-retry-3]
+    if: ${{ !failure() && !cancelled() && needs.resolve-retry-3.outputs.has_missing == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        pair: ${{ fromJson(needs.resolve-retry-3.outputs.retry_matrix) }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: ./.github/actions/run-benchmark-cell
         with:
-          name: bench-result-${{ matrix.pair.dataset }}--${{ matrix.pair.engine }}
-          path: results/${{ matrix.pair.dataset }}__${{ matrix.pair.engine }}.*
-          retention-days: 7
-          if-no-files-found: ignore
+          dataset: ${{ matrix.pair.dataset }}
+          engine: ${{ matrix.pair.engine }}
+          requested_isa: ${{ needs.plan.outputs.isa }}
+          profile: ${{ needs.plan.outputs.profile }}
+          attempt: '4'
+          strict_isa: 'true'
 
   summarize:
     name: Merge Comparison Report
-    needs: [plan, benchmark]
+    needs: [plan, benchmark, benchmark-retry-1, benchmark-retry-2, benchmark-retry-3]
     if: ${{ always() && needs.benchmark.result != 'skipped' }}
     runs-on: ubuntu-24.04
     steps:
@@ -481,6 +528,7 @@ jobs:
 
       - name: Download all cell results
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
         with:
           pattern: bench-result-*
           merge-multiple: true
@@ -516,7 +564,34 @@ jobs:
           retention-days: 30
 
       - name: Enforce benchmark matrix success
-        if: needs.benchmark.result != 'success'
+        env:
+          RES_ATT1: ${{ needs.benchmark.result }}
+          RES_ATT2: ${{ needs.benchmark-retry-1.result }}
+          RES_ATT3: ${{ needs.benchmark-retry-2.result }}
+          RES_ATT4: ${{ needs.benchmark-retry-3.result }}
+          BENCH_MATRIX: ${{ needs.plan.outputs.bench_matrix }}
         run: |
-          echo "::error::Benchmark matrix status: ${{ needs.benchmark.result }}"
-          exit 1
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          statuses = {
+              "benchmark": os.environ["RES_ATT1"],
+              "benchmark-retry-1": os.environ["RES_ATT2"],
+              "benchmark-retry-2": os.environ["RES_ATT3"],
+              "benchmark-retry-3": os.environ["RES_ATT4"],
+          }
+          bad = {k: v for k, v in statuses.items() if v in ("failure", "cancelled")}
+          if bad:
+              raise SystemExit(f"Benchmark stage failed/cancelled: {bad}")
+          planned = json.loads(os.environ["BENCH_MATRIX"])
+          res_dir = Path("results")
+          missing = [
+              f"{p['dataset']}/{p['engine']}"
+              for p in planned
+              if not (res_dir / f"{p['dataset']}__{p['engine']}.json").exists()
+          ]
+          if missing:
+              raise SystemExit(f"Missing {len(missing)} planned cell(s) after all retries: {missing}")
+          print(f"Verified all {len(planned)}/{len(planned)} planned benchmark cells present (stages={statuses}).")
+          PY

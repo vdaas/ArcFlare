@@ -1,0 +1,205 @@
+name: 'Run ANN-Benchmarks Matrix Cell'
+description: 'Verify runner CPU ISA, download prebuilt artifacts, run one (dataset, engine) benchmark cell, and upload results.'
+
+inputs:
+  dataset:
+    description: 'ANN-Benchmarks dataset name'
+    required: true
+  engine:
+    description: 'Engine identifier'
+    required: true
+  requested_isa:
+    description: 'Requested ISA profile (avx512, auto, avx2)'
+    required: true
+  profile:
+    description: 'Benchmark sweep profile (quick or full)'
+    required: true
+  attempt:
+    description: 'Attempt number (1..4)'
+    required: false
+    default: '1'
+  strict_isa:
+    description: 'Fail the job if requested_isa=avx512 is unmet (true on final attempt)'
+    required: false
+    default: 'false'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Verify CPU ISA on runner
+      id: cpu
+      shell: bash
+      env:
+        REQUESTED_ISA: ${{ inputs.requested_isa }}
+        ATTEMPT: ${{ inputs.attempt }}
+        STRICT_ISA: ${{ inputs.strict_isa }}
+        DATASET: ${{ inputs.dataset }}
+        ENGINE: ${{ inputs.engine }}
+      run: |
+        set -euo pipefail
+        CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs || echo "unknown")
+        echo "Runner CPU: $CPU_MODEL"
+        nproc
+        free -h
+        FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+        REQ="avx512f avx512bw avx512vl avx512_vnni avx512vbmi avx512_vpopcntdq"
+        HAS_AVX512="true"
+        MISSING=""
+        for f in $REQ; do
+          case "$FLAGS" in *" $f "*) ;; *) HAS_AVX512="false"; MISSING="$MISSING $f" ;; esac
+        done
+        echo "Native AVX-512 supported: $HAS_AVX512 (missing:$MISSING)"
+        if [ "$REQUESTED_ISA" = "avx512" ] && [ "$HAS_AVX512" != "true" ]; then
+          if [ "$STRICT_ISA" = "true" ]; then
+            echo "::error::Requested isa=avx512 but runner ($CPU_MODEL) lacks required AVX-512 flags:$MISSING (exhausted attempt $ATTEMPT)"
+            exit 1
+          fi
+          echo "::notice::Attempt $ATTEMPT drew non-AVX-512 runner ($CPU_MODEL); deferring $DATASET / $ENGINE to retry stage"
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          echo "isa_key=none" >> "$GITHUB_OUTPUT"
+          echo "march=none" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$REQUESTED_ISA" = "avx512" ]; then
+          ISA="avx512"
+          MARCH="icelake-server"
+        elif [ "$REQUESTED_ISA" = "avx2" ]; then
+          ISA="avx2"
+          MARCH="haswell"
+        elif [ "$HAS_AVX512" = "true" ]; then
+          ISA="avx512"
+          MARCH="icelake-server"
+        else
+          ISA="avx2"
+          MARCH="haswell"
+        fi
+        echo "skip=false" >> "$GITHUB_OUTPUT"
+        echo "isa_key=$ISA" >> "$GITHUB_OUTPUT"
+        echo "march=$MARCH" >> "$GITHUB_OUTPUT"
+
+    - name: Install runtime libraries
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends \
+          binutils ca-certificates curl \
+          libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
+          python3-venv python3-dev
+
+    - name: Download prebuilt binaries & wheels (${{ steps.cpu.outputs.isa_key }})
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: prebuilt-${{ steps.cpu.outputs.isa_key }}
+        path: prebuilt/${{ steps.cpu.outputs.isa_key }}
+
+    - name: Install prebuilt runtime artifacts
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      shell: bash
+      env:
+        ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
+        ENGINE: ${{ inputs.engine }}
+      run: |
+        set -euo pipefail
+        chmod +x "prebuilt/${ISA_KEY}/build/cmd/arcflare" "prebuilt/${ISA_KEY}/build/tests/"*
+        if [ "$ENGINE" = "arcflare" ]; then
+          "prebuilt/${ISA_KEY}/build/tests/test_sq4u_kernel" >/dev/null
+          "prebuilt/${ISA_KEY}/build/tests/test_l2_fp16" >/dev/null
+          "prebuilt/${ISA_KEY}/build/tests/test_srht" >/dev/null
+          echo "Verified SIMD unit tests on runner (test_sq4u_kernel + test_l2_fp16 + test_srht)"
+        fi
+        if [ "$ENGINE" = "ngt-qg" ]; then
+          chmod +x "prebuilt/${ISA_KEY}/ngt-install/bin/"*
+          sudo cp -r "prebuilt/${ISA_KEY}/ngt-install/"* /usr/local/
+          sudo ldconfig
+        fi
+
+    - name: Cache pip packages
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ~/.cache/pip
+        key: pip-${{ runner.os }}-${{ inputs.engine }}-${{ steps.cpu.outputs.isa_key }}-v1
+
+    - name: Setup minimal Python venv for ${{ inputs.engine }}
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      shell: bash
+      env:
+        ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
+        ENGINE: ${{ inputs.engine }}
+      run: |
+        set -euo pipefail
+        python3 -m venv .venv-bench
+        VENV_PY=".venv-bench/bin/python"
+        "$VENV_PY" -m pip install --upgrade pip wheel
+        "$VENV_PY" -m pip install numpy h5py
+        case "$ENGINE" in
+          arcflare)
+            "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"hnswlib-*.whl
+            ;;
+          ngt-qg)
+            "$VENV_PY" -m pip install --no-deps "prebuilt/${ISA_KEY}/wheels/"ngt-*.whl
+            ;;
+          scann)
+            "$VENV_PY" -m pip install scann==1.4.2
+            ;;
+          glass)
+            "$VENV_PY" -m pip install --no-deps "prebuilt/${ISA_KEY}/wheels/"glass-*.whl
+            ;;
+          usearch)
+            "$VENV_PY" -m pip install usearch==2.26.6
+            ;;
+          faiss-hnsw)
+            "$VENV_PY" -m pip install faiss-cpu==1.16.0
+            ;;
+          hnswlib)
+            "$VENV_PY" -m pip install "prebuilt/${ISA_KEY}/wheels/"hnswlib-*.whl
+            ;;
+          nmslib)
+            "$VENV_PY" -m pip install nmslib==2.1.2
+            ;;
+          *)
+            echo "Unsupported engine: $ENGINE" >&2
+            exit 1
+            ;;
+        esac
+
+    - name: Cache ANN-Benchmarks dataset
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: data/${{ inputs.dataset }}.hdf5
+        key: annb-ds-v1-${{ inputs.dataset }}
+
+    - name: Run benchmark (${{ inputs.dataset }} / ${{ inputs.engine }})
+      if: ${{ steps.cpu.outputs.skip != 'true' }}
+      shell: bash
+      env:
+        ISA_KEY: ${{ steps.cpu.outputs.isa_key }}
+        ARCFLARE_MARCH: ${{ steps.cpu.outputs.march }}
+        DATASET: ${{ inputs.dataset }}
+        ENGINE: ${{ inputs.engine }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        set -euo pipefail
+        mkdir -p results work data
+        LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" .venv-bench/bin/python scripts/ci_compare_bench.py \
+          --dataset "$DATASET" \
+          --engines "$ENGINE" \
+          --profile "$PROFILE" \
+          --build-dir "prebuilt/${ISA_KEY}/build" \
+          --data-dir data \
+          --work-dir work \
+          --out-json "results/${DATASET}__${ENGINE}.json" \
+          --out-md "results/${DATASET}__${ENGINE}.md"
+        cat "results/${DATASET}__${ENGINE}.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload cell result
+      if: ${{ steps.cpu.outputs.skip != 'true' && success() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: bench-result-${{ inputs.dataset }}--${{ inputs.engine }}
+        path: results/${{ inputs.dataset }}__${{ inputs.engine }}.*
+        retention-days: 7
+        if-no-files-found: error

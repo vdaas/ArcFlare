@@ -81,11 +81,18 @@ runs:
       if: ${{ steps.cpu.outputs.skip != 'true' }}
       shell: bash
       run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends \
-          binutils ca-certificates curl \
-          libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
-          python3-venv python3-dev
+        for i in 1 2 3; do
+          if sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends \
+            binutils ca-certificates curl \
+            libhdf5-dev libomp-dev libgomp1 libblas-dev liblapack-dev \
+            python3-venv python3-dev; then
+            break
+          fi
+          if [ "$i" -eq 3 ]; then
+            exit 1
+          fi
+          sleep 5
+        done
 
     - name: Download prebuilt binaries & wheels (${{ steps.cpu.outputs.isa_key }})
       if: ${{ steps.cpu.outputs.skip != 'true' }}

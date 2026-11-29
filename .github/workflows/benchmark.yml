@@ -329,7 +329,7 @@ jobs:
   resolve-retry-1:
     name: Resolve Missing Cells (Retry 1)
     needs: [plan, benchmark]
-    if: ${{ !failure() && !cancelled() && needs.plan.outputs.isa == 'avx512' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.benchmark.result != 'skipped' && needs.plan.outputs.isa == 'avx512' }}
     runs-on: ubuntu-24.04
     outputs:
       has_missing: ${{ steps.diff.outputs.has_missing }}
@@ -371,7 +371,7 @@ jobs:
   benchmark-retry-1:
     name: "Retry 1: ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}"
     needs: [plan, build-binaries, resolve-retry-1]
-    if: ${{ !failure() && !cancelled() && needs.resolve-retry-1.outputs.has_missing == 'true' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-binaries.result == 'success' && needs.resolve-retry-1.outputs.has_missing == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner }}
     strategy:
       fail-fast: false
@@ -393,7 +393,7 @@ jobs:
   resolve-retry-2:
     name: Resolve Missing Cells (Retry 2)
     needs: [plan, resolve-retry-1, benchmark-retry-1]
-    if: ${{ !failure() && !cancelled() && needs.resolve-retry-1.outputs.has_missing == 'true' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.resolve-retry-1.outputs.has_missing == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       has_missing: ${{ steps.diff.outputs.has_missing }}
@@ -435,7 +435,7 @@ jobs:
   benchmark-retry-2:
     name: "Retry 2: ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}"
     needs: [plan, build-binaries, resolve-retry-2]
-    if: ${{ !failure() && !cancelled() && needs.resolve-retry-2.outputs.has_missing == 'true' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-binaries.result == 'success' && needs.resolve-retry-2.outputs.has_missing == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner }}
     strategy:
       fail-fast: false
@@ -457,7 +457,7 @@ jobs:
   resolve-retry-3:
     name: Resolve Missing Cells (Retry 3)
     needs: [plan, resolve-retry-2, benchmark-retry-2]
-    if: ${{ !failure() && !cancelled() && needs.resolve-retry-2.outputs.has_missing == 'true' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.resolve-retry-2.outputs.has_missing == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       has_missing: ${{ steps.diff.outputs.has_missing }}
@@ -499,7 +499,7 @@ jobs:
   benchmark-retry-3:
     name: "Retry 3 (Final): ${{ matrix.pair.dataset }} / ${{ matrix.pair.engine }}"
     needs: [plan, build-binaries, resolve-retry-3]
-    if: ${{ !failure() && !cancelled() && needs.resolve-retry-3.outputs.has_missing == 'true' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-binaries.result == 'success' && needs.resolve-retry-3.outputs.has_missing == 'true' }}
     runs-on: ${{ needs.plan.outputs.runner }}
     strategy:
       fail-fast: false
@@ -581,9 +581,11 @@ jobs:
               "benchmark-retry-2": os.environ["RES_ATT3"],
               "benchmark-retry-3": os.environ["RES_ATT4"],
           }
-          bad = {k: v for k, v in statuses.items() if v in ("failure", "cancelled")}
-          if bad:
-              raise SystemExit(f"Benchmark stage failed/cancelled: {bad}")
+          cancelled = {k: v for k, v in statuses.items() if v == "cancelled"}
+          if cancelled:
+              raise SystemExit(f"Benchmark stage cancelled: {cancelled}")
+          if statuses["benchmark-retry-3"] == "failure":
+              raise SystemExit(f"Final retry stage failed: {statuses}")
           planned = json.loads(os.environ["BENCH_MATRIX"])
           res_dir = Path("results")
           missing = [

@@ -525,6 +525,76 @@ void testSearchBatchFlat() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 7: Exact raw_u8_ [0,255] path, fractional query fallback & insert invalidation.
+// ---------------------------------------------------------------------------
+void testRawU8ExactPath() {
+    std::cout << "testRawU8ExactPath ... " << std::flush;
+    const int D = 128, N = 400, NQ = 16, K = 10;
+    std::mt19937 rng(7070);
+    std::uniform_int_distribution<int> u8dist(0, 255);
+    std::vector<std::vector<float>> dataset(N, std::vector<float>(D));
+    for (int i = 0; i < N; ++i)
+        for (int d = 0; d < D; ++d) dataset[i][d] = static_cast<float>(u8dist(rng));
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension      = D;
+    prop.n_entry_points = 8;
+    prop.max_edges      = 32;
+    prop.k_clusters     = 16;
+    prop.metric         = ArcFlare::MetricType::L2;
+    auto aq = buildMultiTierIndex(dataset, D, prop);
+
+    // Search integer [0, 255] queries in BeamMode::FP16 (routes through raw_u8_ when enabled).
+    ArcFlare::SearchParameters sp;
+    sp.k = K; sp.ef = 64; sp.beam_mode = ArcFlare::BeamMode::FP16;
+    ArcFlare::SearchContext ctx;
+    for (int qi = 0; qi < NQ; ++qi) {
+        std::vector<float> q = dataset[static_cast<size_t>(qi * 11)];
+        q[0] = static_cast<float>((static_cast<int>(q[0]) + 1) & 255);
+        auto res = aq.search(q, sp, ctx);
+        EXPECT_EQ(static_cast<int>(res.size()), K);
+        for (const auto& r : res) {
+            double l2sq = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const double diff = static_cast<double>(q[d]) - static_cast<double>(dataset[r.id][d]);
+                l2sq += diff * diff;
+            }
+            const float exp_d = static_cast<float>(std::sqrt(l2sq));
+            EXPECT_TRUE(std::fabs(r.distance - exp_d) < 1e-3f);
+        }
+    }
+
+    // Fractional query falls back cleanly to fp16.
+    {
+        std::vector<float> q_frac = dataset[3];
+        q_frac[0] += 0.5f;
+        auto res = aq.search(q_frac, sp, ctx);
+        EXPECT_EQ(static_cast<int>(res.size()), K);
+        EXPECT_EQ(res[0].id, 3u);
+        EXPECT_TRUE(std::fabs(res[0].distance - 0.5f) < 1e-3f);
+    }
+
+    // Dynamic insert of a non-integer vector invalidates raw_u8_ cleanly.
+    {
+        std::vector<float> non_int(D, 12.5f);
+        uint32_t new_id = aq.insert(non_int);
+        std::vector<float> q_near(D, 12.f);  // integer query nearest to non_int!
+        auto res = aq.search(q_near, sp, ctx);
+        bool found = false;
+        for (const auto& r : res) {
+            if (r.id == new_id) {
+                found = true;
+                const float exp_d = std::sqrt(static_cast<float>(D) * 0.25f);
+                EXPECT_TRUE(std::fabs(r.distance - exp_d) < 1e-2f);
+            }
+        }
+        EXPECT_TRUE(found);
+    }
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 int main() {
@@ -536,6 +606,7 @@ int main() {
         testRebuildCompaction();
         testLegacyRoutingPQMZeroInsert();
         testSearchBatchFlat();
+        testRawU8ExactPath();
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         ++g_failures;

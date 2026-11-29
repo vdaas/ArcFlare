@@ -474,6 +474,7 @@ struct SearchContext {
     std::vector<SearchResult> final_results; // reusable output scratch for zero-alloc searchBatchFlat
     // Test hook (nullptr in production): when set, every distance the sq4u BEAM computes is appended as (id, dist).
     std::vector<std::pair<uint32_t, float>>* sq4u_trace = nullptr;
+    std::vector<uint8_t>                     q_u8;
 
     // BQ beam routing
     std::vector<uint64_t> q_global_sign;    // packed SRHT full-vector sign bits (D/64 words)

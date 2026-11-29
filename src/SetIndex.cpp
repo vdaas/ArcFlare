@@ -875,26 +875,30 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                 for (uint32_t j = 0; j < R && a[j] != kNone; j += 8) {
                     const __mmask8 hit = _mm512_test_epi64_mask(
                         _mm512_loadu_si512(reinterpret_cast<const void*>(nbm + j)), vqb);
+                    if (!hit) continue;
                     const uint32_t lim = std::min<uint32_t>(8, R - j);
-                    for (uint32_t b = 0; b < lim; ++b) {
+                    const uint32_t valid_mask = (lim < 8) ? ((1u << lim) - 1u) : 0xFFu;
+                    uint32_t m = static_cast<uint32_t>(hit) & valid_mask;
+                    while (m) {
+                        const uint32_t b = static_cast<uint32_t>(__builtin_ctz(m));
+                        m &= m - 1;
                         const uint32_t v = a[j + b];
                         if (v == kNone) break;
-                        if (S.vis[v] == ep) continue;
-                        S.vis[v] = ep;
-                        if (!((hit >> b) & 1u)) continue;
                         const uint16_t nl = nln[j + b];
                         if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+                        if (S.vis[v] == ep) continue;
+                        S.vis[v] = ep;
                         nb[cnt++] = v;
                     }
                 }
 #else
                 for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
                     const uint32_t v = a[j];
-                    if (S.vis[v] == ep) continue;
-                    S.vis[v] = ep;
                     if ((q_bloom & nbm[j]) == 0ULL) continue;
                     const uint16_t nl = nln[j];
                     if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+                    if (S.vis[v] == ep) continue;
+                    S.vis[v] = ep;
                     nb[cnt++] = v;
                 }
 #endif

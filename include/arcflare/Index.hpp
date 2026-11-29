@@ -594,6 +594,21 @@ private:
         raw_vflat_.clear();
     }
 
+    // Exact raw uint8 shifted-int8 store (for integer [0, 255] L2 datasets, e.g. MNIST/FMNIST).
+    void ensureRawU8() const;
+    mutable std::unique_ptr<std::once_flag>                  raw_u8_once_{std::make_unique<std::once_flag>()};
+    mutable bool                                             has_raw_u8_ = false;
+    mutable int                                              raw_u8_dpad_ = 0;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    raw_s8_;
+    mutable std::vector<int32_t>                             raw_u8_nsq_;
+    inline void resetRawU8() const {
+        raw_u8_once_ = std::make_unique<std::once_flag>();
+        has_raw_u8_ = false;
+        raw_u8_dpad_ = 0;
+        raw_s8_.clear();
+        raw_u8_nsq_.clear();
+    }
+
     // Build cluster_members_ / cluster_neighbors_ / cluster_local_blocks_ (and SOAR
     // secondary tables) exactly once via cluster_members_once_. Called by both search()
     // and searchScanTier() so either entry point triggers the same one-time init.
@@ -618,6 +633,7 @@ private:
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
         resetRawVarSorted();
+        resetRawU8();
         rpq_raw_centroids_fp16_.clear();
     }
 
@@ -842,7 +858,7 @@ private:
     const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
     int sq4uDim() const { return (has_sq4u_proj_ && sq4u_dim_ > 0) ? sq4u_dim_ : dEff(); }
     void ensureSq4uProjI8() const;
-    void sq4uProjectQuery(const float* q_in, float* out) const;
+    void sq4uProjectQuery(const float* q_in, float* out, const uint8_t* q_u8_exact = nullptr) const;
     void sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch) const;
     void clearSQ4U() {
         has_sq4u_ = false; sq4u_stride_ = 0; sq4u_dim_ = 0; has_sq4u_proj_ = false; sq4u_step_ = 0.f;

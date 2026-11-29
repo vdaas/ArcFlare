@@ -117,6 +117,74 @@ int main() {
             }
         }
     }
+    // --- l2_sq_u8_s8 / 4x / 8x exact [0, 255] parity vs double ---
+    for (int D : {64, 128, 256, 784}) {
+        const int d_pad = (D + 63) & ~63;
+        std::vector<float> qf(D);
+        std::vector<uint8_t> q_u8(d_pad, 0);
+        std::vector<std::vector<int8_t>> xs(8, std::vector<int8_t>(d_pad, 0));
+        int32_t x_nsq[8] = {};
+        double exp[8] = {};
+        std::uniform_int_distribution<int> U8(0, 255);
+        for (int i = 0; i < D; ++i) qf[i] = static_cast<float>(U8(rng));
+        int32_t q_nsq = 0, q_sum128 = 0;
+        if (!try_quantize_query_u8_exact(qf.data(), D, d_pad, q_u8.data(), &q_nsq, &q_sum128)) {
+            ++g_fail;
+            std::fprintf(stderr, "  FAIL D=%d: try_quantize_query_u8_exact rejected exact ints\n", D);
+        }
+        for (int v = 0; v < 8; ++v) {
+            for (int i = 0; i < D; ++i) {
+                int xv = (v == 0) ? 0 : (v == 1) ? 255 : (v == 2) ? ((i & 1) ? 255 : 0) : U8(rng);
+                if (v == 0) qf[i] = 255.f;  // also include max-diff vector on v==0 check below
+                xs[v][i] = static_cast<int8_t>(xv - 128);
+                x_nsq[v] += xv * xv;
+                const double d = static_cast<double>(q_u8[i]) - static_cast<double>(xv);
+                exp[v] += d * d;
+            }
+            const float ref = static_cast<float>(exp[v]);
+            const float got1 = l2_sq_u8_s8(q_u8.data(), q_nsq, q_sum128, xs[v].data(), x_nsq[v], d_pad);
+            if (got1 != ref) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL u8_s8 1x D=%d v=%d: got=%.9g ref=%.9g\n", D, v, got1, ref);
+            }
+        }
+        // Reset qf check (note loop above only wrote qf when v==0 after quantize, re-verify max case):
+        {
+            std::vector<float> qmax(D, 255.f), qbad(D, 12.5f);
+            std::vector<uint8_t> qu_max(d_pad, 0), qu_bad(d_pad, 0);
+            int32_t qm_nsq = 0, qm_sum = 0, qb_nsq = 0, qb_sum = 0;
+            if (!try_quantize_query_u8_exact(qmax.data(), D, d_pad, qu_max.data(), &qm_nsq, &qm_sum) ||
+                try_quantize_query_u8_exact(qbad.data(), D, d_pad, qu_bad.data(), &qb_nsq, &qb_sum)) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL u8_s8 D=%d edge check\n", D);
+            }
+            const float gmax = l2_sq_u8_s8(qu_max.data(), qm_nsq, qm_sum, xs[0].data(), x_nsq[0], d_pad);
+            const float rmax = static_cast<float>(static_cast<double>(D) * 255.0 * 255.0);
+            if (gmax != rmax) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL u8_s8 all-255 vs all-0 D=%d: got=%.9g ref=%.9g\n", D, gmax, rmax);
+            }
+        }
+        float got4[4] = {};
+        l2_sq_u8_s8_4x(q_u8.data(), q_nsq, q_sum128,
+                        xs[0].data(), xs[1].data(), xs[2].data(), xs[3].data(), x_nsq, d_pad, got4);
+        for (int v = 0; v < 4; ++v) {
+            if (got4[v] != static_cast<float>(exp[v])) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL u8_s8 4x D=%d v=%d: got=%.9g ref=%.9g\n", D, v, got4[v], static_cast<float>(exp[v]));
+            }
+        }
+        const int8_t* x8[8] = {xs[0].data(), xs[1].data(), xs[2].data(), xs[3].data(),
+                               xs[4].data(), xs[5].data(), xs[6].data(), xs[7].data()};
+        float got8[8] = {};
+        l2_sq_u8_s8_8x(q_u8.data(), q_nsq, q_sum128, x8, x_nsq, d_pad, got8);
+        for (int v = 0; v < 8; ++v) {
+            if (got8[v] != static_cast<float>(exp[v])) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL u8_s8 8x D=%d v=%d: got=%.9g ref=%.9g\n", D, v, got8[v], static_cast<float>(exp[v]));
+            }
+        }
+    }
     if (g_fail) { std::fprintf(stderr, "test_l2_fp16: FAIL (%d mismatches)\n", g_fail); return 1; }
     printf("test_l2_fp16: PASS\n"); return 0;
 }

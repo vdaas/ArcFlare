@@ -496,6 +496,93 @@ inline float l2_sq_f32_fp16_thresh(const float* __restrict__ a,
 #endif
 }
 
+// Sound progressive early-exit squared L2: checks cumulative sum every 64 dims and returns
+// FLT_MAX as soon as partial_sum > threshold. Exact for non-negative squared terms.
+inline float l2_sq_f32_fp16_prog(const float* __restrict__ a,
+                                  const uint16_t* __restrict__ x, int D, float threshold) {
+#if defined(__AVX512F__)
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 64 <= D; i += 64) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 16))));
+        const __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 32),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 32))));
+        const __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 48),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 48))));
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2); s3 = _mm512_fmadd_ps(d3, d3, s3);
+        if (i + 64 < D) {
+            const float partial = _mm512_reduce_add_ps(
+                _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
+            if (partial > threshold) return std::numeric_limits<float>::max();
+        }
+    }
+    for (; i + 32 <= D; i += 32) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 16))));
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+    }
+    for (; i + 16 <= D; i += 16) {
+        const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(a + i),
+                             _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
+        s0 = _mm512_fmadd_ps(d, d, s0);
+    }
+    float r = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
+    for (; i < D; ++i) { float d = a[i] - fp16_to_float(x[i]); r += d * d; }
+    return r;
+#elif defined(__AVX2__) && defined(__F16C__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    int i = 0;
+    auto hsum8 = [](__m256 v) __attribute__((always_inline)) -> float {
+        const __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+        __m128 sv = _mm_add_ps(lo, hi);
+        sv = _mm_add_ps(sv, _mm_movehl_ps(sv, sv));
+        sv = _mm_add_ss(sv, _mm_shuffle_ps(sv, sv, 1));
+        return _mm_cvtss_f32(sv);
+    };
+    for (; i + 32 <= D; i += 32) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i),
+                              _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i))));
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8),
+                              _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + 8))));
+        const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 16),
+                              _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + 16))));
+        const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 24),
+                              _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + 24))));
+        s0 = _mm256_fmadd_ps(d0, d0, s0); s1 = _mm256_fmadd_ps(d1, d1, s1);
+        s2 = _mm256_fmadd_ps(d2, d2, s2); s3 = _mm256_fmadd_ps(d3, d3, s3);
+        if (((i + 32) & 63) == 0 && i + 32 < D) {
+            const float partial = hsum8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+            if (partial > threshold) return std::numeric_limits<float>::max();
+        }
+    }
+    for (; i + 8 <= D; i += 8) {
+        const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i),
+                             _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i))));
+        s0 = _mm256_fmadd_ps(d, d, s0);
+    }
+    float r = hsum8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    for (; i < D; ++i) { float d = a[i] - fp16_to_float(x[i]); r += d * d; }
+    return r;
+#else
+    float r = 0.f;
+    for (int i = 0; i < D; ++i) {
+        const float d = a[i] - fp16_to_float(x[i]);
+        r += d * d;
+        if (((i + 1) & 63) == 0 && i + 1 < D && r > threshold)
+            return std::numeric_limits<float>::max();
+    }
+    return r;
+#endif
+}
+
 // 4-way batch squared L2: float32 query vs four fp16 DB vectors simultaneously.
 // Amortises the query load across 4 DB vectors.
 // AVX-512F: 2x-unrolled, 32 fp16/iter per vector (8 acc, D=960: 30 iters exact).

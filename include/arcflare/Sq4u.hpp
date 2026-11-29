@@ -222,6 +222,59 @@ inline float dist_ref(const uint8_t* rec, const int8_t* qq, int d, int32_t qq2, 
     return dist_from_S(S_ref(rec, qq, d), qq2, step);
 }
 
+// Angular inner-product mode: no train/query box clamping; computes 1 - <q_rot, x_hat> via c_d * (-qq_d).
+inline void prepare_query_ip(const float* q_rot, int d, const float* lo, float step, int stride,
+                             int8_t* qq_nat, int8_t* qperm, float* out_bias, float* out_scale) {
+    alignas(64) int8_t stack_qq[2048];
+    std::vector<int8_t> tmp;
+    int8_t* qq = qq_nat;
+    if (!qq) {
+        if (d <= 2048) {
+            qq = stack_qq;
+        } else {
+            tmp.resize(static_cast<size_t>(d));
+            qq = tmp.data();
+        }
+    }
+    float max_abs = 0.f;
+    double q_dot_lo = 0.0;
+    for (int j = 0; j < d; ++j) {
+        const float qj = q_rot[j];
+        const float a  = std::fabs(qj);
+        if (a > max_abs) max_abs = a;
+        q_dot_lo += static_cast<double>(qj) * static_cast<double>(lo[j]);
+    }
+    if (!(max_abs > 0.f)) {
+        std::memset(qq, 0, static_cast<size_t>(d));
+        permute_query(qq, d, stride, qperm);
+        *out_bias  = 1.0f;
+        *out_scale = 0.0f;
+        return;
+    }
+    const float q_scale = 127.0f / max_abs;
+    for (int j = 0; j < d; ++j) {
+        long v = std::lround(static_cast<double>(-q_rot[j]) * static_cast<double>(q_scale));
+        v = std::max(-127L, std::min(127L, v));
+        qq[j] = static_cast<int8_t>(v);
+    }
+    permute_query(qq, d, stride, qperm);
+    *out_bias  = static_cast<float>(1.0 - q_dot_lo);
+    *out_scale = step / q_scale;
+}
+
+inline int32_t S_ip_ref(const uint8_t* rec, const int8_t* neg_qq, int d) {
+    int32_t S = 0;
+    for (int j = 0; j < d; ++j) {
+        const int c = (rec[j >> 1] >> ((j & 1) * 4)) & 15;
+        S += c * static_cast<int>(neg_qq[j]);
+    }
+    return S;
+}
+
+inline float dist_ip_from_S(int32_t S, float bias, float scale) {
+    return bias + scale * static_cast<float>(S);
+}
+
 constexpr const char* kernel_isa() {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
     return "avx512vnni";
@@ -234,8 +287,9 @@ constexpr const char* kernel_isa() {
 #endif
 }
 
-// S = sum c (c - qq) for one record. stride = 16B multiple, qperm from permute_query (2*stride bytes).
-inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
+// Core 1-record kernel shared by L2 (IPMode=false: c*(c-qq)) and Angular IP (IPMode=true: c*qq).
+template <bool IPMode>
+inline int32_t S_kernel_impl(const uint8_t* rec, const int8_t* qperm, int stride) {
 #if defined(__AVX512BW__)
     const __m512i m0F5 = _mm512_set1_epi8(0x0F);
 #if !defined(__AVX512VNNI__)
@@ -249,12 +303,14 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
         const __m512i qe = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o));
         const __m512i qo = _mm512_loadu_si512(reinterpret_cast<const void*>(qperm + 2 * o + 64));
+        const __m512i we = IPMode ? qe : _mm512_sub_epi8(lo, qe);
+        const __m512i wo = IPMode ? qo : _mm512_sub_epi8(hi, qo);
 #if defined(__AVX512VNNI__)
-        acc5 = _mm512_dpbusd_epi32(acc5, lo, _mm512_sub_epi8(lo, qe));
-        acc5 = _mm512_dpbusd_epi32(acc5, hi, _mm512_sub_epi8(hi, qo));
+        acc5 = _mm512_dpbusd_epi32(acc5, lo, we);
+        acc5 = _mm512_dpbusd_epi32(acc5, hi, wo);
 #else
-        const __m512i a = _mm512_maddubs_epi16(lo, _mm512_sub_epi8(lo, qe));
-        const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, qo));
+        const __m512i a = _mm512_maddubs_epi16(lo, we);
+        const __m512i b = _mm512_maddubs_epi16(hi, wo);
         acc5 = _mm512_add_epi32(acc5, _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5));
 #endif
     }
@@ -266,8 +322,10 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const __m256i hi  = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
         const __m256i qe  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qperm + 2 * o));
         const __m256i qo  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qperm + 2 * o + 32));
-        const __m256i a   = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, qe));
-        const __m256i b   = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, qo));
+        const __m256i we  = IPMode ? qe : _mm256_sub_epi8(lo, qe);
+        const __m256i wo  = IPMode ? qo : _mm256_sub_epi8(hi, qo);
+        const __m256i a   = _mm256_maddubs_epi16(lo, we);
+        const __m256i b   = _mm256_maddubs_epi16(hi, wo);
         S += hsum_i32(_mm256_madd_epi16(_mm256_add_epi16(a, b), ones));
         o += 32;
     }
@@ -277,8 +335,10 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const __m128i lo = _mm_and_si128(v, m), hi = _mm_and_si128(_mm_srli_epi16(v, 4), m);
         const __m128i qe = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm + 2 * o));
         const __m128i qo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm + 2 * o + 16));
-        const __m128i a  = _mm_maddubs_epi16(lo, _mm_sub_epi8(lo, qe));
-        const __m128i b  = _mm_maddubs_epi16(hi, _mm_sub_epi8(hi, qo));
+        const __m128i we = IPMode ? qe : _mm_sub_epi8(lo, qe);
+        const __m128i wo = IPMode ? qo : _mm_sub_epi8(hi, qo);
+        const __m128i a  = _mm_maddubs_epi16(lo, we);
+        const __m128i b  = _mm_maddubs_epi16(hi, wo);
         const __m128i p  = _mm_madd_epi16(_mm_add_epi16(a, b), _mm_set1_epi16(1));
         S += hsum_i32(_mm256_zextsi128_si256(p));
     }
@@ -293,8 +353,10 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
         const __m256i qe = _mm256_loadu_si256((const __m256i*)(qperm + 2 * o));
         const __m256i qo = _mm256_loadu_si256((const __m256i*)(qperm + 2 * o + 32));
-        const __m256i a  = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, qe));
-        const __m256i b  = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, qo));
+        const __m256i we = IPMode ? qe : _mm256_sub_epi8(lo, qe);
+        const __m256i wo = IPMode ? qo : _mm256_sub_epi8(hi, qo);
+        const __m256i a  = _mm256_maddubs_epi16(lo, we);
+        const __m256i b  = _mm256_maddubs_epi16(hi, wo);
         const __m256i p  = _mm256_madd_epi16(_mm256_add_epi16(a, b), ones);
         if ((o & 32) == 0) acc0 = _mm256_add_epi32(acc0, p); else acc1 = _mm256_add_epi32(acc1, p);
     }
@@ -304,8 +366,10 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const __m128i lo = _mm_and_si128(v, m), hi = _mm_and_si128(_mm_srli_epi16(v, 4), m);
         const __m128i qe = _mm_loadu_si128((const __m128i*)(qperm + 2 * o));
         const __m128i qo = _mm_loadu_si128((const __m128i*)(qperm + 2 * o + 16));
-        const __m128i a  = _mm_maddubs_epi16(lo, _mm_sub_epi8(lo, qe));
-        const __m128i b  = _mm_maddubs_epi16(hi, _mm_sub_epi8(hi, qo));
+        const __m128i we = IPMode ? qe : _mm_sub_epi8(lo, qe);
+        const __m128i wo = IPMode ? qo : _mm_sub_epi8(hi, qo);
+        const __m128i a  = _mm_maddubs_epi16(lo, we);
+        const __m128i b  = _mm_maddubs_epi16(hi, wo);
         const __m128i p  = _mm_madd_epi16(_mm_add_epi16(a, b), _mm_set1_epi16(1));
         acc0 = _mm256_add_epi32(acc0, _mm256_zextsi128_si256(p));
     }
@@ -316,7 +380,11 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
         const int w = (stride - o >= 32) ? 32 : 16;
         for (int i = 0; i < w; ++i) {
             const int c0 = rec[o + i] & 15, c1 = rec[o + i] >> 4;
-            S += c0 * (c0 - (int)qperm[2 * o + i]) + c1 * (c1 - (int)qperm[2 * o + w + i]);
+            if constexpr (IPMode) {
+                S += c0 * (int)qperm[2 * o + i] + c1 * (int)qperm[2 * o + w + i];
+            } else {
+                S += c0 * (c0 - (int)qperm[2 * o + i]) + c1 * (c1 - (int)qperm[2 * o + w + i]);
+            }
         }
         o += w;
     }
@@ -324,15 +392,25 @@ inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
 #endif
 }
 
-// 4-way interleaved S = sum c (c - qq): loads qperm once per chunk across 4 records
-// (amortizes query bandwidth and hides maddubs+madd latency). Specializes stride==64 (D<=128).
-inline void S4x_kernel(const uint8_t* __restrict__ r0,
-                       const uint8_t* __restrict__ r1,
-                       const uint8_t* __restrict__ r2,
-                       const uint8_t* __restrict__ r3,
-                       const int8_t* __restrict__ qperm,
-                       int stride,
-                       int32_t out[4]) {
+// S = sum c (c - qq) for one record. stride = 16B multiple, qperm from permute_query (2*stride bytes).
+inline int32_t S_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
+    return S_kernel_impl<false>(rec, qperm, stride);
+}
+
+// Angular IP: S = sum c * (-qq) for one record.
+inline int32_t S_ip_kernel(const uint8_t* rec, const int8_t* qperm, int stride) {
+    return S_kernel_impl<true>(rec, qperm, stride);
+}
+
+// 4-way interleaved kernel shared by L2 (IPMode=false) and Angular IP (IPMode=true).
+template <bool IPMode>
+inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
+                            const uint8_t* __restrict__ r1,
+                            const uint8_t* __restrict__ r2,
+                            const uint8_t* __restrict__ r3,
+                            const int8_t* __restrict__ qperm,
+                            int stride,
+                            int32_t out[4]) {
 #if defined(__AVX512BW__)
     const __m512i m0F5 = _mm512_set1_epi8(0x0F);
 #if !defined(__AVX512VNNI__)
@@ -347,12 +425,14 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(r3)), 3);
         const __m512i lo = _mm512_and_si512(v, m0F5);
         const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
+        const __m512i we = IPMode ? qe : _mm512_sub_epi8(lo, qe);
+        const __m512i wo = IPMode ? qo : _mm512_sub_epi8(hi, qo);
 #if defined(__AVX512VNNI__)
-        __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_sub_epi8(lo, qe));
-        p = _mm512_dpbusd_epi32(p, hi, _mm512_sub_epi8(hi, qo));
+        __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, we);
+        p = _mm512_dpbusd_epi32(p, hi, wo);
 #else
-        const __m512i a = _mm512_maddubs_epi16(lo, _mm512_sub_epi8(lo, qe));
-        const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, qo));
+        const __m512i a = _mm512_maddubs_epi16(lo, we);
+        const __m512i b = _mm512_maddubs_epi16(hi, wo);
         const __m512i p = _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
 #endif
         const __m256i p_lo = _mm512_castsi512_si256(p);
@@ -367,12 +447,14 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         const __m512i v  = _mm512_loadu_si512(reinterpret_cast<const void*>(rp));
         const __m512i lo = _mm512_and_si512(v, m0F5);
         const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
+        const __m512i we = IPMode ? qe : _mm512_sub_epi8(lo, qe);
+        const __m512i wo = IPMode ? qo : _mm512_sub_epi8(hi, qo);
 #if defined(__AVX512VNNI__)
-        acc = _mm512_dpbusd_epi32(acc, lo, _mm512_sub_epi8(lo, qe));
-        return _mm512_dpbusd_epi32(acc, hi, _mm512_sub_epi8(hi, qo));
+        acc = _mm512_dpbusd_epi32(acc, lo, we);
+        return _mm512_dpbusd_epi32(acc, hi, wo);
 #else
-        const __m512i a = _mm512_maddubs_epi16(lo, _mm512_sub_epi8(lo, qe));
-        const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, qo));
+        const __m512i a = _mm512_maddubs_epi16(lo, we);
+        const __m512i b = _mm512_maddubs_epi16(hi, wo);
         return _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5));
 #endif
     };
@@ -396,12 +478,14 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         auto eval_pair32 = [&](__m512i v) __attribute__((always_inline)) -> __m512i {
             const __m512i lo = _mm512_and_si512(v, m0F5);
             const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
+            const __m512i we = IPMode ? qe : _mm512_sub_epi8(lo, qe);
+            const __m512i wo = IPMode ? qo : _mm512_sub_epi8(hi, qo);
 #if defined(__AVX512VNNI__)
-            __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_sub_epi8(lo, qe));
-            return _mm512_dpbusd_epi32(p, hi, _mm512_sub_epi8(hi, qo));
+            __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, we);
+            return _mm512_dpbusd_epi32(p, hi, wo);
 #else
-            const __m512i a = _mm512_maddubs_epi16(lo, _mm512_sub_epi8(lo, qe));
-            const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, qo));
+            const __m512i a = _mm512_maddubs_epi16(lo, we);
+            const __m512i b = _mm512_maddubs_epi16(hi, wo);
             return _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
 #endif
         };
@@ -446,8 +530,10 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
             const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp));
             const __m256i lo = _mm256_and_si256(v, m0F);
             const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
-            const __m256i a  = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, qe));
-            const __m256i b  = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, qo));
+            const __m256i we = IPMode ? qe : _mm256_sub_epi8(lo, qe);
+            const __m256i wo = IPMode ? qo : _mm256_sub_epi8(hi, qo);
+            const __m256i a  = _mm256_maddubs_epi16(lo, we);
+            const __m256i b  = _mm256_maddubs_epi16(hi, wo);
             return _mm256_madd_epi16(_mm256_add_epi16(a, b), ones);
         };
         t0 = eval32t(r0 + o); t1 = eval32t(r1 + o);
@@ -461,8 +547,10 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         auto eval16t = [&](const uint8_t* rp) __attribute__((always_inline)) -> __m256i {
             const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rp));
             const __m128i lo = _mm_and_si128(v, m), hi = _mm_and_si128(_mm_srli_epi16(v, 4), m);
-            const __m128i a  = _mm_maddubs_epi16(lo, _mm_sub_epi8(lo, qe));
-            const __m128i b  = _mm_maddubs_epi16(hi, _mm_sub_epi8(hi, qo));
+            const __m128i we = IPMode ? qe : _mm_sub_epi8(lo, qe);
+            const __m128i wo = IPMode ? qo : _mm_sub_epi8(hi, qo);
+            const __m128i a  = _mm_maddubs_epi16(lo, we);
+            const __m128i b  = _mm_maddubs_epi16(hi, wo);
             return _mm256_zextsi128_si256(_mm_madd_epi16(_mm_add_epi16(a, b), o16));
         };
         t0 = _mm256_add_epi32(t0, eval16t(r0 + o));
@@ -481,8 +569,10 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         const __m256i v  = _mm256_loadu_si256((const __m256i*)rp);
         const __m256i lo = _mm256_and_si256(v, m0F);
         const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
-        const __m256i a  = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, qe));
-        const __m256i b  = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, qo));
+        const __m256i we = IPMode ? qe : _mm256_sub_epi8(lo, qe);
+        const __m256i wo = IPMode ? qo : _mm256_sub_epi8(hi, qo);
+        const __m256i a  = _mm256_maddubs_epi16(lo, we);
+        const __m256i b  = _mm256_maddubs_epi16(hi, wo);
         return _mm256_madd_epi16(_mm256_add_epi16(a, b), ones);
     };
     if (stride == 16) {
@@ -497,8 +587,10 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         auto eval_pair = [&](__m256i v) __attribute__((always_inline)) -> __m256i {
             const __m256i lo = _mm256_and_si256(v, m0F);
             const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
-            const __m256i a  = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, qe));
-            const __m256i b  = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, qo));
+            const __m256i we = IPMode ? qe : _mm256_sub_epi8(lo, qe);
+            const __m256i wo = IPMode ? qo : _mm256_sub_epi8(hi, qo);
+            const __m256i a  = _mm256_maddubs_epi16(lo, we);
+            const __m256i b  = _mm256_maddubs_epi16(hi, wo);
             return _mm256_madd_epi16(_mm256_add_epi16(a, b), ones);
         };
         auto hsum128 = [](__m128i s) __attribute__((always_inline)) -> int32_t {
@@ -559,8 +651,10 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
         auto eval16 = [&](const uint8_t* rp) __attribute__((always_inline)) -> __m256i {
             const __m128i v  = _mm_loadu_si128((const __m128i*)rp);
             const __m128i lo = _mm_and_si128(v, m), hi = _mm_and_si128(_mm_srli_epi16(v, 4), m);
-            const __m128i a  = _mm_maddubs_epi16(lo, _mm_sub_epi8(lo, qe));
-            const __m128i b  = _mm_maddubs_epi16(hi, _mm_sub_epi8(hi, qo));
+            const __m128i we = IPMode ? qe : _mm_sub_epi8(lo, qe);
+            const __m128i wo = IPMode ? qo : _mm_sub_epi8(hi, qo);
+            const __m128i a  = _mm_maddubs_epi16(lo, we);
+            const __m128i b  = _mm_maddubs_epi16(hi, wo);
             return _mm256_zextsi128_si256(_mm_madd_epi16(_mm_add_epi16(a, b), o16));
         };
         a0 = _mm256_add_epi32(a0, eval16(r0 + o));
@@ -571,11 +665,34 @@ inline void S4x_kernel(const uint8_t* __restrict__ r0,
     out[0] = hsum_i32(a0); out[1] = hsum_i32(a1);
     out[2] = hsum_i32(a2); out[3] = hsum_i32(a3);
 #else
-    out[0] = S_kernel(r0, qperm, stride);
-    out[1] = S_kernel(r1, qperm, stride);
-    out[2] = S_kernel(r2, qperm, stride);
-    out[3] = S_kernel(r3, qperm, stride);
+    out[0] = S_kernel_impl<IPMode>(r0, qperm, stride);
+    out[1] = S_kernel_impl<IPMode>(r1, qperm, stride);
+    out[2] = S_kernel_impl<IPMode>(r2, qperm, stride);
+    out[3] = S_kernel_impl<IPMode>(r3, qperm, stride);
 #endif
+}
+
+// 4-way interleaved S = sum c (c - qq): loads qperm once per chunk across 4 records
+// (amortizes query bandwidth and hides maddubs+madd latency). Specializes stride==16, 32, 64.
+inline void S4x_kernel(const uint8_t* __restrict__ r0,
+                       const uint8_t* __restrict__ r1,
+                       const uint8_t* __restrict__ r2,
+                       const uint8_t* __restrict__ r3,
+                       const int8_t* __restrict__ qperm,
+                       int stride,
+                       int32_t out[4]) {
+    S4x_kernel_impl<false>(r0, r1, r2, r3, qperm, stride, out);
+}
+
+// 4-way interleaved Angular IP: S = sum c * (-qq).
+inline void S4x_ip_kernel(const uint8_t* __restrict__ r0,
+                          const uint8_t* __restrict__ r1,
+                          const uint8_t* __restrict__ r2,
+                          const uint8_t* __restrict__ r3,
+                          const int8_t* __restrict__ qperm,
+                          int stride,
+                          int32_t out[4]) {
+    S4x_kernel_impl<true>(r0, r1, r2, r3, qperm, stride, out);
 }
 
 }  // namespace ArcFlare::sq4u

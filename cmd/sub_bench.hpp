@@ -351,18 +351,28 @@ inline int run_bench(int argc, char** argv) {
     const bool use_batch = (cli_batch > 0) || (cli_batch < 0 && n_threads > 1 && contend == 0);
     double elapsed_s = 0.0;
     if (use_batch) {
+        std::vector<float> flat_queries(static_cast<size_t>(nq) * D);
+        for (int qi = 0; qi < nq; ++qi)
+            std::memcpy(flat_queries.data() + static_cast<size_t>(qi) * D,
+                        queries[qi].data(), static_cast<size_t>(D) * sizeof(float));
+        std::vector<uint32_t> flat_ids(static_cast<size_t>(nq) * k);
+        std::vector<float>    flat_dists(static_cast<size_t>(nq) * k);
         const int nwarm = std::min(512, nq);
-        std::vector<std::vector<float>> warm_qs(queries.begin(), queries.begin() + nwarm);
-        (void)idx.searchBatch(warm_qs, params, n_threads);
+        std::vector<uint32_t> warm_ids(static_cast<size_t>(nwarm) * k);
+        std::vector<float>    warm_dists(static_cast<size_t>(nwarm) * k);
+        idx.searchBatchFlat(flat_queries.data(), nwarm, D, params, n_threads, warm_ids.data(), warm_dists.data());
         const double t_start = now_us();
-        auto bres = idx.searchBatch(queries, params, n_threads);
+        idx.searchBatchFlat(flat_queries.data(), nq, D, params, n_threads, flat_ids.data(), flat_dists.data());
         elapsed_s = (now_us() - t_start) / 1e6;
         const double avg_us = (elapsed_s * 1e6) / std::max(1, nq);
         for (int qi = 0; qi < nq; ++qi) {
             latencies[qi] = avg_us;
-            results[qi].resize(bres[qi].size());
-            for (int i = 0; i < (int)bres[qi].size(); ++i)
-                results[qi][i] = (int)bres[qi][i].id;
+            results[qi].reserve(k);
+            for (int i = 0; i < k; ++i) {
+                const uint32_t id = flat_ids[static_cast<size_t>(qi) * k + i];
+                if (id == UINT32_MAX) break;
+                results[qi].push_back(static_cast<int>(id));
+            }
         }
     } else {
         const double t_start = now_us();

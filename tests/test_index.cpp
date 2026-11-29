@@ -470,6 +470,61 @@ void testLegacyRoutingPQMZeroInsert() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 6: searchBatchFlat matches searchBatch across beam and scan modes.
+// ---------------------------------------------------------------------------
+void testSearchBatchFlat() {
+    std::cout << "testSearchBatchFlat ... " << std::flush;
+
+    const int D = 256, N = 600, NQ = 24, K = 10;
+    auto dataset = randomGaussianVectors(N, D, 6060);
+    auto queries = randomGaussianVectors(NQ, D, 6161);
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension      = D;
+    prop.n_entry_points = 8;
+    prop.max_edges      = 32;
+    prop.k_clusters     = 16;
+    prop.metric         = ArcFlare::MetricType::L2;
+    auto aq = buildMultiTierIndex(dataset, D, prop);
+
+    auto check_mode = [&](const ArcFlare::SearchParameters& sp, const char* tag) {
+        auto expected = aq.searchBatch(queries, sp, 4);
+        std::vector<float> flat_q(static_cast<size_t>(NQ) * D);
+        for (int qi = 0; qi < NQ; ++qi)
+            std::memcpy(flat_q.data() + static_cast<size_t>(qi) * D, queries[qi].data(), D * sizeof(float));
+        std::vector<uint32_t> flat_ids(static_cast<size_t>(NQ) * K);
+        std::vector<float> flat_dists(static_cast<size_t>(NQ) * K);
+        aq.searchBatchFlat(flat_q.data(), NQ, D, sp, 4, flat_ids.data(), flat_dists.data());
+        for (int qi = 0; qi < NQ; ++qi) {
+            const auto& exp_q = expected[qi];
+            EXPECT_GE(static_cast<int>(exp_q.size()), 1);
+            for (size_t i = 0; i < exp_q.size(); ++i) {
+                if (flat_ids[qi * K + i] != exp_q[i].id ||
+                    std::fabs(flat_dists[qi * K + i] - exp_q[i].distance) > 1e-4f) {
+                    std::cerr << "\n  [" << tag << "] q=" << qi << " i=" << i
+                              << " got=(" << flat_ids[qi * K + i] << "," << flat_dists[qi * K + i] << ")"
+                              << " exp=(" << exp_q[i].id << "," << exp_q[i].distance << ")\n";
+                    ++g_failures;
+                    return;
+                }
+            }
+        }
+    };
+
+    ArcFlare::SearchParameters beam_sp;
+    beam_sp.k = K; beam_sp.ef = 64; beam_sp.beam_mode = ArcFlare::BeamMode::SQ8;
+    check_mode(beam_sp, "beam");
+
+    if (aq.hasRoutingPQ()) {
+        ArcFlare::SearchParameters scan_sp;
+        scan_sp.k = K; scan_sp.n_probe = 8; scan_sp.scan_reorder = 40;
+        check_mode(scan_sp, "scan");
+    }
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 int main() {
@@ -480,6 +535,7 @@ int main() {
         testMultiTierInsert();
         testRebuildCompaction();
         testLegacyRoutingPQMZeroInsert();
+        testSearchBatchFlat();
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         ++g_failures;

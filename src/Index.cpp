@@ -68,6 +68,7 @@ namespace {
 thread_local uint64_t g_exact_n = 0;   // vectors scored by exact fp16 kernels on this thread
 template <class... A> inline float cnt_l2_fp16(A... a)        { ++g_exact_n;     return l2_sq_f32_fp16(a...); }
 template <class... A> inline float cnt_l2_fp16_thresh(A... a) { ++g_exact_n;     return l2_sq_f32_fp16_thresh(a...); }
+template <class... A> inline float cnt_l2_fp16_prog(A... a)   { ++g_exact_n;     return l2_sq_f32_fp16_prog(a...); }
 template <class... A> inline float cnt_ip_fp16(A... a)        { ++g_exact_n;     return ip_f32_fp16(a...); }
 template <class... A> inline void  cnt_ip_fp16_4x(A... a)     { g_exact_n += 4;  ip_f32_fp16_4x(a...); }
 template <class... A> inline void  cnt_ip_fp16_8x(A... a)     { g_exact_n += 8;  ip_f32_fp16_8x(a...); }
@@ -76,6 +77,7 @@ template <class... A> inline void  cnt_l2_fp16_8x(A... a)     { g_exact_n += 8; 
 }  // namespace
 #define l2_sq_f32_fp16        cnt_l2_fp16
 #define l2_sq_f32_fp16_thresh cnt_l2_fp16_thresh
+#define l2_sq_f32_fp16_prog   cnt_l2_fp16_prog
 #define ip_f32_fp16           cnt_ip_fp16
 #define ip_f32_fp16_4x        cnt_ip_fp16_4x
 #define ip_f32_fp16_8x        cnt_ip_fp16_8x
@@ -451,6 +453,113 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
     return out;
 }
 
+void ArcFlareIndex::searchBatchFlat(
+    const float* queries, int nq, int dim,
+    const SearchParameters& params, int n_threads,
+    uint32_t* out_ids, float* out_dists) const
+{
+    if (nq <= 0 || params.k <= 0) return;
+    if (!has_multi_tier_)
+        throw std::runtime_error("searchBatchFlat: call buildIndex() first");
+    if (dim < prop_.dimension)
+        throw std::invalid_argument("searchBatchFlat: query dimension mismatch");
+
+    const int nt = (n_threads > 0) ? n_threads
+                 : (prop_.n_search_threads > 0) ? prop_.n_search_threads
+                 : omp_get_max_threads();
+    const int k_out = params.k;
+
+    const bool has_rpq_codes = has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
+    const bool scan_mode = params.scan_reorder > 0 && has_rpq_codes && !raw_flat_.empty();
+    if (scan_mode && searchConfig().scan_batch != 0) {
+        std::vector<std::vector<float>> vqs(static_cast<size_t>(nq));
+        for (int qi = 0; qi < nq; ++qi)
+            vqs[static_cast<size_t>(qi)].assign(queries + static_cast<size_t>(qi) * dim,
+                                                queries + static_cast<size_t>(qi + 1) * dim);
+        auto bres = searchBatch(vqs, params, nt);
+        for (int qi = 0; qi < nq; ++qi) {
+            const auto& r = bres[static_cast<size_t>(qi)];
+            uint32_t* dst_i = out_ids   + static_cast<size_t>(qi) * k_out;
+            float*    dst_d = out_dists + static_cast<size_t>(qi) * k_out;
+            const int got = std::min(k_out, static_cast<int>(r.size()));
+            for (int i = 0; i < got; ++i) {
+                dst_i[i] = r[i].id;
+                dst_d[i] = r[i].distance;
+            }
+            for (int i = got; i < k_out; ++i) {
+                dst_i[i] = UINT32_MAX;
+                dst_d[i] = std::numeric_limits<float>::max();
+            }
+        }
+        return;
+    }
+
+    std::shared_lock<std::shared_mutex> batch_lock;
+    if (graph_) batch_lock = std::shared_lock<std::shared_mutex>(graph_->mutex());
+    if (params.sq4u && params.hnsw_seed && hasSQ4U())
+        ensureSq4uNbrBlocks();
+    const bool can_preproj_sq4u = params.sq4u && params.hnsw_seed &&
+                                  (params.beam_mode == BeamMode::SQ4) && hasSQ4U() &&
+                                  has_sq4u_proj_ && sq4u_dim_ > 0 && !is_angular_ &&
+                                  params.finger_gate_factor < 0.f && params.beam_rpq_filter_k == 0 &&
+                                  (d_eff_ >= 128 && hasRoutingPQ());
+    if (can_preproj_sq4u)
+        ensureSq4uProjI8();
+    if (!is_angular_ && !is_inner_product_ && prop_.dimension >= 256 && !raw_flat_.empty() &&
+        !params.implicit_rerank)
+        ensureRawVarSorted();
+
+    constexpr int kProjTile = 16;
+    const int n_tiles = (nq + kProjTile - 1) / kProjTile;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt)
+    {
+        SearchContext ctx;
+        std::vector<float> preproj_tile;
+        if (can_preproj_sq4u)
+            preproj_tile.resize(static_cast<size_t>(kProjTile) * sq4u_dim_);
+        #pragma omp for schedule(dynamic, 1)
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            const int q0 = ti * kProjTile;
+            const int b  = std::min(kProjTile, nq - q0);
+            if (can_preproj_sq4u)
+                sq4uProjectQueryBatch(queries + static_cast<size_t>(q0) * dim, b, dim, preproj_tile.data());
+            for (int bi = 0; bi < b; ++bi) {
+                const int qi = q0 + bi;
+                const float* pre = can_preproj_sq4u
+                    ? (preproj_tile.data() + static_cast<size_t>(bi) * sq4u_dim_)
+                    : nullptr;
+                searchImplFlat(queries + static_cast<size_t>(qi) * dim, dim, params, ctx, false,
+                               out_ids + static_cast<size_t>(qi) * k_out,
+                               out_dists + static_cast<size_t>(qi) * k_out,
+                               pre);
+            }
+        }
+    }
+#else
+    SearchContext ctx;
+    std::vector<float> preproj_tile;
+    if (can_preproj_sq4u)
+        preproj_tile.resize(static_cast<size_t>(kProjTile) * sq4u_dim_);
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int q0 = ti * kProjTile;
+        const int b  = std::min(kProjTile, nq - q0);
+        if (can_preproj_sq4u)
+            sq4uProjectQueryBatch(queries + static_cast<size_t>(q0) * dim, b, dim, preproj_tile.data());
+        for (int bi = 0; bi < b; ++bi) {
+            const int qi = q0 + bi;
+            const float* pre = can_preproj_sq4u
+                ? (preproj_tile.data() + static_cast<size_t>(bi) * sq4u_dim_)
+                : nullptr;
+            searchImplFlat(queries + static_cast<size_t>(qi) * dim, dim, params, ctx, false,
+                           out_ids + static_cast<size_t>(qi) * k_out,
+                           out_dists + static_cast<size_t>(qi) * k_out,
+                           pre);
+        }
+    }
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // insert
 //
@@ -499,6 +608,7 @@ uint32_t ArcFlareIndex::insert(const std::vector<float>& vec) {
                                    raw_flat_.size() + raw_flat_.size() / 2));
     for (int j = 0; j < D; ++j)
         raw_flat_.push_back(float_to_fp16(vec[j]));
+    resetRawVarSorted();
     if (prop_.metric == ArcFlare::MetricType::Angular ||
         prop_.metric == ArcFlare::MetricType::Cosine) {
         uint16_t* h = raw_flat_.data() + static_cast<size_t>(new_id) * D;
@@ -723,6 +833,7 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
             sq4u_nbr_once_ = std::make_unique<std::once_flag>();
             sq4u_nbr_blocks_.clear();
         }
+        resetRawVarSorted();
         entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
     }
 }
@@ -1450,18 +1561,18 @@ float ArcFlareIndex::buildGlobalLUT16FromPrepared(const float* q_norm_padded,
     return q_norm_sq;
 }
 
-float ArcFlareIndex::buildGlobalLUT16(const std::vector<float>& query,
-                                   RoutingPQLUT& lut,
-                                   SearchContext& ctx,
-                                   float* ip_out, bool dist_lut) const {
+float ArcFlareIndex::buildGlobalLUT16(const float* query, int qdim,
+                                      RoutingPQLUT& lut,
+                                      SearchContext& ctx,
+                                      float* ip_out, bool dist_lut) const {
     const int D      = (d_eff_ > 0) ? d_eff_ : prop_.dimension;
-    const int D_orig = (int)query.size();
+    const int D_orig = qdim;
     const size_t pad_dim = std::max<size_t>(static_cast<size_t>(D),
                                             static_cast<size_t>(routingPQM()) * routingPQDSub());
 
-    const float* q_src = query.data();
+    const float* q_src = query;
     if (is_angular_) {
-        ctx.q_norm_lut.assign(query.begin(), query.begin() + std::min(D_orig, D));
+        ctx.q_norm_lut.assign(query, query + std::min(D_orig, D));
         float n2 = 0.f;
         for (float x : ctx.q_norm_lut) n2 += x * x;
         if (n2 > 1e-12f) { float inv = 1.f/std::sqrt(n2); for (float& x : ctx.q_norm_lut) x *= inv; }
@@ -1989,6 +2100,14 @@ std::vector<SearchResult> ArcFlareIndex::search(const std::vector<float>& query,
 std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& query,
         const SearchParameters& params, SearchContext& ctx, bool acquire_graph_lock) const
 {
+    searchImplFlat(query.data(), static_cast<int>(query.size()), params, ctx, acquire_graph_lock, nullptr, nullptr);
+    return std::vector<SearchResult>(ctx.final_results);
+}
+
+void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
+        const SearchParameters& params, SearchContext& ctx, bool acquire_graph_lock,
+        uint32_t* flat_ids, float* flat_dists, const float* preproj_sq4u) const
+{
     int   k             = params.k;
     float gamma_enq     = params.gamma_enq;
     float gamma_term    = params.gamma_term;
@@ -1996,16 +2115,31 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
     int   max_visits    = params.max_visits;
     const uint64_t exact_n0 = g_exact_n;
     ctx.stats = {};
+    ctx.final_results.clear();
 
     if (!has_multi_tier_)
         throw std::runtime_error("search: call buildIndex() first");
-    if (static_cast<int>(query.size()) < prop_.dimension)
+    if (qdim < prop_.dimension)
         throw std::invalid_argument("search: query dimension mismatch");
 
     // WS-A / A3: partition-scan search mode (ScanTier.cpp). Bypasses the graph beam
     // entirely — centroid route → gpq4 LUT16 dist-mode scan → dynamic-ε top-N → fp16 rerank.
-    if (params.scan_reorder > 0 && has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty() && !raw_flat_.empty())
-        return searchScanTier(query, params, ctx);
+    if (params.scan_reorder > 0 && has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty() && !raw_flat_.empty()) {
+        std::vector<float> tmpq(query, query + qdim);
+        ctx.final_results = searchScanTier(tmpq, params, ctx);
+        if (flat_ids && flat_dists) {
+            const int got = std::min(k, static_cast<int>(ctx.final_results.size()));
+            for (int i = 0; i < got; ++i) {
+                flat_ids[i]   = ctx.final_results[i].id;
+                flat_dists[i] = ctx.final_results[i].distance;
+            }
+            for (int i = got; i < k; ++i) {
+                flat_ids[i]   = UINT32_MAX;
+                flat_dists[i] = std::numeric_limits<float>::max();
+            }
+        }
+        return;
+    }
 
     AF_T0();
 
@@ -2023,7 +2157,7 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
     const int D     = (d_eff_ > 0) ? d_eff_ : prop_.dimension;
     const int Draw  = prop_.dimension;  // raw_flat_ stride: always original dim, not d_eff_
     const int M_PQ  = (m_pq_ > 0) ? m_pq_ : 16;
-    const int D_orig = (int)query.size();
+    const int D_orig = qdim;
 
     // use_batch_e governs seeding-phase LUT build — always true when RoutingPQ present
     // so that coarse_dist can use routingPQDist even when d_eff < 128.
@@ -2066,9 +2200,9 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
 
     // --- Phase 1: Query setup ---
     // Angular: L2-normalize so inner products equal cosines.
-    const float* q_src = query.data();
+    const float* q_src = query;
     if (is_angular_) {
-        ctx.q_normalized.assign(query.begin(), query.begin() + std::min(D_orig, D));
+        ctx.q_normalized.assign(query, query + std::min(D_orig, D));
         float norm2 = 0.f;
         for (float x : ctx.q_normalized) norm2 += x * x;
         if (norm2 > 1e-12f) {
@@ -2205,6 +2339,11 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
     // records) cannot change between this decision and its use below.
     const bool sq4u_active = params.sq4u && hnsw_seed_active && !use_fp16_beam && hasSQ4U() &&
                              params.finger_gate_factor < 0.f && params.beam_rpq_filter_k == 0;
+    static const int env_sq4u_ip = []() -> int {
+        const char* s = std::getenv("AF_SQ4U_IP");
+        return s ? std::atoi(s) : 0;
+    }();
+    const bool sq4u_ip_active = sq4u_active && is_angular_ && (env_sq4u_ip != 0);
     const bool sq4u_proj_active = sq4u_active && has_sq4u_proj_ && sq4u_dim_ > 0 &&
                                   sq4u_proj_mat_.size() == static_cast<size_t>(sq4u_dim_) * Draw;
     if (may_skip_qrot_sq4u && !sq4u_proj_active && !skip_fp16_rpq) {
@@ -2389,7 +2528,7 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
     if (need_routing_lut && !skip_fp16_rpq && !sq4u_active) {
         ctx.batch_ip.resize((size_t)routingPQM() * ROUTING_PQ_K);
         AF_MARK();
-        q_ns_batch = buildGlobalLUT16(query, ctx.batch_lut, ctx, ctx.batch_ip.data(), use_dist_lut);
+        q_ns_batch = buildGlobalLUT16(query, qdim, ctx.batch_lut, ctx, ctx.batch_ip.data(), use_dist_lut);
         AF_SUB(lut);
     }
     // --- Phase 6: SQ8 query encoding ---
@@ -2450,18 +2589,30 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
     // SQ4U query: half-step integer query in [even|odd]-per-chunk order, plus sum qq^2. The natural-order copy lives
     // in the tail of the same buffer (no per-query allocation).
     int32_t q_sq4u_qq2 = 0;
+    float   q_sq4u_ip_bias = 0.f;
+    float   q_sq4u_ip_scale = 0.f;
     if (sq4u_active) {
         const int udim = sq4u_proj_active ? sq4u_dim_ : D;
         const float* q_u = ctx.q_rot.data();
         if (sq4u_proj_active) {
-            ctx.q_sq4u_proj.resize(static_cast<size_t>(udim));
-            sq4uProjectQuery(q_ptr, ctx.q_sq4u_proj.data());
-            q_u = ctx.q_sq4u_proj.data();
+            if (preproj_sq4u != nullptr) {
+                q_u = preproj_sq4u;
+            } else {
+                ctx.q_sq4u_proj.resize(static_cast<size_t>(udim));
+                sq4uProjectQuery(q_ptr, ctx.q_sq4u_proj.data());
+                q_u = ctx.q_sq4u_proj.data();
+            }
         }
         ctx.q_sq4u.resize(static_cast<size_t>(2) * sq4u_stride_ + static_cast<size_t>(udim));
-        sq4u::prepare_query(q_u, udim, sq4u_lo_.data(), sq4u_step_, sq4u_stride_,
-                            ctx.q_sq4u.data() + static_cast<size_t>(2) * sq4u_stride_,
-                            ctx.q_sq4u.data(), &q_sq4u_qq2);
+        if (sq4u_ip_active) {
+            sq4u::prepare_query_ip(q_u, udim, sq4u_lo_.data(), sq4u_step_, sq4u_stride_,
+                                   ctx.q_sq4u.data() + static_cast<size_t>(2) * sq4u_stride_,
+                                   ctx.q_sq4u.data(), &q_sq4u_ip_bias, &q_sq4u_ip_scale);
+        } else {
+            sq4u::prepare_query(q_u, udim, sq4u_lo_.data(), sq4u_step_, sq4u_stride_,
+                                ctx.q_sq4u.data() + static_cast<size_t>(2) * sq4u_stride_,
+                                ctx.q_sq4u.data(), &q_sq4u_qq2);
+        }
     }
     auto batch_dist1 = [&](uint32_t id) -> float {
         if (use_sq8 && !use_fp16_beam) return sq8_dist1(id);
@@ -2533,7 +2684,12 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
         // One quantizer for every distance in the pool: switch descent and fallback together.
         auto seed_d1 = [&](uint32_t id) -> float {
             if (use_fp16_beam) return fp16_d1(id);
-            if (sq4u_active)   { ++n_sq4u; return sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2); }
+            if (sq4u_active)   {
+                ++n_sq4u;
+                return sq4u_ip_active
+                    ? sq4uDist1Ip(id, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale)
+                    : sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2);
+            }
             if (use_rpq_beam)  return batch_dist1(id);
             return sq4_dist1(id);
         };
@@ -2567,9 +2723,16 @@ std::vector<SearchResult> ArcFlareIndex::searchImpl(const std::vector<float>& qu
                     for (int cl = 0; cl < sq4u_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
                 }
             };
-            auto sq4u_d1 = [&](uint32_t id) { return sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2); };
+            auto sq4u_d1 = [&](uint32_t id) {
+                return sq4u_ip_active
+                    ? sq4uDist1Ip(id, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale)
+                    : sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2);
+            };
             auto sq4u_dN = [&](const uint32_t* ids, int cnt, float* out) {
-                sq4uDistN(ids, cnt, ctx.q_sq4u.data(), q_sq4u_qq2, out);
+                if (sq4u_ip_active)
+                    sq4uDistNIp(ids, cnt, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale, out);
+                else
+                    sq4uDistN(ids, cnt, ctx.q_sq4u.data(), q_sq4u_qq2, out);
             };
             r = hnsw_upper_.descendBatch(sq4u_d1, sq4u_dN, pf_sq4u, alive);
         }
@@ -3533,7 +3696,8 @@ seeds_done:
         while (lp.has_next()) {
             float dx = lp.data_[lp.cur_].dist;
             if (term_eps >= 0.0f && lp.size_ >= k_out &&
-                pool_eps_stop(dx, term_coeff_cur, lp.data_[k_out - 1].dist, use_rpq_beam || is_inner_product_))
+                pool_eps_stop(dx, term_coeff_cur, lp.data_[k_out - 1].dist,
+                              use_rpq_beam || is_inner_product_ || sq4u_ip_active))
                 break;
             uint32_t frontier_id = BeamPool::rawid(lp.data_[lp.cur_].id);
             float dxf = 0.f;
@@ -4194,9 +4358,17 @@ seeds_done:
                     const bool s32_fast = (sq4u_stride_ == 32);
                     const bool sfast    = s16_fast || s32_fast;
                     const int flush_thr = sfast ? 8 : 32;
-                    const float   s16_h    = sq4u_step_ * 0.5f;
-                    const __m128  s16_vh2  = _mm_set1_ps(s16_h * s16_h);
-                    const __m128i s16_vqq2 = _mm_set1_epi32(q_sq4u_qq2);
+                    const float   s16_h      = sq4u_step_ * 0.5f;
+                    const __m128  s16_vh2    = _mm_set1_ps(s16_h * s16_h);
+                    const __m128i s16_vqq2   = _mm_set1_epi32(q_sq4u_qq2);
+                    const __m128  s16_vbias  = _mm_set1_ps(q_sq4u_ip_bias);
+                    const __m128  s16_vscale = _mm_set1_ps(q_sq4u_ip_scale);
+                    auto sfast_cvt = [&](__m128i vs) __attribute__((always_inline)) -> __m128 {
+                        if (sq4u_ip_active)
+                            return _mm_add_ps(s16_vbias, _mm_mul_ps(s16_vscale, _mm_cvtepi32_ps(vs)));
+                        const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
+                        return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
+                    };
 #if defined(__AVX512BW__)
                     const __m512i s16_m0F5  = _mm512_set1_epi8(0x0F);
 #if !defined(__AVX512VNNI__)
@@ -4206,53 +4378,43 @@ seeds_done:
                     const __m512i s16_qo5   = s16_fast ? _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq + 16))) : _mm512_setzero_si512();
                     const __m512i s32_qe5   = s32_fast ? _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq)))      : _mm512_setzero_si512();
                     const __m512i s32_qo5   = s32_fast ? _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 32))) : _mm512_setzero_si512();
+                    auto eval_pair_zmm = [&](__m512i v, __m512i qe, __m512i qo) __attribute__((always_inline)) -> __m512i {
+                        const __m512i lo = _mm512_and_si512(v, s16_m0F5);
+                        const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), s16_m0F5);
+                        const __m512i we = sq4u_ip_active ? qe : _mm512_sub_epi8(lo, qe);
+                        const __m512i wo = sq4u_ip_active ? qo : _mm512_sub_epi8(hi, qo);
+#if defined(__AVX512VNNI__)
+                        __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, we);
+                        return _mm512_dpbusd_epi32(p, hi, wo);
+#else
+                        const __m512i a = _mm512_maddubs_epi16(lo, we);
+                        const __m512i b = _mm512_maddubs_epi16(hi, wo);
+                        return _mm512_madd_epi16(_mm512_add_epi16(a, b), s16_ones5);
+#endif
+                    };
                     auto sfast_eval4 = [&](int k) __attribute__((always_inline)) -> __m128 {
                         if (s16_fast) {
                             __m512i v = _mm512_castsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k])));
                             v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k + 1])), 1);
                             v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k + 2])), 2);
                             v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k + 3])), 3);
-                            const __m512i lo = _mm512_and_si512(v, s16_m0F5);
-                            const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), s16_m0F5);
-#if defined(__AVX512VNNI__)
-                            __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_sub_epi8(lo, s16_qe5));
-                            p = _mm512_dpbusd_epi32(p, hi, _mm512_sub_epi8(hi, s16_qo5));
-#else
-                            const __m512i a = _mm512_maddubs_epi16(lo, _mm512_sub_epi8(lo, s16_qe5));
-                            const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, s16_qo5));
-                            const __m512i p = _mm512_madd_epi16(_mm512_add_epi16(a, b), s16_ones5);
-#endif
+                            const __m512i p   = eval_pair_zmm(v, s16_qe5, s16_qo5);
                             const __m256i h1  = _mm256_hadd_epi32(_mm512_castsi512_si256(p), _mm512_extracti64x4_epi64(p, 1));
                             const __m256i h2  = _mm256_hadd_epi32(h1, h1);
                             const __m128i vs  = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
-                            const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
-                            return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
+                            return sfast_cvt(vs);
                         }
-                        // s32_fast: two 32B records per ZMM -> 4 records processed in 2 ZMM passes.
                         __m512i v01 = _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k])));
                         v01 = _mm512_inserti64x4(v01, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k + 1])), 1);
                         __m512i v23 = _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k + 2])));
                         v23 = _mm512_inserti64x4(v23, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k + 3])), 1);
-                        auto eval_p32 = [&](__m512i v) __attribute__((always_inline)) -> __m512i {
-                            const __m512i lo = _mm512_and_si512(v, s16_m0F5);
-                            const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), s16_m0F5);
-#if defined(__AVX512VNNI__)
-                            __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_sub_epi8(lo, s32_qe5));
-                            return _mm512_dpbusd_epi32(p, hi, _mm512_sub_epi8(hi, s32_qo5));
-#else
-                            const __m512i a = _mm512_maddubs_epi16(lo, _mm512_sub_epi8(lo, s32_qe5));
-                            const __m512i b = _mm512_maddubs_epi16(hi, _mm512_sub_epi8(hi, s32_qo5));
-                            return _mm512_madd_epi16(_mm512_add_epi16(a, b), s16_ones5);
-#endif
-                        };
-                        const __m512i p01 = eval_p32(v01);
-                        const __m512i p23 = eval_p32(v23);
+                        const __m512i p01 = eval_pair_zmm(v01, s32_qe5, s32_qo5);
+                        const __m512i p23 = eval_pair_zmm(v23, s32_qe5, s32_qo5);
                         const __m256i h01 = _mm256_hadd_epi32(_mm512_castsi512_si256(p01), _mm512_extracti64x4_epi64(p01, 1));
                         const __m256i h23 = _mm256_hadd_epi32(_mm512_castsi512_si256(p23), _mm512_extracti64x4_epi64(p23, 1));
                         const __m256i h   = _mm256_hadd_epi32(h01, h23);
                         const __m128i vs  = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-                        const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
-                        return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
+                        return sfast_cvt(vs);
                     };
 #else
                     const __m256i s16_m0F  = _mm256_set1_epi8(0x0F);
@@ -4261,6 +4423,15 @@ seeds_done:
                     const __m256i s16_qo   = s16_fast ? _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq + 16))) : _mm256_setzero_si256();
                     const __m256i s32_qe   = s32_fast ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq))      : _mm256_setzero_si256();
                     const __m256i s32_qo   = s32_fast ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 32)) : _mm256_setzero_si256();
+                    auto eval_pair_ymm = [&](__m256i v, __m256i qe, __m256i qo) __attribute__((always_inline)) -> __m256i {
+                        const __m256i lo = _mm256_and_si256(v, s16_m0F);
+                        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), s16_m0F);
+                        const __m256i we = sq4u_ip_active ? qe : _mm256_sub_epi8(lo, qe);
+                        const __m256i wo = sq4u_ip_active ? qo : _mm256_sub_epi8(hi, qo);
+                        const __m256i a  = _mm256_maddubs_epi16(lo, we);
+                        const __m256i b  = _mm256_maddubs_epi16(hi, wo);
+                        return _mm256_madd_epi16(_mm256_add_epi16(a, b), s16_ones);
+                    };
                     auto sfast_eval4 = [&](int k) __attribute__((always_inline)) -> __m128 {
                         if (s16_fast) {
                             const __m256i v01 = _mm256_inserti128_si256(
@@ -4269,35 +4440,22 @@ seeds_done:
                             const __m256i v23 = _mm256_inserti128_si256(
                                 _mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k + 2]))),
                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(u_ptrs[k + 3])), 1);
-                            auto ep = [&](__m256i v) __attribute__((always_inline)) -> __m256i {
-                                const __m256i lo = _mm256_and_si256(v, s16_m0F);
-                                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), s16_m0F);
-                                const __m256i a  = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, s16_qe));
-                                const __m256i b  = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, s16_qo));
-                                return _mm256_madd_epi16(_mm256_add_epi16(a, b), s16_ones);
-                            };
-                            const __m256i p01 = ep(v01);
-                            const __m256i p23 = ep(v23);
+                            const __m256i p01 = eval_pair_ymm(v01, s16_qe, s16_qo);
+                            const __m256i p23 = eval_pair_ymm(v23, s16_qe, s16_qo);
                             const __m256i h1  = _mm256_hadd_epi32(p01, p23);
                             const __m256i h2  = _mm256_hadd_epi32(h1, h1);
                             const __m128i vs  = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
-                            const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
-                            return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
+                            return sfast_cvt(vs);
                         }
-                        auto ep32 = [&](const uint8_t* rp) __attribute__((always_inline)) -> __m256i {
-                            const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rp));
-                            const __m256i lo = _mm256_and_si256(v, s16_m0F);
-                            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), s16_m0F);
-                            const __m256i a  = _mm256_maddubs_epi16(lo, _mm256_sub_epi8(lo, s32_qe));
-                            const __m256i b  = _mm256_maddubs_epi16(hi, _mm256_sub_epi8(hi, s32_qo));
-                            return _mm256_madd_epi16(_mm256_add_epi16(a, b), s16_ones);
-                        };
-                        const __m256i h01 = _mm256_hadd_epi32(ep32(u_ptrs[k]),     ep32(u_ptrs[k + 1]));
-                        const __m256i h23 = _mm256_hadd_epi32(ep32(u_ptrs[k + 2]), ep32(u_ptrs[k + 3]));
+                        const __m256i h01 = _mm256_hadd_epi32(
+                            eval_pair_ymm(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k])),     s32_qe, s32_qo),
+                            eval_pair_ymm(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k + 1])), s32_qe, s32_qo));
+                        const __m256i h23 = _mm256_hadd_epi32(
+                            eval_pair_ymm(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k + 2])), s32_qe, s32_qo),
+                            eval_pair_ymm(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_ptrs[k + 3])), s32_qe, s32_qo));
                         const __m256i h   = _mm256_hadd_epi32(h01, h23);
                         const __m128i vs  = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-                        const __m128i arg = _mm_add_epi32(s16_vqq2, _mm_slli_epi32(vs, 2));
-                        return _mm_mul_ps(s16_vh2, _mm_cvtepi32_ps(arg));
+                        return sfast_cvt(vs);
                     };
 #endif
 #else
@@ -4346,23 +4504,39 @@ seeds_done:
 #endif
 #if defined(__AVX2__)
                         const float h = sq4u_step_ * 0.5f;
-                        const __m128 vh2 = _mm_set1_ps(h * h);
-                        const __m128i vqq2 = _mm_set1_epi32(q_sq4u_qq2);
+                        const __m128 vh2    = _mm_set1_ps(h * h);
+                        const __m128i vqq2  = _mm_set1_epi32(q_sq4u_qq2);
+                        const __m128 vbias  = _mm_set1_ps(q_sq4u_ip_bias);
+                        const __m128 vscale = _mm_set1_ps(q_sq4u_ip_scale);
                         for (int k = 0; k < 32; k += 4) {
                             alignas(16) int32_t s4[4];
-                            sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
-                                             uq, sq4u_stride_, s4);
-                            const __m128i vs = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
-                            const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
-                            _mm_storeu_ps(u_d32 + k, _mm_mul_ps(vh2, _mm_cvtepi32_ps(arg)));
+                            if (sq4u_ip_active) {
+                                sq4u::S4x_ip_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                    uq, sq4u_stride_, s4);
+                                const __m128 vs = _mm_cvtepi32_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(s4)));
+                                _mm_storeu_ps(u_d32 + k, _mm_add_ps(vbias, _mm_mul_ps(vscale, vs)));
+                            } else {
+                                sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                 uq, sq4u_stride_, s4);
+                                const __m128i vs = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
+                                const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
+                                _mm_storeu_ps(u_d32 + k, _mm_mul_ps(vh2, _mm_cvtepi32_ps(arg)));
+                            }
                         }
 #else
                         for (int k = 0; k < 32; k += 4) {
                             int32_t s4[4];
-                            sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
-                                             uq, sq4u_stride_, s4);
-                            for (int j = 0; j < 4; ++j)
-                                u_d32[k + j] = sq4u::dist_from_S(s4[j], q_sq4u_qq2, sq4u_step_);
+                            if (sq4u_ip_active) {
+                                sq4u::S4x_ip_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                    uq, sq4u_stride_, s4);
+                                for (int j = 0; j < 4; ++j)
+                                    u_d32[k + j] = sq4u::dist_ip_from_S(s4[j], q_sq4u_ip_bias, q_sq4u_ip_scale);
+                            } else {
+                                sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                 uq, sq4u_stride_, s4);
+                                for (int j = 0; j < 4; ++j)
+                                    u_d32[k + j] = sq4u::dist_from_S(s4[j], q_sq4u_qq2, sq4u_step_);
+                            }
                         }
 #endif
                         if (ctx.sq4u_trace) for (int k = 0; k < 32; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
@@ -4389,8 +4563,11 @@ seeds_done:
                                 k = 4;
                             }
                             for (; k < u_bcnt; ++k)
-                                u_d32[k] = sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, sq4u_stride_),
-                                                             q_sq4u_qq2, sq4u_step_);
+                                u_d32[k] = sq4u_ip_active
+                                    ? sq4u::dist_ip_from_S(sq4u::S_ip_kernel(u_ptrs[k], uq, sq4u_stride_),
+                                                           q_sq4u_ip_bias, q_sq4u_ip_scale)
+                                    : sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, sq4u_stride_),
+                                                        q_sq4u_qq2, sq4u_step_);
                             if (ctx.sq4u_trace) {
                                 for (int m = 0; m < u_bcnt; ++m) ctx.sq4u_trace->emplace_back(u_batch[m], u_d32[m]);
                             }
@@ -4414,29 +4591,48 @@ seeds_done:
                         {
 #if defined(__AVX2__)
                             const float h = sq4u_step_ * 0.5f;
-                            const __m128 vh2 = _mm_set1_ps(h * h);
-                            const __m128i vqq2 = _mm_set1_epi32(q_sq4u_qq2);
+                            const __m128 vh2    = _mm_set1_ps(h * h);
+                            const __m128i vqq2  = _mm_set1_epi32(q_sq4u_qq2);
+                            const __m128 vbias  = _mm_set1_ps(q_sq4u_ip_bias);
+                            const __m128 vscale = _mm_set1_ps(q_sq4u_ip_scale);
                             for (; k + 4 <= u_bcnt; k += 4) {
                                 alignas(16) int32_t s4[4];
-                                sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
-                                                 uq, sq4u_stride_, s4);
-                                const __m128i vs = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
-                                const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
-                                _mm_storeu_ps(u_d32 + k, _mm_mul_ps(vh2, _mm_cvtepi32_ps(arg)));
+                                if (sq4u_ip_active) {
+                                    sq4u::S4x_ip_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                        uq, sq4u_stride_, s4);
+                                    const __m128 vs = _mm_cvtepi32_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(s4)));
+                                    _mm_storeu_ps(u_d32 + k, _mm_add_ps(vbias, _mm_mul_ps(vscale, vs)));
+                                } else {
+                                    sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                     uq, sq4u_stride_, s4);
+                                    const __m128i vs = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
+                                    const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
+                                    _mm_storeu_ps(u_d32 + k, _mm_mul_ps(vh2, _mm_cvtepi32_ps(arg)));
+                                }
                             }
 #else
                             for (; k + 4 <= u_bcnt; k += 4) {
                                 int32_t s4[4];
-                                sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
-                                                 uq, sq4u_stride_, s4);
-                                for (int j = 0; j < 4; ++j)
-                                    u_d32[k + j] = sq4u::dist_from_S(s4[j], q_sq4u_qq2, sq4u_step_);
+                                if (sq4u_ip_active) {
+                                    sq4u::S4x_ip_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                        uq, sq4u_stride_, s4);
+                                    for (int j = 0; j < 4; ++j)
+                                        u_d32[k + j] = sq4u::dist_ip_from_S(s4[j], q_sq4u_ip_bias, q_sq4u_ip_scale);
+                                } else {
+                                    sq4u::S4x_kernel(u_ptrs[k], u_ptrs[k + 1], u_ptrs[k + 2], u_ptrs[k + 3],
+                                                     uq, sq4u_stride_, s4);
+                                    for (int j = 0; j < 4; ++j)
+                                        u_d32[k + j] = sq4u::dist_from_S(s4[j], q_sq4u_qq2, sq4u_step_);
+                                }
                             }
 #endif
                         }
                         for (; k < u_bcnt; ++k)
-                            u_d32[k] = sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, sq4u_stride_),
-                                                         q_sq4u_qq2, sq4u_step_);
+                            u_d32[k] = sq4u_ip_active
+                                ? sq4u::dist_ip_from_S(sq4u::S_ip_kernel(u_ptrs[k], uq, sq4u_stride_),
+                                                       q_sq4u_ip_bias, q_sq4u_ip_scale)
+                                : sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, sq4u_stride_),
+                                                    q_sq4u_qq2, sq4u_step_);
                         if (ctx.sq4u_trace) for (int m = 0; m < u_bcnt; ++m) ctx.sq4u_trace->emplace_back(u_batch[m], u_d32[m]);
                         int i = 0;
                         for (; i + 8 <= u_bcnt; i += 8) lp.insert8(u_batch + i, u_d32 + i);
@@ -4499,20 +4695,46 @@ seeds_done:
                 auto count_tomb = [&](int n) {
                     if (has_tomb) for (int k = 0; k < n; ++k) n_sq4u_tomb += graph_->isTombstone(u_batch[k]) ? 1u : 0u;
                 };
+                auto insert8_filtered = [&](const uint32_t* ids, const float* dists) __attribute__((always_inline)) {
+#if defined(__AVX2__)
+                    if (!ctx.sq4u_trace && lp.size_ == lp.capacity_) {
+                        const __m256 vd   = _mm256_loadu_ps(dists);
+                        const __m256 vw   = _mm256_set1_ps(lp.data_[lp.size_ - 1].dist);
+                        const int mask    = _mm256_movemask_ps(_mm256_cmp_ps(vd, vw, _CMP_LT_OQ));
+                        if (!mask) return;
+                        if (__builtin_popcount(static_cast<unsigned>(mask)) <= 3) {
+                            int m = mask;
+                            while (m) {
+                                const int idx = __builtin_ctz(m);
+                                m &= m - 1;
+                                lp.insert(ids[idx], dists[idx]);
+                            }
+                            return;
+                        }
+                    }
+#endif
+                    lp.insert8(ids, dists);
+                };
                 auto flush_u = [&]() __attribute__((always_inline)) {
                     count_tomb(32);
-                    sq4uDistN(u_batch, 32, uq, q_sq4u_qq2, u_d32);
+                    if (sq4u_ip_active)
+                        sq4uDistNIp(u_batch, 32, uq, q_sq4u_ip_bias, q_sq4u_ip_scale, u_d32);
+                    else
+                        sq4uDistN(u_batch, 32, uq, q_sq4u_qq2, u_d32);
                     if (ctx.sq4u_trace) for (int k = 0; k < 32; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
-                    lp.insert8(u_batch,      u_d32);
-                    lp.insert8(u_batch + 8,  u_d32 + 8);
-                    lp.insert8(u_batch + 16, u_d32 + 16);
-                    lp.insert8(u_batch + 24, u_d32 + 24);
+                    insert8_filtered(u_batch,      u_d32);
+                    insert8_filtered(u_batch + 8,  u_d32 + 8);
+                    insert8_filtered(u_batch + 16, u_d32 + 16);
+                    insert8_filtered(u_batch + 24, u_d32 + 24);
                     n_sq4u += 32; n_sq4u_beam += 32;
                     u_bcnt = 0;
                 };
                 auto tail_u = [&]() __attribute__((always_inline)) {
                     count_tomb(u_bcnt);
-                    sq4uDistN(u_batch, u_bcnt, uq, q_sq4u_qq2, u_d32);
+                    if (sq4u_ip_active)
+                        sq4uDistNIp(u_batch, u_bcnt, uq, q_sq4u_ip_bias, q_sq4u_ip_scale, u_d32);
+                    else
+                        sq4uDistN(u_batch, u_bcnt, uq, q_sq4u_qq2, u_d32);
                     if (ctx.sq4u_trace) for (int k = 0; k < u_bcnt; ++k) ctx.sq4u_trace->emplace_back(u_batch[k], u_d32[k]);
                     int k = 0;
                     for (; k + 8 <= u_bcnt; k += 8) lp.insert8(u_batch + k, u_d32 + k);
@@ -4808,8 +5030,9 @@ seeds_done:
                     __builtin_prefetch(blocks + (size_t)pb * blk_bytes, 0, 0);
                 uint32_t b = 0;
 #if defined(__AVX2__)
-                // W2-rpqblock: on hnsw_seed + RPQ (M<=128), use 2-block int16 FastScan to reject
-                // entire lanes exceeding pool worst distance before float conversion/insertion.
+                // W2-rpqblock: on hnsw_seed + RPQ (M<=128), use 4-block / 2-block int16 FastScan
+                // (dispatches to gpq4_batch_i16_avx512_4block on AVX-512BW) to reject entire lanes
+                // exceeding pool worst distance before float conversion/insertion.
                 if (hnsw_seed_active && ctx.batch_lut.M <= 128 && nblk >= 2) {
                     const float lut_scale = ctx.batch_lut.scale;
                     const float lut_toff  = ctx.batch_lut.total_offset;
@@ -4822,31 +5045,32 @@ seeds_done:
                         return static_cast<int16_t>(q);
                     };
                     alignas(32) int16_t accbuf[16];
-                    for (; b + 1 < nblk; b += 2) {
-                        __m256i acc0, acc1;
-                        gpq4_batch_i16_avx2_2block(blocks + (size_t)b * blk_bytes,
-                                                   blocks + (size_t)(b + 1) * blk_bytes,
-                                                   ctx.batch_lut, acc0, acc1);
+                    auto emit_i16_blocks = [&](uint32_t b_start, int nb, const __m256i* accs) __attribute__((always_inline)) {
                         const int16_t wq = get_worst_q16();
                         if (wq < 32767) {
                             const __m256i vwq = _mm256_set1_epi16(wq);
-                            uint32_t s0 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(vwq, acc0)));
-                            uint32_t s1 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(vwq, acc1)));
-                            const __m256i* accs[2] = {&acc0, &acc1};
-                            uint32_t masks[2] = {s0, s1};
-                            for (int bi = 0; bi < 2; ++bi) {
-                                uint32_t m = masks[bi];
-                                if (!m) continue;
-                                const uint32_t base = (b + bi) * 16u;
+                            for (int bi = 0; bi < nb; ++bi) {
+                                const uint32_t base = (b_start + bi) * 16u;
                                 const uint32_t cnt  = (uint32_t)std::min<size_t>(16, n_nbrs - base);
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+                                uint32_t m = static_cast<uint32_t>(_mm256_cmpgt_epi16_mask(vwq, accs[bi]));
+                                if (cnt < 16) m &= (1u << cnt) - 1u;
+                                if (!m) continue;
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf), accs[bi]);
+                                while (m) {
+                                    uint32_t pos = static_cast<uint32_t>(__builtin_ctz(m));
+                                    m &= m - 1;
+#else
+                                uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(vwq, accs[bi])));
                                 if (cnt < 16) m &= (1u << (2 * cnt)) - 1u;
                                 m &= 0x55555555u;
                                 if (!m) continue;
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf), *accs[bi]);
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf), accs[bi]);
                                 while (m) {
                                     int bit = __builtin_ctz(m);
                                     m &= m - 1;
                                     uint32_t pos = static_cast<uint32_t>(bit >> 1);
+#endif
                                     uint32_t u = nbr_ids[base + pos];
                                     if (u >= N) [[unlikely]] continue;
                                     if (has_tomb && graph_->isTombstone(u)) [[unlikely]] continue;
@@ -4858,10 +5082,9 @@ seeds_done:
                                 }
                             }
                         } else {
-                            const __m256i* accs[2] = {&acc0, &acc1};
-                            for (int bi = 0; bi < 2; ++bi) {
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf), *accs[bi]);
-                                const uint32_t base = (b + bi) * 16u;
+                            for (int bi = 0; bi < nb; ++bi) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(accbuf), accs[bi]);
+                                const uint32_t base = (b_start + bi) * 16u;
                                 const uint32_t cnt  = (uint32_t)std::min<size_t>(16, n_nbrs - base);
                                 for (uint32_t pos = 0; pos < cnt; ++pos) {
                                     uint32_t u = nbr_ids[base + pos];
@@ -4875,6 +5098,23 @@ seeds_done:
                                 }
                             }
                         }
+                    };
+                    for (; b + 3 < nblk; b += 4) {
+                        __m256i accs[4];
+                        gpq4_batch_i16_4block(blocks + (size_t)b       * blk_bytes,
+                                              blocks + (size_t)(b + 1) * blk_bytes,
+                                              blocks + (size_t)(b + 2) * blk_bytes,
+                                              blocks + (size_t)(b + 3) * blk_bytes,
+                                              ctx.batch_lut, accs[0], accs[1], accs[2], accs[3]);
+                        emit_i16_blocks(b, 4, accs);
+                    }
+                    if (b + 1 < nblk) {
+                        __m256i accs[2];
+                        gpq4_batch_i16_2block(blocks + (size_t)b * blk_bytes,
+                                              blocks + (size_t)(b + 1) * blk_bytes,
+                                              ctx.batch_lut, accs[0], accs[1]);
+                        emit_i16_blocks(b, 2, accs);
+                        b += 2;
                     }
                     if (b < nblk) {
                         gpq4_batch_ip(blocks + (size_t)b * blk_bytes, ctx.batch_lut, bip0b);
@@ -5362,7 +5602,8 @@ post_dabs:
     if (rerank_factor < 0) {
         const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());
         std::partial_sort(results.begin(), results.begin() + out_n, results.end());
-        std::vector<SearchResult> approx_results;
+        auto& approx_results = ctx.final_results;
+        approx_results.clear();
         approx_results.reserve(out_n);
         for (size_t i = 0; i < out_n; ++i) {
             uint32_t id = results[i].second;
@@ -5378,7 +5619,18 @@ post_dabs:
 #ifdef AF_PROFILE
         ++g_profiler.n;
 #endif
-        return approx_results;
+        if (flat_ids && flat_dists) {
+            const int got = static_cast<int>(approx_results.size());
+            for (int i = 0; i < got && i < k_out; ++i) {
+                flat_ids[i]   = approx_results[i].id;
+                flat_dists[i] = approx_results[i].distance;
+            }
+            for (int i = got; i < k_out; ++i) {
+                flat_ids[i]   = UINT32_MAX;
+                flat_dists[i] = std::numeric_limits<float>::max();
+            }
+        }
+        return;
     }
 
     // --- Phase 9: Exact rerank ---
@@ -5529,7 +5781,8 @@ post_dabs:
         g_profiler.stab_sum += stab; g_profiler.stab_n += 1; g_profiler.stab_samples.push_back(stab);
     }
 #endif
-    std::vector<SearchResult> final_results;
+    auto& final_results = ctx.final_results;
+    final_results.clear();
     if (use_batch && !graph_->hasTombstones() &&
         ((use_fp16_beam && rerank_factor <= 1) || implicit_active)) {
         const size_t out_n_fast = std::min(static_cast<size_t>(k_out), results.size());
@@ -5556,7 +5809,18 @@ post_dabs:
             ++g_profiler.n;
 #endif
             ctx.stats.exact_rerank = g_exact_n - exact_n0 - ctx.stats.exact_trav;
-            return final_results;
+            if (flat_ids && flat_dists) {
+                const int got = static_cast<int>(final_results.size());
+                for (int i = 0; i < got && i < k_out; ++i) {
+                    flat_ids[i]   = final_results[i].id;
+                    flat_dists[i] = final_results[i].distance;
+                }
+                for (int i = got; i < k_out; ++i) {
+                    flat_ids[i]   = UINT32_MAX;
+                    flat_dists[i] = std::numeric_limits<float>::max();
+                }
+            }
+            return;
         }
         final_results.clear();
     }
@@ -5586,31 +5850,71 @@ post_dabs:
             }
         } else {
             AF_CNT(gather, (double)nr);   // B3 Phase 2: gather-rerank candidate count (implicit skips this branch)
-            // FP32 hybrid rerank: used when rerank_factor>1 (fp16 beam explored k*rf candidates)
-            // or when fp16 beam is disabled (SQ4/SQ8/SQ2/pure fp32 beam). Rescore all candidates
-            // with fp32 precision using 8-way SIMD batches to recover the true top-k within the pool.
-            //
-            // fp16_early_exit_factor (feef_rr) gate for SQ4/SQ8/SQ2 beam modes:
-            //   When feef_rr >= 0 and the beam used approximate (non-fp16) distances, pre-sort
-            //   results by approx SQ distance and maintain a running k-th fp16 distance heap.
-            //   Once results[ri].first > (1+feef_rr) * kth_fp16_dist, the remaining candidates
-            //   are likely farther in the true fp16 metric and are skipped (heuristic gate).
-            //   SQ quantization error means this is not a strict lower-bound pruning (unlike
-            //   l2_sq_f32_fp16_thresh midpoint gate). Small feef_rr values (e.g. 0.05-0.2)
-            //   trade a tiny recall loss for meaningful rerank bandwidth reduction.
+            static const int env_prog_rerank = []() -> int {
+                const char* s = getenv("AF_PROG_RERANK");
+                return s ? atoi(s) : 0;
+            }();
             const float feef_rr = params.fp16_early_exit_factor;
             const bool use_feef_rerank = (feef_rr >= 0.0f) && !is_inner_product_ && !raw_flat_.empty() &&
                                          !use_fp16_beam && (use_sq4_beam || use_sq8_beam || use_sq2_beam);
-            if (use_feef_rerank && nr > 1) {
-                // Sort by approx SQ distance to enable prefix-based early exit.
+            const bool use_prog_rerank = (env_prog_rerank != 0) && !is_angular_ && !is_inner_product_ &&
+                                         !raw_flat_.empty() && Draw >= 256 && nr > k_out + 4 &&
+                                         !use_fp16_beam && !implicit_active;
+            if ((use_feef_rerank || use_prog_rerank) && nr > 1) {
+                // Sort by approx distance ascending so the closest candidates establish a tight top-k threshold early.
                 std::sort(results.begin(), results.end());
             }
-            // Running k-th fp16 distance max-heap (worst among the best k_out seen so far).
+            const bool rr_has_tomb = graph_->hasTombstones();
             std::priority_queue<float> feef_heap;
             float feef_kth = std::numeric_limits<float>::max();
+            if (use_prog_rerank) {
+                ensureRawVarSorted();
+                const uint16_t* rr_base = raw_flat_.data();
+                const float* rr_q = q_ptr;
+                if (!raw_vflat_.empty() && raw_vflat_.size() == raw_flat_.size() &&
+                    static_cast<int>(raw_vperm_.size()) == Draw) {
+                    ctx.q_vperm.resize(static_cast<size_t>(Draw));
+                    for (int d = 0; d < Draw; ++d) ctx.q_vperm[d] = q_ptr[raw_vperm_[d]];
+                    rr_base = raw_vflat_.data();
+                    rr_q    = ctx.q_vperm.data();
+                }
+                auto pf_prog = [&](uint32_t pid) __attribute__((always_inline)) {
+                    if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
+                        const uint16_t* p = rr_base + static_cast<size_t>(pid) * Draw;
+                        __builtin_prefetch(p,      0, 1);
+                        __builtin_prefetch(p + 32, 0, 1);
+                    }
+                };
+                for (int pf = 0; pf < std::min(nr, 8); ++pf)
+                    pf_prog(static_cast<uint32_t>(results[pf].second));
+                for (int ri = 0; ri < nr; ++ri) {
+                    if (ri + 8 < nr) pf_prog(static_cast<uint32_t>(results[ri + 8].second));
+                    if (use_feef_rerank && (int)feef_heap.size() >= k_out &&
+                        results[ri].first > (1.0f + feef_rr) * feef_kth)
+                        break;
+                    auto& [approx_d, id] = results[ri];
+                    if (static_cast<size_t>(id) * Draw + Draw > raw_flat_.size()) continue;
+                    if (rr_has_tomb && graph_->isTombstone(static_cast<uint32_t>(id))) continue;
+                    const uint16_t* vec = rr_base + static_cast<size_t>(id) * Draw;
+                    float d_fp16;
+                    if ((int)feef_heap.size() < k_out) {
+                        d_fp16 = l2_sq_f32_fp16(rr_q, vec, Draw);
+                        final_results.push_back({id, d_fp16, approx_d});
+                        feef_heap.push(d_fp16);
+                        if ((int)feef_heap.size() == k_out) feef_kth = feef_heap.top();
+                    } else {
+                        d_fp16 = l2_sq_f32_fp16_prog(rr_q, vec, Draw, feef_kth);
+                        if (d_fp16 < feef_kth) {
+                            final_results.push_back({id, d_fp16, approx_d});
+                            feef_heap.pop();
+                            feef_heap.push(d_fp16);
+                            feef_kth = feef_heap.top();
+                        }
+                    }
+                }
+            } else {
             // 8-way batch rerank: amortise query loads across 8 DB vectors per iteration.
             constexpr int RERANK_PF = 8;
-            const bool rr_has_tomb = graph_->hasTombstones();
             const size_t rr_bytes = static_cast<size_t>(Draw) * 2;
             auto pf_raw_rr = [&](uint32_t pid) __attribute__((always_inline)) {
                 if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
@@ -5757,6 +6061,7 @@ post_dabs:
                 }
             }
             feef_rerank_done:;
+            }
         }
     }
     size_t out_n = std::min(static_cast<size_t>(k_out), final_results.size());
@@ -5805,7 +6110,67 @@ post_dabs:
     ++g_profiler.n;
 #endif
     ctx.stats.exact_rerank = g_exact_n - exact_n0 - ctx.stats.exact_trav;
-    return final_results;
+    if (flat_ids && flat_dists) {
+        const int got = static_cast<int>(final_results.size());
+        for (int i = 0; i < got && i < k_out; ++i) {
+            flat_ids[i]   = final_results[i].id;
+            flat_dists[i] = final_results[i].distance;
+        }
+        for (int i = got; i < k_out; ++i) {
+            flat_ids[i]   = UINT32_MAX;
+            flat_dists[i] = std::numeric_limits<float>::max();
+        }
+    }
+}
+
+void ArcFlareIndex::ensureRawVarSorted() const {
+    std::call_once(*raw_vperm_once_, [this]() {
+        const char* env_vp = getenv("AF_RAW_VPERM");
+        if (env_vp && std::strcmp(env_vp, "0") == 0) return;
+        const int D = prop_.dimension;
+        if (is_angular_ || is_inner_product_ || D < 256 || raw_flat_.empty() || !graph_) return;
+        if (raw_flat_.size() * sizeof(uint16_t) > (512ULL << 20)) return;
+        const size_t N = graph_->size();
+        if (raw_flat_.size() < N * static_cast<size_t>(D)) return;
+
+        std::vector<uint32_t> samp;
+        samp.reserve(std::min<size_t>(N, 4096));
+        const size_t step = std::max<size_t>(1, N / 4096);
+        for (size_t i = 0; i < N && samp.size() < 4096; i += step) {
+            if (!graph_->isTombstone(static_cast<uint32_t>(i))) samp.push_back(static_cast<uint32_t>(i));
+        }
+        if (samp.size() < 16) return;
+
+        std::vector<double> mean(D, 0.0), m2(D, 0.0);
+        for (uint32_t id : samp) {
+            const uint16_t* row = raw_flat_.data() + static_cast<size_t>(id) * D;
+            for (int d = 0; d < D; ++d) {
+                const double x = static_cast<double>(fp16_to_float(row[d]));
+                mean[d] += x;
+                m2[d]   += x * x;
+            }
+        }
+        const double inv_n = 1.0 / static_cast<double>(samp.size());
+        std::vector<std::pair<double, uint32_t>> var_ord(D);
+        for (int d = 0; d < D; ++d) {
+            const double mu = mean[d] * inv_n;
+            var_ord[d] = {m2[d] * inv_n - mu * mu, static_cast<uint32_t>(d)};
+        }
+        std::stable_sort(var_ord.begin(), var_ord.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        raw_vperm_.resize(static_cast<size_t>(D));
+        for (int d = 0; d < D; ++d) raw_vperm_[d] = var_ord[d].second;
+
+        raw_vflat_.resize(raw_flat_.size());
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static, 4096)
+#endif
+        for (size_t i = 0; i < N; ++i) {
+            const uint16_t* src = raw_flat_.data() + i * static_cast<size_t>(D);
+            uint16_t*       dst = raw_vflat_.data() + i * static_cast<size_t>(D);
+            for (int d = 0; d < D; ++d) dst[d] = src[raw_vperm_[d]];
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -5837,6 +6202,7 @@ void ArcFlareIndex::setRawFlat(const float* data, int n, int d) {
                 dst[j] = float_to_fp16(src[j]);
         }
     }
+    resetRawVarSorted();
 }
 
 // fixHoleTombstones
@@ -7317,10 +7683,168 @@ void ArcFlareIndex::buildSQ4SQ2Only() {
 // buildSQ4SQ2Only (so an existing index gains the store without raw data). Training uses a deterministic stride
 // sample of <=100k live rows; every live row is then encoded. Tombstoned rows stay zero (never read: beam/descent
 // skip them).
-void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out) const {
-    const int R = sq4u_dim_;
-    const int C = prop_.dimension;
-    const float* M = sq4u_proj_mat_.data();
+namespace {
+
+inline bool sq4u_quantize_u8_127(const float* q_in, int C, int C_pad,
+                                 uint8_t* qu, float* out_min, float* out_step) {
+    float q_min = q_in[0], q_max = q_in[0];
+    for (int c = 1; c < C; ++c) {
+        const float v = q_in[c];
+        if (v < q_min) q_min = v;
+        if (v > q_max) q_max = v;
+    }
+    *out_min = q_min;
+    const float span = q_max - q_min;
+    if (!(span > 0.f)) {
+        *out_step = 0.f;
+        std::memset(qu, 0, static_cast<size_t>(C_pad));
+        return false;
+    }
+    const float q_step = span / 127.0f;
+    const double q_inv = 127.0 / static_cast<double>(span);
+    for (int c = 0; c < C; ++c) {
+        long qv = std::lround(static_cast<double>(q_in[c] - q_min) * q_inv);
+        qv = std::max(0L, std::min(127L, qv));
+        qu[c] = static_cast<uint8_t>(qv);
+    }
+    if (C_pad > C)
+        std::memset(qu + C, 0, static_cast<size_t>(C_pad - C));
+    *out_step = q_step;
+    return true;
+}
+
+#if defined(__AVX512BW__)
+inline void sq4u_hsum4_i32_512(__m512i s0, __m512i s1, __m512i s2, __m512i s3, int32_t out[4]) {
+    const __m256i b0 = _mm256_add_epi32(_mm512_castsi512_si256(s0), _mm512_extracti64x4_epi64(s0, 1));
+    const __m256i b1 = _mm256_add_epi32(_mm512_castsi512_si256(s1), _mm512_extracti64x4_epi64(s1, 1));
+    const __m256i b2 = _mm256_add_epi32(_mm512_castsi512_si256(s2), _mm512_extracti64x4_epi64(s2, 1));
+    const __m256i b3 = _mm256_add_epi32(_mm512_castsi512_si256(s3), _mm512_extracti64x4_epi64(s3, 1));
+    const __m256i h01 = _mm256_hadd_epi32(b0, b1);
+    const __m256i h23 = _mm256_hadd_epi32(b2, b3);
+    const __m256i h   = _mm256_hadd_epi32(h01, h23);
+    const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), res);
+}
+#elif defined(__AVX2__)
+inline void sq4u_hsum4_i32_256(__m256i b0, __m256i b1, __m256i b2, __m256i b3, int32_t out[4]) {
+    const __m256i h01 = _mm256_hadd_epi32(b0, b1);
+    const __m256i h23 = _mm256_hadd_epi32(b2, b3);
+    const __m256i h   = _mm256_hadd_epi32(h01, h23);
+    const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), res);
+}
+#endif
+
+// Quantized uint8 [0, 127] x int8 [-127, 127] dot product (zero maddubs saturation: 127*127*2 = 32258 < 32767).
+inline int32_t sq4u_dot1_u8_i8(const uint8_t* u, const int8_t* s, int c_pad) {
+#if defined(__AVX512BW__)
+    __m512i acc = _mm512_setzero_si512();
+#if !defined(__AVX512VNNI__)
+    const __m512i ones = _mm512_set1_epi16(1);
+#endif
+    for (int c = 0; c + 64 <= c_pad; c += 64) {
+        const __m512i vu = _mm512_loadu_si512(reinterpret_cast<const void*>(u + c));
+        const __m512i vs = _mm512_loadu_si512(reinterpret_cast<const void*>(s + c));
+#if defined(__AVX512VNNI__)
+        acc = _mm512_dpbusd_epi32(acc, vu, vs);
+#else
+        const __m512i p = _mm512_maddubs_epi16(vu, vs);
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(p, ones));
+#endif
+    }
+    return _mm512_reduce_add_epi32(acc);
+#elif defined(__AVX2__)
+    __m256i acc = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int c = 0; c + 32 <= c_pad; c += 32) {
+        const __m256i vu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u + c));
+        const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + c));
+        const __m256i p  = _mm256_maddubs_epi16(vu, vs);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+    }
+    const __m128i lo = _mm256_castsi256_si128(acc);
+    const __m128i hi = _mm256_extracti128_si256(acc, 1);
+    __m128i sum = _mm_add_epi32(lo, hi);
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2)));
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(sum);
+#else
+    int32_t dot = 0;
+    for (int c = 0; c < c_pad; ++c)
+        dot += static_cast<int32_t>(u[c]) * static_cast<int32_t>(s[c]);
+    return dot;
+#endif
+}
+
+template <bool OneU>
+inline void sq4u_dot4_u8_i8(
+    const uint8_t* u0, const uint8_t* u1, const uint8_t* u2, const uint8_t* u3,
+    const int8_t* s0, const int8_t* s1, const int8_t* s2, const int8_t* s3,
+    int c_pad, int32_t out[4])
+{
+#if defined(__AVX512BW__)
+    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+#if !defined(__AVX512VNNI__)
+    const __m512i ones = _mm512_set1_epi16(1);
+#endif
+    for (int c = 0; c + 64 <= c_pad; c += 64) {
+        const __m512i vu0 = _mm512_loadu_si512(reinterpret_cast<const void*>(u0 + c));
+        const __m512i vs0 = _mm512_loadu_si512(reinterpret_cast<const void*>(s0 + c));
+        const __m512i vu1 = OneU ? vu0 : _mm512_loadu_si512(reinterpret_cast<const void*>(u1 + c));
+        const __m512i vs1 = OneU ? _mm512_loadu_si512(reinterpret_cast<const void*>(s1 + c)) : vs0;
+        const __m512i vu2 = OneU ? vu0 : _mm512_loadu_si512(reinterpret_cast<const void*>(u2 + c));
+        const __m512i vs2 = OneU ? _mm512_loadu_si512(reinterpret_cast<const void*>(s2 + c)) : vs0;
+        const __m512i vu3 = OneU ? vu0 : _mm512_loadu_si512(reinterpret_cast<const void*>(u3 + c));
+        const __m512i vs3 = OneU ? _mm512_loadu_si512(reinterpret_cast<const void*>(s3 + c)) : vs0;
+#if defined(__AVX512VNNI__)
+        a0 = _mm512_dpbusd_epi32(a0, vu0, vs0);
+        a1 = _mm512_dpbusd_epi32(a1, vu1, vs1);
+        a2 = _mm512_dpbusd_epi32(a2, vu2, vs2);
+        a3 = _mm512_dpbusd_epi32(a3, vu3, vs3);
+#else
+        a0 = _mm512_add_epi32(a0, _mm512_madd_epi16(_mm512_maddubs_epi16(vu0, vs0), ones));
+        a1 = _mm512_add_epi32(a1, _mm512_madd_epi16(_mm512_maddubs_epi16(vu1, vs1), ones));
+        a2 = _mm512_add_epi32(a2, _mm512_madd_epi16(_mm512_maddubs_epi16(vu2, vs2), ones));
+        a3 = _mm512_add_epi32(a3, _mm512_madd_epi16(_mm512_maddubs_epi16(vu3, vs3), ones));
+#endif
+    }
+    sq4u_hsum4_i32_512(a0, a1, a2, a3, out);
+#elif defined(__AVX2__)
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int c = 0; c + 32 <= c_pad; c += 32) {
+        const __m256i vu0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u0 + c));
+        const __m256i vs0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + c));
+        const __m256i vu1 = OneU ? vu0 : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u1 + c));
+        const __m256i vs1 = OneU ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + c)) : vs0;
+        const __m256i vu2 = OneU ? vu0 : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u2 + c));
+        const __m256i vs2 = OneU ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + c)) : vs0;
+        const __m256i vu3 = OneU ? vu0 : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u3 + c));
+        const __m256i vs3 = OneU ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + c)) : vs0;
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(vu0, vs0), ones));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(vu1, vs1), ones));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(vu2, vs2), ones));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(vu3, vs3), ones));
+    }
+    sq4u_hsum4_i32_256(a0, a1, a2, a3, out);
+#else
+    if constexpr (OneU) {
+        out[0] = sq4u_dot1_u8_i8(u0, s0, c_pad);
+        out[1] = sq4u_dot1_u8_i8(u0, s1, c_pad);
+        out[2] = sq4u_dot1_u8_i8(u0, s2, c_pad);
+        out[3] = sq4u_dot1_u8_i8(u0, s3, c_pad);
+    } else {
+        out[0] = sq4u_dot1_u8_i8(u0, s0, c_pad);
+        out[1] = sq4u_dot1_u8_i8(u1, s0, c_pad);
+        out[2] = sq4u_dot1_u8_i8(u2, s0, c_pad);
+        out[3] = sq4u_dot1_u8_i8(u3, s0, c_pad);
+    }
+#endif
+}
+
+inline void sq4u_project_fp32_row4(const float* M, int R, int C, const float* q_in, float* out) {
     int r = 0;
 #if defined(__AVX512F__)
     for (; r + 4 <= R; r += 4) {
@@ -7381,6 +7905,176 @@ void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out) const {
     }
 }
 
+} // namespace
+
+void ArcFlareIndex::ensureSq4uProjI8() const {
+    std::call_once(*sq4u_proj_i8_once_, [this]() {
+        const int R = sq4u_dim_;
+        const int C = prop_.dimension;
+        if (!has_sq4u_proj_ || R <= 0 || C <= 0 ||
+            sq4u_proj_mat_.size() < static_cast<size_t>(R) * C) {
+            return;
+        }
+        const int c_pad = (C + 63) & ~63;
+        sq4u_proj_cpad_ = c_pad;
+        sq4u_proj_i8_.assign(static_cast<size_t>(R) * c_pad, int8_t(0));
+        sq4u_proj_row_scale_.assign(static_cast<size_t>(R), 0.f);
+        sq4u_proj_row_sum_.assign(static_cast<size_t>(R), 0);
+        const float* M = sq4u_proj_mat_.data();
+        for (int r = 0; r < R; ++r) {
+            const float* mr = M + static_cast<size_t>(r) * C;
+            float max_abs = 0.f;
+            for (int c = 0; c < C; ++c) {
+                const float a = std::fabs(mr[c]);
+                if (a > max_abs) max_abs = a;
+            }
+            if (!(max_abs > 0.f)) continue;
+            sq4u_proj_row_scale_[r] = max_abs / 127.0f;
+            const double inv = 127.0 / static_cast<double>(max_abs);
+            int8_t* dst = sq4u_proj_i8_.data() + static_cast<size_t>(r) * c_pad;
+            int32_t rsum = 0;
+            for (int c = 0; c < C; ++c) {
+                long v = std::lround(static_cast<double>(mr[c]) * inv);
+                v = std::max(-127L, std::min(127L, v));
+                const int8_t iv = static_cast<int8_t>(v);
+                dst[c] = iv;
+                rsum += iv;
+            }
+            sq4u_proj_row_sum_[r] = rsum;
+        }
+    });
+}
+
+void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out) const {
+    const int R = sq4u_dim_;
+    const int C = prop_.dimension;
+    static const int env_proj_i8 = []() -> int {
+        const char* s = std::getenv("AF_SQ4U_PROJ_I8");
+        return s ? std::atoi(s) : 1;
+    }();
+    if (env_proj_i8 != 0 && has_sq4u_proj_ && R > 0 && C > 0) {
+        ensureSq4uProjI8();
+        const int c_pad = sq4u_proj_cpad_;
+        if (c_pad >= C && !sq4u_proj_i8_.empty()) {
+            alignas(64) uint8_t stack_qu[2048];
+            std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> heap_qu;
+            uint8_t* qu = stack_qu;
+            if (c_pad > 2048) {
+                heap_qu.resize(static_cast<size_t>(c_pad));
+                qu = heap_qu.data();
+            }
+            float q_min = 0.f, q_step = 0.f;
+            const bool nonconst = sq4u_quantize_u8_127(q_in, C, c_pad, qu, &q_min, &q_step);
+            const int8_t* Mi = sq4u_proj_i8_.data();
+            const float* rscale = sq4u_proj_row_scale_.data();
+            const int32_t* rsum = sq4u_proj_row_sum_.data();
+            if (!nonconst) {
+                for (int r = 0; r < R; ++r)
+                    out[r] = rscale[r] * (q_min * static_cast<float>(rsum[r]));
+                return;
+            }
+            int r = 0;
+            for (; r + 4 <= R; r += 4) {
+                int32_t dots[4];
+                sq4u_dot4_u8_i8<true>(
+                    qu, nullptr, nullptr, nullptr,
+                    Mi + static_cast<size_t>(r)     * c_pad,
+                    Mi + static_cast<size_t>(r + 1) * c_pad,
+                    Mi + static_cast<size_t>(r + 2) * c_pad,
+                    Mi + static_cast<size_t>(r + 3) * c_pad,
+                    c_pad, dots);
+                for (int k = 0; k < 4; ++k) {
+                    const int rk = r + k;
+                    out[rk] = rscale[rk] * (q_min * static_cast<float>(rsum[rk]) +
+                                            q_step * static_cast<float>(dots[k]));
+                }
+            }
+            for (; r < R; ++r) {
+                const int32_t dot = sq4u_dot1_u8_i8(qu, Mi + static_cast<size_t>(r) * c_pad, c_pad);
+                out[r] = rscale[r] * (q_min * static_cast<float>(rsum[r]) +
+                                      q_step * static_cast<float>(dot));
+            }
+            return;
+        }
+    }
+    sq4u_project_fp32_row4(sq4u_proj_mat_.data(), R, C, q_in, out);
+}
+
+void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch) const {
+    if (B <= 0) return;
+    const int R = sq4u_dim_;
+    const int C = prop_.dimension;
+    static const int env_proj_i8 = []() -> int {
+        const char* s = std::getenv("AF_SQ4U_PROJ_I8");
+        return s ? std::atoi(s) : 1;
+    }();
+    if (env_proj_i8 != 0 && has_sq4u_proj_ && R > 0 && C > 0) {
+        ensureSq4uProjI8();
+        const int c_pad = sq4u_proj_cpad_;
+        if (c_pad >= C && !sq4u_proj_i8_.empty()) {
+            const int8_t* Mi = sq4u_proj_i8_.data();
+            const float* rscale = sq4u_proj_row_scale_.data();
+            const int32_t* rsum = sq4u_proj_row_sum_.data();
+            constexpr int kMaxChunk = 16;
+            alignas(64) uint8_t stack_qu[kMaxChunk * 1024];
+            std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> heap_qu;
+            for (int b0 = 0; b0 < B; b0 += kMaxChunk) {
+                const int nb = std::min(kMaxChunk, B - b0);
+                uint8_t* qu_base = stack_qu;
+                if (nb * c_pad > kMaxChunk * 1024) {
+                    heap_qu.resize(static_cast<size_t>(nb) * c_pad);
+                    qu_base = heap_qu.data();
+                }
+                float q_mins[kMaxChunk];
+                float q_steps[kMaxChunk];
+                uint8_t nonconst[kMaxChunk];
+                for (int b = 0; b < nb; ++b) {
+                    const float* qb = q_batch + static_cast<size_t>(b0 + b) * qdim;
+                    nonconst[b] = sq4u_quantize_u8_127(
+                        qb, C, c_pad, qu_base + static_cast<size_t>(b) * c_pad,
+                        &q_mins[b], &q_steps[b]) ? 1 : 0;
+                }
+                for (int r = 0; r < R; ++r) {
+                    const int8_t* mr = Mi + static_cast<size_t>(r) * c_pad;
+                    const float rs = rscale[r];
+                    const float rsum_f = static_cast<float>(rsum[r]);
+                    int b = 0;
+                    for (; b + 4 <= nb; b += 4) {
+                        int32_t dots[4];
+                        sq4u_dot4_u8_i8<false>(
+                            qu_base + static_cast<size_t>(b)     * c_pad,
+                            qu_base + static_cast<size_t>(b + 1) * c_pad,
+                            qu_base + static_cast<size_t>(b + 2) * c_pad,
+                            qu_base + static_cast<size_t>(b + 3) * c_pad,
+                            mr, nullptr, nullptr, nullptr, c_pad, dots);
+                        for (int k = 0; k < 4; ++k) {
+                            const int bk = b + k;
+                            const float base_v = q_mins[bk] * rsum_f;
+                            out_batch[static_cast<size_t>(b0 + bk) * R + r] = nonconst[bk]
+                                ? rs * (base_v + q_steps[bk] * static_cast<float>(dots[k]))
+                                : rs * base_v;
+                        }
+                    }
+                    for (; b < nb; ++b) {
+                        const float base_v = q_mins[b] * rsum_f;
+                        if (!nonconst[b]) {
+                            out_batch[static_cast<size_t>(b0 + b) * R + r] = rs * base_v;
+                        } else {
+                            const int32_t dot = sq4u_dot1_u8_i8(
+                                qu_base + static_cast<size_t>(b) * c_pad, mr, c_pad);
+                            out_batch[static_cast<size_t>(b0 + b) * R + r] =
+                                rs * (base_v + q_steps[b] * static_cast<float>(dot));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+    for (int b = 0; b < B; ++b)
+        sq4uProjectQuery(q_batch + static_cast<size_t>(b) * qdim, out_batch + static_cast<size_t>(b) * R);
+}
+
 void ArcFlareIndex::buildSQ4U(int pca_dim) {
     if (!has_sq8_ || sq8_codes_.empty())
         throw std::runtime_error("buildSQ4U: SQ8 must be built first (call loadMultiTier)");
@@ -7409,6 +8103,9 @@ void ArcFlareIndex::buildSQ4U(int pca_dim) {
         sq4u_dim_ = d;
         has_sq4u_proj_ = false;
         sq4u_proj_mat_.clear();
+        sq4u_proj_i8_once_ = std::make_unique<std::once_flag>();
+        sq4u_proj_i8_.clear(); sq4u_proj_row_scale_.clear(); sq4u_proj_row_sum_.clear();
+        sq4u_proj_cpad_ = 0;
         sq4u_stride_ = sq4u::stride_for(d);
         sq4u_step_ = cb.step;
         sq4u_lo_ = cb.lo;
@@ -7459,6 +8156,9 @@ void ArcFlareIndex::buildSQ4U(int pca_dim) {
         srht_pca.apply(col_in.data(), col_out.data());
         for (int r = 0; r < pca_dim; ++r) sq4u_proj_mat_[static_cast<size_t>(r) * Draw + c] = col_out[r];
     }
+    sq4u_proj_i8_once_ = std::make_unique<std::once_flag>();
+    sq4u_proj_i8_.clear(); sq4u_proj_row_scale_.clear(); sq4u_proj_row_sum_.clear();
+    sq4u_proj_cpad_ = 0;
 
     const size_t nsamp_cb = std::min<size_t>(live.size(), 100000);
     std::vector<float> sample(nsamp_cb * static_cast<size_t>(pca_dim));
@@ -7518,7 +8218,9 @@ void ArcFlareIndex::ensureSq4uNbrBlocks() const {
         if (graph_->hasAnyOverflow() || graph_->hasTombstones()) return;
         const size_t n_edges = graph_->edgeCount();
         if (n_edges == 0) return;
-        if (!explicit_on && n_edges > (512ULL << 20) / static_cast<size_t>(sq4u_stride_)) return;
+        if (!explicit_on && sq4u_rec_.size() <= (8ULL << 20) &&
+            n_edges * static_cast<size_t>(sq4u_stride_) > (8ULL << 20)) return;
+        if (!explicit_on && n_edges > (1024ULL << 20) / static_cast<size_t>(sq4u_stride_)) return;
 
         const size_t stride = static_cast<size_t>(sq4u_stride_);
         const size_t n_nodes = graph_->size();
@@ -8298,6 +9000,9 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
                 else {
                     sq4u_lo_ = std::move(lo);
                     sq4u_proj_mat_ = std::move(proj);
+                    sq4u_proj_i8_once_ = std::make_unique<std::once_flag>();
+                    sq4u_proj_i8_.clear(); sq4u_proj_row_scale_.clear(); sq4u_proj_row_sum_.clear();
+                    sq4u_proj_cpad_ = 0;
                     has_sq4u_proj_ = (ver == 5);
                     sq4u_dim_ = (int)de;
                     sq4u_rec_ = std::move(rec);

@@ -158,6 +158,11 @@ public:
         const std::vector<std::vector<float>>& queries,
         const SearchParameters& params, int n_threads) const;
 
+    // Zero-alloc flat batch search: writes params.k (id, dist) pairs per query directly into caller buffers.
+    void searchBatchFlat(const float* queries, int nq, int dim,
+                         const SearchParameters& params, int n_threads,
+                         uint32_t* out_ids, float* out_dists) const;
+
     // Encode vec with SignQuantizer, beam-search for neighbor candidates, prune with
     // AlphaRNGPruner, append the new node to the CSR graph. Returns the 0-based node
     // ID assigned to vec. Acquires a unique lock; blocks concurrent search calls.
@@ -344,11 +349,18 @@ public:
     // dist_lut = true: LUT holds ||q_sub - centroid||² (distance form).
     //   Beam kernel accumulates L2 directly — no per-neighbor norm read, fewer cache misses.
     // Requires hasRoutingPQ(). lut is filled in place; ctx provides scratch space.
-    float buildGlobalLUT16(const std::vector<float>& query,
+    float buildGlobalLUT16(const float* query, int qdim,
                            RoutingPQLUT& lut,
                            SearchContext& ctx,
                            float* ip_out = nullptr,
                            bool dist_lut = false) const;
+    float buildGlobalLUT16(const std::vector<float>& query,
+                           RoutingPQLUT& lut,
+                           SearchContext& ctx,
+                           float* ip_out = nullptr,
+                           bool dist_lut = false) const {
+        return buildGlobalLUT16(query.data(), static_cast<int>(query.size()), lut, ctx, ip_out, dist_lut);
+    }
     float buildGlobalLUT16FromPrepared(const float* q_norm_padded,
                                        const float* q_rot,
                                        RoutingPQLUT& lut,
@@ -563,6 +575,24 @@ private:
                                          const SearchParameters& params,
                                          SearchContext& ctx,
                                          bool acquire_graph_lock) const;
+    void searchImplFlat(const float* query, int qdim,
+                        const SearchParameters& params,
+                        SearchContext& ctx,
+                        bool acquire_graph_lock,
+                        uint32_t* flat_ids,
+                        float* flat_dists,
+                        const float* preproj_sq4u = nullptr) const;
+
+    // Exact variance-sorted runtime view of raw_flat_ for progressive early-exit FP16 rerank.
+    void ensureRawVarSorted() const;
+    mutable std::unique_ptr<std::once_flag> raw_vperm_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint32_t>           raw_vperm_;
+    mutable std::vector<uint16_t>           raw_vflat_;
+    inline void resetRawVarSorted() const {
+        raw_vperm_once_ = std::make_unique<std::once_flag>();
+        raw_vperm_.clear();
+        raw_vflat_.clear();
+    }
 
     // Build cluster_members_ / cluster_neighbors_ / cluster_local_blocks_ (and SOAR
     // secondary tables) exactly once via cluster_members_once_. Called by both search()
@@ -587,6 +617,7 @@ private:
         scan_sec_flat_n32_.clear();
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
+        resetRawVarSorted();
         rpq_raw_centroids_fp16_.clear();
     }
 
@@ -802,13 +833,23 @@ private:
     float                sq4u_step_ = 0.f;
     std::vector<float>   sq4u_lo_;
     std::vector<float, AlignedAlloc<float, 64>> sq4u_proj_mat_;
+    mutable std::unique_ptr<std::once_flag>                  sq4u_proj_i8_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    sq4u_proj_i8_;
+    mutable std::vector<float>                               sq4u_proj_row_scale_;
+    mutable std::vector<int32_t>                             sq4u_proj_row_sum_;
+    mutable int                                              sq4u_proj_cpad_ = 0;
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4u_rec_;
     const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
     int sq4uDim() const { return (has_sq4u_proj_ && sq4u_dim_ > 0) ? sq4u_dim_ : dEff(); }
+    void ensureSq4uProjI8() const;
     void sq4uProjectQuery(const float* q_in, float* out) const;
+    void sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch) const;
     void clearSQ4U() {
         has_sq4u_ = false; sq4u_stride_ = 0; sq4u_dim_ = 0; has_sq4u_proj_ = false; sq4u_step_ = 0.f;
         sq4u_lo_.clear(); sq4u_proj_mat_.clear(); sq4u_rec_.clear();
+        sq4u_proj_i8_once_ = std::make_unique<std::once_flag>();
+        sq4u_proj_i8_.clear(); sq4u_proj_row_scale_.clear(); sq4u_proj_row_sum_.clear();
+        sq4u_proj_cpad_ = 0;
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
         rpq_raw_centroids_fp16_.clear();
@@ -819,6 +860,9 @@ private:
     mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  sq4u_nbr_blocks_;
     float sq4uDist1(uint32_t id, const int8_t* qperm, int32_t qq2) const {
         return sq4u::dist_from_S(sq4u::S_kernel(sq4uAt(id), qperm, sq4u_stride_), qq2, sq4u_step_);
+    }
+    float sq4uDist1Ip(uint32_t id, const int8_t* qperm, float bias, float scale) const {
+        return sq4u::dist_ip_from_S(sq4u::S_ip_kernel(sq4uAt(id), qperm, sq4u_stride_), bias, scale);
     }
     // 4-way interleaved kernel over n ids with scalar tail.
     void sq4uDistN(const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
@@ -846,6 +890,30 @@ private:
         }
 #endif
         for (; k < n; ++k) out[k] = sq4uDist1(ids[k], qperm, qq2);
+    }
+    void sq4uDistNIp(const uint32_t* ids, int n, const int8_t* qperm, float bias, float scale, float* out) const {
+        int k = 0;
+#if defined(__AVX2__)
+        const __m128 vbias  = _mm_set1_ps(bias);
+        const __m128 vscale = _mm_set1_ps(scale);
+        for (; k + 4 <= n; k += 4) {
+            alignas(16) int32_t s4[4];
+            sq4u::S4x_ip_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
+                                sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+                                qperm, sq4u_stride_, s4);
+            const __m128 vs = _mm_cvtepi32_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(s4)));
+            _mm_storeu_ps(out + k, _mm_add_ps(vbias, _mm_mul_ps(vscale, vs)));
+        }
+#else
+        for (; k + 4 <= n; k += 4) {
+            int32_t s4[4];
+            sq4u::S4x_ip_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
+                                sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+                                qperm, sq4u_stride_, s4);
+            for (int j = 0; j < 4; ++j) out[k + j] = sq4u::dist_ip_from_S(s4[j], bias, scale);
+        }
+#endif
+        for (; k < n; ++k) out[k] = sq4uDist1Ip(ids[k], qperm, bias, scale);
     }
 
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding

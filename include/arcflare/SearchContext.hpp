@@ -24,7 +24,8 @@
 #endif
 #include <utility>
 #include "arcflare/AsymDistTable.hpp"    // ArcFlare::AsymDistQueryState
-#include "arcflare/RoutingPQ.hpp"   // ArcFlare::RoutingPQLUT
+#include "arcflare/BeamSearcher.hpp"     // ArcFlare::SearchResult
+#include "arcflare/RoutingPQ.hpp"        // ArcFlare::RoutingPQLUT
 
 namespace ArcFlare {
 
@@ -469,6 +470,8 @@ struct SearchContext {
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
     std::vector<int8_t> q_sq4u;             // SQ4U half-step query: [2*sq4u_stride_ permuted][sq4u_dim natural]
     std::vector<float>  q_sq4u_proj;        // projected float query when SQ4U uses PCA+SRHT projection
+    std::vector<float>  q_vperm;            // variance-permuted query for progressive early-exit FP16 rerank
+    std::vector<SearchResult> final_results; // reusable output scratch for zero-alloc searchBatchFlat
     // Test hook (nullptr in production): when set, every distance the sq4u BEAM computes is appended as (id, dist).
     std::vector<std::pair<uint32_t, float>>* sq4u_trace = nullptr;
 

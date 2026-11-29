@@ -952,7 +952,7 @@ void SetIndex::searchBatch(const uint64_t* q_off, const uint32_t* q_items, uint3
         throw std::invalid_argument("SetIndex::searchBatch: q_items is null with non-zero q_off[nq]");
     const int nt = resolveThreads(n_threads);
 #ifdef _OPENMP
-    #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
+    #pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
 #endif
     for (int64_t qi = 0; qi < (int64_t)nq; ++qi) {
         const uint64_t s = q_off[qi];

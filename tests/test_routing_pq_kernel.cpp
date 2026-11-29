@@ -70,7 +70,7 @@ int main() {
         }
     }
     // gpq4_batch_ip_4block: 4-block dispatch must match scalar × 4
-    for (int M : {16, 32, 64, 128, 18}) {
+    for (int M : {16, 32, 50, 64, 128, 18}) {
         for (int trial = 0; trial < 100; ++trial) {
             std::vector<float> ip((size_t)M * 16);
             for (auto& x : ip) x = uf(rng);
@@ -108,7 +108,7 @@ int main() {
     // Verified by recovering acc = round((f - toff)/scale) from the float kernel and
     // comparing to the int16 lanes. Also checks the [0, M*255] range invariant.
     // M=128 exercises the signed int16 accumulator boundary (128*255=32640 < 32767).
-    for (int M : {16, 32, 64, 128, 18}) {
+    for (int M : {16, 32, 50, 64, 128, 18}) {
         for (int trial = 0; trial < 100; ++trial) {
             std::vector<float> ip((size_t)M * 16);
             for (auto& x : ip) x = uf(rng);

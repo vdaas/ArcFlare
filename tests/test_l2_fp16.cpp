@@ -94,6 +94,29 @@ int main() {
             CHECK_REL(rel, "ip_f32_fp16_8x mismatch vs scalar reference");
         }
     }
+    // --- l2_sq_f32_fp16_prog ---
+    for (int D : {64, 128, 256, 784, 960}) {
+        std::vector<float> a(D), b(D);
+        std::vector<uint16_t> bh(D);
+        for (int i = 0; i < D; ++i) {
+            a[i] = U(rng);
+            b[i] = U(rng);
+            bh[i] = float_to_fp16(b[i]);
+        }
+        const float full = l2_sq_f32_fp16(a.data(), bh.data(), D);
+        const float pass = l2_sq_f32_fp16_prog(a.data(), bh.data(), D, full + 1.0f);
+        const float rel  = std::fabs(pass - full) / (full + 1e-9f);
+        CHECK_REL(rel, "l2_sq_f32_fp16_prog mismatch when dist <= thresh");
+        // Prefix > thresh: first 64 dims sum <= small_thr forces early-exit FLT_MAX when D > 64.
+        if (D > 64) {
+            const float prefix64 = l2_sq_f32_fp16(a.data(), bh.data(), 64);
+            const float pruned = l2_sq_f32_fp16_prog(a.data(), bh.data(), D, prefix64 * 0.5f);
+            if (pruned != std::numeric_limits<float>::max()) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL D=%d: expected FLT_MAX for tiny threshold, got %g\n", D, pruned);
+            }
+        }
+    }
     if (g_fail) { std::fprintf(stderr, "test_l2_fp16: FAIL (%d mismatches)\n", g_fail); return 1; }
     printf("test_l2_fp16: PASS\n"); return 0;
 }

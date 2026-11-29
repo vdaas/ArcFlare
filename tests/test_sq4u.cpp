@@ -889,6 +889,223 @@ static void testPcaSq4u(const std::vector<std::vector<float>>& ds, const std::ve
     removeDir(dir);
 }
 
+// ---------- Angular IP-mode SQ4U (no train/query box clamping; S_ip_kernel parity) ----------
+static void testSq4uIpKernelAndShiftedAngular() {
+    std::mt19937 rng(202611);
+    std::uniform_int_distribution<int> nib(0, 15);
+    std::uniform_int_distribution<int> qdist(-127, 127);
+
+    // 1. Bit-exact int32 parity between S_ip_kernel / S4x_ip_kernel and S_ip_ref across strides.
+    for (int stride : {16, 32, 64, 128}) {
+        const int d = stride * 2;
+        std::vector<uint8_t> recs(4 * (size_t)stride, 0);
+        for (int r = 0; r < 4; ++r)
+            for (int j = 0; j < d; ++j)
+                recs[(size_t)r * stride + (j >> 1)] |= (uint8_t)(nib(rng) << ((j & 1) * 4));
+        std::vector<int8_t> qq((size_t)d), qperm(2 * (size_t)stride);
+        for (int j = 0; j < d; ++j) qq[j] = (int8_t)qdist(rng);
+        // Inject extreme endpoints in the first few dims.
+        qq[0] = 127; qq[1] = -127; qq[2] = 0; qq[3] = 127;
+        sq4u::permute_query(qq.data(), d, stride, qperm.data());
+
+        int32_t out4[4] = {};
+        sq4u::S4x_ip_kernel(&recs[0], &recs[stride], &recs[2 * stride], &recs[3 * stride], qperm.data(), stride, out4);
+        for (int r = 0; r < 4; ++r) {
+            const int32_t ref = sq4u::S_ip_ref(&recs[(size_t)r * stride], qq.data(), d);
+            const int32_t got1 = sq4u::S_ip_kernel(&recs[(size_t)r * stride], qperm.data(), stride);
+            CHECK(got1 == ref && out4[r] == ref,
+                  "IP kernel mismatch stride=%d r=%d: s1=%d s4=%d ref=%d", stride, r, got1, out4[r], ref);
+        }
+    }
+
+    // 1b. prepare_query_ip + dist_ip_from_S accuracy vs exact float IP distance.
+    {
+        constexpr int KD = 65;
+        const int stride = sq4u::stride_for(KD);
+        std::vector<float> xs((size_t)128 * KD);
+        for (int i = 0; i < 128; ++i) {
+            double s2 = 0.0;
+            for (int j = 0; j < 64; ++j) {
+                xs[(size_t)i * KD + j] = 0.02f * ((i == 0 ? 1.f : -0.5f) + 0.1f * ((i + j) % 7));
+                s2 += (double)xs[(size_t)i * KD + j] * xs[(size_t)i * KD + j];
+            }
+            xs[(size_t)i * KD + 64] = 0.99f;
+            s2 += 0.99 * 0.99;
+            const float inv = 1.f / (float)std::sqrt(s2);
+            for (int j = 0; j < KD; ++j) xs[(size_t)i * KD + j] *= inv;
+        }
+        const sq4u::Codebook cb = sq4u::train(xs.data(), 128, KD);
+        std::vector<uint8_t> rec((size_t)stride, 0);
+        sq4u::encode(xs.data(), cb, rec.data(), stride);
+        std::vector<float> xhat(KD);
+        sq4u::decode(rec.data(), cb, KD, xhat.data());
+        std::vector<float> q(KD, 0.f);
+        q[0] = 0.7f; q[1] = -0.5f; q[63] = 0.5099f;
+        std::vector<int8_t> qq(KD), qperm(2 * (size_t)stride);
+        float bias = 0.f, scale = 0.f;
+        sq4u::prepare_query_ip(q.data(), KD, cb.lo.data(), cb.step, stride, qq.data(), qperm.data(), &bias, &scale);
+        const float got_d = sq4u::dist_ip_from_S(sq4u::S_ip_kernel(rec.data(), qperm.data(), stride), bias, scale);
+        double dot = 0.0;
+        for (int j = 0; j < KD; ++j) dot += (double)q[j] * xhat[j];
+        const float exp_d = (float)(1.0 - dot);
+        CHECK(std::fabs(got_d - exp_d) < 1e-3f, "dist_ip_from_S mismatch: got=%g exp=%g", got_d, exp_d);
+    }
+
+    // 2. Shifted-last-coord clustered search check only when AF_SQ4U_IP=1 is explicitly enabled.
+    const char* env_ip = std::getenv("AF_SQ4U_IP");
+    if (!env_ip || env_ip[0] != '1') return;
+    constexpr int D = 65, N = 2000, NQ = 50;
+    auto centers = gaussianVecs(32, 64, 777);
+    std::uniform_int_distribution<int> pick(0, 31);
+    std::normal_distribution<float> noise(0.0f, 0.15f);
+    std::vector<std::vector<float>> ds(N, std::vector<float>(D));
+    for (int i = 0; i < N; ++i) {
+        const int c = pick(rng);
+        double s2 = 0.0;
+        for (int j = 0; j < 64; ++j) {
+            ds[i][j] = 0.02f * (centers[c][j] + noise(rng));
+            s2 += (double)ds[i][j] * ds[i][j];
+        }
+        ds[i][64] = 0.99f;
+        s2 += 0.99 * 0.99;
+        const float inv = 1.0f / (float)std::sqrt(s2);
+        for (int j = 0; j < D; ++j) ds[i][j] *= inv;
+    }
+    std::vector<std::vector<float>> qs(NQ, std::vector<float>(D, 0.f));
+    for (int i = 0; i < NQ; ++i) {
+        const int c = pick(rng);
+        double s2 = 0.0;
+        for (int j = 0; j < 64; ++j) {
+            qs[i][j] = centers[c][j] + noise(rng);
+            s2 += (double)qs[i][j] * qs[i][j];
+        }
+        qs[i][64] = 0.0f;
+        const float inv = 1.0f / (float)std::sqrt(s2);
+        for (int j = 0; j < 64; ++j) qs[i][j] *= inv;
+    }
+
+    auto test_variant = [&](int pca_dim) {
+        ArcFlareIndex idx = buildMT(ds, D, 0, MetricType::Angular);
+        if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+        // Build a navigable graph (16 exact NN + 8 long-range hops) so graph connectivity never masks quantizer accuracy.
+        {
+            std::vector<std::vector<uint32_t>> adj(N);
+            std::mt19937 grng(9001);
+            std::uniform_int_distribution<uint32_t> ur(0, N - 1);
+            for (int i = 0; i < N; ++i) {
+                std::vector<std::pair<float, uint32_t>> nn;
+                nn.reserve(N - 1);
+                for (int j = 0; j < N; ++j) {
+                    if (i == j) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) dot += (double)ds[i][d] * ds[j][d];
+                    nn.push_back({(float)(1.0 - dot), (uint32_t)j});
+                }
+                std::partial_sort(nn.begin(), nn.begin() + 16, nn.end());
+                for (int m = 0; m < 16; ++m) adj[i].push_back(nn[m].second);
+                for (int m = 0; m < 8; ++m) {
+                    uint32_t r = ur(grng);
+                    if (r != (uint32_t)i) adj[i].push_back(r);
+                }
+            }
+            idx.replaceGraphEdges(adj);
+        }
+        idx.setHnswUpper(makeHierarchy(ds, 16, 100, 0));
+        idx.buildSQ4U(pca_dim);
+        CHECK(idx.hasSQ4U(), "shifted angular buildSQ4U(%d) failed", pca_dim);
+        SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4;
+        p.hnsw_seed = true; p.sq4u = true; p.pf2hop = true;
+        p.implicit_rerank = false; p.rerank_n = 48;
+        SearchContext ctx;
+        std::vector<uint32_t> packed;
+        packed.reserve(NQ * 20);
+        for (const auto& q : qs) {
+            auto res = idx.search(q, p, ctx);
+            for (int j = 0; j < 10; ++j) {
+                uint32_t id = 0xFFFFFFFFu, db = 0xFFFFFFFFu;
+                if (j < (int)res.size()) { id = res[j].id; std::memcpy(&db, &res[j].distance, 4); }
+                packed.push_back(id); packed.push_back(db);
+            }
+        }
+        const double rec = recall(packed, qs, ds);
+        CHECK(rec >= 0.95, "shifted angular pca_dim=%d recall %.3f < 0.95", pca_dim, rec);
+    };
+    test_variant(0);
+    test_variant(64);
+}
+
+static void testPcaSq4uI8Projection() {
+    constexpr int D = 256, kPcaDim = 64, N = 800, NQ = 19;
+    auto ds = clusteredVecs(N, D, 314);
+    auto qs = clusteredVecs(NQ, D, 271);
+    ArcFlareIndex idx = build(ds, D);
+    if (!idx.hasSQ4()) { g_skipped_sq4 = true; return; }
+    idx.setHnswUpper(makeHierarchy(ds, 16, 100, 0));
+    idx.buildSQ4U(kPcaDim);
+    CHECK(idx.hasSQ4U() && idx.has_sq4u_proj_ && idx.sq4u_dim_ == kPcaDim, "256D PCA SQ4U build failed");
+
+    // 1. Check relative L2 error vs exact FP32 matvec < 1.5% across clustered queries + constant query.
+    std::vector<float> flat_qs((size_t)NQ * (D + 7), 123.f);
+    std::vector<float> got_single((size_t)NQ * kPcaDim);
+    double max_rel = 0.0;
+    for (int qi = 0; qi < NQ; ++qi) {
+        std::memcpy(flat_qs.data() + (size_t)qi * (D + 7), qs[qi].data(), D * sizeof(float));
+        idx.sq4uProjectQuery(qs[qi].data(), got_single.data() + (size_t)qi * kPcaDim);
+        double err2 = 0.0, ref2 = 0.0;
+        for (int r = 0; r < kPcaDim; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < D; ++c) acc += (double)idx.sq4u_proj_mat_[(size_t)r * D + c] * qs[qi][c];
+            const double diff = (double)got_single[(size_t)qi * kPcaDim + r] - acc;
+            err2 += diff * diff;
+            ref2 += acc * acc;
+        }
+        const double rel = ref2 > 0.0 ? std::sqrt(err2 / ref2) : 0.0;
+        if (rel > max_rel) max_rel = rel;
+    }
+    CHECK(max_rel < 0.015, "INT8 sq4uProjectQuery relative L2 error %.5f >= 0.015", max_rel);
+
+    // Constant query edge case (span == 0).
+    {
+        std::vector<float> cq(D, 3.5f), got_c(kPcaDim), ref_c(kPcaDim);
+        idx.sq4uProjectQuery(cq.data(), got_c.data());
+        for (int r = 0; r < kPcaDim; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < D; ++c) acc += (double)idx.sq4u_proj_mat_[(size_t)r * D + c] * 3.5;
+            CHECK(std::fabs((double)got_c[r] - acc) < 0.5, "constant query proj mismatch r=%d: got=%g ref=%g", r, got_c[r], acc);
+        }
+        std::vector<float> got_cb(kPcaDim);
+        idx.sq4uProjectQueryBatch(cq.data(), 1, D, got_cb.data());
+        CHECK(std::memcmp(got_c.data(), got_cb.data(), (size_t)kPcaDim * 4) == 0, "constant batch != single");
+    }
+
+    // 2. Check sq4uProjectQueryBatch exact parity with sq4uProjectQuery (with strided qdim = D + 7).
+    std::vector<float> got_batch((size_t)NQ * kPcaDim);
+    idx.sq4uProjectQueryBatch(flat_qs.data(), NQ, D + 7, got_batch.data());
+    double max_diff = 0.0;
+    for (size_t i = 0; i < got_single.size(); ++i) {
+        const double d = std::fabs((double)got_single[i] - got_batch[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff < 1e-5, "sq4uProjectQueryBatch != sq4uProjectQuery (max_diff=%g)", max_diff);
+
+    // 3. End-to-end searchBatchFlat recall >= 0.90 on 256D clustered dataset.
+    SearchParameters p; p.k = 10; p.ef = 64; p.beam_mode = BeamMode::SQ4;
+    p.hnsw_seed = true; p.sq4u = true; p.pf2hop = true; p.implicit_rerank = false; p.rerank_n = 48;
+    std::vector<uint32_t> out_ids((size_t)NQ * 10);
+    std::vector<float> out_dists((size_t)NQ * 10);
+    idx.searchBatchFlat(flat_qs.data(), NQ, D + 7, p, 2, out_ids.data(), out_dists.data());
+    std::vector<uint32_t> packed; packed.reserve(NQ * 20);
+    for (int qi = 0; qi < NQ; ++qi) {
+        for (int j = 0; j < 10; ++j) {
+            uint32_t db = 0; std::memcpy(&db, &out_dists[(size_t)qi * 10 + j], 4);
+            packed.push_back(out_ids[(size_t)qi * 10 + j]);
+            packed.push_back(db);
+        }
+    }
+    const double rec = recall(packed, qs, ds);
+    CHECK(rec >= 0.90, "256D PCA INT8 searchBatchFlat recall %.3f < 0.90", rec);
+}
+
 int main() {
     constexpr int D = 128, N = 600;
     auto ds = clusteredVecs(N, D, 42);
@@ -907,6 +1124,8 @@ int main() {
     testTrainingSample(ds, D);
     testAngular();
     testPcaSq4u(ds, qs, D);
+    testSq4uIpKernelAndShiftedAngular();
+    testPcaSq4uI8Projection();
     if (g_fail) { std::printf("test_sq4u: %d failure(s)\n", g_fail); return 1; }
     if (g_skipped_sq4) { std::printf("test_sq4u: SKIP (needs AF_SQ4=ON)\n"); return 77; }
     std::printf("test_sq4u: OK\n");

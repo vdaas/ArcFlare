@@ -1964,6 +1964,15 @@ inline void gpq4_scan_block32_4q_avx2(
 }
 
 #if defined(__AVX512BW__)
+// Fold four 128-bit uint8 lanes of a ZMM register into a YMM of 16 uint16 lanes (6 ops vs 11).
+__attribute__((always_inline)) inline void gpq4_fold512_u8_to_u16(__m256i& t, __m512i u) {
+    const __m512i lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(u));
+    const __m512i hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(u, 1));
+    const __m512i s  = _mm512_adds_epu16(lo, hi);
+    t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm512_castsi512_si256(s), _mm512_extracti64x4_epi64(s, 1)));
+}
+
 template <int QChunk>
 inline uint32_t gpq4_finish_block32_q_avx512(
         const uint8_t* __restrict block32, const uint8_t* __restrict lp,
@@ -1971,14 +1980,7 @@ inline uint32_t gpq4_finish_block32_q_avx512(
         __m256i& acc16_lo, __m256i& acc16_hi) {
     const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
-    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
-        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
-        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
-        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
-        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
-        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
-                                                   _mm256_adds_epu16(l2, l3)));
-    };
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(t, u); };
     auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
         t = _mm256_adds_epu16(t, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
@@ -2028,14 +2030,7 @@ inline uint32_t gpq4_scan_block32_q_avx512(
     const bool chk = (static_cast<uint32_t>(_mm256_cvtsi256_si32(veps_q)) != 0x7FFF7FFFu) && (planes >= gpq4_scan_ee_min_planes());
     __m256i acc16_lo = _mm256_setzero_si256();
     __m256i acc16_hi = _mm256_setzero_si256();
-    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
-        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
-        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
-        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
-        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
-        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
-                                                   _mm256_adds_epu16(l2, l3)));
-    };
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(t, u); };
     auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
         t = _mm256_adds_epu16(t, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
@@ -2089,14 +2084,7 @@ inline void gpq4_scan_2block32_q_avx512(
     const bool chk = (eps_q < 32767) && (planes >= gpq4_scan_ee_min_planes());
     __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
     __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
-    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
-        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
-        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
-        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
-        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
-        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
-                                                   _mm256_adds_epu16(l2, l3)));
-    };
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(t, u); };
     auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
         t = _mm256_adds_epu16(t, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
@@ -2171,14 +2159,7 @@ inline void gpq4_finish_block32_2q_avx512(
     const __m256i veps0 = _mm256_set1_epi16(eps0);
     const __m256i veps1 = _mm256_set1_epi16(eps1);
     const bool chk0 = (eps0 < 32767) && (planes >= gpq4_scan_ee_min_planes()), chk1 = (eps1 < 32767) && (planes >= gpq4_scan_ee_min_planes());
-    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) {
-        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
-        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
-        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
-        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
-        t = _mm256_adds_epu16(t, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
-                                                   _mm256_adds_epu16(l2, l3)));
-    };
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(t, u); };
     auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
         t = _mm256_adds_epu16(t, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
@@ -2272,14 +2253,7 @@ inline void gpq4_scan_block32_4q_avx512(
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
     __m256i t[8];
     for (int i = 0; i < 8; ++i) t[i] = _mm256_setzero_si256();
-    auto fold512 = [](__m256i& dst, __m512i u) __attribute__((always_inline)) {
-        const __m256i l0 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 0));
-        const __m256i l1 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 1));
-        const __m256i l2 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 2));
-        const __m256i l3 = _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(u, 3));
-        dst = _mm256_adds_epu16(dst, _mm256_adds_epu16(_mm256_adds_epu16(l0, l1),
-                                                       _mm256_adds_epu16(l2, l3)));
-    };
+    auto fold512 = [](__m256i& dst, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(dst, u); };
     auto fold256 = [](__m256i& dst, __m256i v) __attribute__((always_inline)) {
         dst = _mm256_adds_epu16(dst, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),

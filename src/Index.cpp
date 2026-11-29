@@ -4082,16 +4082,44 @@ seeds_done:
         // (term_eps_fp16) or implicit rerank (function-scope implicit_active) needs it.
         const bool want_dxf = use_fp16_gate || implicit_active;
         std::priority_queue<float> dk_fp16;
+        auto insert8_filtered_buf = [&](const uint32_t* ids, const float* dists) __attribute__((always_inline)) {
+#if defined(__AVX2__)
+            if (lp.size_ == lp.capacity_) {
+                const __m256 vd   = _mm256_loadu_ps(dists);
+                const __m256 vw   = _mm256_set1_ps(lp.data_[lp.size_ - 1].dist);
+                const int mask    = _mm256_movemask_ps(_mm256_cmp_ps(vd, vw, _CMP_LT_OQ));
+                if (!mask) return;
+                if (__builtin_popcount(static_cast<unsigned>(mask)) <= 3) {
+                    int m = mask;
+                    while (m) {
+                        const int idx = __builtin_ctz(m);
+                        m &= m - 1;
+                        lp.insert(ids[idx], dists[idx]);
+                    }
+                    return;
+                }
+            }
+#endif
+            lp.insert8(ids, dists);
+        };
 #if defined(__AVX512BW__) || defined(__AVX2__)
-        const bool sq4u_coloc_fast_loop =
-            sq4u_coloc_active && !want_dxf && term_eps < 0.0f && !ctx.sq4u_trace && !sq4u_ip_active &&
+        const bool sq4u_fast_eligible =
+            sq4u_active && !want_dxf && term_eps < 0.0f && !ctx.sq4u_trace && !sq4u_ip_active &&
+            !has_tomb && !graph_->hasAnyOverflow() &&
+            (sq4u_coloc_active || sq4u_rec_.size() >= static_cast<size_t>(N) * static_cast<size_t>(sq4u_stride_)) &&
             (sq4u_stride_ == 16 || sq4u_stride_ == 32 || sq4u_stride_ == 64 || sq4u_stride_ == 128);
 #else
-        const bool sq4u_coloc_fast_loop = false;
+        const bool sq4u_fast_eligible = false;
 #endif
-        if (sq4u_coloc_fast_loop) {
+        const bool fp16_fast_eligible =
+            use_fp16_beam && !want_dxf && term_eps < 0.0f && !has_tomb && !graph_->hasAnyOverflow() &&
+            !raw_flat_.empty() && params.finger_gate_factor < 0.f && params.beam_rpq_filter_k == 0 &&
+            params.beam_rpq_gate_margin < 0.f && params.nbr_chunk == 0 && !q_u8_ok &&
+            static_cast<size_t>(N) * static_cast<size_t>(Draw) <= raw_flat_.size();
+        if (sq4u_fast_eligible) {
 #if defined(__AVX512BW__) || defined(__AVX2__)
-            auto run_sq4u_coloc = [&]<int STRIDE>(std::integral_constant<int, STRIDE>) {
+            auto run_sq4u_fast = [&]<int STRIDE, bool COLOC>(
+                std::integral_constant<int, STRIDE>, std::bool_constant<COLOC>) {
                 const int8_t* uq = ctx.q_sq4u.data();
                 const float   h  = sq4u_step_ * 0.5f;
                 const __m128  vh2  = _mm_set1_ps(h * h);
@@ -4101,6 +4129,19 @@ seeds_done:
                     return s ? std::max(0, atoi(s)) : -1;
                 }();
                 const int coloc_vis_pf = (coloc_vis_pf_env >= 0) ? coloc_vis_pf_env : (N > 4194304 ? 8 : 0);
+                const uint8_t* sq4u_base = sq4u_rec_.data();
+                constexpr int rec_cl = (STRIDE + 63) / 64;
+                const int U_PFAH = af_resolve_pfah(params.sq4_pfah, prefetch_tune_.sq4_pfah,
+                                                   prefetch_tune_.active, 32);
+                const int eff_pfah = (params.sq4_pfah > 0 || prefetch_tune_.active)
+                                         ? U_PFAH
+                                         : std::max(4, 32 / rec_cl);
+                auto prefetch_u_fast = [&](uint32_t id) __attribute__((always_inline)) {
+                    if (id < N) {
+                        const uint8_t* p = sq4u_base + static_cast<size_t>(id) * static_cast<size_t>(STRIDE);
+                        for (int c = 0; c < rec_cl; ++c) __builtin_prefetch(p + 64 * c, 0, 1);
+                    }
+                };
 
                 auto cvt_s = [&](__m128i vs) __attribute__((always_inline)) -> __m128 {
                     const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
@@ -4335,49 +4376,44 @@ seeds_done:
                     const uint32_t* u_ids = u_csr.data;
                     const size_t    u_cnt = u_csr.size();
                     if (u_cnt == 0) continue;
-                    const uint8_t* u_blk =
-                        sq4u_nbr_blocks_.data() + graph_->edgeOffset(x) * static_cast<size_t>(STRIDE);
-                    {
+
+                    const uint8_t* u_blk = nullptr;
+                    if constexpr (COLOC) {
+                        u_blk = sq4u_nbr_blocks_.data() + graph_->edgeOffset(x) * static_cast<size_t>(STRIDE);
                         const size_t blk_bytes = u_cnt * static_cast<size_t>(STRIDE);
                         for (size_t off = 0; off < blk_bytes; off += 64)
                             __builtin_prefetch(u_blk + off, 0, 1);
+                    } else {
+                        for (int pf = 0; pf < eff_pfah && static_cast<size_t>(pf) < u_cnt; ++pf)
+                            prefetch_u_fast(u_ids[pf]);
                     }
 
                     int u_bcnt = 0;
                     for (size_t ni = 0; ni < u_cnt; ++ni) {
-                        if (coloc_vis_pf > 0 && ni + static_cast<size_t>(coloc_vis_pf) < u_cnt) {
-                            const uint32_t pfu = u_ids[ni + static_cast<size_t>(coloc_vis_pf)];
-                            if (pfu < N) __builtin_prefetch(&ctx.vis[pfu >> 6], 0, 1);
+                        if constexpr (COLOC) {
+                            if (coloc_vis_pf > 0 && ni + static_cast<size_t>(coloc_vis_pf) < u_cnt) {
+                                const uint32_t pfu = u_ids[ni + static_cast<size_t>(coloc_vis_pf)];
+                                if (pfu < N) __builtin_prefetch(&ctx.vis[pfu >> 6], 0, 1);
+                            }
+                        } else {
+                            if (ni + static_cast<size_t>(eff_pfah) < u_cnt)
+                                prefetch_u_fast(u_ids[ni + static_cast<size_t>(eff_pfah)]);
                         }
                         const uint32_t u = u_ids[ni];
                         if (u >= N) [[unlikely]] continue;
                         if (check_and_mark_visited(u)) continue;
                         u_batch[u_bcnt] = u;
-                        u_ptrs[u_bcnt]  = u_blk + ni * static_cast<size_t>(STRIDE);
+                        if constexpr (COLOC) {
+                            u_ptrs[u_bcnt] = u_blk + ni * static_cast<size_t>(STRIDE);
+                        } else {
+                            u_ptrs[u_bcnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                        }
                         if (++u_bcnt == 8) {
                             const __m128 d_lo = eval4(u_ptrs, 0);
                             const __m128 d_hi = eval4(u_ptrs, 4);
                             const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
-                            if (lp.size_ == lp.capacity_) {
-                                const __m256 vw = _mm256_set1_ps(lp.data_[lp.size_ - 1].dist);
-                                const int mask  = _mm256_movemask_ps(_mm256_cmp_ps(vd, vw, _CMP_LT_OQ));
-                                if (mask) {
-                                    _mm256_store_ps(u_d8, vd);
-                                    if (__builtin_popcount(static_cast<unsigned>(mask)) <= 3) {
-                                        int m = mask;
-                                        while (m) {
-                                            const int idx = __builtin_ctz(m);
-                                            m &= m - 1;
-                                            lp.insert(u_batch[idx], u_d8[idx]);
-                                        }
-                                    } else {
-                                        lp.insert8(u_batch, u_d8);
-                                    }
-                                }
-                            } else {
-                                _mm256_store_ps(u_d8, vd);
-                                lp.insert8(u_batch, u_d8);
-                            }
+                            _mm256_store_ps(u_d8, vd);
+                            insert8_filtered_buf(u_batch, u_d8);
                             n_sq4u += 8; n_sq4u_beam += 8;
                             u_bcnt = 0;
                         }
@@ -4413,32 +4449,167 @@ seeds_done:
 
                     if (pf2hop_active && lp.cur_ < lp.size_) {
                         ++n_pf2hop;
-                        auto pf_coloc_u = [&](uint32_t f) {
-                            if (f >= N) return;
-                            const SoAGraph::NeighborView v = graph_->getNeighbors(f);
-                            const uint8_t* fblk =
-                                sq4u_nbr_blocks_.data() + graph_->edgeOffset(f) * static_cast<size_t>(STRIDE);
-                            const size_t fbytes = v.size() * static_cast<size_t>(STRIDE);
-                            for (size_t off = 0; off < fbytes; off += 64)
-                                __builtin_prefetch(fblk + off, 0, 1);
-                        };
-                        const uint32_t nf = BeamPool::rawid(lp.data_[lp.cur_].id);
-                        if (nf != pf2_pred) graph_->prefetchNeighborsFull(nf);
-                        pf_coloc_u(nf);
-                        for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
-                            if (!BeamPool::checked(lp.data_[p].id)) {
-                                pf_coloc_u(BeamPool::rawid(lp.data_[p].id));
-                                break;
+                        if constexpr (COLOC) {
+                            auto pf_coloc_u = [&](uint32_t f) {
+                                if (f >= N) return;
+                                const SoAGraph::NeighborView v = graph_->getNeighbors(f);
+                                const uint8_t* fblk =
+                                    sq4u_nbr_blocks_.data() + graph_->edgeOffset(f) * static_cast<size_t>(STRIDE);
+                                const size_t fbytes = v.size() * static_cast<size_t>(STRIDE);
+                                for (size_t off = 0; off < fbytes; off += 64)
+                                    __builtin_prefetch(fblk + off, 0, 1);
+                            };
+                            const uint32_t nf = BeamPool::rawid(lp.data_[lp.cur_].id);
+                            if (nf != pf2_pred) graph_->prefetchNeighborsFull(nf);
+                            pf_coloc_u(nf);
+                            for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                                if (!BeamPool::checked(lp.data_[p].id)) {
+                                    pf_coloc_u(BeamPool::rawid(lp.data_[p].id));
+                                    break;
+                                }
+                            }
+                        } else {
+                            auto pf_records_u = [&](uint32_t f) {
+                                if (f >= N) return;
+                                const SoAGraph::NeighborView v = graph_->getNeighbors(f);
+                                const size_t pf_lim = std::min<size_t>(v.size(), static_cast<size_t>(std::max(8, 32 / rec_cl)));
+                                for (size_t i = 0; i < pf_lim; ++i) prefetch_u_fast(v.data[i]);
+                            };
+                            const uint32_t nf = BeamPool::rawid(lp.data_[lp.cur_].id);
+                            if (nf != pf2_pred) graph_->prefetchNeighborsFull(nf);
+                            pf_records_u(nf);
+                            for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                                if (!BeamPool::checked(lp.data_[p].id)) {
+                                    pf_records_u(BeamPool::rawid(lp.data_[p].id));
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             };
-            if      (sq4u_stride_ == 16)  run_sq4u_coloc(std::integral_constant<int, 16>{});
-            else if (sq4u_stride_ == 32)  run_sq4u_coloc(std::integral_constant<int, 32>{});
-            else if (sq4u_stride_ == 64)  run_sq4u_coloc(std::integral_constant<int, 64>{});
-            else                          run_sq4u_coloc(std::integral_constant<int, 128>{});
+            if (sq4u_coloc_active) {
+                if      (sq4u_stride_ == 16)  run_sq4u_fast(std::integral_constant<int, 16>{}, std::true_type{});
+                else if (sq4u_stride_ == 32)  run_sq4u_fast(std::integral_constant<int, 32>{}, std::true_type{});
+                else if (sq4u_stride_ == 64)  run_sq4u_fast(std::integral_constant<int, 64>{}, std::true_type{});
+                else                          run_sq4u_fast(std::integral_constant<int, 128>{}, std::true_type{});
+            } else {
+                if      (sq4u_stride_ == 16)  run_sq4u_fast(std::integral_constant<int, 16>{}, std::false_type{});
+                else if (sq4u_stride_ == 32)  run_sq4u_fast(std::integral_constant<int, 32>{}, std::false_type{});
+                else if (sq4u_stride_ == 64)  run_sq4u_fast(std::integral_constant<int, 64>{}, std::false_type{});
+                else                          run_sq4u_fast(std::integral_constant<int, 128>{}, std::false_type{});
+            }
 #endif
+        } else if (fp16_fast_eligible) {
+            int d_ip_eff = Draw;
+            if (is_angular_ || is_inner_product_) {
+                while (d_ip_eff > 0 && q_ptr[d_ip_eff - 1] == 0.0f) --d_ip_eff;
+            }
+            const int n_cl_full = (d_ip_eff * 2 + 63) / 64;
+            const int beam_pl   = af_resolve_pfah(params.beam_pl, prefetch_tune_.beam_pl, prefetch_tune_.active, 0);
+            const int n_cl      = (beam_pl > 0 && beam_pl < n_cl_full) ? beam_pl : n_cl_full;
+            const uint16_t* raw_base = raw_flat_.data();
+            uint32_t unvis_ids[128];
+            const uint16_t* unvis_ptrs[128];
+            alignas(32) float d8[8];
+
+            while (lp.has_next()) {
+                const float dx = lp.data_[lp.cur_].dist;
+                const uint32_t x = lp.pop();
+                uint32_t pf2_pred = UINT32_MAX;
+                if (lp.cur_ < lp.size_) {
+                    const uint32_t nxt = BeamPool::rawid(lp.data_[lp.cur_].id);
+                    pf2_pred = nxt;
+                    if (use_packed) graph_->prefetchPackedNode(nxt);
+                    else            graph_->prefetchNeighborsFull(nxt);
+                    if (!use_packed) {
+                        for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                            if (!BeamPool::checked(lp.data_[p].id)) {
+                                graph_->prefetchNeighborsFull(BeamPool::rawid(lp.data_[p].id));
+                                break;
+                            }
+                        }
+                    }
+                }
+                results.push_back({dx, x});
+                ++n_visits;
+                if (lp.size_ >= k_out) {
+                    const float d_k_cur = lp.data_[k_out - 1].dist;
+                    if (d_k_cur < d_k_prev - 1e-8f) {
+                        d_k_prev = d_k_cur;
+                        no_improve_cnt = 0;
+                    } else if (++no_improve_cnt >= NO_IMPROVE_LIMIT) {
+                        break;
+                    }
+                }
+
+                const SoAGraph::NeighborView fp_nbrs = graph_->getNeighbors(x);
+                const uint32_t* fp_ids = fp_nbrs.data;
+                const size_t    fp_cnt = fp_nbrs.size();
+                if (fp_cnt == 0) continue;
+
+                for (size_t chunk_start = 0; chunk_start < fp_cnt; chunk_start += 128) {
+                    const size_t chunk_end = std::min(fp_cnt, chunk_start + 128);
+                    int unvis_cnt = 0;
+                    for (size_t ni = chunk_start; ni < chunk_end; ++ni) {
+                        const uint32_t u = fp_ids[ni];
+                        if (u >= N) [[unlikely]] continue;
+                        if (check_and_mark_visited(u)) continue;
+                        const uint16_t* vp = raw_base + static_cast<size_t>(u) * static_cast<size_t>(Draw);
+                        for (int cl = 0; cl < n_cl; ++cl)
+                            __builtin_prefetch(vp + 32 * cl, 0, 1);
+                        unvis_ids[unvis_cnt]  = u;
+                        unvis_ptrs[unvis_cnt] = vp;
+                        ++unvis_cnt;
+                    }
+                    int ui = 0;
+                    for (; ui + 8 <= unvis_cnt; ui += 8) {
+                        eval_fp16_8x(q_ptr,
+                                     unvis_ptrs[ui],     unvis_ptrs[ui + 1],
+                                     unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
+                                     unvis_ptrs[ui + 4], unvis_ptrs[ui + 5],
+                                     unvis_ptrs[ui + 6], unvis_ptrs[ui + 7],
+                                     d_ip_eff, d8);
+                        insert8_filtered_buf(unvis_ids + ui, d8);
+                    }
+                    if (ui + 4 <= unvis_cnt) {
+                        float d4[4];
+                        eval_fp16_4x(q_ptr,
+                                     unvis_ptrs[ui],     unvis_ptrs[ui + 1],
+                                     unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
+                                     d_ip_eff, d4);
+                        int m4 = -1;
+                        if (lp.size_ == lp.capacity_) {
+                            const __m128 vw4 = _mm_set1_ps(lp.data_[lp.size_ - 1].dist);
+                            m4 = _mm_movemask_ps(_mm_cmp_ps(_mm_loadu_ps(d4), vw4, _CMP_LT_OQ));
+                        }
+                        if (m4 >= 0) {
+                            int m = m4;
+                            while (m) {
+                                const int idx = __builtin_ctz(m);
+                                m &= m - 1;
+                                lp.insert(unvis_ids[ui + idx], d4[idx]);
+                            }
+                        } else {
+                            for (int j = 0; j < 4; ++j) lp.insert(unvis_ids[ui + j], d4[j]);
+                        }
+                        ui += 4;
+                    }
+                    for (; ui < unvis_cnt; ++ui)
+                        lp.insert(unvis_ids[ui], eval_fp16_1x(q_ptr, unvis_ptrs[ui], d_ip_eff));
+                }
+
+                if (lp.cur_ < lp.size_) {
+                    const uint32_t new_front = BeamPool::rawid(lp.data_[lp.cur_].id);
+                    if (new_front != pf2_pred) graph_->prefetchNeighborsFull(new_front);
+                    for (int p = lp.cur_ + 1; p < lp.size_; ++p) {
+                        if (!BeamPool::checked(lp.data_[p].id)) {
+                            graph_->prefetchNeighborsFull(BeamPool::rawid(lp.data_[p].id));
+                            break;
+                        }
+                    }
+                }
+            }
         } else
         while (lp.has_next()) {
             float dx = lp.data_[lp.cur_].dist;

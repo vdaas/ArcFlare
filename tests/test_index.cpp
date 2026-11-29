@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -595,6 +596,188 @@ void testRawU8ExactPath() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 8: QCB v2 (BeamMode::RPQ + rebuildRoutingPQ raw_space) on L2 and
+//         65D shifted-last-coord Angular (lastfm-like).
+// ---------------------------------------------------------------------------
+void testQcbRawSpaceAngularAndL2() {
+    std::cout << "testQcbRawSpaceAngularAndL2 ... " << std::flush;
+    auto build_nav_graph = [](const std::vector<std::vector<float>>& ds, bool angular, uint32_t seed) {
+        const int N = static_cast<int>(ds.size());
+        const int D = static_cast<int>(ds[0].size());
+        std::mt19937 rng(seed);
+        std::uniform_int_distribution<uint32_t> ur(0, static_cast<uint32_t>(N - 1));
+        std::vector<std::vector<uint32_t>> adj(static_cast<size_t>(N));
+        for (int i = 0; i < N; ++i) {
+            std::vector<std::pair<float, uint32_t>> nn;
+            nn.reserve(static_cast<size_t>(N - 1));
+            for (int j = 0; j < N; ++j) {
+                if (i == j) continue;
+                double acc = 0.0;
+                if (angular) {
+                    for (int d = 0; d < D; ++d) acc += static_cast<double>(ds[i][d]) * ds[j][d];
+                    acc = 1.0 - acc;
+                } else {
+                    for (int d = 0; d < D; ++d) {
+                        const double diff = static_cast<double>(ds[i][d]) - ds[j][d];
+                        acc += diff * diff;
+                    }
+                }
+                nn.push_back({static_cast<float>(acc), static_cast<uint32_t>(j)});
+            }
+            std::partial_sort(nn.begin(), nn.begin() + 16, nn.end());
+            for (int m = 0; m < 16; ++m) adj[static_cast<size_t>(i)].push_back(nn[m].second);
+            for (int m = 0; m < 8; ++m) {
+                uint32_t r = ur(rng);
+                if (r != static_cast<uint32_t>(i)) adj[static_cast<size_t>(i)].push_back(r);
+            }
+        }
+        return adj;
+    };
+    auto make_hu = [](const std::vector<std::vector<float>>& ds, bool angular) {
+        const uint32_t N = static_cast<uint32_t>(ds.size());
+        const int D = static_cast<int>(ds[0].size());
+        ArcFlare::HnswUpper hu;
+        hu.entry = 0;
+        hu.maxlevel = 1;
+        hu.off.assign(N, ArcFlare::HnswUpper::kNone);
+        for (uint32_t i = 0; i < N; i += 8) {
+            std::vector<std::pair<float, uint32_t>> nn;
+            for (uint32_t j = 0; j < N; j += 8) {
+                if (i == j) continue;
+                double acc = 0.0;
+                if (angular) {
+                    for (int d = 0; d < D; ++d) acc += static_cast<double>(ds[i][d]) * ds[j][d];
+                    acc = 1.0 - acc;
+                } else {
+                    for (int d = 0; d < D; ++d) {
+                        const double diff = static_cast<double>(ds[i][d]) - ds[j][d];
+                        acc += diff * diff;
+                    }
+                }
+                nn.push_back({static_cast<float>(acc), j});
+            }
+            const size_t deg = std::min<size_t>(12, nn.size());
+            std::partial_sort(nn.begin(), nn.begin() + deg, nn.end());
+            hu.off[i] = static_cast<uint32_t>(hu.pool.size());
+            hu.pool.push_back(1u);
+            hu.pool.push_back(static_cast<uint32_t>(deg));
+            for (size_t m = 0; m < deg; ++m) hu.pool.push_back(nn[m].second);
+        }
+        return hu;
+    };
+
+    // Part A: L2 (D=128, N=600) with rebuildRoutingPQ(64, NaN, true, false)
+    {
+        constexpr int D = 128, N = 600, NQ = 20, K = 10;
+        std::mt19937 rng(9001);
+        std::normal_distribution<float> nd(0.f, 1.f), noise(0.f, 0.4f);
+        std::uniform_int_distribution<int> pick(0, 3);
+        std::vector<std::vector<float>> centers(4, std::vector<float>(D));
+        for (auto& c : centers) for (float& v : c) v = nd(rng);
+        std::vector<std::vector<float>> ds(N, std::vector<float>(D));
+        for (int i = 0; i < N; ++i) {
+            const int c = pick(rng);
+            for (int d = 0; d < D; ++d) ds[i][d] = centers[c][d] + noise(rng);
+        }
+
+        ArcFlare::ArcFlareIndex::Property prop;
+        prop.dimension = D; prop.n_entry_points = 8; prop.max_edges = 24;
+        prop.k_clusters = 32; prop.metric = ArcFlare::MetricType::L2;
+        auto aq = buildMultiTierIndex(ds, D, prop);
+        aq.replaceGraphEdges(build_nav_graph(ds, false, 9002u));
+        aq.setHnswUpper(make_hu(ds, false));
+        aq.rebuildRoutingPQ(64, std::numeric_limits<float>::quiet_NaN(), true, false);
+
+        ArcFlare::SearchParameters sp;
+        sp.k = K; sp.ef = 96; sp.beam_mode = ArcFlare::BeamMode::RPQ;
+        sp.hnsw_seed = true; sp.pf2hop = true; sp.rerank_n = 96;
+        ArcFlare::SearchContext ctx;
+        int hits = 0;
+        for (int qi = 0; qi < NQ; ++qi) {
+            std::vector<float> q(D);
+            const int c = pick(rng);
+            for (int d = 0; d < D; ++d) q[d] = centers[c][d] + noise(rng);
+            auto res = aq.search(q, sp, ctx);
+            EXPECT_TRUE(ctx.stats.hnsw_seed_evals > 0);
+            auto gt = bruteForceKNN(q, ds, K);
+            for (int a = 0; a < K; ++a)
+                for (int b = 0; b < static_cast<int>(res.size()); ++b)
+                    if (res[b].id == gt[a]) { ++hits; break; }
+        }
+        const double rec = static_cast<double>(hits) / (NQ * K);
+        std::cout << "L2_rec=" << rec << " ";
+        EXPECT_TRUE(rec >= 0.95);
+    }
+
+    // Part B: Shifted-last-coord 65D Angular (lastfm-like) with rebuildRoutingPQ(33, 0.2f, true, false)
+    {
+        constexpr int D = 65, N = 800, NQ = 25, K = 10;
+        std::mt19937 rng(9101);
+        std::normal_distribution<float> nd(0.f, 1.f), noise(0.f, 0.15f);
+        std::uniform_int_distribution<int> pick(0, 23);
+        std::vector<std::vector<float>> centers(24, std::vector<float>(64));
+        for (auto& c : centers) for (float& v : c) v = nd(rng);
+        std::vector<std::vector<float>> ds(N, std::vector<float>(D));
+        for (int i = 0; i < N; ++i) {
+            const int c = pick(rng);
+            double s2 = 0.0;
+            for (int j = 0; j < 64; ++j) {
+                ds[i][j] = 0.02f * (centers[c][j] + noise(rng));
+                s2 += static_cast<double>(ds[i][j]) * ds[i][j];
+            }
+            ds[i][64] = 0.99f;
+            s2 += 0.99 * 0.99;
+            const float inv = 1.0f / static_cast<float>(std::sqrt(s2));
+            for (int j = 0; j < D; ++j) ds[i][j] *= inv;
+        }
+
+        ArcFlare::ArcFlareIndex::Property prop;
+        prop.dimension = D; prop.n_entry_points = 8; prop.max_edges = 24;
+        prop.k_clusters = 16; prop.metric = ArcFlare::MetricType::Angular;
+        auto aq = buildMultiTierIndex(ds, D, prop);
+        aq.replaceGraphEdges(build_nav_graph(ds, true, 9102u));
+        aq.setHnswUpper(make_hu(ds, true));
+        aq.rebuildRoutingPQ(33, 0.2f, true, false);
+
+        ArcFlare::SearchParameters sp;
+        sp.k = K; sp.ef = 64; sp.beam_mode = ArcFlare::BeamMode::RPQ;
+        sp.hnsw_seed = true; sp.pf2hop = true; sp.rerank_n = 48;
+        ArcFlare::SearchContext ctx;
+        int hits = 0;
+        for (int qi = 0; qi < NQ; ++qi) {
+            std::vector<float> q(D, 0.f);
+            const int c = pick(rng);
+            double s2 = 0.0;
+            for (int j = 0; j < 64; ++j) {
+                q[j] = centers[c][j] + noise(rng);
+                s2 += static_cast<double>(q[j]) * q[j];
+            }
+            const float inv = 1.0f / static_cast<float>(std::sqrt(s2));
+            for (int j = 0; j < 64; ++j) q[j] *= inv;
+
+            auto res = aq.search(q, sp, ctx);
+            EXPECT_TRUE(ctx.stats.hnsw_seed_evals > 0);
+            std::vector<std::pair<float, uint32_t>> gt;
+            gt.reserve(N);
+            for (int j = 0; j < N; ++j) {
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += static_cast<double>(q[d]) * ds[j][d];
+                gt.push_back({static_cast<float>(1.0 - dot), static_cast<uint32_t>(j)});
+            }
+            std::partial_sort(gt.begin(), gt.begin() + K, gt.end());
+            for (int a = 0; a < K; ++a)
+                for (int b = 0; b < static_cast<int>(res.size()); ++b)
+                    if (res[b].id == gt[a].second) { ++hits; break; }
+        }
+        const double rec = static_cast<double>(hits) / (NQ * K);
+        std::cout << "Ang65_rec=" << rec << " ";
+        EXPECT_TRUE(rec >= 0.95);
+    }
+
+    std::cout << "OK\n";
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 int main() {
@@ -607,6 +790,7 @@ int main() {
         testLegacyRoutingPQMZeroInsert();
         testSearchBatchFlat();
         testRawU8ExactPath();
+        testQcbRawSpaceAngularAndL2();
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         ++g_failures;

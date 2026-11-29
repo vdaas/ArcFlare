@@ -499,6 +499,10 @@ struct SearchContext {
     std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
     // Visited-set
+    static constexpr uint32_t VIS_HT_BITS = 11;           // 2048 slots = 8 KB L1D-resident
+    static constexpr uint32_t VIS_HT_SIZE = 1u << VIS_HT_BITS;
+    static constexpr uint32_t VIS_HT_MASK = VIS_HT_SIZE - 1u;
+    uint32_t                vis_ht[VIS_HT_SIZE];
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
     std::vector<uint32_t>   vis_list;        // dirty node IDs — lazy-clear instead of full memset per query
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch

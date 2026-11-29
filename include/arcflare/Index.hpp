@@ -601,12 +601,26 @@ private:
     mutable int                                              raw_u8_dpad_ = 0;
     mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    raw_s8_;
     mutable std::vector<int32_t>                             raw_u8_nsq_;
+    mutable std::vector<int>                                 raw_u8_vperm_;
+    mutable int                                              raw_u8_hdim_ = 0;
+    mutable int                                              raw_u8_tdpad_ = 0;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    raw_s8_head_;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    raw_s8_tail_;
+    mutable std::vector<int32_t>                             raw_u8_head_nsq_;
+    mutable std::vector<int32_t>                             raw_u8_tail_nsq_;
     inline void resetRawU8() const {
         raw_u8_once_ = std::make_unique<std::once_flag>();
         has_raw_u8_ = false;
         raw_u8_dpad_ = 0;
         raw_s8_.clear();
         raw_u8_nsq_.clear();
+        raw_u8_vperm_.clear();
+        raw_u8_hdim_ = 0;
+        raw_u8_tdpad_ = 0;
+        raw_s8_head_.clear();
+        raw_s8_tail_.clear();
+        raw_u8_head_nsq_.clear();
+        raw_u8_tail_nsq_.clear();
     }
 
     // Build cluster_members_ / cluster_neighbors_ / cluster_local_blocks_ (and SOAR

@@ -280,6 +280,62 @@ inline int resolveThreads(int n) {
 #endif
 }
 
+inline uint32_t popcnt512(const uint64_t* __restrict a, const uint64_t* __restrict b) {
+#if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)
+    const __m512i va = _mm512_loadu_si512(a);
+    const __m512i vb = _mm512_loadu_si512(b);
+    return static_cast<uint32_t>(_mm512_reduce_add_epi64(_mm512_popcnt_epi64(_mm512_and_si512(va, vb))));
+#else
+    return static_cast<uint32_t>(
+        __builtin_popcountll(a[0] & b[0]) + __builtin_popcountll(a[1] & b[1]) +
+        __builtin_popcountll(a[2] & b[2]) + __builtin_popcountll(a[3] & b[3]) +
+        __builtin_popcountll(a[4] & b[4]) + __builtin_popcountll(a[5] & b[5]) +
+        __builtin_popcountll(a[6] & b[6]) + __builtin_popcountll(a[7] & b[7]));
+#endif
+}
+
+inline uint32_t intersectSortedU16U32(const uint16_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
+    if (la == 0 || lb == 0) return 0;
+    if (static_cast<uint32_t>(a[la - 1]) < b[0] || b[lb - 1] < static_cast<uint32_t>(a[0])) return 0;
+    uint32_t c = 0, i = 0, j = 0;
+    if (la * 8 < lb) {
+        while (i < la && j < lb) {
+            const uint32_t t = a[i];
+            if (b[j] < t) {
+                uint32_t step = 1;
+                while (j + step < lb && b[j + step] < t) step <<= 1;
+                const uint32_t lo = j + (step >> 1), hi = std::min(lb, j + step);
+                j = static_cast<uint32_t>(std::lower_bound(b + lo, b + hi, t) - b);
+            }
+            if (j < lb && b[j] == t) { ++c; ++j; }
+            ++i;
+        }
+    } else if (lb * 8 < la) {
+        while (i < la && j < lb) {
+            const uint32_t t = b[j];
+            if (t <= 65535u) {
+                const uint16_t t16 = static_cast<uint16_t>(t);
+                if (a[i] < t16) {
+                    uint32_t step = 1;
+                    while (i + step < la && a[i + step] < t16) step <<= 1;
+                    const uint32_t lo = i + (step >> 1), hi = std::min(la, i + step);
+                    i = static_cast<uint32_t>(std::lower_bound(a + lo, a + hi, t16) - a);
+                }
+                if (i < la && a[i] == t16) { ++c; ++i; }
+            }
+            ++j;
+        }
+    } else {
+        while (i < la && j < lb) {
+            const uint32_t va = a[i], vb = b[j];
+            c += (va == vb);
+            i += (va <= vb);
+            j += (vb <= va);
+        }
+    }
+    return c;
+}
+
 struct SpinLock {
     std::atomic_flag f;
     void lock() { while (f.test_and_set(std::memory_order_acquire)) {} }
@@ -316,7 +372,17 @@ struct SetData {
     std::vector<uint64_t, Aligned64<uint64_t>> bloom_r;
     std::vector<uint64_t, Aligned64<uint64_t>> nbr_bloom;
     std::vector<uint16_t, Aligned64<uint16_t>> nbr_len;
+    bool use_head512 = false;
+    bool use_tail16 = false;
+    std::vector<int16_t> item_to_head;
+    std::vector<uint64_t, Aligned64<uint64_t>> head512;
+    std::vector<uint64_t> tail_off;
+    std::vector<uint32_t> tail_len;
+    std::vector<uint16_t, Aligned64<uint16_t>> tail_u16;
+    std::vector<uint32_t, Aligned64<uint32_t>> tail_u32;
     const uint32_t* rowR(uint32_t i) const { return items_r.data() + off_r[i]; }
+    const uint16_t* tailRow16(uint32_t i) const { return tail_u16.data() + tail_off[i]; }
+    const uint32_t* tailRow32(uint32_t i) const { return tail_u32.data() + tail_off[i]; }
 };
 
 }  // namespace
@@ -336,6 +402,7 @@ struct Scratch {
     std::vector<std::pair<float, uint32_t>> lm;
     std::vector<uint64_t> qsig;
     std::vector<uint64_t> qbits;
+    std::vector<uint32_t> q_tail;
     // Insert into the ascending bounded pool; returns the insert position or SIZE_MAX if rejected.
     size_t add(size_t ef, uint32_t id, float d) {
         const size_t n = pool.size();
@@ -583,6 +650,10 @@ void buildRuntimeView(SetData& I, int nt) {
         I.off_r.assign(1, 0); I.len_r.clear(); I.items_r.clear();
         I.adj_r.clear(); I.sig_r.clear(); I.nsig_r.clear();
         I.bloom_r.clear(); I.nbr_bloom.clear(); I.nbr_len.clear();
+        I.use_head512 = false; I.use_tail16 = false;
+        I.item_to_head.clear(); I.head512.clear();
+        I.tail_off.clear(); I.tail_len.clear();
+        I.tail_u16.clear(); I.tail_u32.clear();
         return;
     }
     std::vector<uint32_t> o2n(n, kNone);
@@ -684,6 +755,86 @@ void buildRuntimeView(SetData& I, int nt) {
         I.sig_r.clear();
         I.nsig_r.clear();
     }
+
+    I.use_head512 = false;
+    I.use_tail16 = false;
+    I.item_to_head.clear();
+    I.head512.clear();
+    I.tail_off.clear();
+    I.tail_len.clear();
+    I.tail_u16.clear();
+    I.tail_u32.clear();
+    if (W == 0 && n >= 256 && I.max_item_r <= 262144u) {
+        const uint32_t U = I.max_item_r + 1u;
+        std::vector<uint32_t> freq(U, 0u);
+        for (uint32_t x : I.items_r) ++freq[x];
+        std::vector<std::pair<uint32_t, uint32_t>> top;
+        top.reserve(U);
+        for (uint32_t x = 0; x < U; ++x) {
+            if (freq[x] > 0) top.push_back({freq[x], x});
+        }
+        const uint32_t k_head = std::min<uint32_t>(512u, static_cast<uint32_t>(top.size()));
+        if (k_head > 0) {
+            std::partial_sort(top.begin(), top.begin() + k_head, top.end(),
+                [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+            I.item_to_head.assign(U, int16_t(-1));
+            for (uint32_t h = 0; h < k_head; ++h)
+                I.item_to_head[top[h].second] = static_cast<int16_t>(h);
+            I.head512.assign(static_cast<size_t>(n) * 8u, 0ULL);
+            I.tail_len.assign(n, 0u);
+            I.tail_off.assign(static_cast<size_t>(n) + 1u, 0ULL);
+            const int16_t* i2h = I.item_to_head.data();
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
+            for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+                const uint32_t u = static_cast<uint32_t>(ni);
+                const uint32_t l = I.len_r[u];
+                const uint32_t* rv = I.rowR(u);
+                uint64_t* hm = I.head512.data() + static_cast<size_t>(u) * 8u;
+                uint32_t tl = 0;
+                for (uint32_t k = 0; k < l; ++k) {
+                    const int16_t b = i2h[rv[k]];
+                    if (b >= 0) hm[static_cast<uint32_t>(b) >> 6] |= (1ULL << (b & 63));
+                    else        ++tl;
+                }
+                I.tail_len[u] = tl;
+            }
+            for (uint32_t u = 0; u < n; ++u)
+                I.tail_off[u + 1] = I.tail_off[u] + I.tail_len[u];
+            I.use_tail16 = (I.max_item_r <= 65535u);
+            if (I.use_tail16) {
+                I.tail_u16.resize(I.tail_off[n]);
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
+                for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+                    const uint32_t u = static_cast<uint32_t>(ni);
+                    const uint32_t l = I.len_r[u];
+                    const uint32_t* rv = I.rowR(u);
+                    uint16_t* dst = I.tail_u16.data() + I.tail_off[u];
+                    uint32_t p = 0;
+                    for (uint32_t k = 0; k < l; ++k) {
+                        const uint32_t x = rv[k];
+                        if (i2h[x] < 0) dst[p++] = static_cast<uint16_t>(x);
+                    }
+                }
+            } else {
+                I.tail_u32.resize(I.tail_off[n]);
+#pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
+                for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
+                    const uint32_t u = static_cast<uint32_t>(ni);
+                    const uint32_t l = I.len_r[u];
+                    const uint32_t* rv = I.rowR(u);
+                    uint32_t* dst = I.tail_u32.data() + I.tail_off[u];
+                    uint32_t p = 0;
+                    for (uint32_t k = 0; k < l; ++k) {
+                        const uint32_t x = rv[k];
+                        if (i2h[x] < 0) dst[p++] = x;
+                    }
+                }
+            }
+            I.use_head512 = true;
+        }
+    }
 }
 
 }  // namespace
@@ -751,8 +902,27 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
     pool.clear();
     pool.reserve(ef + 1);
 
+    const bool use_h512 = (!W && I.use_head512 && ql > 0);
+    alignas(64) uint64_t q_head[8] = {};
+    const uint32_t* q_tail_ptr = qp;
+    uint32_t q_tail_len = ql;
+    if (use_h512) {
+        S.q_tail.clear();
+        const uint32_t i2h_n = static_cast<uint32_t>(I.item_to_head.size());
+        for (uint32_t i = 0; i < ql; ++i) {
+            const uint32_t x = qp[i];
+            if (x < i2h_n) {
+                const int16_t b = I.item_to_head[x];
+                if (b >= 0) { q_head[static_cast<uint32_t>(b) >> 6] |= (1ULL << (b & 63)); continue; }
+            }
+            S.q_tail.push_back(x);
+        }
+        q_tail_ptr = S.q_tail.data();
+        q_tail_len = static_cast<uint32_t>(S.q_tail.size());
+    }
+
     // Per-query L1 bitset for small-universe exact intersection (<= 32 KB; cleared per-word on exit).
-    const bool use_qbits = (I.max_item_r < 262144u && ql > 0);
+    const bool use_qbits = (I.max_item_r < 262144u && q_tail_len > 0);
     struct QBitsGuard {
         std::vector<uint64_t>* bits = nullptr;
         const uint32_t* qp = nullptr;
@@ -768,19 +938,69 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         const size_t need_words = (static_cast<size_t>(I.max_item_r) >> 6) + 1;
         if (S.qbits.size() < need_words) S.qbits.assign(need_words, 0ULL);
         uint32_t active_q = 0;
-        for (uint32_t i = 0; i < ql; ++i) {
-            if (qp[i] > I.max_item_r) break;  // items > max_item_r never match any indexed set
-            S.qbits[qp[i] >> 6] |= (1ULL << (qp[i] & 63));
+        for (uint32_t i = 0; i < q_tail_len; ++i) {
+            if (q_tail_ptr[i] > I.max_item_r) break;  // items > max_item_r never match any indexed set
+            S.qbits[q_tail_ptr[i] >> 6] |= (1ULL << (q_tail_ptr[i] & 63));
             ++active_q;
         }
         qb_guard.bits = &S.qbits;
-        qb_guard.qp = qp;
+        qb_guard.qp = q_tail_ptr;
         qb_guard.n = active_q;
     }
+
+    auto tailIntersect = [&](uint32_t id, uint32_t v_tlen) -> uint32_t {
+        if (q_tail_len == 0 || v_tlen == 0) return 0u;
+        if (I.use_tail16) {
+            const uint16_t* rv = I.tailRow16(id);
+            if (use_qbits && v_tlen <= q_tail_len * 8 && (uint64_t)q_tail_len * 32u >= v_tlen) {
+                if (static_cast<uint32_t>(rv[v_tlen - 1]) < q_tail_ptr[0] ||
+                    q_tail_ptr[q_tail_len - 1] < static_cast<uint32_t>(rv[0])) return 0u;
+                const uint64_t* qb = S.qbits.data();
+                uint32_t c = 0, i = 0;
+                for (; i + 4 <= v_tlen; i += 4) {
+                    const uint32_t x0 = rv[i], x1 = rv[i + 1], x2 = rv[i + 2], x3 = rv[i + 3];
+                    c += static_cast<uint32_t>((qb[x0 >> 6] >> (x0 & 63)) & 1ULL);
+                    c += static_cast<uint32_t>((qb[x1 >> 6] >> (x1 & 63)) & 1ULL);
+                    c += static_cast<uint32_t>((qb[x2 >> 6] >> (x2 & 63)) & 1ULL);
+                    c += static_cast<uint32_t>((qb[x3 >> 6] >> (x3 & 63)) & 1ULL);
+                }
+                for (; i < v_tlen; ++i) {
+                    const uint32_t x = rv[i];
+                    c += static_cast<uint32_t>((qb[x >> 6] >> (x & 63)) & 1ULL);
+                }
+                return c;
+            }
+            return intersectSortedU16U32(rv, v_tlen, q_tail_ptr, q_tail_len);
+        }
+        const uint32_t* rv = I.tailRow32(id);
+        if (use_qbits && v_tlen <= q_tail_len * 8 && (uint64_t)q_tail_len * 32u >= v_tlen) {
+            if (rv[v_tlen - 1] < q_tail_ptr[0] || q_tail_ptr[q_tail_len - 1] < rv[0]) return 0u;
+            const uint64_t* qb = S.qbits.data();
+            uint32_t c = 0, i = 0;
+            for (; i + 4 <= v_tlen; i += 4) {
+                const uint32_t x0 = rv[i], x1 = rv[i + 1], x2 = rv[i + 2], x3 = rv[i + 3];
+                c += static_cast<uint32_t>((qb[x0 >> 6] >> (x0 & 63)) & 1ULL);
+                c += static_cast<uint32_t>((qb[x1 >> 6] >> (x1 & 63)) & 1ULL);
+                c += static_cast<uint32_t>((qb[x2 >> 6] >> (x2 & 63)) & 1ULL);
+                c += static_cast<uint32_t>((qb[x3 >> 6] >> (x3 & 63)) & 1ULL);
+            }
+            for (; i < v_tlen; ++i) {
+                const uint32_t x = rv[i];
+                c += static_cast<uint32_t>((qb[x >> 6] >> (x & 63)) & 1ULL);
+            }
+            return c;
+        }
+        return setIntersect(q_tail_ptr, q_tail_len, rv, v_tlen);
+    };
 
     auto exactTo = [&](uint32_t id) -> float {
         const uint32_t lv = I.len_r[id];
         if (ql == 0 || lv == 0) return 1.0f;
+        if (use_h512) {
+            uint32_t c = popcnt512(q_head, &I.head512[static_cast<size_t>(id) * 8u]);
+            c += tailIntersect(id, I.tail_len[id]);
+            return c == 0u ? 1.0f : (1.0f - static_cast<float>(c) / static_cast<float>(ql + lv - c));
+        }
         const uint32_t* rv = I.rowR(id);
         if (use_qbits && lv <= ql * 8 && (uint64_t)ql * 32u >= lv) {
             if (rv[lv - 1] < qp[0] || qp[ql - 1] < rv[0]) return 1.0f;
@@ -860,16 +1080,35 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
             const uint16_t* nln = I.nbr_len.data() + (size_t)u * R;
             const bool pool_full = (pool.size() >= ef);
             uint32_t min_len = 0, max_len = UINT32_MAX;
-            if (pool_full && pool.back().d < 1.0f) {
-                const double smin = std::max(0.0, 1.0 - static_cast<double>(pool.back().d) - 1e-6);
-                if (smin > 0.0) {
-                    min_len = static_cast<uint32_t>(std::floor(static_cast<double>(ql) * smin));
-                    if (smin > 1e-6)
-                        max_len = static_cast<uint32_t>(std::ceil(static_cast<double>(ql) / smin));
+            float need_ratio = 0.0f;
+            auto refresh_bounds = [&]() {
+                if (pool.size() >= ef && pool.back().d < 1.0f) {
+                    const double smin = std::max(0.0, 1.0 - static_cast<double>(pool.back().d) - 1e-6);
+                    if (smin > 0.0) {
+                        need_ratio = static_cast<float>(smin / (1.0 + smin));
+                        min_len = static_cast<uint32_t>(std::floor(static_cast<double>(ql) * smin));
+                        if (smin > 1e-6)
+                            max_len = static_cast<uint32_t>(std::ceil(static_cast<double>(ql) / smin));
+                        return;
+                    }
                 }
-            }
+                need_ratio = 0.0f;
+                min_len = 0;
+                max_len = UINT32_MAX;
+            };
+            if (pool_full) refresh_bounds();
             uint32_t cnt = 0;
             if (pool_full) {
+                if (use_h512) {
+                    for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
+                        const uint16_t nl = nln[j];
+                        if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+                        const uint32_t v = a[j];
+                        if (S.vis[v] == ep) continue;
+                        S.vis[v] = ep;
+                        nb[cnt++] = v;
+                    }
+                } else {
 #if defined(__AVX512F__)
                 const __m512i vqb = _mm512_set1_epi64(static_cast<long long>(q_bloom));
                 for (uint32_t j = 0; j < R && a[j] != kNone; j += 8) {
@@ -902,6 +1141,7 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                     nb[cnt++] = v;
                 }
 #endif
+                }
             } else {
                 for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
                     const uint32_t v = a[j];
@@ -912,13 +1152,41 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
             }
             constexpr uint32_t PFAH = 8;
             const uint32_t pf_init = std::min(PFAH, cnt);
-            for (uint32_t p = 0; p < pf_init; ++p)
-                __builtin_prefetch(I.rowR(nb[p]), 0, 1);
-            for (uint32_t j = 0; j < cnt; ++j) {
-                if (j + PFAH < cnt)
-                    __builtin_prefetch(I.rowR(nb[j + PFAH]), 0, 1);
-                const size_t pos = S.add(ef, nb[j], exactTo(nb[j]));
-                if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+            if (use_h512) {
+                for (uint32_t p = 0; p < pf_init; ++p)
+                    __builtin_prefetch(&I.head512[static_cast<size_t>(nb[p]) * 8u], 0, 1);
+                for (uint32_t j = 0; j < cnt; ++j) {
+                    if (j + PFAH < cnt)
+                        __builtin_prefetch(&I.head512[static_cast<size_t>(nb[j + PFAH]) * 8u], 0, 1);
+                    const uint32_t v = nb[j];
+                    const uint32_t lv = I.len_r[v];
+                    if (lv == 0u) continue;
+                    uint32_t c = popcnt512(q_head, &I.head512[static_cast<size_t>(v) * 8u]);
+                    const uint32_t v_tlen = I.tail_len[v];
+                    const uint32_t need = (need_ratio > 0.0f)
+                        ? static_cast<uint32_t>(need_ratio * static_cast<float>(ql + lv))
+                        : 0u;
+                    if (need > 0u && c + std::min(q_tail_len, v_tlen) < need) continue;
+                    c += tailIntersect(v, v_tlen);
+                    const float d = (c == 0u) ? 1.0f : (1.0f - static_cast<float>(c) / static_cast<float>(ql + lv - c));
+                    const size_t pos = S.add(ef, v, d);
+                    if (pos != SIZE_MAX) {
+                        if (pos < minpos) minpos = pos;
+                        if (pool.size() >= ef) {
+                            const double smin = std::max(0.0, 1.0 - static_cast<double>(pool.back().d) - 1e-6);
+                            need_ratio = (smin > 0.0) ? static_cast<float>(smin / (1.0 + smin)) : 0.0f;
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t p = 0; p < pf_init; ++p)
+                    __builtin_prefetch(I.rowR(nb[p]), 0, 1);
+                for (uint32_t j = 0; j < cnt; ++j) {
+                    if (j + PFAH < cnt)
+                        __builtin_prefetch(I.rowR(nb[j + PFAH]), 0, 1);
+                    const size_t pos = S.add(ef, nb[j], exactTo(nb[j]));
+                    if (pos != SIZE_MAX && pos < minpos) minpos = pos;
+                }
             }
         }
         cur = minpos;

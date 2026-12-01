@@ -1543,8 +1543,14 @@ void ArcFlareIndex::searchBatchFlat(
 
     std::shared_lock<std::shared_mutex> batch_lock;
     if (graph_) batch_lock = std::shared_lock<std::shared_mutex>(graph_->mutex());
-    if (params.sq4u && params.hnsw_seed && hasSQ4U())
-        ensureSq4uNbrBlocks();
+    static const bool env_coloc_on = []() -> bool {
+        const char* s = std::getenv("AF_SQ4U_COLOC");
+        return s && std::strcmp(s, "1") == 0;
+    }();
+    if (params.sq4u && params.hnsw_seed && hasSQ4U()) {
+        if (sq4u_stride_ <= 32 || env_coloc_on) ensureSq4uNbrBlocks();
+        ensureUpperSq4uCodes();
+    }
     const bool can_preproj_sq4u = params.sq4u && params.hnsw_seed &&
                                   (params.beam_mode == BeamMode::SQ4) && hasSQ4U() &&
                                   has_sq4u_proj_ && sq4u_dim_ > 0 && !is_angular_ &&
@@ -1559,6 +1565,8 @@ void ArcFlareIndex::searchBatchFlat(
     }
     if (params.perdim_sq8 && is_angular_ && !is_inner_product_ && !raw_flat_.empty()) {
         ensureRawPerDimU8();
+        if (params.hnsw_seed && hasHnswUpper())
+            ensureUpperPdsq8Codes();
     }
 
     static const int env_interleave = []() -> int {
@@ -1585,7 +1593,8 @@ void ArcFlareIndex::searchBatchFlat(
     if (interleave_common && params.sq4u && sq4_routing_build && hasSQ4() && hasSQ8() &&
         params.beam_mode == BeamMode::SQ4 && hasSQ4U() &&
         (sq4u_stride_ == 16 || sq4u_stride_ == 32 || sq4u_stride_ == 64 || sq4u_stride_ == 128)) {
-        const bool coloc_ok = !sq4u_nbr_blocks_.empty() &&
+        const bool coloc_ok = (sq4u_stride_ <= 32 || env_coloc_on) &&
+            !sq4u_nbr_blocks_.empty() &&
             sq4u_nbr_blocks_.size() == graph_->edgeCount() * static_cast<size_t>(sq4u_stride_);
         if (coloc_ok || sq4u_rec_.size() >= N_graph * static_cast<size_t>(sq4u_stride_)) {
             static const int env_sq4u_ip_b = []() -> int {
@@ -1964,6 +1973,8 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
         if (hasSQ4U()) {
             sq4u_nbr_once_ = std::make_unique<std::once_flag>();
             sq4u_nbr_blocks_.clear();
+            upper_sq4u_once_ = std::make_unique<std::once_flag>();
+            upper_sq4u_codes_.clear();
         }
         resetRawVarSorted();
         resetRawU8();
@@ -2041,6 +2052,10 @@ void ArcFlareIndex::rebuild() {
         if (!graph_->isTombstone(i)) old_to_new[i] = next_id++;
     }
     hnsw_upper_.remap(old_to_new, next_id);   // B1: drop compacted-away nodes, re-key survivors
+    upper_sq4u_once_ = std::make_unique<std::once_flag>();
+    upper_sq4u_codes_.clear();
+    upper_pdsq8_once_ = std::make_unique<std::once_flag>();
+    upper_pdsq8_codes_.clear();
 
     std::decay_t<decltype(raw_flat_)> new_flat(static_cast<size_t>(next_id) * D);
     for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
@@ -3582,7 +3597,10 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
     // WS-A: extracted to ensureClusterTables() so scan_tier (ScanTier.cpp) can
     // trigger the same one-time build via the shared cluster_members_once_ flag.
     if (!hnsw_seed_active) ensureClusterTables();
-    if (sq4u_active) ensureSq4uNbrBlocks();
+    if (sq4u_active) {
+        ensureSq4uNbrBlocks();
+        if (hnsw_seed_active) ensureUpperSq4uCodes();
+    }
 
     // Per-dim zero-metadata SQ8 beam for angular FP16 indices (e.g. lastfm-64-dot).
     bool pdsq8_active = false;
@@ -3594,6 +3612,7 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
         !is_inner_product_ && !raw_flat_.empty() && !graph_->hasTombstones() &&
         !graph_->hasAnyOverflow() && params.term_eps_fp16 < 0.0f && params.term_eps < 0.0f) {
         ensureRawPerDimU8();
+        ensureUpperPdsq8Codes();
         pd_dmain = raw_pdsq8_dmain_;
         const bool pd_tail_ok = (pd_dmain >= Draw) || (Draw == pd_dmain + 1 && q_ptr[Draw - 1] == 0.0f);
         if (pd_dmain > 0 && (pd_dmain % 64 == 0) && pd_dmain <= 256 && pd_tail_ok &&
@@ -4065,33 +4084,61 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
             if (use_rpq_beam)  return batch_dist1(id);
             return sq4_dist1(id);
         };
+        static const bool env_upper_dense = []() -> bool {
+            const char* s = std::getenv("AF_UPPER_DENSE");
+            return !s || std::atoi(s) != 0;
+        }();
         HnswUpper::DescendResult r;
         if (pdsq8_active) {
-            const uint8_t* pd_base = raw_pdsq8_codes_.data();
             const int pd_cl = std::min(4, pd_dmain / 64);
-            auto pd_d1 = [&](uint32_t id) -> float {
-                if (id < N)
-                    return eval_pdsq8_1x(pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain));
-                return std::numeric_limits<float>::infinity();
-            };
-            auto pf_pd = [&](uint32_t id) {
-                if (id < N) {
-                    const uint8_t* p = pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain);
+            if (env_upper_dense && hnsw_upper_.hasDense() &&
+                upper_pdsq8_codes_.size() >= hnsw_upper_.dense().uid_to_gid.size() * static_cast<size_t>(pd_dmain)) {
+                const uint8_t* up_base = upper_pdsq8_codes_.data();
+                auto pd_d1 = [&](uint32_t uid) -> float {
+                    return eval_pdsq8_1x(up_base + static_cast<size_t>(uid) * static_cast<size_t>(pd_dmain));
+                };
+                auto pf_pd = [&](uint32_t uid) {
+                    const uint8_t* p = up_base + static_cast<size_t>(uid) * static_cast<size_t>(pd_dmain);
                     for (int cl = 0; cl < pd_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
-                }
-            };
-            auto pd_dN = [&](const uint32_t* ids, int cnt, float* out) {
-                int k = 0;
-                for (; k + 4 <= cnt; k += 4) {
-                    eval_pdsq8_4x_ptrs(pd_base + static_cast<size_t>(ids[k])     * static_cast<size_t>(pd_dmain),
-                                       pd_base + static_cast<size_t>(ids[k + 1]) * static_cast<size_t>(pd_dmain),
-                                       pd_base + static_cast<size_t>(ids[k + 2]) * static_cast<size_t>(pd_dmain),
-                                       pd_base + static_cast<size_t>(ids[k + 3]) * static_cast<size_t>(pd_dmain),
-                                       out + k);
-                }
-                for (; k < cnt; ++k) out[k] = pd_d1(ids[k]);
-            };
-            r = hnsw_upper_.descendBatch(pd_d1, pd_dN, pf_pd, alive);
+                };
+                auto pd_dN = [&](const uint32_t* uids, int cnt, float* out) {
+                    int k = 0;
+                    for (; k + 4 <= cnt; k += 4) {
+                        eval_pdsq8_4x_ptrs(up_base + static_cast<size_t>(uids[k])     * static_cast<size_t>(pd_dmain),
+                                           up_base + static_cast<size_t>(uids[k + 1]) * static_cast<size_t>(pd_dmain),
+                                           up_base + static_cast<size_t>(uids[k + 2]) * static_cast<size_t>(pd_dmain),
+                                           up_base + static_cast<size_t>(uids[k + 3]) * static_cast<size_t>(pd_dmain),
+                                           out + k);
+                    }
+                    for (; k < cnt; ++k) out[k] = pd_d1(uids[k]);
+                };
+                r = hnsw_upper_.descendDenseBatch(pd_d1, pd_dN, pf_pd);
+            } else {
+                const uint8_t* pd_base = raw_pdsq8_codes_.data();
+                auto pd_d1 = [&](uint32_t id) -> float {
+                    if (id < N)
+                        return eval_pdsq8_1x(pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain));
+                    return std::numeric_limits<float>::infinity();
+                };
+                auto pf_pd = [&](uint32_t id) {
+                    if (id < N) {
+                        const uint8_t* p = pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain);
+                        for (int cl = 0; cl < pd_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
+                    }
+                };
+                auto pd_dN = [&](const uint32_t* ids, int cnt, float* out) {
+                    int k = 0;
+                    for (; k + 4 <= cnt; k += 4) {
+                        eval_pdsq8_4x_ptrs(pd_base + static_cast<size_t>(ids[k])     * static_cast<size_t>(pd_dmain),
+                                           pd_base + static_cast<size_t>(ids[k + 1]) * static_cast<size_t>(pd_dmain),
+                                           pd_base + static_cast<size_t>(ids[k + 2]) * static_cast<size_t>(pd_dmain),
+                                           pd_base + static_cast<size_t>(ids[k + 3]) * static_cast<size_t>(pd_dmain),
+                                           out + k);
+                    }
+                    for (; k < cnt; ++k) out[k] = pd_d1(ids[k]);
+                };
+                r = hnsw_upper_.descendBatch(pd_d1, pd_dN, pf_pd, alive);
+            }
         } else if (use_fp16_beam) {
             const int fp16_cl = std::min(4, q_u8_ok ? ((raw_u8_dpad_ + 63) / 64) : ((Draw * 2 + 63) / 64));
             auto pf_fp16 = [&](uint32_t id) {
@@ -4116,24 +4163,45 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
             r = hnsw_upper_.descendBatch(fp16_d1, fp16_dN, pf_fp16, alive);
         } else if (sq4u_active) {
             const int sq4u_cl = std::min(4, (sq4u_stride_ + 63) / 64);
-            auto pf_sq4u = [&](uint32_t id) {
-                if (id < N) {
-                    const uint8_t* p = sq4uAt(id);
+            if (env_upper_dense && !graph_->hasTombstones() && hnsw_upper_.hasDense() &&
+                upper_sq4u_codes_.size() >= hnsw_upper_.dense().uid_to_gid.size() * static_cast<size_t>(sq4u_stride_)) {
+                const uint8_t* up_base = upper_sq4u_codes_.data();
+                auto pf_sq4u = [&](uint32_t uid) {
+                    const uint8_t* p = up_base + static_cast<size_t>(uid) * static_cast<size_t>(sq4u_stride_);
                     for (int cl = 0; cl < sq4u_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
-                }
-            };
-            auto sq4u_d1 = [&](uint32_t id) {
-                return sq4u_ip_active
-                    ? sq4uDist1Ip(id, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale)
-                    : sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2);
-            };
-            auto sq4u_dN = [&](const uint32_t* ids, int cnt, float* out) {
-                if (sq4u_ip_active)
-                    sq4uDistNIp(ids, cnt, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale, out);
-                else
-                    sq4uDistN(ids, cnt, ctx.q_sq4u.data(), q_sq4u_qq2, out);
-            };
-            r = hnsw_upper_.descendBatch(sq4u_d1, sq4u_dN, pf_sq4u, alive);
+                };
+                auto sq4u_d1 = [&](uint32_t uid) {
+                    return sq4u_ip_active
+                        ? sq4uDist1IpBase(up_base, uid, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale)
+                        : sq4uDist1Base(up_base, uid, ctx.q_sq4u.data(), q_sq4u_qq2);
+                };
+                auto sq4u_dN = [&](const uint32_t* uids, int cnt, float* out) {
+                    if (sq4u_ip_active)
+                        sq4uDistNIpBase(up_base, uids, cnt, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale, out);
+                    else
+                        sq4uDistNBase(up_base, uids, cnt, ctx.q_sq4u.data(), q_sq4u_qq2, out);
+                };
+                r = hnsw_upper_.descendDenseBatch(sq4u_d1, sq4u_dN, pf_sq4u);
+            } else {
+                auto pf_sq4u = [&](uint32_t id) {
+                    if (id < N) {
+                        const uint8_t* p = sq4uAt(id);
+                        for (int cl = 0; cl < sq4u_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
+                    }
+                };
+                auto sq4u_d1 = [&](uint32_t id) {
+                    return sq4u_ip_active
+                        ? sq4uDist1Ip(id, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale)
+                        : sq4uDist1(id, ctx.q_sq4u.data(), q_sq4u_qq2);
+                };
+                auto sq4u_dN = [&](const uint32_t* ids, int cnt, float* out) {
+                    if (sq4u_ip_active)
+                        sq4uDistNIp(ids, cnt, ctx.q_sq4u.data(), q_sq4u_ip_bias, q_sq4u_ip_scale, out);
+                    else
+                        sq4uDistN(ids, cnt, ctx.q_sq4u.data(), q_sq4u_qq2, out);
+                };
+                r = hnsw_upper_.descendBatch(sq4u_d1, sq4u_dN, pf_sq4u, alive);
+            }
         }
         else if (use_rpq_beam) {
             const int rpq_cl = std::min(2, (routingPQM() + 63) / 64);
@@ -5052,10 +5120,7 @@ seeds_done:
             ? eval_raw_1x(best_id)
             : std::numeric_limits<float>::max();
         if (best_seed > params.adaptive_ef_threshold) {
-            int new_ef = params.adaptive_ef_extended;
-            if ((int)lp.data_.size() < new_ef + 1) lp.data_.resize(new_ef + 1);
-            lp.ef_       = new_ef;
-            lp.capacity_ = new_ef + params.pool_extra;
+            lp.extend(params.adaptive_ef_extended, params.pool_extra);
         }
     }
 
@@ -8694,32 +8759,66 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                         ctx.results.reserve(static_cast<size_t>(k_beam * 30));
                     ctx.lp.reset(lp_ef, params.pool_extra);
 
-                    auto pf_sq4u = [&](uint32_t id) {
-                        if (id < N) {
-                            const uint8_t* p = sq4uAt(id);
+                    static const int env_upper_dense_b = []() -> int {
+                        const char* s = std::getenv("AF_UPPER_DENSE");
+                        return s ? std::atoi(s) : -1;
+                    }();
+                    HnswUpper::DescendResult r;
+                    const size_t up_sq4u_bytes = hnsw_upper_.hasDense()
+                        ? hnsw_upper_.dense().uid_to_gid.size() * static_cast<size_t>(STRIDE)
+                        : 0;
+                    if ((env_upper_dense_b == 1 || (env_upper_dense_b < 0 && up_sq4u_bytes > 0 && up_sq4u_bytes <= (1ULL << 20))) &&
+                        upper_sq4u_codes_.size() >= up_sq4u_bytes) {
+                        const uint8_t* up_base = upper_sq4u_codes_.data();
+                        auto pf_sq4u = [&](uint32_t uid) {
+                            const uint8_t* p = up_base + static_cast<size_t>(uid) * static_cast<size_t>(STRIDE);
                             for (int cl = 0; cl < sq4u_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
-                        }
-                    };
-                    auto sq4u_d1 = [&](uint32_t id) -> float {
-                        return IP_MODE
-                            ? sq4uDist1Ip(id, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale)
-                            : sq4uDist1(id, ctx.q_sq4u.data(), st.q_sq4u_qq2);
-                    };
-                    auto sq4u_dN = [&](const uint32_t* ids, int cnt, float* out) {
-                        if constexpr (IP_MODE)
-                            sq4uDistNIp(ids, cnt, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale, out);
-                        else
-                            sq4uDistN(ids, cnt, ctx.q_sq4u.data(), st.q_sq4u_qq2, out);
-                    };
-                    HnswUpper::DescendResult r = hnsw_upper_.descendBatch(sq4u_d1, sq4u_dN, pf_sq4u, alive_id);
+                        };
+                        auto sq4u_d1 = [&](uint32_t uid) -> float {
+                            return IP_MODE
+                                ? sq4uDist1IpBase(up_base, uid, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale)
+                                : sq4uDist1Base(up_base, uid, ctx.q_sq4u.data(), st.q_sq4u_qq2);
+                        };
+                        auto sq4u_dN = [&](const uint32_t* uids, int cnt, float* out) {
+                            if constexpr (IP_MODE)
+                                sq4uDistNIpBase(up_base, uids, cnt, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale, out);
+                            else
+                                sq4uDistNBase(up_base, uids, cnt, ctx.q_sq4u.data(), st.q_sq4u_qq2, out);
+                        };
+                        r = hnsw_upper_.descendDenseBatch(sq4u_d1, sq4u_dN, pf_sq4u);
+                    } else {
+                        auto pf_sq4u = [&](uint32_t id) {
+                            if (id < N) {
+                                const uint8_t* p = sq4uAt(id);
+                                for (int cl = 0; cl < sq4u_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
+                            }
+                        };
+                        auto sq4u_d1 = [&](uint32_t id) -> float {
+                            return IP_MODE
+                                ? sq4uDist1Ip(id, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale)
+                                : sq4uDist1(id, ctx.q_sq4u.data(), st.q_sq4u_qq2);
+                        };
+                        auto sq4u_dN = [&](const uint32_t* ids, int cnt, float* out) {
+                            if constexpr (IP_MODE)
+                                sq4uDistNIp(ids, cnt, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale, out);
+                            else
+                                sq4uDistN(ids, cnt, ctx.q_sq4u.data(), st.q_sq4u_qq2, out);
+                        };
+                        r = hnsw_upper_.descendBatch(sq4u_d1, sq4u_dN, pf_sq4u, alive_id);
+                    }
                     if (r.id == HnswUpper::kNone) {
+                        auto raw_d1 = [&](uint32_t id) -> float {
+                            return IP_MODE
+                                ? sq4uDist1Ip(id, ctx.q_sq4u.data(), st.q_ip_bias, st.q_ip_scale)
+                                : sq4uDist1(id, ctx.q_sq4u.data(), st.q_sq4u_qq2);
+                        };
                         float bd = std::numeric_limits<float>::infinity();
                         for (uint32_t ep : entry_points_) {
                             if (ep >= N) continue;
-                            const float d = sq4u_d1(ep);
+                            const float d = raw_d1(ep);
                             if (d < bd) { bd = d; r.id = ep; r.dist = d; }
                         }
-                        if (r.id == HnswUpper::kNone && N > 0) { r.id = 0; r.dist = sq4u_d1(0); }
+                        if (r.id == HnswUpper::kNone && N > 0) { r.id = 0; r.dist = raw_d1(0); }
                     }
                     if (r.id != HnswUpper::kNone) {
                         ctx.vis_list.push_back(r.id);
@@ -9025,7 +9124,11 @@ void ArcFlareIndex::runBatchPdsq8Interleaved(
                         ctx.results.reserve(static_cast<size_t>(k_beam * 30));
                     ctx.lp.reset(lp_ef, params.pool_extra);
 
-                    auto pd_d1 = [&](uint32_t id) -> float {
+                    static const int env_upper_dense_b = []() -> int {
+                        const char* s = std::getenv("AF_UPPER_DENSE");
+                        return s ? std::atoi(s) : -1;
+                    }();
+                    auto pd_d1_raw = [&](uint32_t id) -> float {
                         if (id < N)
                             return st.pdsq8_bias - st.pdsq8_scale * static_cast<float>(
                                 pdsq8_dot_1x(pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain),
@@ -9033,32 +9136,62 @@ void ArcFlareIndex::runBatchPdsq8Interleaved(
                         return std::numeric_limits<float>::infinity();
                     };
                     const int pd_seed_cl = std::min(4, pd_cl);
-                    auto pf_pd = [&](uint32_t id) {
-                        if (id < N) {
-                            const uint8_t* p = pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain);
+                    HnswUpper::DescendResult r;
+                    const size_t up_pd_bytes = hnsw_upper_.hasDense()
+                        ? hnsw_upper_.dense().uid_to_gid.size() * static_cast<size_t>(pd_dmain)
+                        : 0;
+                    if ((env_upper_dense_b == 1 || (env_upper_dense_b < 0 && up_pd_bytes > 0 && up_pd_bytes <= (1ULL << 20))) &&
+                        upper_pdsq8_codes_.size() >= up_pd_bytes) {
+                        const uint8_t* up_base = upper_pdsq8_codes_.data();
+                        auto pd_d1 = [&](uint32_t uid) -> float {
+                            return st.pdsq8_bias - st.pdsq8_scale * static_cast<float>(
+                                pdsq8_dot_1x(up_base + static_cast<size_t>(uid) * static_cast<size_t>(pd_dmain),
+                                             st.q_pd_i8, pd_dmain));
+                        };
+                        auto pf_pd = [&](uint32_t uid) {
+                            const uint8_t* p = up_base + static_cast<size_t>(uid) * static_cast<size_t>(pd_dmain);
                             for (int cl = 0; cl < pd_seed_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
-                        }
-                    };
-                    auto pd_dN = [&](const uint32_t* ids, int cnt, float* out) {
-                        int k = 0;
-                        for (; k + 4 <= cnt; k += 4) {
-                            pdsq8_eval_4x_ptrs(pd_base + static_cast<size_t>(ids[k])     * static_cast<size_t>(pd_dmain),
-                                               pd_base + static_cast<size_t>(ids[k + 1]) * static_cast<size_t>(pd_dmain),
-                                               pd_base + static_cast<size_t>(ids[k + 2]) * static_cast<size_t>(pd_dmain),
-                                               pd_base + static_cast<size_t>(ids[k + 3]) * static_cast<size_t>(pd_dmain),
-                                               st.q_pd_i8, pd_dmain, st.pdsq8_bias, st.pdsq8_scale, out + k);
-                        }
-                        for (; k < cnt; ++k) out[k] = pd_d1(ids[k]);
-                    };
-                    HnswUpper::DescendResult r = hnsw_upper_.descendBatch(pd_d1, pd_dN, pf_pd, alive_id);
+                        };
+                        auto pd_dN = [&](const uint32_t* uids, int cnt, float* out) {
+                            int k = 0;
+                            for (; k + 4 <= cnt; k += 4) {
+                                pdsq8_eval_4x_ptrs(up_base + static_cast<size_t>(uids[k])     * static_cast<size_t>(pd_dmain),
+                                                   up_base + static_cast<size_t>(uids[k + 1]) * static_cast<size_t>(pd_dmain),
+                                                   up_base + static_cast<size_t>(uids[k + 2]) * static_cast<size_t>(pd_dmain),
+                                                   up_base + static_cast<size_t>(uids[k + 3]) * static_cast<size_t>(pd_dmain),
+                                                   st.q_pd_i8, pd_dmain, st.pdsq8_bias, st.pdsq8_scale, out + k);
+                            }
+                            for (; k < cnt; ++k) out[k] = pd_d1(uids[k]);
+                        };
+                        r = hnsw_upper_.descendDenseBatch(pd_d1, pd_dN, pf_pd);
+                    } else {
+                        auto pf_pd = [&](uint32_t id) {
+                            if (id < N) {
+                                const uint8_t* p = pd_base + static_cast<size_t>(id) * static_cast<size_t>(pd_dmain);
+                                for (int cl = 0; cl < pd_seed_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
+                            }
+                        };
+                        auto pd_dN = [&](const uint32_t* ids, int cnt, float* out) {
+                            int k = 0;
+                            for (; k + 4 <= cnt; k += 4) {
+                                pdsq8_eval_4x_ptrs(pd_base + static_cast<size_t>(ids[k])     * static_cast<size_t>(pd_dmain),
+                                                   pd_base + static_cast<size_t>(ids[k + 1]) * static_cast<size_t>(pd_dmain),
+                                                   pd_base + static_cast<size_t>(ids[k + 2]) * static_cast<size_t>(pd_dmain),
+                                                   pd_base + static_cast<size_t>(ids[k + 3]) * static_cast<size_t>(pd_dmain),
+                                                   st.q_pd_i8, pd_dmain, st.pdsq8_bias, st.pdsq8_scale, out + k);
+                            }
+                            for (; k < cnt; ++k) out[k] = pd_d1_raw(ids[k]);
+                        };
+                        r = hnsw_upper_.descendBatch(pd_d1_raw, pd_dN, pf_pd, alive_id);
+                    }
                     if (r.id == HnswUpper::kNone) {
                         float bd = std::numeric_limits<float>::infinity();
                         for (uint32_t ep : entry_points_) {
                             if (ep >= N) continue;
-                            const float d = pd_d1(ep);
+                            const float d = pd_d1_raw(ep);
                             if (d < bd) { bd = d; r.id = ep; r.dist = d; }
                         }
-                        if (r.id == HnswUpper::kNone && N > 0) { r.id = 0; r.dist = pd_d1(0); }
+                        if (r.id == HnswUpper::kNone && N > 0) { r.id = 0; r.dist = pd_d1_raw(0); }
                     }
                     if (r.id != HnswUpper::kNone) {
                         ctx.vis_list.push_back(r.id);
@@ -11104,6 +11237,8 @@ void ArcFlareIndex::buildSQ4U(int pca_dim) {
         has_sq4u_ = true;
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
+        upper_sq4u_once_ = std::make_unique<std::once_flag>();
+        upper_sq4u_codes_.clear();
         fprintf(stderr, "[buildSQ4U] N=%zu live=%zu stride=%d step=%g sigma_ratio=%.3f isa=%s\n",
                 N, live.size(), sq4u_stride_, (double)cb.step, (double)cb.sigma_ratio, sq4u::kernel_isa());
         return;
@@ -11190,8 +11325,45 @@ void ArcFlareIndex::buildSQ4U(int pca_dim) {
     has_sq4u_ = true;
     sq4u_nbr_once_ = std::make_unique<std::once_flag>();
     sq4u_nbr_blocks_.clear();
+    upper_sq4u_once_ = std::make_unique<std::once_flag>();
+    upper_sq4u_codes_.clear();
     fprintf(stderr, "[buildSQ4U] N=%zu live=%zu pca_dim=%d stride=%d step=%g sigma_ratio=%.3f isa=%s\n",
             N, live.size(), pca_dim, sq4u_stride_, (double)cb.step, (double)cb.sigma_ratio, sq4u::kernel_isa());
+}
+
+void ArcFlareIndex::ensureUpperSq4uCodes() const {
+    if (!hasSQ4U() || !hasHnswUpper() || !graph_ || graph_->hasTombstones()) return;
+    hnsw_upper_.ensureDense();
+    if (!hnsw_upper_.hasDense()) return;
+    std::call_once(*upper_sq4u_once_, [this]() {
+        const auto& u2g = hnsw_upper_.dense().uid_to_gid;
+        const size_t n_up = u2g.size();
+        const size_t stride = static_cast<size_t>(sq4u_stride_);
+        if (n_up == 0 || stride == 0 || sq4u_rec_.size() < graph_->size() * stride) return;
+        upper_sq4u_codes_.resize(n_up * stride);
+        for (size_t u = 0; u < n_up; ++u) {
+            std::memcpy(upper_sq4u_codes_.data() + u * stride, sq4uAt(u2g[u]), stride);
+        }
+    });
+}
+
+void ArcFlareIndex::ensureUpperPdsq8Codes() const {
+    if (raw_pdsq8_codes_.empty() || raw_pdsq8_dmain_ <= 0 || !hasHnswUpper() || !graph_ || graph_->hasTombstones())
+        return;
+    hnsw_upper_.ensureDense();
+    if (!hnsw_upper_.hasDense()) return;
+    std::call_once(*upper_pdsq8_once_, [this]() {
+        const auto& u2g = hnsw_upper_.dense().uid_to_gid;
+        const size_t n_up = u2g.size();
+        const size_t dmain = static_cast<size_t>(raw_pdsq8_dmain_);
+        if (n_up == 0 || raw_pdsq8_codes_.size() < graph_->size() * dmain) return;
+        upper_pdsq8_codes_.resize(n_up * dmain);
+        for (size_t u = 0; u < n_up; ++u) {
+            std::memcpy(upper_pdsq8_codes_.data() + u * dmain,
+                        raw_pdsq8_codes_.data() + static_cast<size_t>(u2g[u]) * dmain,
+                        dmain);
+        }
+    });
 }
 
 void ArcFlareIndex::ensureSq4uNbrBlocks() const {
@@ -11199,14 +11371,15 @@ void ArcFlareIndex::ensureSq4uNbrBlocks() const {
         const char* env_coloc = getenv("AF_SQ4U_COLOC");
         if (env_coloc && std::strcmp(env_coloc, "0") == 0) return;
         const bool explicit_on = (env_coloc && std::strcmp(env_coloc, "1") == 0);
-        const int max_stride = explicit_on ? 64 : 32;
+        const int max_stride = 64;
         if (!hasSQ4U() || sq4u_stride_ <= 0 || sq4u_stride_ > max_stride || !graph_) return;
         if (graph_->hasAnyOverflow() || graph_->hasTombstones()) return;
         const size_t n_edges = graph_->edgeCount();
         if (n_edges == 0) return;
         if (!explicit_on && sq4u_rec_.size() <= (8ULL << 20) &&
             n_edges * static_cast<size_t>(sq4u_stride_) > (8ULL << 20)) return;
-        if (!explicit_on && n_edges > (1024ULL << 20) / static_cast<size_t>(sq4u_stride_)) return;
+        const size_t max_bytes = (sq4u_stride_ <= 32) ? (1024ULL << 20) : (2560ULL << 20);
+        if (!explicit_on && n_edges > max_bytes / static_cast<size_t>(sq4u_stride_)) return;
 
         const size_t stride = static_cast<size_t>(sq4u_stride_);
         const size_t n_nodes = graph_->size();
@@ -11933,6 +12106,10 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir) {
     }
     // B1: optional HNSW upper layers; any inconsistency => ignored (legacy seeding), never fatal.
     hnsw_upper_.clear();
+    upper_sq4u_once_ = std::make_unique<std::once_flag>();
+    upper_sq4u_codes_.clear();
+    upper_pdsq8_once_ = std::make_unique<std::once_flag>();
+    upper_pdsq8_codes_.clear();
     {
         std::ifstream f(dir + "/mt_hnsw_upper.bin", std::ios::binary);
         if (f && !HnswUpper::read(f, (uint64_t)graph_->size(), hnsw_upper_)) {

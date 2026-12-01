@@ -19,6 +19,8 @@
 #include <string>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
+#include <limits>
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
 #endif
@@ -35,16 +37,25 @@ namespace ArcFlare {
 // cur_ tracks the leftmost unchecked node for O(1) pop of the next candidate.
 struct BeamPool {
     struct Node { uint32_t id; float dist; };
-    std::vector<Node> data_;
+    std::vector<Node>  data_;
+    std::vector<float> dists_;    // parallel distance array for branchless SIMD find_bsearch
     int size_     = 0;   // current number of candidates
     int cur_      = 0;   // index of next candidate to pop
     int ef_       = 0;   // beam width (max candidates retained)
-    int capacity_ = 0;   // allocated capacity (== ef_)
+    int capacity_ = 0;   // allocated capacity (== ef_ + pool_extra)
 
     // MSB mask: strips the checked bit to recover the true node ID.
     static constexpr uint32_t kMask = 0x7fffffffu;
     static inline uint32_t rawid(uint32_t id)   { return id & kMask; }
     static inline bool      checked(uint32_t id){ return (id >> 31) & 1u; }
+
+    static inline bool simd_bsearch_enabled() {
+        static const bool on = []() -> bool {
+            const char* s = std::getenv("AF_BEAM_SIMD");
+            return !s || std::atoi(s) != 0;
+        }();
+        return on;
+    }
 
     // Reset for a new query with beam width ef.
     // pool_extra: extra capacity beyond ef — candidates beyond ef are scored but not expanded,
@@ -54,13 +65,56 @@ struct BeamPool {
         capacity_ = ef + pool_extra;
         size_ = cur_ = 0;
         if ((int)data_.size() < capacity_ + 1) data_.resize(capacity_ + 1);
+        if ((int)dists_.size() < capacity_ + 17) dists_.resize(capacity_ + 17, std::numeric_limits<float>::infinity());
     }
 
-    // Binary search for the insertion position (first index where data_[i].dist <= dist).
+    void extend(int new_ef, int pool_extra = 0) {
+        ef_ = new_ef;
+        capacity_ = new_ef + pool_extra;
+        if ((int)data_.size() < capacity_ + 1) data_.resize(capacity_ + 1);
+        if ((int)dists_.size() < capacity_ + 17) dists_.resize(capacity_ + 17, std::numeric_limits<float>::infinity());
+    }
+
+    // Position of first element > dist (= count of elements <= dist).
     inline int find_bsearch(float dist) const {
+        if (!simd_bsearch_enabled()) {
+            int lo = 0, hi = size_;
+            while (lo < hi) { int mid = (lo + hi) >> 1;
+                if (data_[mid].dist > dist) hi = mid; else lo = mid + 1; }
+            return lo;
+        }
+#if defined(__AVX512F__)
+        if (size_ <= 64) {
+            const __m512 vd = _mm512_set1_ps(dist);
+            int cnt = 0;
+            for (int i = 0; i < size_; i += 16) {
+                const __mmask16 km = (i + 16 <= size_) ? static_cast<__mmask16>(0xFFFFu)
+                                                       : static_cast<__mmask16>((1u << (size_ - i)) - 1u);
+                const __mmask16 m = _mm512_mask_cmp_ps_mask(km, _mm512_loadu_ps(&dists_[i]), vd, _CMP_LE_OQ);
+                cnt += __builtin_popcount(static_cast<unsigned>(m));
+            }
+            return cnt;
+        }
+#elif defined(__AVX2__)
+        if (size_ <= 64) {
+            const __m256 vd = _mm256_set1_ps(dist);
+            int cnt = 0;
+            for (int i = 0; i < size_; i += 8) {
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(
+                    _mm256_cmp_ps(_mm256_loadu_ps(&dists_[i]), vd, _CMP_LE_OQ)));
+                if (i + 8 > size_) m &= (1u << (size_ - i)) - 1u;
+                cnt += __builtin_popcount(m);
+            }
+            return cnt;
+        }
+#endif
         int lo = 0, hi = size_;
-        while (lo < hi) { int mid = (lo + hi) >> 1;
-            if (data_[mid].dist > dist) hi = mid; else lo = mid + 1; }
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            const bool gt = dists_[mid] > dist;
+            hi = gt ? mid : hi;
+            lo = gt ? lo : mid + 1;
+        }
         return lo;
     }
 
@@ -76,16 +130,26 @@ struct BeamPool {
               _mm512_storeu_si512((__m512i*)(&data_[i - 7]),
                                   _mm512_loadu_si512((__m512i*)(&data_[i - 8])));
           for (; i > lo; --i) data_[i] = data_[i - 1]; }
+        { int i = lo + n;
+          for (; i - lo >= 16; i -= 16)
+              _mm512_storeu_ps(&dists_[i - 15], _mm512_loadu_ps(&dists_[i - 16]));
+          for (; i > lo; --i) dists_[i] = dists_[i - 1]; }
 #elif defined(__AVX2__)
         { int i = lo + n;
           for (; i - lo >= 4; i -= 4)
               _mm256_storeu_si256((__m256i*)(&data_[i - 3]),
                                   _mm256_loadu_si256((__m256i*)(&data_[i - 4])));
           for (; i > lo; --i) data_[i] = data_[i - 1]; }
+        { int i = lo + n;
+          for (; i - lo >= 8; i -= 8)
+              _mm256_storeu_ps(&dists_[i - 7], _mm256_loadu_ps(&dists_[i - 8]));
+          for (; i > lo; --i) dists_[i] = dists_[i - 1]; }
 #else
         std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+        std::memmove(&dists_[lo + 1], &dists_[lo], n * sizeof(float));
 #endif
-        data_[lo] = {u, dist};
+        data_[lo]  = {u, dist};
+        dists_[lo] = dist;
         if (size_ < capacity_) ++size_;
         if (lo < cur_) cur_ = lo;
         return true;
@@ -134,11 +198,21 @@ struct BeamPool {
         // Insert sorted candidates with lower-bound hint: each subsequent search
         // starts at the previous insertion point (dist[i+1] >= dist[i] → lo[i+1] >= lo[i]).
         int hint = 0;
+        const bool bs_simd = simd_bsearch_enabled();
         for (int i = 0; i < 8; ++i) {
             if (size_ == capacity_ && c[i].dist >= data_[size_ - 1].dist) break;
             int lo = hint, hi = size_;
-            while (lo < hi) { int mid = (lo + hi) >> 1;
-                if (data_[mid].dist > c[i].dist) hi = mid; else lo = mid + 1; }
+            if (bs_simd) {
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    const bool gt = dists_[mid] > c[i].dist;
+                    hi = gt ? mid : hi;
+                    lo = gt ? lo : mid + 1;
+                }
+            } else {
+                while (lo < hi) { int mid = (lo + hi) >> 1;
+                    if (data_[mid].dist > c[i].dist) hi = mid; else lo = mid + 1; }
+            }
             int n = size_ - lo;
 #if defined(__AVX512F__)
             { int k = lo + n;
@@ -146,16 +220,26 @@ struct BeamPool {
                   _mm512_storeu_si512((__m512i*)(&data_[k - 7]),
                                       _mm512_loadu_si512((__m512i*)(&data_[k - 8])));
               for (; k > lo; --k) data_[k] = data_[k - 1]; }
+            { int k = lo + n;
+              for (; k - lo >= 16; k -= 16)
+                  _mm512_storeu_ps(&dists_[k - 15], _mm512_loadu_ps(&dists_[k - 16]));
+              for (; k > lo; --k) dists_[k] = dists_[k - 1]; }
 #elif defined(__AVX2__)
             { int k = lo + n;
               for (; k - lo >= 4; k -= 4)
                   _mm256_storeu_si256((__m256i*)(&data_[k - 3]),
                                       _mm256_loadu_si256((__m256i*)(&data_[k - 4])));
               for (; k > lo; --k) data_[k] = data_[k - 1]; }
+            { int k = lo + n;
+              for (; k - lo >= 8; k -= 8)
+                  _mm256_storeu_ps(&dists_[k - 7], _mm256_loadu_ps(&dists_[k - 8]));
+              for (; k > lo; --k) dists_[k] = dists_[k - 1]; }
 #else
             std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+            std::memmove(&dists_[lo + 1], &dists_[lo], n * sizeof(float));
 #endif
-            data_[lo] = c[i];
+            data_[lo]  = c[i];
+            dists_[lo] = c[i].dist;
             if (size_ < capacity_) ++size_;
             if (lo < cur_) cur_ = lo;
             hint = lo;

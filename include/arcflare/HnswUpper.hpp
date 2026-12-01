@@ -9,8 +9,11 @@
 //         u32 n_upper | n_upper x { u32 id, pool segment }
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <istream>
+#include <memory>
+#include <mutex>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -22,13 +25,109 @@ struct HnswUpper {
     static constexpr uint32_t kMagic = 0x55534E48u;  // "HNSU"
     static constexpr uint32_t kVersion = 1;
 
+    struct DenseView {
+        int32_t  maxlevel  = 0;
+        uint32_t entry_uid = kNone;
+        std::vector<uint32_t> uid_to_gid;
+        std::vector<uint32_t> dense_off;
+        std::vector<uint32_t> dense_pool;
+
+        bool empty() const { return maxlevel < 1 || entry_uid == kNone || uid_to_gid.empty(); }
+        void clear() {
+            maxlevel = 0; entry_uid = kNone;
+            uid_to_gid.clear(); dense_off.clear(); dense_pool.clear();
+        }
+        inline bool nbrs(uint32_t uid, int l, const uint32_t*& p, uint16_t& n) const {
+            if (l < 1 || uid >= dense_off.size()) return false;
+            const uint32_t o = dense_off[uid];
+            if ((int)dense_pool[o] < l) return false;
+            uint32_t q = o + 1;
+            for (int i = 1; i < l; ++i) q += 1 + dense_pool[q];
+            n = static_cast<uint16_t>(dense_pool[q]);
+            p = dense_pool.data() + q + 1;
+            return true;
+        }
+    };
+
     int32_t  maxlevel = 0;
     uint32_t entry    = kNone;
     std::vector<uint32_t> off;
     std::vector<uint32_t> pool;
+    mutable std::unique_ptr<std::once_flag> dense_once_{std::make_unique<std::once_flag>()};
+    mutable DenseView                       dense_;
+
+    HnswUpper() = default;
+    HnswUpper(HnswUpper&&) noexcept = default;
+    HnswUpper& operator=(HnswUpper&&) noexcept = default;
+    HnswUpper(const HnswUpper& o)
+        : maxlevel(o.maxlevel), entry(o.entry), off(o.off), pool(o.pool),
+          dense_once_(std::make_unique<std::once_flag>()) {}
+    HnswUpper& operator=(const HnswUpper& o) {
+        if (this != &o) {
+            maxlevel = o.maxlevel; entry = o.entry; off = o.off; pool = o.pool;
+            invalidateDense();
+        }
+        return *this;
+    }
 
     bool empty() const { return maxlevel < 1 || entry == kNone; }
-    void clear() { maxlevel = 0; entry = kNone; off.clear(); pool.clear(); }
+    void invalidateDense() const {
+        dense_once_ = std::make_unique<std::once_flag>();
+        dense_.clear();
+    }
+    void clear() { maxlevel = 0; entry = kNone; off.clear(); pool.clear(); invalidateDense(); }
+
+    void ensureDense() const {
+        if (!dense_once_) dense_once_ = std::make_unique<std::once_flag>();
+        std::call_once(*dense_once_, [this]() {
+            dense_.clear();
+            if (empty() || entry >= off.size() || off[entry] == kNone) return;
+            const size_t N = off.size();
+            uint32_t n_up = 0;
+            for (uint32_t gid = 0; gid < N; ++gid) {
+                if (off[gid] != kNone) ++n_up;
+            }
+            if (n_up == 0) return;
+            std::vector<uint32_t> gid_to_uid(N, kNone);
+            dense_.uid_to_gid.reserve(n_up);
+            dense_.dense_off.assign(n_up, 0);
+            dense_.dense_pool.reserve(pool.size());
+            uint32_t uid = 0;
+            for (uint32_t gid = 0; gid < N; ++gid) {
+                if (off[gid] != kNone) {
+                    gid_to_uid[gid] = uid++;
+                    dense_.uid_to_gid.push_back(gid);
+                }
+            }
+            dense_.entry_uid = gid_to_uid[entry];
+            if (dense_.entry_uid == kNone) { dense_.clear(); return; }
+            dense_.maxlevel = maxlevel;
+            for (uint32_t u = 0; u < n_up; ++u) {
+                const uint32_t gid = dense_.uid_to_gid[u];
+                uint32_t q = off[gid];
+                const uint32_t nlev = pool[q++];
+                dense_.dense_off[u] = static_cast<uint32_t>(dense_.dense_pool.size());
+                dense_.dense_pool.push_back(nlev);
+                for (uint32_t l = 0; l < nlev; ++l) {
+                    const uint32_t deg = pool[q++];
+                    const size_t dpos = dense_.dense_pool.size();
+                    dense_.dense_pool.push_back(0);
+                    uint32_t kept = 0;
+                    for (uint32_t i = 0; i < deg; ++i) {
+                        const uint32_t ngid = pool[q + i];
+                        if (ngid < N && gid_to_uid[ngid] != kNone) {
+                            dense_.dense_pool.push_back(gid_to_uid[ngid]);
+                            ++kept;
+                        }
+                    }
+                    dense_.dense_pool[dpos] = kept;
+                    q += deg;
+                }
+            }
+        });
+    }
+    bool hasDense() const { return !dense_.empty(); }
+    const DenseView& dense() const { return dense_; }
 
     // Neighbours of `id` at level l >= 1. False if the node has no such level.
     bool nbrs(uint32_t id, int l, const uint32_t*& p, uint16_t& n) const {
@@ -113,6 +212,47 @@ struct HnswUpper {
             }
         }
         return {cur, d, evals};
+    }
+
+    // Compact uid-space batched greedy upper descent (no tombstones) with per-level dedup cache.
+    // Because d decreases monotonically per level, skipping previously evaluated uids is bit-exact.
+    template <class Dist1, class DistN, class Prefetch>
+    DescendResult descendDenseBatch(Dist1&& dist1, DistN&& distN, Prefetch&& pf) const {
+        uint32_t evals = 0;
+        uint32_t cur = dense_.entry_uid;
+        if (cur == kNone) return {kNone, 0.f, 0};
+        float d = dist1(cur); ++evals;
+        uint32_t ids[64];
+        float dists[64];
+        for (int l = dense_.maxlevel; l >= 1; --l) {
+            uint32_t seen[64];
+            std::fill_n(seen, 64, kNone);
+            seen[(cur * 2654435761u) >> 26] = cur;
+            for (bool changed = true; changed;) {
+                changed = false;
+                const uint32_t* p; uint16_t n;
+                if (!dense_.nbrs(cur, l, p, n)) break;
+                uint16_t pos = 0;
+                while (pos < n) {
+                    int cnt = 0;
+                    while (pos < n && cnt < 64) {
+                        const uint32_t nb = p[pos++];
+                        const uint32_t slot = (nb * 2654435761u) >> 26;
+                        if (seen[slot] == nb) continue;
+                        seen[slot] = nb;
+                        pf(nb);
+                        ids[cnt++] = nb;
+                    }
+                    if (cnt == 0) continue;
+                    distN(ids, cnt, dists);
+                    evals += static_cast<uint32_t>(cnt);
+                    for (int k = 0; k < cnt; ++k) {
+                        if (dists[k] < d) { d = dists[k]; cur = ids[k]; changed = true; }
+                    }
+                }
+            }
+        }
+        return {dense_.uid_to_gid[cur], d, evals};
     }
 
     // Re-key ids (old -> new) into a node space of new_n ids. o2n[old] >= new_n (e.g. UINT32_MAX for a

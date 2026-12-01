@@ -480,7 +480,14 @@ public:
     // SQ4U store present (opt-in; buildSQ4U() / mt_sq4u.bin). Used by SearchParameters::sq4u.
     bool hasSQ4U() const { return has_sq4u_ && sq4u_stride_ > 0 && !sq4u_rec_.empty(); }
     const HnswUpper& hnswUpper() const { return hnsw_upper_; }
-    void setHnswUpper(HnswUpper&& u) { hnsw_upper_ = std::move(u); }
+    void setHnswUpper(HnswUpper&& u) {
+        hnsw_upper_ = std::move(u);
+        hnsw_upper_.invalidateDense();
+        upper_sq4u_once_ = std::make_unique<std::once_flag>();
+        upper_sq4u_codes_.clear();
+        upper_pdsq8_once_ = std::make_unique<std::once_flag>();
+        upper_pdsq8_codes_.clear();
+    }
 
     // WS-A SOAR coverage (lightweight, no full rebuild): assign every live node a SECONDARY
     // cluster and enable has_soar_ so scan_tier/seeding also scan a node's secondary partition
@@ -651,6 +658,8 @@ private:
         raw_pdsq8_lo_.clear();
         raw_pdsq8_step_.clear();
         raw_pdsq8_dmain_ = 0;
+        upper_pdsq8_once_ = std::make_unique<std::once_flag>();
+        upper_pdsq8_codes_.clear();
     }
 
     inline void resetRawU8() const {
@@ -685,6 +694,10 @@ private:
         scan_sec_flat_n32_.clear();
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
+        upper_sq4u_once_ = std::make_unique<std::once_flag>();
+        upper_sq4u_codes_.clear();
+        upper_pdsq8_once_ = std::make_unique<std::once_flag>();
+        upper_pdsq8_codes_.clear();
         resetRawVarSorted();
         resetRawU8();
         rpq_raw_centroids_fp16_.clear();
@@ -921,29 +934,47 @@ private:
         sq4u_proj_cpad_ = 0;
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
+        upper_sq4u_once_ = std::make_unique<std::once_flag>();
+        upper_sq4u_codes_.clear();
         rpq_raw_centroids_fp16_.clear();
     }
     // Part 7C-1: co-located SQ4U neighbor blocks [edge_total * sq4u_stride_] for L1/L2 sequential beam scan.
     void ensureSq4uNbrBlocks() const;
     mutable std::unique_ptr<std::once_flag>                  sq4u_nbr_once_{std::make_unique<std::once_flag>()};
     mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  sq4u_nbr_blocks_;
+    // Compact L2-resident code tables for HNSW upper-layer nodes [n_upper * stride].
+    void ensureUpperSq4uCodes() const;
+    void ensureUpperPdsq8Codes() const;
+    mutable std::unique_ptr<std::once_flag>                  upper_sq4u_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  upper_sq4u_codes_;
+    mutable std::unique_ptr<std::once_flag>                  upper_pdsq8_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  upper_pdsq8_codes_;
+    float sq4uDist1Base(const uint8_t* base, uint32_t id, const int8_t* qperm, int32_t qq2) const {
+        return sq4u::dist_from_S(sq4u::S_kernel(base + static_cast<size_t>(id) * sq4u_stride_, qperm, sq4u_stride_), qq2, sq4u_step_);
+    }
+    float sq4uDist1IpBase(const uint8_t* base, uint32_t id, const int8_t* qperm, float bias, float scale) const {
+        return sq4u::dist_ip_from_S(sq4u::S_ip_kernel(base + static_cast<size_t>(id) * sq4u_stride_, qperm, sq4u_stride_), bias, scale);
+    }
     float sq4uDist1(uint32_t id, const int8_t* qperm, int32_t qq2) const {
-        return sq4u::dist_from_S(sq4u::S_kernel(sq4uAt(id), qperm, sq4u_stride_), qq2, sq4u_step_);
+        return sq4uDist1Base(sq4u_rec_.data(), id, qperm, qq2);
     }
     float sq4uDist1Ip(uint32_t id, const int8_t* qperm, float bias, float scale) const {
-        return sq4u::dist_ip_from_S(sq4u::S_ip_kernel(sq4uAt(id), qperm, sq4u_stride_), bias, scale);
+        return sq4uDist1IpBase(sq4u_rec_.data(), id, qperm, bias, scale);
     }
-    // 4-way interleaved kernel over n ids with scalar tail.
-    void sq4uDistN(const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
+    // 4-way interleaved kernel over n ids with scalar tail, parameterized by record table base.
+    void sq4uDistNBase(const uint8_t* base, const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
         int k = 0;
+        const size_t st = static_cast<size_t>(sq4u_stride_);
 #if defined(__AVX2__)
         const float h = sq4u_step_ * 0.5f;
         const __m128 vh2 = _mm_set1_ps(h * h);
         const __m128i vqq2 = _mm_set1_epi32(qq2);
         for (; k + 4 <= n; k += 4) {
             alignas(16) int32_t s4[4];
-            sq4u::S4x_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
-                             sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+            sq4u::S4x_kernel(base + static_cast<size_t>(ids[k])     * st,
+                             base + static_cast<size_t>(ids[k + 1]) * st,
+                             base + static_cast<size_t>(ids[k + 2]) * st,
+                             base + static_cast<size_t>(ids[k + 3]) * st,
                              qperm, sq4u_stride_, s4);
             const __m128i vs  = _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
             const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
@@ -952,23 +983,28 @@ private:
 #else
         for (; k + 4 <= n; k += 4) {
             int32_t s4[4];
-            sq4u::S4x_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
-                             sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+            sq4u::S4x_kernel(base + static_cast<size_t>(ids[k])     * st,
+                             base + static_cast<size_t>(ids[k + 1]) * st,
+                             base + static_cast<size_t>(ids[k + 2]) * st,
+                             base + static_cast<size_t>(ids[k + 3]) * st,
                              qperm, sq4u_stride_, s4);
             for (int j = 0; j < 4; ++j) out[k + j] = sq4u::dist_from_S(s4[j], qq2, sq4u_step_);
         }
 #endif
-        for (; k < n; ++k) out[k] = sq4uDist1(ids[k], qperm, qq2);
+        for (; k < n; ++k) out[k] = sq4uDist1Base(base, ids[k], qperm, qq2);
     }
-    void sq4uDistNIp(const uint32_t* ids, int n, const int8_t* qperm, float bias, float scale, float* out) const {
+    void sq4uDistNIpBase(const uint8_t* base, const uint32_t* ids, int n, const int8_t* qperm, float bias, float scale, float* out) const {
         int k = 0;
+        const size_t st = static_cast<size_t>(sq4u_stride_);
 #if defined(__AVX2__)
         const __m128 vbias  = _mm_set1_ps(bias);
         const __m128 vscale = _mm_set1_ps(scale);
         for (; k + 4 <= n; k += 4) {
             alignas(16) int32_t s4[4];
-            sq4u::S4x_ip_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
-                                sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+            sq4u::S4x_ip_kernel(base + static_cast<size_t>(ids[k])     * st,
+                                base + static_cast<size_t>(ids[k + 1]) * st,
+                                base + static_cast<size_t>(ids[k + 2]) * st,
+                                base + static_cast<size_t>(ids[k + 3]) * st,
                                 qperm, sq4u_stride_, s4);
             const __m128 vs = _mm_cvtepi32_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(s4)));
             _mm_storeu_ps(out + k, _mm_add_ps(vbias, _mm_mul_ps(vscale, vs)));
@@ -976,13 +1012,21 @@ private:
 #else
         for (; k + 4 <= n; k += 4) {
             int32_t s4[4];
-            sq4u::S4x_ip_kernel(sq4uAt(ids[k]),     sq4uAt(ids[k + 1]),
-                                sq4uAt(ids[k + 2]), sq4uAt(ids[k + 3]),
+            sq4u::S4x_ip_kernel(base + static_cast<size_t>(ids[k])     * st,
+                                base + static_cast<size_t>(ids[k + 1]) * st,
+                                base + static_cast<size_t>(ids[k + 2]) * st,
+                                base + static_cast<size_t>(ids[k + 3]) * st,
                                 qperm, sq4u_stride_, s4);
             for (int j = 0; j < 4; ++j) out[k + j] = sq4u::dist_ip_from_S(s4[j], bias, scale);
         }
 #endif
-        for (; k < n; ++k) out[k] = sq4uDist1Ip(ids[k], qperm, bias, scale);
+        for (; k < n; ++k) out[k] = sq4uDist1IpBase(base, ids[k], qperm, bias, scale);
+    }
+    void sq4uDistN(const uint32_t* ids, int n, const int8_t* qperm, int32_t qq2, float* out) const {
+        sq4uDistNBase(sq4u_rec_.data(), ids, n, qperm, qq2, out);
+    }
+    void sq4uDistNIp(const uint32_t* ids, int n, const int8_t* qperm, float bias, float scale, float* out) const {
+        sq4uDistNIpBase(sq4u_rec_.data(), ids, n, qperm, bias, scale, out);
     }
 
     // Populate centroid_rpq_ip_ — currently a no-op; see implementation for why residual seeding

@@ -380,6 +380,8 @@ struct SetData {
     std::vector<uint32_t> tail_len;
     std::vector<uint16_t, Aligned64<uint16_t>> tail_u16;
     std::vector<uint32_t, Aligned64<uint32_t>> tail_u32;
+    std::vector<uint32_t> inv_off;
+    std::vector<uint32_t> inv_ids;
     const uint32_t* rowR(uint32_t i) const { return items_r.data() + off_r[i]; }
     const uint16_t* tailRow16(uint32_t i) const { return tail_u16.data() + tail_off[i]; }
     const uint32_t* tailRow32(uint32_t i) const { return tail_u32.data() + tail_off[i]; }
@@ -654,6 +656,7 @@ void buildRuntimeView(SetData& I, int nt) {
         I.item_to_head.clear(); I.head512.clear();
         I.tail_off.clear(); I.tail_len.clear();
         I.tail_u16.clear(); I.tail_u32.clear();
+        I.inv_off.clear(); I.inv_ids.clear();
         return;
     }
     std::vector<uint32_t> o2n(n, kNone);
@@ -764,10 +767,24 @@ void buildRuntimeView(SetData& I, int nt) {
     I.tail_len.clear();
     I.tail_u16.clear();
     I.tail_u32.clear();
+    I.inv_off.clear();
+    I.inv_ids.clear();
     if (W == 0 && n >= 256 && I.max_item_r <= 262144u) {
         const uint32_t U = I.max_item_r + 1u;
         std::vector<uint32_t> freq(U, 0u);
         for (uint32_t x : I.items_r) ++freq[x];
+        I.inv_off.assign(static_cast<size_t>(U) + 1u, 0u);
+        for (uint32_t x = 0; x < U; ++x) I.inv_off[x + 1u] = I.inv_off[x] + freq[x];
+        I.inv_ids.resize(I.inv_off[U]);
+        {
+            std::vector<uint32_t> cur_off(I.inv_off.begin(), I.inv_off.begin() + U);
+            for (uint32_t u = 0; u < n; ++u) {
+                const uint32_t l = I.len_r[u];
+                const uint32_t* rv = I.rowR(u);
+                for (uint32_t k = 0; k < l; ++k)
+                    I.inv_ids[cur_off[rv[k]]++] = u;
+            }
+        }
         std::vector<std::pair<uint32_t, uint32_t>> top;
         top.reserve(U);
         for (uint32_t x = 0; x < U; ++x) {
@@ -1035,8 +1052,29 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         return W ? (float)sigHamming(S.qsig.data(), &I.sig_r[(size_t)id * W], W) : exactTo(id);
     };
 
-    S.vis[I.medoid_r] = ep;
-    S.add(ef, I.medoid_r, seedTo(I.medoid_r));
+    if (!W && !I.inv_off.empty() && ql > 0 && ef >= 48) {
+        uint32_t x1 = UINT32_MAX, df1 = UINT32_MAX;
+        const uint32_t inv_u = static_cast<uint32_t>(I.inv_off.size() - 1);
+        for (uint32_t i = 0; i < ql; ++i) {
+            const uint32_t x = qp[i];
+            if (x >= inv_u) break;
+            const uint32_t df = I.inv_off[x + 1u] - I.inv_off[x];
+            if (df > 0u && df < df1) { df1 = df; x1 = x; }
+        }
+        if (x1 != UINT32_MAX && df1 <= 24u) {
+            const uint32_t beg = I.inv_off[x1];
+            for (uint32_t t = 0; t < df1; ++t) {
+                const uint32_t v = I.inv_ids[beg + t];
+                if (S.vis[v] == ep) continue;
+                S.vis[v] = ep;
+                S.add(ef, v, exactTo(v));
+            }
+        }
+    }
+    if (S.vis[I.medoid_r] != ep) {
+        S.vis[I.medoid_r] = ep;
+        S.add(ef, I.medoid_r, seedTo(I.medoid_r));
+    }
     {
         const uint32_t ne = sp.n_entry ? sp.n_entry : 4;
         auto& lm = S.lm;
@@ -1099,16 +1137,6 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
             if (pool_full) refresh_bounds();
             uint32_t cnt = 0;
             if (pool_full) {
-                if (use_h512) {
-                    for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
-                        const uint16_t nl = nln[j];
-                        if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
-                        const uint32_t v = a[j];
-                        if (S.vis[v] == ep) continue;
-                        S.vis[v] = ep;
-                        nb[cnt++] = v;
-                    }
-                } else {
 #if defined(__AVX512F__)
                 const __m512i vqb = _mm512_set1_epi64(static_cast<long long>(q_bloom));
                 for (uint32_t j = 0; j < R && a[j] != kNone; j += 8) {
@@ -1132,16 +1160,15 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                 }
 #else
                 for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
-                    const uint32_t v = a[j];
-                    if ((q_bloom & nbm[j]) == 0ULL) continue;
                     const uint16_t nl = nln[j];
                     if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+                    const uint32_t v = a[j];
+                    if (!use_h512 && (q_bloom & nbm[j]) == 0ULL) continue;
                     if (S.vis[v] == ep) continue;
                     S.vis[v] = ep;
                     nb[cnt++] = v;
                 }
 #endif
-                }
             } else {
                 for (uint32_t j = 0; j < R && a[j] != kNone; ++j) {
                     const uint32_t v = a[j];

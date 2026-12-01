@@ -113,7 +113,7 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "dot_product", "angular": True, "n_leaves": 2000, "avq": 0.2, "dpb": 1,
                   "sweeps": [(20, 60), (40, 100), (80, 160), (140, 250), (220, 400), (400, 700)]},
         "af": {"mode": "sq4u", "M": 64, "hnsw_m": 32, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "bfs",
-               "graft_reorder": "bfs", "pf2hop": 0, "implicit_rerank": 0, "rerank_n": 19,
+               "graft_reorder": "bfs", "pf2hop": 1, "implicit_rerank": 0, "rerank_n": 19,
                "sweeps_quick": [(20, 18, -1.0), (21, 19, -1.0), (32, 26, -1.0), (34, 26, -1.0), (75, 56, -1.0), (80, 60, -1.0)],
                "sweeps_full": [(20, 18, -1.0), (21, 19, -1.0), (22, 19, -1.0), (26, 22, -1.0), (32, 26, -1.0), (34, 26, -1.0), (50, 40, -1.0), (75, 56, -1.0), (80, 60, -1.0), (105, 76, -1.0)]},
     },

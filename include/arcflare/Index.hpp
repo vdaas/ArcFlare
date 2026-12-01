@@ -582,6 +582,21 @@ private:
                         uint32_t* flat_ids,
                         float* flat_dists,
                         const float* preproj_sq4u = nullptr) const;
+    void finalizeInterleavedSlot(const float* q_ptr, int Draw,
+                                 const SearchParameters& params,
+                                 SearchContext& ctx,
+                                 bool use_fp16_beam,
+                                 bool q_u8_ok, int32_t q_u8_nsq, int32_t q_u8_sum128,
+                                 uint32_t* flat_ids, float* flat_dists) const;
+    template <int G, int STRIDE, bool COLOC, bool IP_MODE>
+    void runBatchSq4uInterleaved(const float* queries, int nq, int dim,
+                                 const SearchParameters& params, int nt,
+                                 uint32_t* out_ids, float* out_dists,
+                                 bool can_preproj_sq4u) const;
+    template <int G>
+    void runBatchPdsq8Interleaved(const float* queries, int nq, int dim,
+                                  const SearchParameters& params, int nt,
+                                  uint32_t* out_ids, float* out_dists) const;
 
     // Exact variance-sorted runtime view of raw_flat_ for progressive early-exit FP16 rerank.
     void ensureRawVarSorted() const;

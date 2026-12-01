@@ -700,6 +700,71 @@ int main() {
             }
         }
     }
+    // gpq4_scan_block32_8q: 8-query shared-block kernel must match scalar x 8 across M and max_q
+    {
+        std::mt19937 rng8q(246810u);
+        const int max_qs[5] = {15, 31, 63, 127, 255};
+        for (int M : {32, 50, 64}) {
+            std::vector<uint8_t> codes((size_t)32 * M), b32((size_t)((M + 1) / 2) * 32);
+            for (auto& c : codes) c = static_cast<uint8_t>(rng8q() & 15u);
+            gpq4_pack_block32(codes.data(), M, 32, b32.data());
+            std::uniform_real_distribution<float> uf(0.f, 1.f);
+            for (int max_q : max_qs) {
+                RoutingPQLUT luts_v[8];
+                const RoutingPQLUT* luts_p[8];
+                uint16_t sref[8][32];
+                int16_t es[8];
+                for (int q = 0; q < 8; ++q) {
+                    std::vector<float> ip((size_t)M * 16);
+                    for (int i = 0; i < M * 16; ++i) ip[i] = uf(rng8q);
+                    gpq4_build_lut_q(ip.data(), M, max_q, luts_v[q]);
+                    luts_p[q] = &luts_v[q];
+                    gpq4_batch32_i16_scalar(b32.data(), luts_v[q], sref[q]);
+                    uint16_t mn = sref[q][0], mx = sref[q][0];
+                    for (int i = 1; i < 32; ++i) {
+                        if (sref[q][i] < mn) mn = sref[q][i];
+                        if (sref[q][i] > mx) mx = sref[q][i];
+                    }
+                    es[q] = static_cast<int16_t>((q & 1) ? mx : (mn + (mx - mn) / 2));
+                }
+                const uint32_t valid_m = (M == 50) ? 0x0FFFFFFFu : 0xFFFFFFFFu;
+                uint32_t ref_s[8], got_s[8] = {};
+                uint16_t sc[8][32];
+                for (int q = 0; q < 8; ++q)
+                    ref_s[q] = gpq4_scan_block32_q_scalar(b32.data(), luts_v[q], es[q], valid_m, sc[q]);
+                __m256i alo[8], ahi[8];
+                auto run_dispatch8 = [](int mq, auto&& fn) {
+                    if      (mq <= 15)  fn(std::integral_constant<int, 16>{});
+                    else if (mq <= 31)  fn(std::integral_constant<int, 8>{});
+                    else if (mq <= 63)  fn(std::integral_constant<int, 4>{});
+                    else if (mq <= 127) fn(std::integral_constant<int, 2>{});
+                    else                fn(std::integral_constant<int, 1>{});
+                };
+                run_dispatch8(max_q, [&](auto qtag) {
+                    constexpr int QC = decltype(qtag)::value;
+                    gpq4_scan_block32_8q<QC>(b32.data(), luts_p, es, valid_m, got_s, alo, ahi);
+                });
+                for (int q = 0; q < 8; ++q) {
+                    if (got_s[q] != ref_s[q]) {
+                        if (fails < 10) printf("8Q EE M=%d Q%d q=%d MASK MISMATCH %08x vs %08x\n",
+                                               M, max_q, q, got_s[q], ref_s[q]);
+                        ++fails;
+                    }
+                    alignas(32) uint16_t ga[32];
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(ga),      alo[q]);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(ga + 16), ahi[q]);
+                    for (int n = 0; n < 32; ++n) {
+                        if (((valid_m >> n) & 1u) && ga[n] != sc[q][n]) {
+                            if (fails < 10) printf("8Q ACC M=%d Q%d q=%d n=%d got=%u ref=%u\n",
+                                                   M, max_q, q, n, (unsigned)ga[n], (unsigned)sc[q][n]);
+                            ++fails;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 #endif
 #if defined(__AVX512BW__)
     printf("  [AVX512BW 4-block path active]\n");

@@ -718,9 +718,9 @@ void buildRuntimeView(SetData& I, int nt) {
     I.max_item_r = max_it;
 
     I.adj_r.assign((size_t)n * R, kNone);
-    // +8 zero-pad so 8-wide 512-bit neighbor Bloom loads stay strictly in bounds even when R % 8 != 0.
+    // +8 zero-pad so 8-wide 512-bit neighbor Bloom & uint16 length loads stay strictly in bounds even when R % 8 != 0.
     I.nbr_bloom.assign((size_t)n * R + 8, 0ULL);
-    I.nbr_len.assign((size_t)n * R, uint16_t(0));
+    I.nbr_len.assign((size_t)n * R + 8, uint16_t(0));
 #pragma omp parallel for if(nt > 1 && n >= 2048) num_threads(nt) schedule(static)
     for (int64_t ni = 0; ni < (int64_t)n; ++ni) {
         const uint32_t u = (uint32_t)ni;
@@ -1052,22 +1052,73 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         return W ? (float)sigHamming(S.qsig.data(), &I.sig_r[(size_t)id * W], W) : exactTo(id);
     };
 
-    if (!W && !I.inv_off.empty() && ql > 0 && ef >= 48) {
-        uint32_t x1 = UINT32_MAX, df1 = UINT32_MAX;
+    if (!W && !I.inv_off.empty() && ql > 0) {
+        static const uint32_t sc_thr = []() -> uint32_t {
+            const char* s = std::getenv("AF_SET_EXACT_DF");
+            return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 256u;
+        }();
+        static const uint32_t rare_cap = []() -> uint32_t {
+            const char* s = std::getenv("AF_SET_RARE_CAP");
+            return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 64u;
+        }();
         const uint32_t inv_u = static_cast<uint32_t>(I.inv_off.size() - 1);
+        uint32_t sum_df = 0;
+        uint32_t x1 = UINT32_MAX, df1 = UINT32_MAX;
+        uint32_t x2 = UINT32_MAX, df2 = UINT32_MAX;
         for (uint32_t i = 0; i < ql; ++i) {
             const uint32_t x = qp[i];
             if (x >= inv_u) break;
             const uint32_t df = I.inv_off[x + 1u] - I.inv_off[x];
-            if (df > 0u && df < df1) { df1 = df; x1 = x; }
+            if (df == 0u) continue;
+            if (sum_df <= sc_thr) sum_df += df;
+            if (df < df1) {
+                df2 = df1; x2 = x1;
+                df1 = df;  x1 = x;
+            } else if (df < df2) {
+                df2 = df;  x2 = x;
+            }
         }
-        if (x1 != UINT32_MAX && df1 <= 24u) {
-            const uint32_t beg = I.inv_off[x1];
-            for (uint32_t t = 0; t < df1; ++t) {
-                const uint32_t v = I.inv_ids[beg + t];
-                if (S.vis[v] == ep) continue;
-                S.vis[v] = ep;
-                S.add(ef, v, exactTo(v));
+        if (sum_df > 0u && sum_df <= sc_thr) {
+            for (uint32_t i = 0; i < ql; ++i) {
+                const uint32_t x = qp[i];
+                if (x >= inv_u) break;
+                const uint32_t beg = I.inv_off[x];
+                const uint32_t end = I.inv_off[x + 1u];
+                for (uint32_t t = beg; t < end; ++t) {
+                    const uint32_t v = I.inv_ids[t];
+                    if (S.vis[v] == ep) continue;
+                    S.vis[v] = ep;
+                    S.add(kk, v, exactTo(v));
+                }
+            }
+            if (pool.size() < kk) {
+                for (uint32_t id = 0; id < I.n && pool.size() < kk; ++id)
+                    if (S.vis[id] != ep) pool.push_back({1.0f, id, true});
+            }
+            for (uint32_t i = 0; i < kk; ++i) {
+                out_ids[i] = I.perm_new_to_orig[pool[i].id];
+                out_dist[i] = pool[i].d;
+            }
+            return kk;
+        }
+        if (ef >= 48) {
+            if (x1 != UINT32_MAX && df1 <= 48u) {
+                const uint32_t beg = I.inv_off[x1];
+                for (uint32_t t = 0; t < df1; ++t) {
+                    const uint32_t v = I.inv_ids[beg + t];
+                    if (S.vis[v] == ep) continue;
+                    S.vis[v] = ep;
+                    S.add(ef, v, exactTo(v));
+                }
+            }
+            if (x2 != UINT32_MAX && df1 + df2 <= rare_cap) {
+                const uint32_t beg = I.inv_off[x2];
+                for (uint32_t t = 0; t < df2; ++t) {
+                    const uint32_t v = I.inv_ids[beg + t];
+                    if (S.vis[v] == ep) continue;
+                    S.vis[v] = ep;
+                    S.add(ef, v, exactTo(v));
+                }
             }
         }
     }
@@ -1139,6 +1190,14 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
             if (pool_full) {
 #if defined(__AVX512F__)
                 const __m512i vqb = _mm512_set1_epi64(static_cast<long long>(q_bloom));
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+                const bool filter_len = (min_len > 0u || max_len < 65535u);
+                const uint16_t min16 = static_cast<uint16_t>(std::min<uint32_t>(min_len, 65535u));
+                const uint16_t max16 = static_cast<uint16_t>(std::min<uint32_t>(max_len, 65535u));
+                const __m128i vmin16 = _mm_set1_epi16(static_cast<short>(min16));
+                const __m128i vmax16 = _mm_set1_epi16(static_cast<short>(max16));
+                const __m128i vsent16 = _mm_set1_epi16(static_cast<short>(0xFFFF));
+#endif
                 for (uint32_t j = 0; j < R && a[j] != kNone; j += 8) {
                     const __mmask8 hit = _mm512_test_epi64_mask(
                         _mm512_loadu_si512(reinterpret_cast<const void*>(nbm + j)), vqb);
@@ -1146,13 +1205,28 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                     const uint32_t lim = std::min<uint32_t>(8, R - j);
                     const uint32_t valid_mask = (lim < 8) ? ((1u << lim) - 1u) : 0xFFu;
                     uint32_t m = static_cast<uint32_t>(hit) & valid_mask;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+                    if (filter_len) {
+                        const __m128i vnl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nln + j));
+                        const __mmask8 sent_m = _mm_cmpeq_epu16_mask(vnl, vsent16);
+                        __mmask8 ok_m = _mm_cmple_epu16_mask(vnl, vmax16);
+                        if (min_len <= 65535u) {
+                            ok_m &= _mm_cmpge_epu16_mask(vnl, vmin16);
+                        } else {
+                            ok_m = 0;
+                        }
+                        m &= static_cast<uint32_t>(ok_m | sent_m);
+                    }
+#endif
                     while (m) {
                         const uint32_t b = static_cast<uint32_t>(__builtin_ctz(m));
                         m &= m - 1;
                         const uint32_t v = a[j + b];
                         if (v == kNone) break;
+#if !(defined(__AVX512BW__) && defined(__AVX512VL__))
                         const uint16_t nl = nln[j + b];
                         if (nl < 65535u && (nl < min_len || nl > max_len)) continue;
+#endif
                         if (S.vis[v] == ep) continue;
                         S.vis[v] = ep;
                         nb[cnt++] = v;

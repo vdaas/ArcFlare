@@ -521,7 +521,10 @@ private:
     // ensureClusterTables() and verified kmeans_/cluster_local_blocks_ are non-empty.
     void scanTierPrepare(const std::vector<float>& query, const SearchParameters& params,
                          SearchContext& ctx) const;
+    void scanTierPrepare(const float* query, int qdim, const SearchParameters& params,
+                         SearchContext& ctx) const;
     void scanTierPrepareNormRot(const std::vector<float>& query, SearchContext& ctx) const;
+    void scanTierPrepareNormRot(const float* query, int qdim, SearchContext& ctx) const;
     void scanTierPreparePostRoute(const SearchParameters& params, SearchContext& ctx) const;
 
     // Step 1 refactor: scans partition `cid`'s primary (cluster_local_blocks_[cid]) then,
@@ -551,6 +554,12 @@ private:
     // but valid state; the next scanTierPrepare() call clears it before reuse).
     std::vector<SearchResult> scanTierFinalize(const SearchParameters& params,
                                                SearchContext& ctx) const;
+    size_t scanTierFinalizeImpl(const SearchParameters& params,
+                                SearchContext& ctx) const;
+    void scanTierFinalizeFlat(const SearchParameters& params,
+                              SearchContext& ctx,
+                              uint32_t* out_ids,
+                              float* out_dists) const;
 
     // Step 2 (scantier-partition-major-batch-impl): partition-major batch scan_tier over a
     // chunk of `nq_chunk` queries (qs[0..nq_chunk) must each point to a contiguous prop_.
@@ -571,6 +580,19 @@ private:
                                    const SearchParameters& params,
                                    int n_threads,
                                    std::vector<std::vector<SearchResult>>& out) const;
+    void searchScanTierBatchGlobalFlat(const float* queries, int nq, int dim,
+                                       const SearchParameters& params,
+                                       int n_threads,
+                                       uint32_t* out_ids,
+                                       float* out_dists) const;
+    void searchScanTierBatchGlobalImpl(const float* flat_qs, int qdim,
+                                       const std::vector<std::vector<float>>* vec_qs,
+                                       int nq,
+                                       const SearchParameters& params,
+                                       int n_threads,
+                                       uint32_t* out_ids,
+                                       float* out_dists,
+                                       std::vector<std::vector<SearchResult>>* out_vecs) const;
     std::vector<SearchResult> searchImpl(const std::vector<float>& query,
                                          const SearchParameters& params,
                                          SearchContext& ctx,

@@ -2399,6 +2399,74 @@ inline void gpq4_scan_block32_4q_avx512(
     surv2 = gpq4_cmp_mask32(t[4], t[5], _mm256_set1_epi16(eps2), valid_mask32);
     surv3 = gpq4_cmp_mask32(t[6], t[7], _mm256_set1_epi16(eps3), valid_mask32);
 }
+
+// 1-pass 8-query shared-block (1x32 vectors vs 8 queries): loads each 32B block plane
+// pair ONCE and evaluates against 8 LUTs using 16 ZMM accumulators.
+template <int QChunk>
+inline void gpq4_scan_block32_8q_avx512(
+        const uint8_t* __restrict b0,
+        const RoutingPQLUT* const luts[8],
+        const int16_t eps[8],
+        uint32_t valid_mask32,
+        uint32_t surv[8],
+        __m256i a_lo[8], __m256i a_hi[8]) {
+    const int planes = (luts[0]->M + 1) / 2;
+    const uint8_t* lps[8] = {
+        luts[0]->planes.data(), luts[1]->planes.data(),
+        luts[2]->planes.data(), luts[3]->planes.data(),
+        luts[4]->planes.data(), luts[5]->planes.data(),
+        luts[6]->planes.data(), luts[7]->planes.data()
+    };
+    const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
+    const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
+    for (int q = 0; q < 8; ++q) {
+        a_lo[q] = _mm256_setzero_si256();
+        a_hi[q] = _mm256_setzero_si256();
+    }
+    auto fold512 = [](__m256i& dst, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(dst, u); };
+    auto fold256 = [](__m256i& dst, __m256i v) __attribute__((always_inline)) {
+        dst = _mm256_adds_epu16(dst, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        const int pe = std::min(planes, p + 2 * QChunk);
+        __m512i u_lo[8], u_hi[8];
+        for (int q = 0; q < 8; ++q) {
+            u_lo[q] = _mm512_setzero_si512();
+            u_hi[q] = _mm512_setzero_si512();
+        }
+        for (; p + 1 < pe; p += 2) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m512i pk   = _mm512_loadu_si512(reinterpret_cast<const void*>(b0 + off));
+            const __m512i i_lo = _mm512_and_si512(pk, mask0F5);
+            const __m512i i_hi = _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask0F5);
+            for (int q = 0; q < 8; ++q) {
+                const __m512i lu = _mm512_loadu_si512(reinterpret_cast<const void*>(lps[q] + off));
+                u_lo[q] = _mm512_adds_epu8(u_lo[q], _mm512_shuffle_epi8(lu, i_lo));
+                u_hi[q] = _mm512_adds_epu8(u_hi[q], _mm512_shuffle_epi8(lu, i_hi));
+            }
+        }
+        for (int q = 0; q < 8; ++q) {
+            fold512(a_lo[q], u_lo[q]);
+            fold512(a_hi[q], u_hi[q]);
+        }
+        if (p < pe) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m256i pk   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+            const __m256i i_lo = _mm256_and_si256(pk, mask0F2);
+            const __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2);
+            for (int q = 0; q < 8; ++q) {
+                const __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[q] + off));
+                fold256(a_lo[q], _mm256_shuffle_epi8(lu, i_lo));
+                fold256(a_hi[q], _mm256_shuffle_epi8(lu, i_hi));
+            }
+            ++p;
+        }
+    }
+    for (int q = 0; q < 8; ++q)
+        surv[q] = gpq4_cmp_mask32(a_lo[q], a_hi[q], _mm256_set1_epi16(eps[q]), valid_mask32);
+}
 #endif // __AVX512BW__
 
 template <int QChunk>
@@ -2460,6 +2528,26 @@ inline void gpq4_scan_block32_4q(
 #else
     gpq4_scan_block32_4q_avx2<QChunk>(b0, lut0, lut1, lut2, lut3, eps0, eps1, eps2, eps3, valid_mask32,
                                       surv0, surv1, surv2, surv3, a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi);
+#endif
+}
+
+template <int QChunk>
+inline void gpq4_scan_block32_8q(
+        const uint8_t* __restrict b0,
+        const RoutingPQLUT* const* luts,
+        const int16_t* eps,
+        uint32_t valid_mask32,
+        uint32_t* surv,
+        __m256i* a_lo, __m256i* a_hi) {
+#if defined(__AVX512BW__)
+    gpq4_scan_block32_8q_avx512<QChunk>(b0, luts, eps, valid_mask32, surv, a_lo, a_hi);
+#else
+    gpq4_scan_block32_4q_avx2<QChunk>(
+        b0, *luts[0], *luts[1], *luts[2], *luts[3], eps[0], eps[1], eps[2], eps[3], valid_mask32,
+        surv[0], surv[1], surv[2], surv[3], a_lo[0], a_hi[0], a_lo[1], a_hi[1], a_lo[2], a_hi[2], a_lo[3], a_hi[3]);
+    gpq4_scan_block32_4q_avx2<QChunk>(
+        b0, *luts[4], *luts[5], *luts[6], *luts[7], eps[4], eps[5], eps[6], eps[7], valid_mask32,
+        surv[4], surv[5], surv[6], surv[7], a_lo[4], a_hi[4], a_lo[5], a_hi[5], a_lo[6], a_hi[6], a_lo[7], a_hi[7]);
 #endif
 }
 #endif // __AVX2__

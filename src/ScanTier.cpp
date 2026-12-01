@@ -311,13 +311,14 @@ static void scanTierProfilePrint(uint64_t added_calls) {
 // and ctx.scored (survivor heap) reset. Identical logic to what searchScanTier() used to do
 // inline before this refactor -- see git history for the pre-Step-1 monolithic version.
 // ---------------------------------------------------------------------------
-void ArcFlareIndex::scanTierPrepareNormRot(const std::vector<float>& query,
+void ArcFlareIndex::scanTierPrepareNormRot(const float* query, int qdim,
                                             SearchContext& ctx) const {
     const int D = dEff();
-    const int D_orig = static_cast<int>(query.size());
-    const float* q_src = query.data();
+    const int D_orig = qdim;
+    const float* q_src = query;
     if (is_angular_) {
-        ctx.q_normalized.assign(query.begin(), query.begin() + std::min(D_orig, D));
+        const int n_copy = std::min(D_orig, D);
+        ctx.q_normalized.assign(query, query + n_copy);
         float norm2 = 0.f;
         for (float x : ctx.q_normalized) norm2 += x * x;
         if (norm2 > 1e-12f) {
@@ -332,6 +333,11 @@ void ArcFlareIndex::scanTierPrepareNormRot(const std::vector<float>& query,
     std::copy(q_src, q_src + std::min(D_orig, D), ctx.q_padded.begin());
     ctx.q_rot.resize(static_cast<size_t>(D));
     srht_->apply(ctx.q_padded.data(), ctx.q_rot.data());
+}
+
+void ArcFlareIndex::scanTierPrepareNormRot(const std::vector<float>& query,
+                                            SearchContext& ctx) const {
+    scanTierPrepareNormRot(query.data(), static_cast<int>(query.size()), ctx);
 }
 
 void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
@@ -480,10 +486,10 @@ void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
         heap.reserve(static_cast<size_t>(cap) + 16);
 }
 
-void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
+void ArcFlareIndex::scanTierPrepare(const float* query, int qdim,
                                      const SearchParameters& params,
                                      SearchContext& ctx) const {
-    scanTierPrepareNormRot(query, ctx);
+    scanTierPrepareNormRot(query, qdim, ctx);
 
     // --- Centroid route: top-n_probe partitions ----------------------------------
     const uint32_t K = kmeans_->num_clusters();
@@ -531,6 +537,12 @@ void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
     }
 
     scanTierPreparePostRoute(params, ctx);
+}
+
+void ArcFlareIndex::scanTierPrepare(const std::vector<float>& query,
+                                     const SearchParameters& params,
+                                     SearchContext& ctx) const {
+    scanTierPrepare(query.data(), static_cast<int>(query.size()), params, ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,8 +1080,8 @@ void ArcFlareIndex::scanTierScanPartition4Q(uint32_t cid, const SearchParameters
 // id-sort (F1/Step0) -> fp16 exact rerank -> SOAR dedup -> partial_sort(k) -> SearchResult.
 // Uses ctx.q_padded (built by scanTierPrepare) as the fp32 query for the exact rerank.
 // ---------------------------------------------------------------------------
-std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters& params,
-                                                            SearchContext& ctx) const {
+size_t ArcFlareIndex::scanTierFinalizeImpl(const SearchParameters& params,
+                                           SearchContext& ctx) const {
     const int Draw  = prop_.dimension;          // raw_flat_ stride (original dim)
     const int k_out = params.k > 0 ? params.k : 10;
     const float* q_ptr = ctx.q_padded.data();
@@ -1142,7 +1154,7 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
 
     // --- fp16 exact rerank of the <=cap survivors (SEED_PFAH prefetch, 8x batches) -
     const size_t ns = heap.size();
-    if (ns == 0) return {};
+    if (ns == 0) return 0;
     const bool use_ip_rerank = is_inner_product_ || is_angular_;
     const uint32_t max_valid_id = (Draw > 0) ? static_cast<uint32_t>(raw_flat_.size() / static_cast<size_t>(Draw)) : 0u;
     const uint16_t* raw_ptr = raw_flat_.data();
@@ -1250,9 +1262,15 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
                       [](const SeedScore& a, const SeedScore& b) {
                           return a.score < b.score || (a.score == b.score && a.id < b.id);
                       });
+    return outn;
+}
 
+std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters& params,
+                                                            SearchContext& ctx) const {
+    const size_t outn = scanTierFinalizeImpl(params, ctx);
     std::vector<SearchResult> out;
     out.reserve(outn);
+    const auto& heap = ctx.scored;
     for (size_t i = 0; i < outn; ++i) {
         uint32_t id = heap[i].id;
         const float sq = is_angular_ ? std::max(0.f, 2.0f + 2.0f * heap[i].score) : heap[i].score;
@@ -1260,6 +1278,27 @@ std::vector<SearchResult> ArcFlareIndex::scanTierFinalize(const SearchParameters
         out.push_back({id, is_inner_product_ ? sq : std::sqrt(std::max(0.f, sq)), sq});
     }
     return out;
+}
+
+void ArcFlareIndex::scanTierFinalizeFlat(const SearchParameters& params,
+                                         SearchContext& ctx,
+                                         uint32_t* out_ids,
+                                         float* out_dists) const {
+    const size_t k_out = static_cast<size_t>(params.k > 0 ? params.k : 10);
+    const size_t outn = scanTierFinalizeImpl(params, ctx);
+    const auto& heap = ctx.scored;
+    const size_t got = std::min(k_out, outn);
+    for (size_t i = 0; i < got; ++i) {
+        uint32_t id = heap[i].id;
+        const float sq = is_angular_ ? std::max(0.f, 2.0f + 2.0f * heap[i].score) : heap[i].score;
+        if (!id_to_external_.empty() && id < id_to_external_.size()) id = id_to_external_[id];
+        out_ids[i] = id;
+        out_dists[i] = is_inner_product_ ? sq : std::sqrt(std::max(0.f, sq));
+    }
+    for (size_t i = got; i < k_out; ++i) {
+        out_ids[i] = UINT32_MAX;
+        out_dists[i] = std::numeric_limits<float>::max();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,10 +1520,55 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
     const int nq = static_cast<int>(queries.size());
     out.resize(static_cast<size_t>(nq));
     if (nq <= 0) return;
+    searchScanTierBatchGlobalImpl(nullptr, 0, &queries, nq, params, n_threads,
+                                  nullptr, nullptr, &out);
+}
+
+void ArcFlareIndex::searchScanTierBatchGlobalFlat(
+        const float* queries, int nq, int dim,
+        const SearchParameters& params,
+        int n_threads,
+        uint32_t* out_ids,
+        float* out_dists) const {
+    if (nq <= 0) return;
+    searchScanTierBatchGlobalImpl(queries, dim, nullptr, nq, params, n_threads,
+                                  out_ids, out_dists, nullptr);
+}
+
+void ArcFlareIndex::searchScanTierBatchGlobalImpl(
+        const float* flat_qs, int qdim,
+        const std::vector<std::vector<float>>* vec_qs,
+        int nq,
+        const SearchParameters& params,
+        int n_threads,
+        uint32_t* out_ids,
+        float* out_dists,
+        std::vector<std::vector<SearchResult>>* out_vecs) const {
+    if (nq <= 0) return;
+    const size_t k_out = static_cast<size_t>(params.k > 0 ? params.k : 10);
+    auto fill_empty_out = [&]() {
+        if (out_vecs) {
+            for (int qi = 0; qi < nq; ++qi) (*out_vecs)[static_cast<size_t>(qi)].clear();
+        } else {
+            for (int qi = 0; qi < nq; ++qi) {
+                uint32_t* di = out_ids   + static_cast<size_t>(qi) * k_out;
+                float*    dd = out_dists + static_cast<size_t>(qi) * k_out;
+                for (size_t i = 0; i < k_out; ++i) {
+                    di[i] = UINT32_MAX;
+                    dd[i] = std::numeric_limits<float>::max();
+                }
+            }
+        }
+    };
+    auto query_at = [&](int idx) -> std::pair<const float*, int> {
+        if (flat_qs) return {flat_qs + static_cast<size_t>(idx) * qdim, qdim};
+        const auto& v = (*vec_qs)[static_cast<size_t>(idx)];
+        return {v.data(), static_cast<int>(v.size())};
+    };
 
     ensureClusterTables();
     if (!kmeans_ || cluster_local_blocks_.empty()) {
-        for (int qi = 0; qi < nq; ++qi) out[static_cast<size_t>(qi)].clear();
+        fill_empty_out();
         return;
     }
 #if defined(__AVX2__)
@@ -1494,7 +1578,7 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
 #if defined(__AVX2__) && defined(_OPENMP)
     const int cap = params.scan_reorder;
     if (cap <= 0 || scan_flat_n32_.empty()) {
-        for (int qi = 0; qi < nq; ++qi) out[static_cast<size_t>(qi)].clear();
+        fill_empty_out();
         return;
     }
     const int nt = std::max(1, n_threads);
@@ -1506,13 +1590,13 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
     const int pf32_dist = std::max(2, PF_DIST / 3);
     static const int scan_wave_cfg = []() -> int {
         const char* s = getenv("AF_SCAN_WAVE");
-        return s ? std::max(256, atoi(s)) : 1024;
+        return s ? std::max(256, atoi(s)) : 2048;
     }();
     const int W = std::min(nq, scan_wave_cfg);
     static const bool scan_timing_on = (getenv("AF_SCAN_TIMING") != nullptr);
     static const int scan_r0_cfg = []() -> int {
         const char* s = getenv("AF_SCAN_R0");
-        return s ? std::max(1, atoi(s)) : 6;
+        return s ? std::max(1, atoi(s)) : 4;
     }();
     static const int scan_b1_cfg = []() -> int {
         const char* s = getenv("AF_SCAN_B1");
@@ -1532,6 +1616,10 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
     }();
     static const bool scan_4q_on = []() -> bool {
         if (const char* s = getenv("AF_SCAN_4Q")) return atoi(s) != 0;
+        return true;
+    }();
+    static const bool scan_8q_on = []() -> bool {
+        if (const char* s = getenv("AF_SCAN_8Q")) return atoi(s) != 0;
         return true;
     }();
     const int batch_pf_mode = resolve_scan_pf_mode(true);
@@ -1664,7 +1752,8 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
                     uint32_t* out_ptrs[4];
                     for (int j = 0; j < 4; ++j) {
                         SearchContext& c = ctxs[static_cast<size_t>(qi + j)];
-                        scanTierPrepareNormRot(queries[static_cast<size_t>(base + qi + j)], c);
+                        const auto qp = query_at(base + qi + j);
+                        scanTierPrepareNormRot(qp.first, qp.second, c);
                         c.probe_dists.clear();
                         c.probe_clusters.resize(static_cast<size_t>(n_probe_eff));
                         qrot_ptrs[j] = c.q_rot.data();
@@ -1690,7 +1779,8 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
                 #pragma omp for schedule(static)
                 for (int qi = w4; qi < w; ++qi) {
                     SearchContext& c = ctxs[static_cast<size_t>(qi)];
-                    scanTierPrepare(queries[static_cast<size_t>(base + qi)], params, c);
+                    const auto qp = query_at(base + qi);
+                    scanTierPrepare(qp.first, qp.second, params, c);
                     const auto& pc = c.probe_clusters;
                     size_t r = 0;
                     const size_t r0_lim = std::min<size_t>(pc.size(), static_cast<size_t>(scan_r0_cfg));
@@ -1725,6 +1815,33 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
                 if (total <= 0 || nq_c == 0) return;
                 const int n_blocks32 = (total + 31) / 32;
                 const uint32_t* mbase = members.data();
+
+                auto run_oct = [&](auto qtag, const uint32_t* q8, bool do_pf) {
+                    constexpr int QC = decltype(qtag)::value;
+                    const RoutingPQLUT* luts[8];
+                    int32_t bs[8];
+                    int16_t es[8];
+                    for (int u = 0; u < 8; ++u) {
+                        luts[u] = &ctxs[q8[u]].batch_lut;
+                        bs[u]   = scan_cluster_bias(ctxs[q8[u]], cid);
+                        es[u]   = scan_local_eps16(eps_stage[q8[u]], bs[u]);
+                    }
+                    __m256i alo[8], ahi[8];
+                    for (int b = 0; b < n_blocks32; ++b) {
+                        if (do_pf && b + pf32_dist < n_blocks32) {
+                            prefetch_blk32(cbase + static_cast<size_t>(b + pf32_dist) * blk32_bytes,
+                                           blk32_bytes, batch_pf_mode);
+                        }
+                        const int cnt = std::min(32, total - b * 32);
+                        const uint8_t* blk = cbase + static_cast<size_t>(b) * blk32_bytes;
+                        uint32_t surv[8] = {};
+                        gpq4_scan_block32_8q<QC>(blk, luts, es, valid32_of(cnt), surv, alo, ahi);
+                        const uint32_t* mp = mbase + static_cast<size_t>(b) * 32;
+                        for (int u = 0; u < 8; ++u) {
+                            if (surv[u]) emit_surv(q8[u], bs[u], surv[u], alo[u], ahi[u], mp);
+                        }
+                    }
+                };
 
                 auto run_quad = [&](auto qtag, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3, bool do_pf) {
                     constexpr int QC = decltype(qtag)::value;
@@ -1830,24 +1947,43 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
                     }
                 };
 
+                auto dispatch_4 = [&](size_t off, bool pf_first) {
+                    const uint32_t q0 = qis[off], q1 = qis[off + 1], q2 = qis[off + 2], q3 = qis[off + 3];
+                    const int qm0 = ctxs[q0].batch_lut.q_max;
+                    if (scan_4q_on &&
+                        qm0 == ctxs[q1].batch_lut.q_max &&
+                        qm0 == ctxs[q2].batch_lut.q_max &&
+                        qm0 == ctxs[q3].batch_lut.q_max) {
+                        dispatch_qchunk(qm0, [&](auto qtag) { run_quad(qtag, q0, q1, q2, q3, pf_first); });
+                    } else {
+                        dispatch_2(q0, q1, pf_first);
+                        dispatch_2(q2, q3, false);
+                    }
+                };
+
                 size_t qi_idx = 0;
                 const bool pf_cold_only = (batch_pf_mode >= 2);
+                if (scan_8q_on) {
+                    for (; qi_idx + 7 < nq_c; qi_idx += 8) {
+                        const uint32_t* q8 = qis + qi_idx;
+                        const bool do_pf = (batch_pf_mode > 0) && (pf_cold_only || qi_idx == 0);
+                        const int qm0 = ctxs[q8[0]].batch_lut.q_max;
+                        bool same_qm = true;
+                        for (int u = 1; u < 8; ++u) {
+                            if (ctxs[q8[u]].batch_lut.q_max != qm0) { same_qm = false; break; }
+                        }
+                        if (same_qm) {
+                            dispatch_qchunk(qm0, [&](auto qtag) { run_oct(qtag, q8, do_pf); });
+                        } else {
+                            dispatch_4(qi_idx, do_pf);
+                            dispatch_4(qi_idx + 4, false);
+                        }
+                    }
+                }
                 if (scan_4q_on) {
                     for (; qi_idx + 3 < nq_c; qi_idx += 4) {
-                        const uint32_t q0 = qis[qi_idx];
-                        const uint32_t q1 = qis[qi_idx + 1];
-                        const uint32_t q2 = qis[qi_idx + 2];
-                        const uint32_t q3 = qis[qi_idx + 3];
                         const bool do_pf = (batch_pf_mode > 0) && (pf_cold_only || qi_idx == 0);
-                        const int qm0 = ctxs[q0].batch_lut.q_max;
-                        if (qm0 == ctxs[q1].batch_lut.q_max &&
-                            qm0 == ctxs[q2].batch_lut.q_max &&
-                            qm0 == ctxs[q3].batch_lut.q_max) {
-                            dispatch_qchunk(qm0, [&](auto qtag) { run_quad(qtag, q0, q1, q2, q3, do_pf); });
-                        } else {
-                            dispatch_2(q0, q1, do_pf);
-                            dispatch_2(q2, q3, false);
-                        }
+                        dispatch_4(qi_idx, do_pf);
                     }
                 }
                 for (; qi_idx + 1 < nq_c; qi_idx += 2) {
@@ -1973,11 +2109,19 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
                         const int q_lo = s * B;
                         const int q_hi = std::min(w, (s + 1) * B);
                         uint64_t my_fin_ns = 0;
+                        auto emit_final_q = [&](int qi, SearchContext& c) {
+                            const size_t gq = static_cast<size_t>(base + qi);
+                            if (out_vecs) {
+                                (*out_vecs)[gq] = scanTierFinalize(params, c);
+                            } else {
+                                scanTierFinalizeFlat(params, c, out_ids + gq * k_out, out_dists + gq * k_out);
+                            }
+                        };
                         for (int qi = q_lo; qi < q_hi; ++qi) {
                             SearchContext& c = ctxs[static_cast<size_t>(qi)];
                             if (final_band) {
                                 const auto tpF_local = scan_timing_on ? tp_now() : std::chrono::steady_clock::time_point{};
-                                out[static_cast<size_t>(base + qi)] = scanTierFinalize(params, c);
+                                emit_final_q(qi, c);
                                 if (scan_timing_on)
                                     my_fin_ns += static_cast<uint64_t>(
                                         std::chrono::duration_cast<std::chrono::nanoseconds>(tp_now() - tpF_local).count());
@@ -2003,7 +2147,13 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
                         if (tid == 0 && scan_timing_on) tpF = tp_now();
                         #pragma omp for schedule(dynamic, 8)
                         for (int qi = 0; qi < w; ++qi) {
-                            out[static_cast<size_t>(base + qi)] = scanTierFinalize(params, ctxs[static_cast<size_t>(qi)]);
+                            const size_t gq = static_cast<size_t>(base + qi);
+                            if (out_vecs) {
+                                (*out_vecs)[gq] = scanTierFinalize(params, ctxs[static_cast<size_t>(qi)]);
+                            } else {
+                                scanTierFinalizeFlat(params, ctxs[static_cast<size_t>(qi)],
+                                                     out_ids + gq * k_out, out_dists + gq * k_out);
+                            }
                         }
                         if (tid == 0 && scan_timing_on) t_fin_ms += ms_since(tpF);
                     }
@@ -2013,14 +2163,32 @@ void ArcFlareIndex::searchScanTierBatchGlobal(
     }
     if (scan_timing_on) {
         fprintf(stderr,
-                "[scan_timing] nq=%d nt=%d np=%d W=%d r0=%d b1=%d b2=%d 4q=%d bands=%d | StageA=%.2fms CSR=%.2fms ScanB=%.2fms MergeC=%.2fms Fin=%.2fms\n",
-                nq, nt, params.n_probe, W, scan_r0_cfg, scan_b1_cfg, scan_b2_cfg, (int)scan_4q_on, n_bands,
+                "[scan_timing] nq=%d nt=%d np=%d W=%d r0=%d b1=%d b2=%d 4q=%d 8q=%d bands=%d | StageA=%.2fms CSR=%.2fms ScanB=%.2fms MergeC=%.2fms Fin=%.2fms\n",
+                nq, nt, params.n_probe, W, scan_r0_cfg, scan_b1_cfg, scan_b2_cfg, (int)scan_4q_on, (int)scan_8q_on, n_bands,
                 t_stageA_ms, t_csr_ms, t_scanB_ms, t_mergeC_ms, t_fin_ms);
     }
 #else
     SearchContext ctx;
-    for (int qi = 0; qi < nq; ++qi)
-        out[static_cast<size_t>(qi)] = searchScanTier(queries[static_cast<size_t>(qi)], params, ctx);
+    for (int qi = 0; qi < nq; ++qi) {
+        const auto qp = query_at(qi);
+        std::vector<float> qtmp(qp.first, qp.first + qp.second);
+        auto res = searchScanTier(qtmp, params, ctx);
+        if (out_vecs) {
+            (*out_vecs)[static_cast<size_t>(qi)] = std::move(res);
+        } else {
+            uint32_t* di = out_ids   + static_cast<size_t>(qi) * k_out;
+            float*    dd = out_dists + static_cast<size_t>(qi) * k_out;
+            const size_t got = std::min(k_out, res.size());
+            for (size_t i = 0; i < got; ++i) {
+                di[i] = res[i].id;
+                dd[i] = res[i].distance;
+            }
+            for (size_t i = got; i < k_out; ++i) {
+                di[i] = UINT32_MAX;
+                dd[i] = std::numeric_limits<float>::max();
+            }
+        }
+    }
 #endif
 }
 

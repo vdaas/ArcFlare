@@ -397,6 +397,53 @@ inline void sq4u_dot4_u8_i8(
     }
 }
 
+inline void sq4u_dot4x4_u8_i8(
+    const uint8_t* const u[4], const int8_t* const s[4],
+    int stride16, int32_t out[4][4])
+{
+#if defined(__AVX512BW__)
+    __m512i a[4][4];
+    for (int ri = 0; ri < 4; ++ri)
+        for (int bi = 0; bi < 4; ++bi)
+            a[ri][bi] = _mm512_setzero_si512();
+#if !defined(__AVX512VNNI__)
+    const __m512i ones5 = _mm512_set1_epi16(1);
+#endif
+    int c = 0;
+    for (; c + 64 <= stride16; c += 64) {
+        const __m512i vu0 = _mm512_loadu_si512(reinterpret_cast<const void*>(u[0] + c));
+        const __m512i vu1 = _mm512_loadu_si512(reinterpret_cast<const void*>(u[1] + c));
+        const __m512i vu2 = _mm512_loadu_si512(reinterpret_cast<const void*>(u[2] + c));
+        const __m512i vu3 = _mm512_loadu_si512(reinterpret_cast<const void*>(u[3] + c));
+        for (int ri = 0; ri < 4; ++ri) {
+            const __m512i vs = _mm512_loadu_si512(reinterpret_cast<const void*>(s[ri] + c));
+#if defined(__AVX512VNNI__)
+            a[ri][0] = _mm512_dpbusd_epi32(a[ri][0], vu0, vs);
+            a[ri][1] = _mm512_dpbusd_epi32(a[ri][1], vu1, vs);
+            a[ri][2] = _mm512_dpbusd_epi32(a[ri][2], vu2, vs);
+            a[ri][3] = _mm512_dpbusd_epi32(a[ri][3], vu3, vs);
+#else
+            a[ri][0] = _mm512_add_epi32(a[ri][0], _mm512_madd_epi16(_mm512_maddubs_epi16(vu0, vs), ones5));
+            a[ri][1] = _mm512_add_epi32(a[ri][1], _mm512_madd_epi16(_mm512_maddubs_epi16(vu1, vs), ones5));
+            a[ri][2] = _mm512_add_epi32(a[ri][2], _mm512_madd_epi16(_mm512_maddubs_epi16(vu2, vs), ones5));
+            a[ri][3] = _mm512_add_epi32(a[ri][3], _mm512_madd_epi16(_mm512_maddubs_epi16(vu3, vs), ones5));
+#endif
+        }
+    }
+    for (int ri = 0; ri < 4; ++ri)
+        hsum4_i32_avx512(a[ri][0], a[ri][1], a[ri][2], a[ri][3], out[ri]);
+    if (c < stride16) {
+        const int rem = stride16 - c;
+        for (int ri = 0; ri < 4; ++ri)
+            for (int bi = 0; bi < 4; ++bi)
+                out[ri][bi] += sq4u_dot1_u8_i8(u[bi] + c, s[ri] + c, rem);
+    }
+#else
+    for (int ri = 0; ri < 4; ++ri)
+        sq4u_dot4_u8_i8<false>(u[0], u[1], u[2], u[3], s[ri], nullptr, nullptr, nullptr, stride16, out[ri]);
+#endif
+}
+
 inline void sq4u_project_fp32_row4(const float* M, int R, int C, const float* q_in, float* out) {
     int r = 0;
 #if defined(__AVX512F__)
@@ -727,6 +774,283 @@ inline void sq4u_score_unvis_lp(
             : sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[ui], uq, STRIDE), q_sq4u_qq2, sq4u_step);
         lp.insert(u_ids[ui], d);
     }
+}
+
+template <int STRIDE, bool IP_MODE>
+inline uint64_t sq4u_score_coloc_sbv_lp(
+    const int8_t* uq, int32_t q_sq4u_qq2, float sq4u_step,
+    float q_ip_bias, float q_ip_scale,
+    const uint32_t* u_ids, const uint8_t* u_blk, size_t u_cnt, size_t N,
+    BeamPool& lp, std::vector<uint64_t>& vis, std::vector<uint32_t>& vis_list)
+{
+    size_t ni = 0;
+    uint64_t scored = 0;
+    auto check_mark_insert = [&](uint32_t u, float dist) __attribute__((always_inline)) {
+        if (u >= N) [[unlikely]] return;
+        const uint64_t bit = 1ULL << (u & 63);
+        uint64_t& word = vis[u >> 6];
+        if (word & bit) return;
+        word |= bit;
+        vis_list.push_back(u);
+        lp.insert(u, dist);
+    };
+
+    while (ni < u_cnt && lp.size_ < lp.capacity_) {
+        const uint32_t u = u_ids[ni];
+        if (u < N) [[likely]] {
+            const uint64_t bit = 1ULL << (u & 63);
+            uint64_t& word = vis[u >> 6];
+            if (!(word & bit)) {
+                word |= bit;
+                vis_list.push_back(u);
+                const uint8_t* vp = u_blk + ni * static_cast<size_t>(STRIDE);
+                const float d = IP_MODE
+                    ? sq4u::dist_ip_from_S(sq4u::S_ip_kernel(vp, uq, STRIDE), q_ip_bias, q_ip_scale)
+                    : sq4u::dist_from_S(sq4u::S_kernel(vp, uq, STRIDE), q_sq4u_qq2, sq4u_step);
+                lp.insert(u, d);
+                ++scored;
+            }
+        }
+        ++ni;
+    }
+    if (ni >= u_cnt) return scored;
+
+    const float h = sq4u_step * 0.5f;
+    const __m128 vh2    = _mm_set1_ps(h * h);
+    const __m128i vqq2  = _mm_set1_epi32(q_sq4u_qq2);
+    const __m128 vbias  = _mm_set1_ps(q_ip_bias);
+    const __m128 vscale = _mm_set1_ps(q_ip_scale);
+    auto cvt_s = [&](__m128i vs) __attribute__((always_inline)) -> __m128 {
+        if constexpr (IP_MODE) {
+            return _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(vs), vscale), vbias);
+        } else {
+            const __m128i arg = _mm_add_epi32(vqq2, _mm_slli_epi32(vs, 2));
+            return _mm_mul_ps(vh2, _mm_cvtepi32_ps(arg));
+        }
+    };
+#if defined(__AVX512BW__)
+    const __m512i m0F5 = _mm512_set1_epi8(0x0F);
+#if !defined(__AVX512VNNI__)
+    const __m512i ones5 = _mm512_set1_epi16(1);
+#endif
+    auto load_q5 = [&]() __attribute__((always_inline)) {
+        if constexpr (STRIDE == 16) {
+            struct R { __m512i qe, qo, gidx; };
+            return R{
+                _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq))),
+                _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq + 16))),
+                _mm512_set_epi32(0,0,0,0, 0,0,0,0, 0,0,0,0, 12,8,4,0)
+            };
+        } else if constexpr (STRIDE == 32) {
+            struct R { __m512i qe, qo, gidx; };
+            return R{
+                _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq))),
+                _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 32))),
+                _mm512_set_epi32(0,0,0,0, 0,0,0,0, 0,0,0,0, 24,16,8,0)
+            };
+        } else if constexpr (STRIDE == 64) {
+            struct R { __m512i qe, qo; };
+            return R{
+                _mm512_loadu_si512(reinterpret_cast<const void*>(uq)),
+                _mm512_loadu_si512(reinterpret_cast<const void*>(uq + 64))
+            };
+        } else {
+            struct R { __m512i qe_lo, qo_lo, qe_hi, qo_hi; };
+            return R{
+                _mm512_loadu_si512(reinterpret_cast<const void*>(uq)),
+                _mm512_loadu_si512(reinterpret_cast<const void*>(uq + 64)),
+                _mm512_loadu_si512(reinterpret_cast<const void*>(uq + 128)),
+                _mm512_loadu_si512(reinterpret_cast<const void*>(uq + 192))
+            };
+        }
+    };
+    const auto qr5 = load_q5();
+    auto eval_pair5 = [&](__m512i v, __m512i qe, __m512i qo) __attribute__((always_inline)) -> __m512i {
+        const __m512i lo = _mm512_and_si512(v, m0F5);
+        const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
+        const __m512i we = IP_MODE ? qe : _mm512_sub_epi8(lo, qe);
+        const __m512i wo = IP_MODE ? qo : _mm512_sub_epi8(hi, qo);
+#if defined(__AVX512VNNI__)
+        __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, we);
+        return _mm512_dpbusd_epi32(p, hi, wo);
+#else
+        const __m512i a = _mm512_maddubs_epi16(lo, we);
+        const __m512i b = _mm512_maddubs_epi16(hi, wo);
+        return _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
+#endif
+    };
+    auto eval4_contig = [&](const uint8_t* p) __attribute__((always_inline)) -> __m128 {
+        if constexpr (STRIDE == 16) {
+            __m512i t = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p)), qr5.qe, qr5.qo);
+            t = _mm512_add_epi32(t, _mm512_shuffle_epi32(t, _MM_PERM_CDAB));
+            t = _mm512_add_epi32(t, _mm512_shuffle_epi32(t, _MM_PERM_BADC));
+            return cvt_s(_mm512_castsi512_si128(_mm512_permutexvar_epi32(qr5.gidx, t)));
+        } else if constexpr (STRIDE == 32) {
+            __m512i t01 = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p)),      qr5.qe, qr5.qo);
+            __m512i t23 = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p + 64)), qr5.qe, qr5.qo);
+            t01 = _mm512_add_epi32(t01, _mm512_shuffle_epi32(t01, _MM_PERM_CDAB));
+            t23 = _mm512_add_epi32(t23, _mm512_shuffle_epi32(t23, _MM_PERM_CDAB));
+            t01 = _mm512_add_epi32(t01, _mm512_shuffle_epi32(t01, _MM_PERM_BADC));
+            t23 = _mm512_add_epi32(t23, _mm512_shuffle_epi32(t23, _MM_PERM_BADC));
+            t01 = _mm512_add_epi32(t01, _mm512_shuffle_i32x4(t01, t01, _MM_PERM_CDAB));
+            t23 = _mm512_add_epi32(t23, _mm512_shuffle_i32x4(t23, t23, _MM_PERM_CDAB));
+            return cvt_s(_mm512_castsi512_si128(_mm512_permutex2var_epi32(t01, qr5.gidx, t23)));
+        } else if constexpr (STRIDE == 64) {
+            const __m512i p0 = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p)),       qr5.qe, qr5.qo);
+            const __m512i p1 = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p + 64)),  qr5.qe, qr5.qo);
+            const __m512i p2 = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p + 128)), qr5.qe, qr5.qo);
+            const __m512i p3 = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(p + 192)), qr5.qe, qr5.qo);
+            alignas(16) int32_t s4[4];
+            hsum4_i32_avx512(p0, p1, p2, p3, s4);
+            return cvt_s(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s4)));
+        } else {
+            auto eval_u128 = [&](const uint8_t* ptr) __attribute__((always_inline)) -> __m512i {
+                const __m512i plo = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(ptr)),      qr5.qe_lo, qr5.qo_lo);
+                const __m512i phi = eval_pair5(_mm512_loadu_si512(reinterpret_cast<const void*>(ptr + 64)), qr5.qe_hi, qr5.qo_hi);
+                return _mm512_add_epi32(plo, phi);
+            };
+            alignas(16) int32_t s4[4];
+            hsum4_i32_avx512(eval_u128(p), eval_u128(p + 128), eval_u128(p + 256), eval_u128(p + 384), s4);
+            return cvt_s(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s4)));
+        }
+    };
+#elif defined(__AVX2__)
+    const __m256i m0F  = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    auto load_q2 = [&]() __attribute__((always_inline)) {
+        if constexpr (STRIDE == 16) {
+            struct R { __m256i qe, qo; };
+            return R{
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq))),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uq + 16)))
+            };
+        } else if constexpr (STRIDE == 32) {
+            struct R { __m256i qe, qo; };
+            return R{
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 32))
+            };
+        } else if constexpr (STRIDE == 64) {
+            struct R { __m256i qe_lo, qo_lo, qe_hi, qo_hi; };
+            return R{
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 32)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 64)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 96))
+            };
+        } else {
+            struct R { __m256i q0e, q0o, q1e, q1o, q2e, q2o, q3e, q3o; };
+            return R{
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 32)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 64)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 96)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 128)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 160)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 192)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uq + 224))
+            };
+        }
+    };
+    const auto qr2 = load_q2();
+    auto eval_pair2 = [&](__m256i v, __m256i qe, __m256i qo) __attribute__((always_inline)) -> __m256i {
+        const __m256i lo = _mm256_and_si256(v, m0F);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
+        const __m256i we = IP_MODE ? qe : _mm256_sub_epi8(lo, qe);
+        const __m256i wo = IP_MODE ? qo : _mm256_sub_epi8(hi, qo);
+        const __m256i a  = _mm256_maddubs_epi16(lo, we);
+        const __m256i b  = _mm256_maddubs_epi16(hi, wo);
+        return _mm256_madd_epi16(_mm256_add_epi16(a, b), ones);
+    };
+    auto eval4_contig = [&](const uint8_t* p) __attribute__((always_inline)) -> __m128 {
+        if constexpr (STRIDE == 16) {
+            const __m256i v01 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+            const __m256i v23 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+            const __m256i h1 = _mm256_hadd_epi32(eval_pair2(v01, qr2.qe, qr2.qo),
+                                                 eval_pair2(v23, qr2.qe, qr2.qo));
+            const __m256i h2 = _mm256_hadd_epi32(h1, h1);
+            return cvt_s(_mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1)));
+        } else if constexpr (STRIDE == 32) {
+            const __m256i h01 = _mm256_hadd_epi32(
+                eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)),      qr2.qe, qr2.qo),
+                eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32)), qr2.qe, qr2.qo));
+            const __m256i h23 = _mm256_hadd_epi32(
+                eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 64)), qr2.qe, qr2.qo),
+                eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 96)), qr2.qe, qr2.qo));
+            const __m256i h = _mm256_hadd_epi32(h01, h23);
+            return cvt_s(_mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
+        } else if constexpr (STRIDE == 64) {
+            auto eval_u64 = [&](const uint8_t* ptr) __attribute__((always_inline)) -> __m256i {
+                const __m256i plo = eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)),      qr2.qe_lo, qr2.qo_lo);
+                const __m256i phi = eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32)), qr2.qe_hi, qr2.qo_hi);
+                return _mm256_add_epi32(plo, phi);
+            };
+            alignas(16) int32_t s4[4];
+            hsum4_i32_avx2(eval_u64(p), eval_u64(p + 64), eval_u64(p + 128), eval_u64(p + 192), s4);
+            return cvt_s(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s4)));
+        } else {
+            auto eval_u128 = [&](const uint8_t* ptr) __attribute__((always_inline)) -> __m256i {
+                const __m256i p0 = eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)),      qr2.q0e, qr2.q0o);
+                const __m256i p1 = eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32)), qr2.q1e, qr2.q1o);
+                const __m256i p2 = eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64)), qr2.q2e, qr2.q2o);
+                const __m256i p3 = eval_pair2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96)), qr2.q3e, qr2.q3o);
+                return _mm256_add_epi32(_mm256_add_epi32(p0, p1), _mm256_add_epi32(p2, p3));
+            };
+            alignas(16) int32_t s4[4];
+            hsum4_i32_avx2(eval_u128(p), eval_u128(p + 128), eval_u128(p + 256), eval_u128(p + 384), s4);
+            return cvt_s(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s4)));
+        }
+    };
+#endif
+
+#if defined(__AVX512BW__) || defined(__AVX2__)
+    for (; ni + 8 <= u_cnt; ni += 8) {
+        const uint8_t* p = u_blk + ni * static_cast<size_t>(STRIDE);
+        const __m128 d_lo = eval4_contig(p);
+        const __m128 d_hi = eval4_contig(p + static_cast<size_t>(4) * STRIDE);
+        const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
+        const __m256 vw   = _mm256_set1_ps(lp.data_[lp.size_ - 1].dist);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(vd, vw, _CMP_LT_OQ));
+        scored += 8;
+        if (!mask) continue;
+        alignas(32) float d8[8];
+        _mm256_store_ps(d8, vd);
+        while (mask) {
+            const int idx = __builtin_ctz(mask);
+            mask &= mask - 1;
+            const float dist_u = d8[idx];
+            if (dist_u >= lp.data_[lp.size_ - 1].dist) continue;
+            check_mark_insert(u_ids[ni + static_cast<size_t>(idx)], dist_u);
+        }
+    }
+    if (ni + 4 <= u_cnt) {
+        const __m128 d4  = eval4_contig(u_blk + ni * static_cast<size_t>(STRIDE));
+        const __m128 vw4 = _mm_set1_ps(lp.data_[lp.size_ - 1].dist);
+        int m4 = _mm_movemask_ps(_mm_cmp_ps(d4, vw4, _CMP_LT_OQ));
+        scored += 4;
+        if (m4) {
+            alignas(16) float df[4];
+            _mm_store_ps(df, d4);
+            while (m4) {
+                const int idx = __builtin_ctz(m4);
+                m4 &= m4 - 1;
+                const float dist_u = df[idx];
+                if (dist_u >= lp.data_[lp.size_ - 1].dist) continue;
+                check_mark_insert(u_ids[ni + static_cast<size_t>(idx)], dist_u);
+            }
+        }
+        ni += 4;
+    }
+#endif
+    for (; ni < u_cnt; ++ni) {
+        const uint8_t* vp = u_blk + ni * static_cast<size_t>(STRIDE);
+        const float d = IP_MODE
+            ? sq4u::dist_ip_from_S(sq4u::S_ip_kernel(vp, uq, STRIDE), q_ip_bias, q_ip_scale)
+            : sq4u::dist_from_S(sq4u::S_kernel(vp, uq, STRIDE), q_sq4u_qq2, sq4u_step);
+        ++scored;
+        if (d < lp.data_[lp.size_ - 1].dist) check_mark_insert(u_ids[ni], d);
+    }
+    return scored;
 }
 
 inline int32_t pdsq8_dot_1x(const uint8_t* p, const int8_t* q_pd_i8, int pd_dmain) {
@@ -1145,6 +1469,21 @@ void ArcFlareIndex::searchBatchFlat(
     const bool has_rpq_codes = has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty();
     const bool scan_mode = params.scan_reorder > 0 && has_rpq_codes && !raw_flat_.empty();
     if (scan_mode && searchConfig().scan_batch != 0) {
+        static const int env_chunk = []() -> int {
+            const char* s = getenv("AF_SCAN_CHUNK");
+            return s ? atoi(s) : 0;
+        }();
+        static const int env_global = []() -> int {
+            const char* s = getenv("AF_SCAN_GLOBAL");
+            return s ? atoi(s) : -1;
+        }();
+        const bool use_global = (env_global >= 0) ? (env_global != 0) : (params.n_probe > 0);
+#if defined(__AVX2__) && defined(_OPENMP)
+        if (use_global && env_chunk <= 0 && nt >= 4 && nq >= 256) {
+            searchScanTierBatchGlobalFlat(queries, nq, dim, params, nt, out_ids, out_dists);
+            return;
+        }
+#endif
         std::vector<std::vector<float>> vqs(static_cast<size_t>(nq));
         for (int qi = 0; qi < nq; ++qi)
             vqs[static_cast<size_t>(qi)].assign(queries + static_cast<size_t>(qi) * dim,
@@ -5032,87 +5371,102 @@ seeds_done:
                     const size_t    u_cnt = u_csr.size();
                     if (u_cnt == 0) continue;
 
+                    bool ran_sbv = false;
                     const uint8_t* u_blk = nullptr;
                     if constexpr (COLOC) {
                         u_blk = sq4u_nbr_blocks_.data() + graph_->edgeOffset(x) * static_cast<size_t>(STRIDE);
                         const size_t blk_bytes = u_cnt * static_cast<size_t>(STRIDE);
                         for (size_t off = 0; off < blk_bytes; off += 64)
                             __builtin_prefetch(u_blk + off, 0, 1);
+                        static const int env_coloc_sbv = []() -> int {
+                            const char* s = std::getenv("AF_COLOC_SBV");
+                            return s ? std::atoi(s) : 1;
+                        }();
+                        if (env_coloc_sbv != 0) {
+                            const uint64_t ns = sq4u_score_coloc_sbv_lp<STRIDE, IP_MODE>(
+                                uq, q_sq4u_qq2, sq4u_step_, q_sq4u_ip_bias, q_sq4u_ip_scale,
+                                u_ids, u_blk, u_cnt, N, lp, ctx.vis, ctx.vis_list);
+                            n_sq4u += ns;
+                            n_sq4u_beam += ns;
+                            ran_sbv = true;
+                        }
                     } else {
                         for (int pf = 0; pf < eff_pfah && static_cast<size_t>(pf) < u_cnt; ++pf)
                             prefetch_u_fast(u_ids[pf]);
                     }
 
-                    int u_bcnt = 0;
-                    for (size_t ni = 0; ni < u_cnt; ++ni) {
-                        if constexpr (COLOC) {
-                            if (coloc_vis_pf > 0 && ni + static_cast<size_t>(coloc_vis_pf) < u_cnt) {
-                                const uint32_t pfu = u_ids[ni + static_cast<size_t>(coloc_vis_pf)];
-                                if (pfu < N) __builtin_prefetch(&ctx.vis[pfu >> 6], 0, 1);
+                    if (!ran_sbv) {
+                        int u_bcnt = 0;
+                        for (size_t ni = 0; ni < u_cnt; ++ni) {
+                            if constexpr (COLOC) {
+                                if (coloc_vis_pf > 0 && ni + static_cast<size_t>(coloc_vis_pf) < u_cnt) {
+                                    const uint32_t pfu = u_ids[ni + static_cast<size_t>(coloc_vis_pf)];
+                                    if (pfu < N) __builtin_prefetch(&ctx.vis[pfu >> 6], 0, 1);
+                                }
+                            } else if constexpr (!COLOC) {
+                                if (ni + static_cast<size_t>(eff_pfah) < u_cnt)
+                                    prefetch_u_fast(u_ids[ni + static_cast<size_t>(eff_pfah)]);
                             }
-                        } else if constexpr (!COLOC) {
-                            if (ni + static_cast<size_t>(eff_pfah) < u_cnt)
-                                prefetch_u_fast(u_ids[ni + static_cast<size_t>(eff_pfah)]);
-                        }
-                        const uint32_t u = u_ids[ni];
-                        if (u >= N) [[unlikely]] continue;
-                        if constexpr (HAS_TOMB) {
-                            if (graph_->isTombstone(u)) [[unlikely]] {
-                                ++n_sq4u_tomb;
-                                continue;
+                            const uint32_t u = u_ids[ni];
+                            if (u >= N) [[unlikely]] continue;
+                            if constexpr (HAS_TOMB) {
+                                if (graph_->isTombstone(u)) [[unlikely]] {
+                                    ++n_sq4u_tomb;
+                                    continue;
+                                }
                             }
-                        }
-                        if (check_and_mark_visited(u)) continue;
-                        u_batch[u_bcnt] = u;
-                        if constexpr (COLOC) {
-                            u_ptrs[u_bcnt] = u_blk + ni * static_cast<size_t>(STRIDE);
-                        } else {
-                            u_ptrs[u_bcnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
-                        }
-                        if (++u_bcnt == 8) {
-                            const __m128 d_lo = eval4(u_ptrs, 0);
-                            const __m128 d_hi = eval4(u_ptrs, 4);
-                            const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
-                            _mm256_store_ps(u_d8, vd);
-                            insert8_filtered_buf(u_batch, u_d8);
-                            n_sq4u += 8; n_sq4u_beam += 8;
-                            u_bcnt = 0;
-                        }
-                    }
-                    if (u_bcnt > 0) {
-                        int k = 0;
-                        int m4_skip = -1;
-                        if (u_bcnt >= 4) {
-                            const __m128 d4 = eval4(u_ptrs, 0);
-                            if (lp.size_ == lp.capacity_) {
-                                const __m128 vw4 = _mm_set1_ps(lp.data_[lp.size_ - 1].dist);
-                                m4_skip = _mm_movemask_ps(_mm_cmp_ps(d4, vw4, _CMP_LT_OQ));
-                            }
-                            _mm_store_ps(u_d8, d4);
-                            k = 4;
-                        }
-                        for (; k < u_bcnt; ++k) {
-                            if constexpr (IP_MODE) {
-                                u_d8[k] = sq4u::dist_ip_from_S(sq4u::S_ip_kernel(u_ptrs[k], uq, STRIDE),
-                                                               q_sq4u_ip_bias, q_sq4u_ip_scale);
+                            if (check_and_mark_visited(u)) continue;
+                            u_batch[u_bcnt] = u;
+                            if constexpr (COLOC) {
+                                u_ptrs[u_bcnt] = u_blk + ni * static_cast<size_t>(STRIDE);
                             } else {
-                                u_d8[k] = sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, STRIDE),
-                                                            q_sq4u_qq2, sq4u_step_);
+                                u_ptrs[u_bcnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                            }
+                            if (++u_bcnt == 8) {
+                                const __m128 d_lo = eval4(u_ptrs, 0);
+                                const __m128 d_hi = eval4(u_ptrs, 4);
+                                const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
+                                _mm256_store_ps(u_d8, vd);
+                                insert8_filtered_buf(u_batch, u_d8);
+                                n_sq4u += 8; n_sq4u_beam += 8;
+                                u_bcnt = 0;
                             }
                         }
-                        if (m4_skip >= 0) {
-                            int m = m4_skip;
-                            while (m) {
-                                const int idx = __builtin_ctz(m);
-                                m &= m - 1;
-                                lp.insert(u_batch[idx], u_d8[idx]);
+                        if (u_bcnt > 0) {
+                            int k = 0;
+                            int m4_skip = -1;
+                            if (u_bcnt >= 4) {
+                                const __m128 d4 = eval4(u_ptrs, 0);
+                                if (lp.size_ == lp.capacity_) {
+                                    const __m128 vw4 = _mm_set1_ps(lp.data_[lp.size_ - 1].dist);
+                                    m4_skip = _mm_movemask_ps(_mm_cmp_ps(d4, vw4, _CMP_LT_OQ));
+                                }
+                                _mm_store_ps(u_d8, d4);
+                                k = 4;
                             }
-                            for (int i = 4; i < u_bcnt; ++i) lp.insert(u_batch[i], u_d8[i]);
-                        } else {
-                            for (int i = 0; i < u_bcnt; ++i) lp.insert(u_batch[i], u_d8[i]);
+                            for (; k < u_bcnt; ++k) {
+                                if constexpr (IP_MODE) {
+                                    u_d8[k] = sq4u::dist_ip_from_S(sq4u::S_ip_kernel(u_ptrs[k], uq, STRIDE),
+                                                                   q_sq4u_ip_bias, q_sq4u_ip_scale);
+                                } else {
+                                    u_d8[k] = sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, STRIDE),
+                                                                q_sq4u_qq2, sq4u_step_);
+                                }
+                            }
+                            if (m4_skip >= 0) {
+                                int m = m4_skip;
+                                while (m) {
+                                    const int idx = __builtin_ctz(m);
+                                    m &= m - 1;
+                                    lp.insert(u_batch[idx], u_d8[idx]);
+                                }
+                                for (int i = 4; i < u_bcnt; ++i) lp.insert(u_batch[i], u_d8[i]);
+                            } else {
+                                for (int i = 0; i < u_bcnt; ++i) lp.insert(u_batch[i], u_d8[i]);
+                            }
+                            n_sq4u += static_cast<uint64_t>(u_bcnt);
+                            n_sq4u_beam += static_cast<uint64_t>(u_bcnt);
                         }
-                        n_sq4u += static_cast<uint64_t>(u_bcnt);
-                        n_sq4u_beam += static_cast<uint64_t>(u_bcnt);
                     }
 
                     if (pf2hop_active && lp.cur_ < lp.size_) {
@@ -8077,6 +8431,12 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
         rpq_raw_space_ ? static_cast<size_t>(routingPQM()) * routingPQDSub() : 0u);
     const int sq4u_cl = std::min(4, (STRIDE + 63) / 64);
 
+    static const int env_coloc_sbv = []() -> int {
+        const char* s = std::getenv("AF_COLOC_SBV");
+        return s ? std::atoi(s) : 1;
+    }();
+    const bool use_coloc_sbv = COLOC && (env_coloc_sbv != 0);
+
     constexpr int kTile = 32;
     const int n_tiles = (nq + kTile - 1) / kTile;
 
@@ -8093,6 +8453,9 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
         int32_t q_u8_nsq = 0;
         int32_t q_u8_sum128 = 0;
         int unvis_cnt = 0;
+        size_t coloc_cnt = 0;
+        const uint32_t* coloc_ids = nullptr;
+        const uint8_t* coloc_blk = nullptr;
         bool active = false;
         uint32_t unvis_ids[256];
         const uint8_t* unvis_ptrs[256];
@@ -8193,6 +8556,7 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     st.q_u8_nsq = 0;
                     st.q_u8_sum128 = 0;
                     st.unvis_cnt = 0;
+                    st.coloc_cnt = 0;
 
                     if (raw_u8_ready) {
                         ctx.q_u8.resize(static_cast<size_t>(raw_u8_dpad_));
@@ -8295,6 +8659,7 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     const uint32_t* u_ids = u_csr.data;
                     const size_t u_cnt = u_csr.size();
                     st.unvis_cnt = 0;
+                    st.coloc_cnt = 0;
                     if (u_cnt == 0) continue;
 
                     const uint8_t* u_blk = nullptr;
@@ -8303,6 +8668,12 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                         const size_t blk_bytes = u_cnt * static_cast<size_t>(STRIDE);
                         for (size_t off = 0; off < blk_bytes; off += 64)
                             __builtin_prefetch(u_blk + off, 0, 1);
+                        if (use_coloc_sbv) {
+                            st.coloc_ids = u_ids;
+                            st.coloc_blk = u_blk;
+                            st.coloc_cnt = u_cnt;
+                            continue;
+                        }
                     } else {
                         for (int pf = 0; pf < eff_pfah && static_cast<size_t>(pf) < u_cnt; ++pf) {
                             const uint32_t pid = u_ids[pf];
@@ -8351,9 +8722,21 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
 
                 // Stage B: score all prefetched unvisited neighbors and update each slot's BeamPool
                 for (int s = 0; s < G; ++s) {
-                    if (!sl[s].active || sl[s].unvis_cnt == 0) continue;
+                    if (!sl[s].active) continue;
                     Slot& st = sl[s];
                     SearchContext& ctx = ctxs[s];
+                    if constexpr (COLOC) {
+                        if (use_coloc_sbv && st.coloc_cnt > 0) {
+                            sq4u_score_coloc_sbv_lp<STRIDE, IP_MODE>(
+                                ctx.q_sq4u.data(), st.q_sq4u_qq2, sq4u_step_,
+                                st.q_ip_bias, st.q_ip_scale,
+                                st.coloc_ids, st.coloc_blk, st.coloc_cnt, N,
+                                ctx.lp, ctx.vis, ctx.vis_list);
+                            st.coloc_cnt = 0;
+                            continue;
+                        }
+                    }
+                    if (st.unvis_cnt == 0) continue;
                     sq4u_score_unvis_lp<STRIDE, IP_MODE>(
                         ctx.q_sq4u.data(), st.q_sq4u_qq2, sq4u_step_,
                         st.q_ip_bias, st.q_ip_scale,
@@ -10450,11 +10833,77 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
                 uint8_t nonconst[kMaxChunk];
                 for (int b = 0; b < nb; ++b) {
                     const float* qb = q_batch + static_cast<size_t>(b0 + b) * qdim;
-                    nonconst[b] = sq4u_quantize_u8_127(
-                        qb, C, c_pad, qu_base + static_cast<size_t>(b) * c_pad,
-                        &q_mins[b], &q_steps[b]) ? 1 : 0;
+                    uint8_t* qu_dst = qu_base + static_cast<size_t>(b) * c_pad;
+                    bool used_exact_u8 = false;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    if (has_raw_u8_ && raw_u8_dpad_ >= c_pad) {
+                        int32_t dummy_nsq = 0, dummy_sum128 = 0;
+                        if (try_quantize_query_u8_exact(qb, C, c_pad, qu_dst, &dummy_nsq, &dummy_sum128)) {
+                            q_mins[b] = 0.f;
+                            q_steps[b] = 1.f;
+                            nonconst[b] = 1;
+                            used_exact_u8 = true;
+                        }
+                    }
+#endif
+                    if (!used_exact_u8) {
+                        nonconst[b] = sq4u_quantize_u8_127(
+                            qb, C, c_pad, qu_dst, &q_mins[b], &q_steps[b]) ? 1 : 0;
+                    }
                 }
-                for (int r = 0; r < R; ++r) {
+                int r = 0;
+                for (; r + 4 <= R; r += 4) {
+                    const int8_t* s4[4] = {
+                        Mi + static_cast<size_t>(r)     * c_pad,
+                        Mi + static_cast<size_t>(r + 1) * c_pad,
+                        Mi + static_cast<size_t>(r + 2) * c_pad,
+                        Mi + static_cast<size_t>(r + 3) * c_pad
+                    };
+                    int b = 0;
+                    for (; b + 4 <= nb; b += 4) {
+                        const uint8_t* u4[4] = {
+                            qu_base + static_cast<size_t>(b)     * c_pad,
+                            qu_base + static_cast<size_t>(b + 1) * c_pad,
+                            qu_base + static_cast<size_t>(b + 2) * c_pad,
+                            qu_base + static_cast<size_t>(b + 3) * c_pad
+                        };
+                        int32_t dots4x4[4][4];
+                        sq4u_dot4x4_u8_i8(u4, s4, c_pad, dots4x4);
+                        for (int k = 0; k < 4; ++k) {
+                            const int bk = b + k;
+                            const uint8_t nc = nonconst[bk];
+                            const float qmin_bk = q_mins[bk];
+                            const float qstep_bk = q_steps[bk];
+                            float* dst_q = out_batch + static_cast<size_t>(b0 + bk) * R + r;
+                            for (int rk = 0; rk < 4; ++rk) {
+                                const int rr = r + rk;
+                                const float base_v = qmin_bk * static_cast<float>(rsum[rr]);
+                                dst_q[rk] = nc ? rscale[rr] * (base_v + qstep_bk * static_cast<float>(dots4x4[rk][k]))
+                                               : rscale[rr] * base_v;
+                            }
+                        }
+                    }
+                    for (; b < nb; ++b) {
+                        const float qmin_b = q_mins[b];
+                        const float qstep_b = q_steps[b];
+                        float* dst_q = out_batch + static_cast<size_t>(b0 + b) * R + r;
+                        if (!nonconst[b]) {
+                            for (int rk = 0; rk < 4; ++rk)
+                                dst_q[rk] = rscale[r + rk] * (qmin_b * static_cast<float>(rsum[r + rk]));
+                        } else {
+                            int32_t dots[4];
+                            sq4u_dot4_u8_i8<true>(
+                                qu_base + static_cast<size_t>(b) * c_pad, nullptr, nullptr, nullptr,
+                                s4[0], s4[1], s4[2], s4[3], c_pad, dots);
+                            for (int rk = 0; rk < 4; ++rk) {
+                                const int rr = r + rk;
+                                dst_q[rk] = rscale[rr] * (qmin_b * static_cast<float>(rsum[rr]) +
+                                                          qstep_b * static_cast<float>(dots[rk]));
+                            }
+                        }
+                    }
+                }
+                for (; r < R; ++r) {
                     const int8_t* mr = Mi + static_cast<size_t>(r) * c_pad;
                     const float rs = rscale[r];
                     const float rsum_f = static_cast<float>(rsum[r]);

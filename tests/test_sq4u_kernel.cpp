@@ -72,6 +72,28 @@ static void testKernelExact() {
                 const int32_t Sr = sq4u::S_ref(recs[r].data(), qq.data(), d);
                 CHECK(out4[r] == Sr, "d=%d S4x[%d]=%d S_ref=%d", d, r, out4[r], Sr);
             }
+            if (B == 16 || B == 32 || B == 64) {
+                std::vector<uint8_t> cblk((size_t)4 * B);
+                for (int r = 0; r < 4; ++r)
+                    std::memcpy(cblk.data() + (size_t)r * B, recs[r].data(), (size_t)B);
+                int32_t c_l2[4] = {}, c_ip[4] = {}, r_ip[4] = {};
+                if (B == 16) {
+                    sq4u::S4x_contig_kernel<16, false>(cblk.data(), qperm.data(), c_l2);
+                    sq4u::S4x_contig_kernel<16, true>(cblk.data(), qperm.data(), c_ip);
+                } else if (B == 32) {
+                    sq4u::S4x_contig_kernel<32, false>(cblk.data(), qperm.data(), c_l2);
+                    sq4u::S4x_contig_kernel<32, true>(cblk.data(), qperm.data(), c_ip);
+                } else {
+                    sq4u::S4x_contig_kernel<64, false>(cblk.data(), qperm.data(), c_l2);
+                    sq4u::S4x_contig_kernel<64, true>(cblk.data(), qperm.data(), c_ip);
+                }
+                sq4u::S4x_ip_kernel(recs[0].data(), recs[1].data(), recs[2].data(), recs[3].data(),
+                                    qperm.data(), B, r_ip);
+                for (int r = 0; r < 4; ++r) {
+                    CHECK(c_l2[r] == out4[r], "d=%d S4x_contig L2[%d]=%d S4x=%d", d, r, c_l2[r], out4[r]);
+                    CHECK(c_ip[r] == r_ip[r], "d=%d S4x_contig IP[%d]=%d S4x_ip=%d", d, r, c_ip[r], r_ip[r]);
+                }
+            }
         }
     }
 }

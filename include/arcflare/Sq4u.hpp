@@ -695,4 +695,100 @@ inline void S4x_ip_kernel(const uint8_t* __restrict__ r0,
     S4x_kernel_impl<true>(r0, r1, r2, r3, qperm, stride, out);
 }
 
+// 4-way contiguous block kernel for co-located neighbor tables (blk + [0..3]*STRIDE contiguous).
+// On AVX-512BW, STRIDE==16 loads 4 records in 1 ZMM (64B) and STRIDE==32 in 2 ZMMs (128B),
+// eliminating separate lane loads and inserti32x4/inserti64x4 shuffles.
+template <int STRIDE, bool IPMode>
+inline void S4x_contig_kernel(const uint8_t* __restrict__ blk,
+                              const int8_t* __restrict__ qperm,
+                              int32_t out[4]) {
+#if defined(__AVX512BW__)
+    if constexpr (STRIDE == 16) {
+        const __m512i m0F5 = _mm512_set1_epi8(0x0F);
+        const __m512i qe   = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm)));
+        const __m512i qo   = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm + 16)));
+        const __m512i v    = _mm512_loadu_si512(reinterpret_cast<const void*>(blk));
+        const __m512i lo   = _mm512_and_si512(v, m0F5);
+        const __m512i hi   = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
+        const __m512i we   = IPMode ? qe : _mm512_sub_epi8(lo, qe);
+        const __m512i wo   = IPMode ? qo : _mm512_sub_epi8(hi, qo);
+#if defined(__AVX512VNNI__)
+        __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, we);
+        p = _mm512_dpbusd_epi32(p, hi, wo);
+#else
+        const __m512i ones5 = _mm512_set1_epi16(1);
+        const __m512i a     = _mm512_maddubs_epi16(lo, we);
+        const __m512i b     = _mm512_maddubs_epi16(hi, wo);
+        const __m512i p     = _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
+#endif
+        const __m256i p_lo = _mm512_castsi512_si256(p);
+        const __m256i p_hi = _mm512_extracti64x4_epi64(p, 1);
+        const __m256i h1   = _mm256_hadd_epi32(p_lo, p_hi);
+        const __m256i h2   = _mm256_hadd_epi32(h1, h1);
+        const __m128i vs   = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), vs);
+        return;
+    } else if constexpr (STRIDE == 32) {
+        const __m512i m0F5 = _mm512_set1_epi8(0x0F);
+        const __m512i qe   = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qperm)));
+        const __m512i qo   = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qperm + 32)));
+        const __m512i v01  = _mm512_loadu_si512(reinterpret_cast<const void*>(blk));
+        const __m512i v23  = _mm512_loadu_si512(reinterpret_cast<const void*>(blk + 64));
+        auto eval_pair32 = [&](__m512i v) __attribute__((always_inline)) -> __m512i {
+            const __m512i lo = _mm512_and_si512(v, m0F5);
+            const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m0F5);
+            const __m512i we = IPMode ? qe : _mm512_sub_epi8(lo, qe);
+            const __m512i wo = IPMode ? qo : _mm512_sub_epi8(hi, qo);
+#if defined(__AVX512VNNI__)
+            __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, we);
+            return _mm512_dpbusd_epi32(p, hi, wo);
+#else
+            const __m512i ones5 = _mm512_set1_epi16(1);
+            const __m512i a     = _mm512_maddubs_epi16(lo, we);
+            const __m512i b     = _mm512_maddubs_epi16(hi, wo);
+            return _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
+#endif
+        };
+        const __m512i p01 = eval_pair32(v01);
+        const __m512i p23 = eval_pair32(v23);
+        const __m256i h01 = _mm256_hadd_epi32(_mm512_castsi512_si256(p01), _mm512_extracti64x4_epi64(p01, 1));
+        const __m256i h23 = _mm256_hadd_epi32(_mm512_castsi512_si256(p23), _mm512_extracti64x4_epi64(p23, 1));
+        const __m256i h   = _mm256_hadd_epi32(h01, h23);
+        const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), res);
+        return;
+    }
+#elif defined(__AVX2__)
+    if constexpr (STRIDE == 16) {
+        const __m256i m0F  = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1);
+        const __m256i qe   = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm)));
+        const __m256i qo   = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qperm + 16)));
+        const __m256i v01  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk));
+        const __m256i v23  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32));
+        auto eval_pair = [&](__m256i v) __attribute__((always_inline)) -> __m256i {
+            const __m256i lo = _mm256_and_si256(v, m0F);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0F);
+            const __m256i we = IPMode ? qe : _mm256_sub_epi8(lo, qe);
+            const __m256i wo = IPMode ? qo : _mm256_sub_epi8(hi, qo);
+            const __m256i a  = _mm256_maddubs_epi16(lo, we);
+            const __m256i b  = _mm256_maddubs_epi16(hi, wo);
+            return _mm256_madd_epi16(_mm256_add_epi16(a, b), ones);
+        };
+        auto hsum128 = [](__m128i s) __attribute__((always_inline)) -> int32_t {
+            s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+            s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+            return _mm_cvtsi128_si32(s);
+        };
+        const __m256i p01 = eval_pair(v01);
+        const __m256i p23 = eval_pair(v23);
+        out[0] = hsum128(_mm256_castsi256_si128(p01));
+        out[1] = hsum128(_mm256_extracti128_si256(p01, 1));
+        out[2] = hsum128(_mm256_castsi256_si128(p23));
+        out[3] = hsum128(_mm256_extracti128_si256(p23, 1));
+        return;
+    }
+#endif
+    S4x_kernel_impl<IPMode>(blk, blk + STRIDE, blk + 2 * STRIDE, blk + 3 * STRIDE, qperm, STRIDE, out);
+}
+
 }  // namespace ArcFlare::sq4u

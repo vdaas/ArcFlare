@@ -444,6 +444,41 @@ inline void sq4u_dot4x4_u8_i8(
 #endif
 }
 
+inline void sq4u_dot8_u8_i8(
+    const uint8_t* u, const int8_t* const s[8],
+    int stride16, int32_t out[8])
+{
+#if defined(__AVX512BW__)
+    __m512i a[8];
+    for (int ri = 0; ri < 8; ++ri) a[ri] = _mm512_setzero_si512();
+#if !defined(__AVX512VNNI__)
+    const __m512i ones5 = _mm512_set1_epi16(1);
+#endif
+    int c = 0;
+    for (; c + 64 <= stride16; c += 64) {
+        const __m512i vu = _mm512_loadu_si512(reinterpret_cast<const void*>(u + c));
+        for (int ri = 0; ri < 8; ++ri) {
+            const __m512i vs = _mm512_loadu_si512(reinterpret_cast<const void*>(s[ri] + c));
+#if defined(__AVX512VNNI__)
+            a[ri] = _mm512_dpbusd_epi32(a[ri], vu, vs);
+#else
+            a[ri] = _mm512_add_epi32(a[ri], _mm512_madd_epi16(_mm512_maddubs_epi16(vu, vs), ones5));
+#endif
+        }
+    }
+    hsum4_i32_avx512(a[0], a[1], a[2], a[3], out);
+    hsum4_i32_avx512(a[4], a[5], a[6], a[7], out + 4);
+    if (c < stride16) {
+        const int rem = stride16 - c;
+        for (int ri = 0; ri < 8; ++ri)
+            out[ri] += sq4u_dot1_u8_i8(u + c, s[ri] + c, rem);
+    }
+#else
+    sq4u_dot4_u8_i8<true>(u, nullptr, nullptr, nullptr, s[0], s[1], s[2], s[3], stride16, out);
+    sq4u_dot4_u8_i8<true>(u, nullptr, nullptr, nullptr, s[4], s[5], s[6], s[7], stride16, out + 4);
+#endif
+}
+
 inline void sq4u_project_fp32_row4(const float* M, int R, int C, const float* q_in, float* out) {
     int r = 0;
 #if defined(__AVX512F__)
@@ -1580,13 +1615,25 @@ void ArcFlareIndex::searchBatchFlat(
         }
     }
 
+    static const int env_pdsq8_interleave = []() -> int {
+        const char* s = std::getenv("AF_PDSQ8_INTERLEAVE");
+        return s ? std::atoi(s) : -1;
+    }();
+    static const int env_pdsq8_g = []() -> int {
+        const char* s = std::getenv("AF_PDSQ8_G");
+        if (!s) return 0;
+        const int v = std::atoi(s);
+        return (v == 2 || v == 4) ? v : 0;
+    }();
     if (interleave_common && params.perdim_sq8 && fp16_beam_build && !raw_flat_.empty() &&
         params.beam_mode == BeamMode::FP16 && is_angular_ && params.term_eps < 0.0f &&
         !raw_pdsq8_codes_.empty() && raw_pdsq8_dmain_ > 0 &&
         (raw_pdsq8_dmain_ % 64 == 0) && raw_pdsq8_dmain_ <= 256 &&
-        raw_pdsq8_codes_.size() > (32ULL << 20) &&
+        (env_pdsq8_interleave != 0) &&
+        (env_pdsq8_interleave == 1 || raw_pdsq8_codes_.size() > (32ULL << 20)) &&
         raw_pdsq8_codes_.size() >= N_graph * static_cast<size_t>(raw_pdsq8_dmain_)) {
-        if (interleave_g == 2)
+        const int pd_g = (env_pdsq8_g > 0) ? env_pdsq8_g : interleave_g;
+        if (pd_g == 2)
             runBatchPdsq8Interleaved<2>(queries, nq, dim, params, nt, out_ids, out_dists);
         else
             runBatchPdsq8Interleaved<4>(queries, nq, dim, params, nt, out_ids, out_dists);
@@ -3537,7 +3584,7 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
     if (!hnsw_seed_active) ensureClusterTables();
     if (sq4u_active) ensureSq4uNbrBlocks();
 
-    // Per-dim zero-metadata SQ8 (uint8[d_main]) beam for angular FP16 indices (e.g. lastfm-64-dot).
+    // Per-dim zero-metadata SQ8 beam for angular FP16 indices (e.g. lastfm-64-dot).
     bool pdsq8_active = false;
     int pd_dmain = 0;
     float pdsq8_bias = 0.0f;
@@ -3574,8 +3621,8 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
                     const long qv = std::lround(static_cast<double>(qt[j]) * static_cast<double>(inv_qs));
                     q_pd_i8[j] = static_cast<int8_t>(std::clamp<long>(qv, -kPdQMax, kPdQMax));
                 }
-                pdsq8_bias  = 2.0f * (1.0f - q_bias);
-                pdsq8_scale = 2.0f * (q_max / static_cast<float>(kPdQMax));
+                pdsq8_bias   = 2.0f * (1.0f - q_bias);
+                pdsq8_scale  = 2.0f * (q_max / static_cast<float>(kPdQMax));
                 pdsq8_active = true;
             }
         }
@@ -5371,6 +5418,10 @@ seeds_done:
                     const size_t    u_cnt = u_csr.size();
                     if (u_cnt == 0) continue;
 
+                    static const int env_sq4u_vfp = []() -> int {
+                        const char* s = std::getenv("AF_SQ4U_VFP");
+                        return s ? std::atoi(s) : 1;
+                    }();
                     bool ran_sbv = false;
                     const uint8_t* u_blk = nullptr;
                     if constexpr (COLOC) {
@@ -5390,53 +5441,17 @@ seeds_done:
                             n_sq4u_beam += ns;
                             ran_sbv = true;
                         }
-                    } else {
+                    } else if (env_sq4u_vfp == 0) {
                         for (int pf = 0; pf < eff_pfah && static_cast<size_t>(pf) < u_cnt; ++pf)
                             prefetch_u_fast(u_ids[pf]);
                     }
 
                     if (!ran_sbv) {
-                        int u_bcnt = 0;
-                        for (size_t ni = 0; ni < u_cnt; ++ni) {
-                            if constexpr (COLOC) {
-                                if (coloc_vis_pf > 0 && ni + static_cast<size_t>(coloc_vis_pf) < u_cnt) {
-                                    const uint32_t pfu = u_ids[ni + static_cast<size_t>(coloc_vis_pf)];
-                                    if (pfu < N) __builtin_prefetch(&ctx.vis[pfu >> 6], 0, 1);
-                                }
-                            } else if constexpr (!COLOC) {
-                                if (ni + static_cast<size_t>(eff_pfah) < u_cnt)
-                                    prefetch_u_fast(u_ids[ni + static_cast<size_t>(eff_pfah)]);
-                            }
-                            const uint32_t u = u_ids[ni];
-                            if (u >= N) [[unlikely]] continue;
-                            if constexpr (HAS_TOMB) {
-                                if (graph_->isTombstone(u)) [[unlikely]] {
-                                    ++n_sq4u_tomb;
-                                    continue;
-                                }
-                            }
-                            if (check_and_mark_visited(u)) continue;
-                            u_batch[u_bcnt] = u;
-                            if constexpr (COLOC) {
-                                u_ptrs[u_bcnt] = u_blk + ni * static_cast<size_t>(STRIDE);
-                            } else {
-                                u_ptrs[u_bcnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
-                            }
-                            if (++u_bcnt == 8) {
-                                const __m128 d_lo = eval4(u_ptrs, 0);
-                                const __m128 d_hi = eval4(u_ptrs, 4);
-                                const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
-                                _mm256_store_ps(u_d8, vd);
-                                insert8_filtered_buf(u_batch, u_d8);
-                                n_sq4u += 8; n_sq4u_beam += 8;
-                                u_bcnt = 0;
-                            }
-                        }
-                        if (u_bcnt > 0) {
+                        auto flush_sq4u_tail = [&](const uint32_t* ids, const uint8_t* const* ptrs, int cnt) __attribute__((always_inline)) {
                             int k = 0;
                             int m4_skip = -1;
-                            if (u_bcnt >= 4) {
-                                const __m128 d4 = eval4(u_ptrs, 0);
+                            if (cnt >= 4) {
+                                const __m128 d4 = eval4(ptrs, 0);
                                 if (lp.size_ == lp.capacity_) {
                                     const __m128 vw4 = _mm_set1_ps(lp.data_[lp.size_ - 1].dist);
                                     m4_skip = _mm_movemask_ps(_mm_cmp_ps(d4, vw4, _CMP_LT_OQ));
@@ -5444,12 +5459,12 @@ seeds_done:
                                 _mm_store_ps(u_d8, d4);
                                 k = 4;
                             }
-                            for (; k < u_bcnt; ++k) {
+                            for (; k < cnt; ++k) {
                                 if constexpr (IP_MODE) {
-                                    u_d8[k] = sq4u::dist_ip_from_S(sq4u::S_ip_kernel(u_ptrs[k], uq, STRIDE),
+                                    u_d8[k] = sq4u::dist_ip_from_S(sq4u::S_ip_kernel(ptrs[k], uq, STRIDE),
                                                                    q_sq4u_ip_bias, q_sq4u_ip_scale);
                                 } else {
-                                    u_d8[k] = sq4u::dist_from_S(sq4u::S_kernel(u_ptrs[k], uq, STRIDE),
+                                    u_d8[k] = sq4u::dist_from_S(sq4u::S_kernel(ptrs[k], uq, STRIDE),
                                                                 q_sq4u_qq2, sq4u_step_);
                                 }
                             }
@@ -5458,14 +5473,90 @@ seeds_done:
                                 while (m) {
                                     const int idx = __builtin_ctz(m);
                                     m &= m - 1;
-                                    lp.insert(u_batch[idx], u_d8[idx]);
+                                    lp.insert(ids[idx], u_d8[idx]);
                                 }
-                                for (int i = 4; i < u_bcnt; ++i) lp.insert(u_batch[i], u_d8[i]);
+                                for (int i = 4; i < cnt; ++i) lp.insert(ids[i], u_d8[i]);
                             } else {
-                                for (int i = 0; i < u_bcnt; ++i) lp.insert(u_batch[i], u_d8[i]);
+                                for (int i = 0; i < cnt; ++i) lp.insert(ids[i], u_d8[i]);
                             }
-                            n_sq4u += static_cast<uint64_t>(u_bcnt);
-                            n_sq4u_beam += static_cast<uint64_t>(u_bcnt);
+                            n_sq4u += static_cast<uint64_t>(cnt);
+                            n_sq4u_beam += static_cast<uint64_t>(cnt);
+                        };
+                        if constexpr (!COLOC) {
+                            if (env_sq4u_vfp != 0) {
+                                uint32_t unvis_ids[128];
+                                const uint8_t* unvis_ptrs[128];
+                                for (size_t chunk_start = 0; chunk_start < u_cnt; chunk_start += 128) {
+                                    const size_t chunk_end = std::min(u_cnt, chunk_start + 128);
+                                    int unvis_cnt = 0;
+                                    for (size_t ni = chunk_start; ni < chunk_end; ++ni) {
+                                        const uint32_t u = u_ids[ni];
+                                        if (u >= N) [[unlikely]] continue;
+                                        if constexpr (HAS_TOMB) {
+                                            if (graph_->isTombstone(u)) [[unlikely]] {
+                                                ++n_sq4u_tomb;
+                                                continue;
+                                            }
+                                        }
+                                        if (check_and_mark_visited(u)) continue;
+                                        const uint8_t* vp = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                                        for (int c = 0; c < rec_cl; ++c) __builtin_prefetch(vp + 64 * c, 0, 1);
+                                        unvis_ids[unvis_cnt]  = u;
+                                        unvis_ptrs[unvis_cnt] = vp;
+                                        ++unvis_cnt;
+                                    }
+                                    int ui = 0;
+                                    for (; ui + 8 <= unvis_cnt; ui += 8) {
+                                        const __m128 d_lo = eval4(unvis_ptrs + ui, 0);
+                                        const __m128 d_hi = eval4(unvis_ptrs + ui, 4);
+                                        const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
+                                        _mm256_store_ps(u_d8, vd);
+                                        insert8_filtered_buf(unvis_ids + ui, u_d8);
+                                        n_sq4u += 8; n_sq4u_beam += 8;
+                                    }
+                                    if (ui < unvis_cnt)
+                                        flush_sq4u_tail(unvis_ids + ui, unvis_ptrs + ui, unvis_cnt - ui);
+                                }
+                            }
+                        }
+                        if (COLOC || env_sq4u_vfp == 0) {
+                            int u_bcnt = 0;
+                            for (size_t ni = 0; ni < u_cnt; ++ni) {
+                                if constexpr (COLOC) {
+                                    if (coloc_vis_pf > 0 && ni + static_cast<size_t>(coloc_vis_pf) < u_cnt) {
+                                        const uint32_t pfu = u_ids[ni + static_cast<size_t>(coloc_vis_pf)];
+                                        if (pfu < N) __builtin_prefetch(&ctx.vis[pfu >> 6], 0, 1);
+                                    }
+                                } else {
+                                    if (ni + static_cast<size_t>(eff_pfah) < u_cnt)
+                                        prefetch_u_fast(u_ids[ni + static_cast<size_t>(eff_pfah)]);
+                                }
+                                const uint32_t u = u_ids[ni];
+                                if (u >= N) [[unlikely]] continue;
+                                if constexpr (HAS_TOMB) {
+                                    if (graph_->isTombstone(u)) [[unlikely]] {
+                                        ++n_sq4u_tomb;
+                                        continue;
+                                    }
+                                }
+                                if (check_and_mark_visited(u)) continue;
+                                u_batch[u_bcnt] = u;
+                                if constexpr (COLOC) {
+                                    u_ptrs[u_bcnt] = u_blk + ni * static_cast<size_t>(STRIDE);
+                                } else {
+                                    u_ptrs[u_bcnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                                }
+                                if (++u_bcnt == 8) {
+                                    const __m128 d_lo = eval4(u_ptrs, 0);
+                                    const __m128 d_hi = eval4(u_ptrs, 4);
+                                    const __m256 vd   = _mm256_set_m128(d_hi, d_lo);
+                                    _mm256_store_ps(u_d8, vd);
+                                    insert8_filtered_buf(u_batch, u_d8);
+                                    n_sq4u += 8; n_sq4u_beam += 8;
+                                    u_bcnt = 0;
+                                }
+                            }
+                            if (u_bcnt > 0) flush_sq4u_tail(u_batch, u_ptrs, u_bcnt);
                         }
                     }
 
@@ -8662,6 +8753,13 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     st.coloc_cnt = 0;
                     if (u_cnt == 0) continue;
 
+                    static const int env_sq4u_vfp = []() -> int {
+                        const char* s = std::getenv("AF_SQ4U_VFP");
+                        return s ? std::atoi(s) : -1;
+                    }();
+                    const bool use_sq4u_vfp = (env_sq4u_vfp >= 0)
+                        ? (env_sq4u_vfp != 0)
+                        : (N * static_cast<size_t>(STRIDE) <= (32ULL << 20));
                     const uint8_t* u_blk = nullptr;
                     if constexpr (COLOC) {
                         u_blk = coloc_base + graph_->edgeOffset(st.cur_x) * static_cast<size_t>(STRIDE);
@@ -8674,7 +8772,7 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                             st.coloc_cnt = u_cnt;
                             continue;
                         }
-                    } else {
+                    } else if (!use_sq4u_vfp) {
                         for (int pf = 0; pf < eff_pfah && static_cast<size_t>(pf) < u_cnt; ++pf) {
                             const uint32_t pid = u_ids[pf];
                             if (pid < N) {
@@ -8686,7 +8784,7 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
 
                     for (size_t ni = 0; ni < u_cnt; ++ni) {
                         if constexpr (!COLOC) {
-                            if (ni + static_cast<size_t>(eff_pfah) < u_cnt) {
+                            if (!use_sq4u_vfp && ni + static_cast<size_t>(eff_pfah) < u_cnt) {
                                 const uint32_t pid = u_ids[ni + static_cast<size_t>(eff_pfah)];
                                 if (pid < N) {
                                     const uint8_t* vp = sq4u_base + static_cast<size_t>(pid) * static_cast<size_t>(STRIDE);
@@ -10777,6 +10875,25 @@ void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out,
                 return;
             }
             int r = 0;
+            for (; r + 8 <= R; r += 8) {
+                const int8_t* s8[8] = {
+                    Mi + static_cast<size_t>(r)     * c_pad,
+                    Mi + static_cast<size_t>(r + 1) * c_pad,
+                    Mi + static_cast<size_t>(r + 2) * c_pad,
+                    Mi + static_cast<size_t>(r + 3) * c_pad,
+                    Mi + static_cast<size_t>(r + 4) * c_pad,
+                    Mi + static_cast<size_t>(r + 5) * c_pad,
+                    Mi + static_cast<size_t>(r + 6) * c_pad,
+                    Mi + static_cast<size_t>(r + 7) * c_pad
+                };
+                int32_t dots[8];
+                sq4u_dot8_u8_i8(qu, s8, c_pad, dots);
+                for (int k = 0; k < 8; ++k) {
+                    const int rk = r + k;
+                    out[rk] = rscale[rk] * (q_min * static_cast<float>(rsum[rk]) +
+                                            q_step * static_cast<float>(dots[k]));
+                }
+            }
             for (; r + 4 <= R; r += 4) {
                 int32_t dots[4];
                 sq4u_dot4_u8_i8<true>(

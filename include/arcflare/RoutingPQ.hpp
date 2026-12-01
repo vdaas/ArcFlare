@@ -819,14 +819,32 @@ inline void gpq4_batch_i16_avx2_1block(
 #endif // __AVX2__
 
 #if defined(__AVX512BW__)
+// ZMM-native AVX-512BW 1/2/4-block int16 FastScan kernels: keep accumulation inside ZMM registers
+// across the 2-plane-per-iter loop (eliminating 8 Port-5 extract/unpack ops per iter per block)
+// and fold 512->256->128->interleaved 256b once at epilogue. Exact for M <= 128 (sum <= 128*255 < 32768).
+inline __m256i gpq4_fold_zmm_lo_hi(__m512i acc_lo, __m512i acc_hi,
+                                    __m256i tail_lo = _mm256_setzero_si256(),
+                                    __m256i tail_hi = _mm256_setzero_si256()) {
+    __m256i lo256 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_lo),
+                                      _mm512_extracti64x4_epi64(acc_lo, 1));
+    __m256i hi256 = _mm256_adds_epu16(_mm512_castsi512_si256(acc_hi),
+                                      _mm512_extracti64x4_epi64(acc_hi, 1));
+    lo256 = _mm256_adds_epu16(lo256, tail_lo);
+    hi256 = _mm256_adds_epu16(hi256, tail_hi);
+    __m128i oe = _mm_adds_epu16(_mm256_castsi256_si128(lo256), _mm256_extracti128_si256(lo256, 1));
+    __m128i oo = _mm_adds_epu16(_mm256_castsi256_si128(hi256), _mm256_extracti128_si256(hi256, 1));
+    return _mm256_set_m128i(_mm_unpackhi_epi16(oe, oo), _mm_unpacklo_epi16(oe, oo));
+}
+
 inline void gpq4_batch_i16_avx512_1block(
         const uint8_t* __restrict block0,
         const RoutingPQLUT& lut,
         __m256i& out0) {
     const int planes = (lut.M + 1) / 2;
-    const __m512i mask0F = _mm512_set1_epi16(0x000f);
-    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
-    __m256i acc_even0 = _mm256_setzero_si256(), acc_odd0 = _mm256_setzero_si256();
+    const __m512i mask0F     = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0     = _mm512_set1_epi16(0x00f0);
+    const __m512i byte_lo512 = _mm512_set1_epi16(0x00ff);
+    __m512i acc_lo0 = _mm512_setzero_si512(), acc_hi0 = _mm512_setzero_si512();
     const uint8_t* lp = lut.planes.data();
     int p = 0;
     for (; p + 1 < planes; p += 2) {
@@ -835,123 +853,125 @@ inline void gpq4_batch_i16_avx512_1block(
         __m512i lo  = _mm512_and_si512(pk, mask0F);
         __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4);
         __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi));
-        acc_even0 = _mm256_adds_epu16(acc_even0, _mm256_adds_epu16(
-            _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 0)),
-            _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 2))));
-        acc_odd0  = _mm256_adds_epu16(acc_odd0,  _mm256_adds_epu16(
-            _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 1)),
-            _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 3))));
+        acc_lo0 = _mm512_adds_epu16(acc_lo0, _mm512_and_si512(v, byte_lo512));
+        acc_hi0 = _mm512_adds_epu16(acc_hi0, _mm512_srli_epi16(v, 8));
     }
+    __m256i tlo0 = _mm256_setzero_si256(), thi0 = _mm256_setzero_si256();
     if (p < planes) {
         __m256i lu256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
         __m256i pk = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(block0 + (size_t)p * 16)));
         __m256i lo = _mm256_and_si256(pk, _mm256_set1_epi16(0x000f));
         __m256i hi = _mm256_slli_epi16(_mm256_and_si256(pk, _mm256_set1_epi16(0x00f0)), 4);
         __m256i v  = _mm256_shuffle_epi8(lu256, _mm256_or_si256(lo, hi));
-        acc_even0 = _mm256_adds_epu16(acc_even0, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
-        acc_odd0  = _mm256_adds_epu16(acc_odd0,  _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+        tlo0 = _mm256_and_si256(v, _mm256_set1_epi16(0x00ff));
+        thi0 = _mm256_srli_epi16(v, 8);
     }
-    out0 = _mm256_add_epi16(acc_even0, acc_odd0);
+    out0 = gpq4_fold_zmm_lo_hi(acc_lo0, acc_hi0, tlo0, thi0);
 }
-// AVX-512BW 2-block int16 kernel: 2-plane/iter accumulation (mirrors
-// gpq4_batch_ip_avx512_2block), returns raw uint16 accumulators as int16 lanes.
+// AVX-512BW 2-block int16 kernel: ZMM-native 2-plane/iter accumulation.
 inline void gpq4_batch_i16_avx512_2block(
         const uint8_t* __restrict block0,
         const uint8_t* __restrict block1,
         const RoutingPQLUT& lut,
         __m256i& out0, __m256i& out1) {
     const int planes = (lut.M + 1) / 2;
-    const __m512i mask0F = _mm512_set1_epi16(0x000f);
-    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
-    __m256i acc_even0 = _mm256_setzero_si256(), acc_odd0 = _mm256_setzero_si256();
-    __m256i acc_even1 = _mm256_setzero_si256(), acc_odd1 = _mm256_setzero_si256();
+    const __m512i mask0F     = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0     = _mm512_set1_epi16(0x00f0);
+    const __m512i byte_lo512 = _mm512_set1_epi16(0x00ff);
+    __m512i acc_lo0 = _mm512_setzero_si512(), acc_hi0 = _mm512_setzero_si512();
+    __m512i acc_lo1 = _mm512_setzero_si512(), acc_hi1 = _mm512_setzero_si512();
     const uint8_t* lp = lut.planes.data();
     int p = 0;
-#define _GPQ4I16(AE,AO,BLK) do { \
+#define _GPQ4I16(ALO,AHI,BLK) do { \
             __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)((BLK) + (size_t)p * 16))); \
             __m512i lo  = _mm512_and_si512(pk, mask0F); \
             __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4); \
             __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi)); \
-            AE = _mm256_adds_epu16(AE, _mm256_adds_epu16(_mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 0)), \
-                                                          _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 2)))); \
-            AO = _mm256_adds_epu16(AO, _mm256_adds_epu16(_mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 1)), \
-                                                          _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 3)))); \
+            ALO = _mm512_adds_epu16(ALO, _mm512_and_si512(v, byte_lo512)); \
+            AHI = _mm512_adds_epu16(AHI, _mm512_srli_epi16(v, 8)); \
         } while(0)
     for (; p + 1 < planes; p += 2) {
         __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
-        _GPQ4I16(acc_even0, acc_odd0, block0);
-        _GPQ4I16(acc_even1, acc_odd1, block1);
+        _GPQ4I16(acc_lo0, acc_hi0, block0);
+        _GPQ4I16(acc_lo1, acc_hi1, block1);
     }
+    __m256i tlo0 = _mm256_setzero_si256(), thi0 = _mm256_setzero_si256();
+    __m256i tlo1 = _mm256_setzero_si256(), thi1 = _mm256_setzero_si256();
     if (p < planes) {
         __m256i lu256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
-        auto tail_block = [&](const uint8_t* blk, __m256i& ae, __m256i& ao) {
+        const __m256i byte_lo256 = _mm256_set1_epi16(0x00ff);
+        auto tail_block = [&](const uint8_t* blk, __m256i& tlo, __m256i& thi) {
             __m256i pk = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(blk + (size_t)p * 16)));
             __m256i lo = _mm256_and_si256(pk, _mm256_set1_epi16(0x000f));
             __m256i hi = _mm256_slli_epi16(_mm256_and_si256(pk, _mm256_set1_epi16(0x00f0)), 4);
             __m256i v  = _mm256_shuffle_epi8(lu256, _mm256_or_si256(lo, hi));
-            ae = _mm256_adds_epu16(ae, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
-            ao = _mm256_adds_epu16(ao, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+            tlo = _mm256_and_si256(v, byte_lo256);
+            thi = _mm256_srli_epi16(v, 8);
         };
-        tail_block(block0, acc_even0, acc_odd0);
-        tail_block(block1, acc_even1, acc_odd1);
+        tail_block(block0, tlo0, thi0);
+        tail_block(block1, tlo1, thi1);
     }
-    out0 = _mm256_add_epi16(acc_even0, acc_odd0);
-    out1 = _mm256_add_epi16(acc_even1, acc_odd1);
+    out0 = gpq4_fold_zmm_lo_hi(acc_lo0, acc_hi0, tlo0, thi0);
+    out1 = gpq4_fold_zmm_lo_hi(acc_lo1, acc_hi1, tlo1, thi1);
 #undef _GPQ4I16
 }
 
-// AVX-512BW 4-block int16 kernel (mirrors gpq4_batch_ip_avx512_4block).
+// AVX-512BW 4-block int16 kernel: ZMM-native 2-plane/iter accumulation (8 ZMM accumulators).
 inline void gpq4_batch_i16_avx512_4block(
         const uint8_t* __restrict block0, const uint8_t* __restrict block1,
         const uint8_t* __restrict block2, const uint8_t* __restrict block3,
         const RoutingPQLUT& lut,
         __m256i& out0, __m256i& out1, __m256i& out2, __m256i& out3) {
     const int planes = (lut.M + 1) / 2;
-    const __m512i mask0F = _mm512_set1_epi16(0x000f);
-    const __m512i maskF0 = _mm512_set1_epi16(0x00f0);
-    __m256i ae0 = _mm256_setzero_si256(), ao0 = _mm256_setzero_si256();
-    __m256i ae1 = _mm256_setzero_si256(), ao1 = _mm256_setzero_si256();
-    __m256i ae2 = _mm256_setzero_si256(), ao2 = _mm256_setzero_si256();
-    __m256i ae3 = _mm256_setzero_si256(), ao3 = _mm256_setzero_si256();
+    const __m512i mask0F     = _mm512_set1_epi16(0x000f);
+    const __m512i maskF0     = _mm512_set1_epi16(0x00f0);
+    const __m512i byte_lo512 = _mm512_set1_epi16(0x00ff);
+    __m512i al0 = _mm512_setzero_si512(), ah0 = _mm512_setzero_si512();
+    __m512i al1 = _mm512_setzero_si512(), ah1 = _mm512_setzero_si512();
+    __m512i al2 = _mm512_setzero_si512(), ah2 = _mm512_setzero_si512();
+    __m512i al3 = _mm512_setzero_si512(), ah3 = _mm512_setzero_si512();
     const uint8_t* lp = lut.planes.data();
     int p = 0;
-#define _GPQ4I16B(AE,AO,BLK) do { \
+#define _GPQ4I16B(ALO,AHI,BLK) do { \
             __m512i pk  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)((BLK) + (size_t)p * 16))); \
             __m512i lo  = _mm512_and_si512(pk, mask0F); \
             __m512i hi  = _mm512_slli_epi16(_mm512_and_si512(pk, maskF0), 4); \
             __m512i v   = _mm512_shuffle_epi8(lookup, _mm512_or_si512(lo, hi)); \
-            AE = _mm256_adds_epu16(AE, _mm256_adds_epu16(_mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 0)), \
-                                                          _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 2)))); \
-            AO = _mm256_adds_epu16(AO, _mm256_adds_epu16(_mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 1)), \
-                                                          _mm256_cvtepu8_epi16(_mm512_extracti32x4_epi32(v, 3)))); \
+            ALO = _mm512_adds_epu16(ALO, _mm512_and_si512(v, byte_lo512)); \
+            AHI = _mm512_adds_epu16(AHI, _mm512_srli_epi16(v, 8)); \
         } while(0)
     for (; p + 1 < planes; p += 2) {
         __m512i lookup = _mm512_loadu_si512((const __m512i*)(lp + (size_t)p * 32));
-        _GPQ4I16B(ae0, ao0, block0);
-        _GPQ4I16B(ae1, ao1, block1);
-        _GPQ4I16B(ae2, ao2, block2);
-        _GPQ4I16B(ae3, ao3, block3);
+        _GPQ4I16B(al0, ah0, block0);
+        _GPQ4I16B(al1, ah1, block1);
+        _GPQ4I16B(al2, ah2, block2);
+        _GPQ4I16B(al3, ah3, block3);
     }
 #undef _GPQ4I16B
+    __m256i tlo0 = _mm256_setzero_si256(), thi0 = _mm256_setzero_si256();
+    __m256i tlo1 = _mm256_setzero_si256(), thi1 = _mm256_setzero_si256();
+    __m256i tlo2 = _mm256_setzero_si256(), thi2 = _mm256_setzero_si256();
+    __m256i tlo3 = _mm256_setzero_si256(), thi3 = _mm256_setzero_si256();
     if (p < planes) {
         __m256i lu256 = _mm256_loadu_si256((const __m256i*)(lp + (size_t)p * 32));
-        auto tail_block = [&](const uint8_t* blk, __m256i& ae, __m256i& ao) {
+        const __m256i byte_lo256 = _mm256_set1_epi16(0x00ff);
+        auto tail_block = [&](const uint8_t* blk, __m256i& tlo, __m256i& thi) {
             __m256i pk = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(blk + (size_t)p * 16)));
             __m256i lo = _mm256_and_si256(pk, _mm256_set1_epi16(0x000f));
             __m256i hi = _mm256_slli_epi16(_mm256_and_si256(pk, _mm256_set1_epi16(0x00f0)), 4);
             __m256i v  = _mm256_shuffle_epi8(lu256, _mm256_or_si256(lo, hi));
-            ae = _mm256_adds_epu16(ae, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 0)));
-            ao = _mm256_adds_epu16(ao, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1)));
+            tlo = _mm256_and_si256(v, byte_lo256);
+            thi = _mm256_srli_epi16(v, 8);
         };
-        tail_block(block0, ae0, ao0);
-        tail_block(block1, ae1, ao1);
-        tail_block(block2, ae2, ao2);
-        tail_block(block3, ae3, ao3);
+        tail_block(block0, tlo0, thi0);
+        tail_block(block1, tlo1, thi1);
+        tail_block(block2, tlo2, thi2);
+        tail_block(block3, tlo3, thi3);
     }
-    out0 = _mm256_add_epi16(ae0, ao0);
-    out1 = _mm256_add_epi16(ae1, ao1);
-    out2 = _mm256_add_epi16(ae2, ao2);
-    out3 = _mm256_add_epi16(ae3, ao3);
+    out0 = gpq4_fold_zmm_lo_hi(al0, ah0, tlo0, thi0);
+    out1 = gpq4_fold_zmm_lo_hi(al1, ah1, tlo1, thi1);
+    out2 = gpq4_fold_zmm_lo_hi(al2, ah2, tlo2, thi2);
+    out3 = gpq4_fold_zmm_lo_hi(al3, ah3, tlo3, thi3);
 }
 #endif // __AVX512BW__
 

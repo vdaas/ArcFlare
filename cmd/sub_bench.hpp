@@ -34,7 +34,7 @@ inline int run_bench(int argc, char** argv) {
     // The per-query overrides go through the SAME af_resolve_pfah path as the tuner, so
     // (b) forced-depth A/B on one binary cleanly isolates the prefetch-depth effect.
     bool do_tune = false;
-    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_rpq_res = 0, cli_retrain_k = 0, cli_soar_on = 0, contend = 0, cli_batch = -1;
+    int  cli_beam_pfah = 0, cli_seed_pfah = 0, cli_beam_pl = 0, cli_sq4_pfah = 0, cli_cap_members = 0, cli_hnsw_seed = 0, cli_pf2hop = 0, cli_sq4u = 0, cli_perdim_sq8 = 0, cli_rerank_factor = 0, cli_rerank_n = 0, cli_rpq_raw = 0, cli_rpq_res = 0, cli_retrain_k = 0, cli_soar_on = 0, contend = 0, cli_batch = -1;
     std::string cli_save_dir;
     {
         bool arg_err = false;
@@ -88,6 +88,7 @@ inline int run_bench(int argc, char** argv) {
             else if (parse_int_flag(a, "--hnsw-seed", cli_hnsw_seed)) continue;
             else if (parse_int_flag(a, "--pf2hop", cli_pf2hop)) continue;
             else if (parse_int_flag(a, "--sq4u", cli_sq4u)) continue;
+            else if (parse_int_flag(a, "--perdim-sq8", cli_perdim_sq8)) continue;
             else if (parse_int_flag(a, "--rerank-factor", cli_rerank_factor)) continue;
             else if (parse_int_flag(a, "--rerank-n", cli_rerank_n)) continue;
             else if (parse_int_flag(a, "--rpq-raw", cli_rpq_raw)) continue;
@@ -248,6 +249,9 @@ inline int run_bench(int argc, char** argv) {
     if (cli_hnsw_seed > 0) { params.hnsw_seed = true; fprintf(stderr, "[Seed] hnsw_seed=1 (upper-layer descent seeding)\n"); }
     if (cli_pf2hop > 0) { params.pf2hop = true; fprintf(stderr, "[Pf2hop] pf2hop=1 (acts only with hnsw_seed active)\n"); }
     if (cli_sq4u > 0) { params.sq4u = true; fprintf(stderr, "[Sq4u] sq4u=1 (acts only with hnsw_seed active + mt_sq4u.bin; kernel isa=%s)\n", ArcFlare::sq4u::kernel_isa()); }
+    if (const char* e = getenv("AF_PERDIM_SQ8")) params.perdim_sq8 = (atoi(e) != 0);
+    if (cli_perdim_sq8 > 0) params.perdim_sq8 = true;
+    else if (cli_perdim_sq8 < 0) params.perdim_sq8 = false;
     if (cli_sq4_pfah  > 0) { params.sq4_pfah = cli_sq4_pfah; fprintf(stderr, "[Pfah] forced sq4_pfah=%d\n", cli_sq4_pfah); }
     if (cli_beam_pfah > 0 || cli_seed_pfah > 0 || cli_beam_pl > 0)
         fprintf(stderr, "[Pfah] forced per-query: beam_pfah=%d seed_pfah=%d beam_pl=%d\n",

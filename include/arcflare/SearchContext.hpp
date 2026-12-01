@@ -363,6 +363,8 @@ struct SearchParameters {
     // index carries a SQ4U store (buildSQ4U / mt_sq4u.bin), finger_gate_factor < 0 and beam_rpq_filter_k == 0;
     // otherwise the default path runs and one warning is printed. Default off.
     bool  sq4u             = false;
+    // Per-dim zero-metadata SQ8 (uint8[d_main], 1 cache line/vec on D<=64) VNNI beam for angular FP16 indices.
+    bool  perdim_sq8       = false;
 };
 
 // Round-5C: memory-only tuned prefetch depths (NO index-format change; held in a

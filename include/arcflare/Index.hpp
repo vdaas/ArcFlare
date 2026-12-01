@@ -601,12 +601,28 @@ private:
     mutable int                                              raw_u8_dpad_ = 0;
     mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    raw_s8_;
     mutable std::vector<int32_t>                             raw_u8_nsq_;
+    // Per-dim zero-metadata SQ8 (uint8[d_main]) store for angular FP16 datasets (e.g. lastfm-64-dot).
+    void ensureRawPerDimU8() const;
+    mutable std::unique_ptr<std::once_flag>                  raw_pdsq8_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  raw_pdsq8_codes_;
+    mutable std::vector<float>                               raw_pdsq8_lo_;
+    mutable std::vector<float>                               raw_pdsq8_step_;
+    mutable int                                              raw_pdsq8_dmain_ = 0;
+    inline void resetRawPerDimU8() const {
+        raw_pdsq8_once_ = std::make_unique<std::once_flag>();
+        raw_pdsq8_codes_.clear();
+        raw_pdsq8_lo_.clear();
+        raw_pdsq8_step_.clear();
+        raw_pdsq8_dmain_ = 0;
+    }
+
     inline void resetRawU8() const {
         raw_u8_once_ = std::make_unique<std::once_flag>();
         has_raw_u8_ = false;
         raw_u8_dpad_ = 0;
         raw_s8_.clear();
         raw_u8_nsq_.clear();
+        resetRawPerDimU8();
     }
 
     // Build cluster_members_ / cluster_neighbors_ / cluster_local_blocks_ (and SOAR

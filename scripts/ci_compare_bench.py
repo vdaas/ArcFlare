@@ -60,8 +60,8 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps_quick": [(60, 200), (200, 700), (400, 1400), (700, 2500)],
                   "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (700, 2500)]},
         "af": {"mode": "fp16_hs", "M": 32, "hnsw_m": 16, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
-               "graft_reorder": "bfs",
-               "sweeps_quick": [18, 19, 31, 33, 102, 104, 105], "sweeps_full": [18, 19, 24, 31, 33, 48, 80, 102, 104, 105, 110, 140]},
+               "graft_reorder": "bfs", "perdim_sq8": 1, "rerank_n": 16,
+               "sweeps_quick": [18, 19, 30, 31, 33, 102, 104, 106], "sweeps_full": [18, 19, 24, 30, 31, 33, 48, 80, 102, 104, 106, 110, 140]},
     },
     "nytimes-256-angular": {
         "hdf5": "nytimes-256-angular.hdf5",
@@ -536,10 +536,11 @@ def benchmark_arcflare(
             label = ("sq4u_hs_pf2" if use_pf2 else "sq4u_hs") + f" ef={ef}" + (f" rn={rn}" if rn > 0 else "") + (f" teps={teps:g}" if teps >= 0 else "")
         elif mode == "fp16_hs":
             ef = int(sw)
-            flags = ["--hnsw-seed=1"]
+            use_pd_sq8 = bool(int(af_cfg.get("perdim_sq8", 0)))
+            flags = ["--hnsw-seed=1"] + (["--perdim-sq8=1"] if use_pd_sq8 else []) + ([f"--rerank-n={rn_cfg}"] if (use_pd_sq8 and rn_cfg > 0) else [])
             q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, ncs=64, psm=24, threads=1, beam_mode="fp16"), single_core, cfg_env)
             qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, flags, make_arcflare_pos(np_=1, ef=ef, ncs=64, psm=24, threads=nthr, beam_mode="fp16"), all_cores, cfg_env)
-            label = f"fp16_hs ef={ef}"
+            label = ("pdsq8_hs" if use_pd_sq8 else "fp16_hs") + f" ef={ef}" + (f" rn={rn_cfg}" if (use_pd_sq8 and rn_cfg > 0) else "")
         elif mode == "glove25_sq4u":
             ef, rn, teps = sw
             flags = ["--hnsw-seed=1", "--sq4u=1", f"--rerank-n={rn}"]

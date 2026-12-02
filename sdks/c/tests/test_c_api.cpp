@@ -2,11 +2,15 @@
 // Smoke test for the ArcFlare C ABI.
 // Exercises the full insert → search → save/load → remove flow.
 
+#ifdef NDEBUG
+#error "tests must be built with assert enabled (-UNDEBUG); see sdks/c/CMakeLists.txt"
+#endif
 #include "arcflare_c.h"
 #include <algorithm>
-#include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
 #include <filesystem>
 #include <random>
 #include <vector>
@@ -28,6 +32,15 @@ static std::vector<float> make_data(int n, int dim, uint32_t seed) {
         if (_rc != 0) {                                                     \
             fprintf(stderr, "FAIL [%s:%d] %s → %d  err=%s\n",             \
                     __FILE__, __LINE__, #expr, _rc, arcflare_last_error()); \
+            return 1;                                                       \
+        }                                                                   \
+    } while (0)
+
+// The assert macro is compiled away under NDEBUG (Release); verify explicitly.
+#define CHECK_TRUE(cond)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            fprintf(stderr, "FAIL [%s:%d] %s\n", __FILE__, __LINE__, #cond); \
             return 1;                                                       \
         }                                                                   \
     } while (0)
@@ -62,8 +75,8 @@ int main() {
     CHECK(arcflare_build_from_data(idx, data.data(), N, /*n_threads=*/1, /*batch_size=*/0));
     CHECK(arcflare_build_multi_tier(idx, /*routing_pq_m=*/0));
 
-    assert(arcflare_size(idx) == static_cast<size_t>(N));
-    assert(arcflare_dim(idx) == DIM);
+    CHECK_TRUE(arcflare_size(idx) == static_cast<size_t>(N));
+    CHECK_TRUE(arcflare_dim(idx) == DIM);
     printf("    size=%zu  dim=%d  OK\n", arcflare_size(idx), arcflare_dim(idx));
 
     // ── 2. search (query = data[0], expect top-1 = ID 0, dist ≈ 0) ──────────
@@ -107,6 +120,48 @@ int main() {
     }
     printf("    batch[0..%d] top-1 IDs matched  OK\n", NQ - 1);
 
+    // ── 3b. context reuse: thread_local SearchContext must not change results ─
+    // A fresh std::thread gets a fresh thread_local context, so it is the
+    // fresh-context reference. Alternate two indexes of different sizes on the
+    // main thread (reused context) and compare ids/distances bit-for-bit.
+    printf("[3b] single-query context reuse across queries and indexes ...\n");
+    {
+        const int N2 = 700;
+        auto data2 = make_data(N2, DIM, 7);
+        ArcFlare_Index* b = arcflare_new(DIM, 1.2f, 32, 0, 64, 4, 16);
+        CHECK_PTR(b);
+        CHECK(arcflare_build_from_data(b, data2.data(), N2, 1, 0));
+        CHECK(arcflare_build_multi_tier(b, 0));
+        ArcFlare_Index* ix[2] = {idx, b};
+        const float* src[2] = {data.data(), data2.data()};
+        const int NQR = 12;
+        std::vector<ArcFlare_SearchResult> ref(static_cast<size_t>(2) * NQR * K), got(ref.size());
+        int rc_ref = 0;
+        std::thread([&] {
+            for (int q = 0; q < NQR; ++q)
+                for (int w = 0; w < 2; ++w) {
+                    // fresh context each query: new thread per query
+                    std::thread([&, q, w] {
+                        rc_ref |= arcflare_search(ix[w], src[w] + static_cast<size_t>(q) * DIM, &params,
+                                                  &ref[(static_cast<size_t>(q) * 2 + w) * K], K);
+                    }).join();
+                }
+        }).join();
+        CHECK(rc_ref);
+        for (int q = 0; q < NQR; ++q)
+            for (int w = 0; w < 2; ++w)
+                CHECK(arcflare_search(ix[w], src[w] + static_cast<size_t>(q) * DIM, &params,
+                                      &got[(static_cast<size_t>(q) * 2 + w) * K], K));
+        if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(ref[0])) != 0) {
+            fprintf(stderr, "FAIL: reused-context results differ from fresh-context reference\n");
+            arcflare_free(b);
+            arcflare_free(idx);
+            return 1;
+        }
+        arcflare_free(b);
+        printf("    %d alternating queries identical  OK\n", NQR * 2);
+    }
+
     // ── 4. save / load ───────────────────────────────────────────────────────
     printf("[4] arcflare_save + arcflare_load ...\n");
     char tmp_template[] = "/tmp/arcflare_c_test_XXXXXX";
@@ -119,8 +174,8 @@ int main() {
     ArcFlare_Index* idx2 = nullptr;
     CHECK(arcflare_load(&idx2, save_dir));
     CHECK_PTR(idx2);
-    assert(arcflare_size(idx2) == static_cast<size_t>(N));
-    assert(arcflare_dim(idx2) == DIM);
+    CHECK_TRUE(arcflare_size(idx2) == static_cast<size_t>(N));
+    CHECK_TRUE(arcflare_dim(idx2) == DIM);
 
     std::vector<ArcFlare_SearchResult> results2(K);
     CHECK(arcflare_search(idx2, data.data(), &params, results2.data(), K));

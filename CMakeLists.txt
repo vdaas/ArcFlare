@@ -93,6 +93,7 @@ endif()
 add_library(arcflare STATIC
   src/Index.cpp
   src/ScanTier.cpp
+  src/SetIndex.cpp
 )
 
 target_include_directories(arcflare
@@ -112,6 +113,7 @@ endif()
 # ---------------------------------------------------------------------------
 option(ARCFLARE_BUILD_TESTS "Build ArcFlare test executables" ON)
 if(ARCFLARE_BUILD_TESTS)
+  enable_testing()
   add_subdirectory(tests)
 endif()
 

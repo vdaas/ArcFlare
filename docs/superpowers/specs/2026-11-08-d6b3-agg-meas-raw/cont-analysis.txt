@@ -1,0 +1,7 @@
+file cont.jsonl num=AGG_.* den=T1 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 0.9732 CI95 [0.9536, 1.0115] min 0.9358 max 1.3793  recall num [0.9179] den [0.9179]  core-mismatch 0  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 0.9598 CI95 [0.9477, 1.0061] min 0.8538 max 1.0202  recall num [0.964] den [0.964]  core-mismatch 0  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 0.9541 CI95 [0.9118, 0.9895] min 0.8031 max 1.0460  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 1.0528 CI95 [1.0489, 1.0766] min 1.0042 max 1.0885  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 0.9815 over 40 pairs
+RULE cont: pooled 0.9815 >= 1.03 and all band medians >= 1.00 (24:0.9732 40:0.9598 48:0.9541 128:1.0528) -> FAIL

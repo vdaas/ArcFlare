@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#if defined(__F16C__)
+#include <immintrin.h>
+#endif
 #include <bit>     // std::bit_cast (C++20/23): zero-overhead type-punning, replaces memcpy
 
 namespace ArcFlare {
@@ -40,29 +43,41 @@ static_assert(offsetof(VectorRecord, centroid_id) == 34);
 
 // ---------- fp16 utilities ----------
 
-// Convert float32 → IEEE 754 float16 with round-to-nearest on the mantissa.
-// Clamps to ±65504 on overflow; passes through NaN and Inf.
-// Used to store VectorRecord::norm_fp16 = ||x_rot - centroid||₂.
-inline uint16_t float_to_fp16(float f) {
-    uint32_t u = std::bit_cast<uint32_t>(f);
-    uint32_t sign     = (u >> 31) & 0x1;
-    uint32_t exp32    = (u >> 23) & 0xFF;
-    uint32_t mant32   = u & 0x7FFFFF;
+// Convert float32 → IEEE 754 float16, bit-identical to F16C _cvtss_sh(RNE):
+// round-to-nearest-even, subnormal outputs, |x| >= 65520 → ±inf (not clamped to 65504),
+// NaN → quiet NaN keeping the top 10 payload bits. Used e.g. for VectorRecord::norm_fp16.
+// Portable scalar implementation; float_to_fp16 below uses the hardware instruction when
+// available. Kept always compiled so tests can check it on F16C machines too.
+inline uint16_t float_to_fp16_scalar(float f) {
+    const uint32_t u    = std::bit_cast<uint32_t>(f);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t a    = u & 0x7FFFFFFFu;
 
-    if (exp32 == 0xFF) {
-        uint16_t mant16 = mant32 ? 0x200 : 0;
-        return (uint16_t)((sign << 15) | 0x7C00 | mant16);
+    if (a > 0x7F800000u) return (uint16_t)(sign | 0x7E00u | ((a >> 13) & 0x3FFu));  // NaN
+    if (a >= 0x477FF000u) return (uint16_t)(sign | 0x7C00u);                        // >= 65520, inf
+    if (a < 0x38800000u) {                                                          // < 2^-14: subnormal/zero
+        const uint32_t e = a >> 23;
+        const uint32_t shift = 126u - e;   // value/2^-24 = mant24 >> shift
+        if (shift > 24u) return (uint16_t)sign;   // < 2^-25 (also fp32 denormals/zero): rounds to 0
+        const uint32_t mant = (a & 0x7FFFFFu) | 0x800000u;
+        uint32_t q = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u), half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (q & 1u))) ++q;   // q == 0x400 is the min normal: correct
+        return (uint16_t)(sign | q);
     }
-    int exp16 = (int)exp32 - 127 + 15;
-    if (exp16 >= 31) {
-        return (uint16_t)((sign << 15) | 0x7C00);
-    }
-    if (exp16 <= 0) {
-        return (uint16_t)(sign << 15);
-    }
-    uint16_t mant16 = (uint16_t)(mant32 >> 13);
-    if ((mant32 >> 12) & 1) mant16++;
-    return (uint16_t)((sign << 15) | ((uint16_t)exp16 << 10) | (mant16 & 0x3FF));
+    // Normal: rebias exponent (127 → 15), then RNE on the 13 dropped bits. A mantissa carry
+    // propagates into the exponent field by plain integer addition.
+    uint32_t r = a - 0x38000000u;
+    r += 0xFFFu + ((r >> 13) & 1u);
+    return (uint16_t)(sign | (r >> 13));
+}
+
+inline uint16_t float_to_fp16(float f) {
+#if defined(__F16C__)
+    return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+#else
+    return float_to_fp16_scalar(f);
+#endif
 }
 
 // ---------- bf16 utilities ----------
@@ -91,7 +106,10 @@ inline float fp16_to_float(uint16_t h) {
     if (exp16 == 0) {
         if (mant == 0) { exp32 = 0; mant32 = 0; }
         else {
-            exp32 = 127 - 14;
+            // value = mant * 2^-24. mant<<14 puts the 10-bit mantissa one bit above the
+            // fp32 field, so a mantissa with bit 9 set already has its leading 1 at bit 23
+            // and represents 2^-15 (not 2^-14): start at exponent 127-15.
+            exp32 = 127 - 15;
             mant32 = mant << (23 - 10 + 1);
             while (!(mant32 & 0x800000)) { mant32 <<= 1; exp32--; }
             mant32 &= ~0x800000;

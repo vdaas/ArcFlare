@@ -1,0 +1,28 @@
+=== docs/superpowers/specs/2026-11-10-d6b3-agg-contended-raw/null.jsonl  runs=80
+rc: {1: 60, 0: 20}  no_result_block: 0  beam_not_taken: 0  agg_inert: 0
+T1b          band  24 n=10 median 0.9900 CI[0.9817,1.0184] min 0.979 max 1.075  recall_annb 0.9179
+T1b          band  40 n=10 median 1.0046 CI[0.9944,1.0222] min 0.956 max 1.031  recall_annb 0.9640
+T1b          band  48 n=10 median 0.9938 CI[0.9700,1.0009] min 0.930 max 1.038  recall_annb 0.9743
+T1b          band 128 n=10 median 1.0050 CI[0.9979,1.0163] min 0.983 max 1.040  recall_annb 0.9969
+T1b          POOLED   n=40 median 0.9999 CI[0.9928,1.0058] min 0.930 max 1.075
+ALL-ARMS     POOLED   n=40 median 0.9999 CI[0.9928,1.0058]  (all non-baseline arms/bands in this file)
+=== docs/superpowers/specs/2026-11-10-d6b3-agg-contended-raw/q1.jsonl  runs=160
+rc: {1: 120, 0: 40}  no_result_block: 0  beam_not_taken: 0  agg_inert: 0
+AGG_R48_pf1  band  40 n=20 median 1.0012 CI[0.9973,1.0121] min 0.965 max 1.038  recall_annb 0.9640
+AGG_R48_pf1  POOLED   n=20 median 1.0012 CI[0.9973,1.0121] min 0.965 max 1.038
+AGG_R64_pf1  band  48 n=20 median 1.0047 CI[0.9977,1.0134] min 0.972 max 1.039  recall_annb 0.9743
+AGG_R64_pf1  POOLED   n=20 median 1.0047 CI[0.9977,1.0134] min 0.972 max 1.039
+AGG_R96_pf1  band  24 n=20 median 0.9969 CI[0.9878,1.0041] min 0.973 max 1.035  recall_annb 0.9179
+AGG_R96_pf1  band 128 n=20 median 1.0653 CI[1.0631,1.0699] min 1.054 max 1.100  recall_annb 0.9969
+AGG_R96_pf1  POOLED   n=40 median 1.0447 CI[1.0041,1.0631] min 0.973 max 1.100
+ALL-ARMS     POOLED   n=80 median 1.0074 CI[1.0018,1.0171]  (all non-baseline arms/bands in this file)
+=== docs/superpowers/specs/2026-11-08-d6b3-agg-meas-raw/cont.jsonl  runs=80
+rc: {1: 60, 0: 20}  no_result_block: 0  beam_not_taken: 0  agg_inert: 0
+AGG_R48_pf1  band  40 n=10 median 0.9598 CI[0.9477,1.0061] min 0.854 max 1.020  recall_annb 0.9640
+AGG_R48_pf1  POOLED   n=10 median 0.9598 CI[0.9477,1.0061] min 0.854 max 1.020
+AGG_R64_pf1  band  48 n=10 median 0.9541 CI[0.9118,0.9895] min 0.803 max 1.046  recall_annb 0.9743
+AGG_R64_pf1  POOLED   n=10 median 0.9541 CI[0.9118,0.9895] min 0.803 max 1.046
+AGG_R96_pf1  band  24 n=10 median 0.9732 CI[0.9536,1.0115] min 0.936 max 1.379  recall_annb 0.9179
+AGG_R96_pf1  band 128 n=10 median 1.0528 CI[1.0489,1.0766] min 1.004 max 1.088  recall_annb 0.9969
+AGG_R96_pf1  POOLED   n=20 median 1.0326 CI[0.9815,1.0528] min 0.936 max 1.379
+ALL-ARMS     POOLED   n=40 median 0.9815 CI[0.9602,1.0130]  (all non-baseline arms/bands in this file)

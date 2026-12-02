@@ -9,6 +9,7 @@
 #include "sub_load.hpp"
 #include "sub_remove.hpp"
 #include "sub_save.hpp"
+#include "sub_sq4u_build.hpp"
 #include "sub_search.hpp"
 #include "sub_update.hpp"
 #include <cstdio>
@@ -30,6 +31,7 @@ static void usage(const char* prog) {
         "  info          Show index metadata\n"
         "  config        Show build-time flags and index parameters\n"
         "  bench         Run ANN-Benchmarks recall/QPS evaluation\n"
+        "  sq4u-build    Add the optional SQ4U sidecar (mt_sq4u.bin) to an index\n"
         "\nRun '%s <subcommand>' with no args for per-command usage.\n",
         prog, prog);
 }
@@ -49,6 +51,7 @@ int main(int argc, char** argv) {
     if (cmd == "info")         return run_info(argc-1, argv+1);
     if (cmd == "config")       return run_config(argc-1, argv+1);
     if (cmd == "bench")        return run_bench(argc-1, argv+1);
+    if (cmd == "sq4u-build")   return run_sq4u_build(argc-1, argv+1);
     fprintf(stderr, "[Error] Unknown subcommand: %s\n", argv[1]);
     usage(argv[0]);
     return 1;

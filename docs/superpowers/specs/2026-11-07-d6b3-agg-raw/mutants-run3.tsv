@@ -1,0 +1,5 @@
+M8a	SURVIVED	rc=0
+M8b	SURVIVED	rc=0
+M9b	KILLED	FAIL test_d6b3_agg.cpp:300 x.id < half: R=13 q=0: id 484 beyond the fp16 store (300 rows) returned
+M13	SURVIVED	rc=0
+M18	SURVIVED	rc=0

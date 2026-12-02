@@ -17,6 +17,7 @@ add_library(arcflare_c STATIC
   src/arcflare_c.cpp
   "${ARCFLARE_ROOT}/src/Index.cpp"
   "${ARCFLARE_ROOT}/src/ScanTier.cpp"
+  "${ARCFLARE_ROOT}/src/SetIndex.cpp"
 )
 
 target_include_directories(arcflare_c PUBLIC
@@ -44,8 +45,14 @@ if(ARCFLARE_C_BUILD_TESTS)
   add_executable(test_c_api tests/test_c_api.cpp)
   target_link_libraries(test_c_api PRIVATE arcflare_c)
   target_include_directories(test_c_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-  target_compile_options(test_c_api PRIVATE -O2 -march=native)
+  target_compile_options(test_c_api PRIVATE -O2 -march=native -UNDEBUG)
   add_test(NAME test_c_api COMMAND test_c_api)
+
+  add_executable(test_c_set_api tests/test_c_set_api.cpp)
+  target_link_libraries(test_c_set_api PRIVATE arcflare_c)
+  target_include_directories(test_c_set_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_options(test_c_set_api PRIVATE -O2 -march=native -UNDEBUG)
+  add_test(NAME test_c_set_api COMMAND test_c_set_api)
 endif()
 
 install(TARGETS arcflare_c ARCHIVE DESTINATION lib)

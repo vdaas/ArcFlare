@@ -1,0 +1,6 @@
+file contpf.jsonl num=AGG_R\d+_pf1 den=AGG_R\d+_pf0 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 1.0163 CI95 [0.9930, 1.0292] min 0.9457 max 1.0414  recall num [0.9179] den [0.9179]  core-mismatch 0  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 1.0080 CI95 [0.9897, 1.0242] min 0.8471 max 1.0571  recall num [0.964] den [0.964]  core-mismatch 0  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 0.9895 CI95 [0.9788, 1.0102] min 0.9741 max 1.1664  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 0.9973 CI95 [0.9599, 1.0112] min 0.7317 max 1.0300  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 1.0032 over 40 pairs

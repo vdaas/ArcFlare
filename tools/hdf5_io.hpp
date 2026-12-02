@@ -93,3 +93,73 @@ inline double compute_recall_k(const H5IntDataset& gt,
     }
     return total / nq;
 }
+
+/// ann-benchmarks distance (ann_benchmarks/distance.py): euclidean = L2 (not squared),
+/// angular = scipy "cosine" = 1 - a.b / (|a||b|). Inputs fp32, accumulated in double
+/// (scipy pdist also accumulates in double).
+inline double annb_distance(const float* a, const float* b, int D, bool angular) {
+    double dot = 0.0, na = 0.0, nb = 0.0, l2 = 0.0;
+    for (int i = 0; i < D; ++i) {
+        const double x = a[i], y = b[i];
+        dot += x * y; na += x * x; nb += y * y;
+        const double df = x - y; l2 += df * df;
+    }
+    if (!angular) return std::sqrt(l2);
+    const double den = std::sqrt(na) * std::sqrt(nb);
+    return den > 0.0 ? 1.0 - dot / den : 1.0;
+}
+
+/// ann-benchmarks recall@k (plotting/metrics.py get_recall_values + knn_threshold):
+/// a returned id counts if its true distance to the query is <= gt_dist[k-1] + epsilon.
+/// Only the first k results are considered; fewer than k results just lowers the count.
+/// `gt_dist` is the HDF5 "distances" dataset [nq, gt_k]; `train`/`test` are the HDF5 vectors.
+inline double compute_recall_annb(const H5FloatDataset& train,
+                                  const H5FloatDataset& test,
+                                  const H5FloatDataset& gt_dist,
+                                  const std::vector<std::vector<int>>& results,
+                                  int k, bool angular, double epsilon = 1e-3)
+{
+    const int nq = gt_dist.n_rows;
+    const int gt_col = std::min(k, gt_dist.n_cols) - 1;
+    double total = 0.0;
+    for (int qi = 0; qi < nq; ++qi) {
+        const double thr = (double)gt_dist.data[(size_t)qi * gt_dist.n_cols + gt_col] + epsilon;
+        int found = 0;
+        const int res_k = std::min(k, (int)results[qi].size());
+        for (int i = 0; i < res_k; ++i) {
+            const int id = results[qi][i];
+            if (id < 0 || id >= train.n_rows) continue;
+            if (annb_distance(test.row(qi), train.row(id), train.n_cols, angular) <= thr) ++found;
+        }
+        total += (double)found / k;
+    }
+    return total / nq;
+}
+
+/// Dataset metric for compute_recall_annb: true if angular. ann-benchmarks stores it as the root
+/// attribute "distance" ("angular"/"euclidean"); falls back to "metric", then to the file name,
+/// then to euclidean.
+inline bool h5_is_angular(const std::string& path) {
+    std::string m;
+    hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (file >= 0) {
+        for (const char* name : {"distance", "metric"}) {
+            if (!m.empty() || H5Aexists(file, name) <= 0) continue;
+            hid_t attr = H5Aopen(file, name, H5P_DEFAULT);
+            hid_t type = H5Aget_type(attr);
+            if (H5Tget_class(type) == H5T_STRING) {
+                if (H5Tis_variable_str(type) > 0) {
+                    char* p = nullptr;
+                    if (H5Aread(attr, type, &p) >= 0 && p) { m = p; H5free_memory(p); }
+                } else {
+                    std::vector<char> buf(H5Tget_size(type) + 1, '\0');
+                    if (H5Aread(attr, type, buf.data()) >= 0) m = buf.data();
+                }
+            }
+            H5Tclose(type); H5Aclose(attr);
+        }
+        H5Fclose(file);
+    }
+    if (m.empty()) m = path;
+    return m.find("angular") != std::string::npos || m.find("cosine") != std::string::npos;
+}

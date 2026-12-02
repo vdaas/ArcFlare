@@ -22,6 +22,7 @@
 //   search paths hold a shared lock; insert/remove/rebuild hold a unique lock.
 #pragma once
 
+#include "arcflare/AlignedAlloc.hpp"
 #include "arcflare/VectorRecord.hpp"
 #include <algorithm>
 #include <cassert>
@@ -281,6 +282,11 @@ public:
         if (static_cast<size_t>(node_id) + 1 >= offsets_.size()) return 0;
         return offsets_[node_id + 1] - offsets_[node_id];
     }
+    uint32_t edgeOffset(uint32_t node_id) const {
+        return (static_cast<size_t>(node_id) + 1 < offsets_.size()) ? offsets_[node_id] : 0u;
+    }
+    size_t edgeCount() const { return edge_ids_.size(); }
+    const uint32_t* edgeIdsData() const { return edge_ids_.data(); }
 
     // ---- Overflow adjacency (online-insert backlinks) ----
     // CSR edge lists are dense, so extending a mid-graph node's neighbor list via
@@ -583,11 +589,12 @@ public:
     // HW prefetcher does not help for random DRAM access; issue all lines explicitly.
     void prefetchNeighborsFull(uint32_t node_id) const {
         if (static_cast<size_t>(node_id) + 1 < offsets_.size()) {
-            const uint32_t* p = edge_ids_.data() + offsets_[node_id];
-            __builtin_prefetch(p,       0, 2);
-            __builtin_prefetch(p + 16,  0, 2);
-            __builtin_prefetch(p + 32,  0, 2);
-            __builtin_prefetch(p + 48,  0, 2);
+            const uint32_t begin = offsets_[node_id];
+            const uint32_t cnt   = offsets_[node_id + 1] - begin;
+            const uint32_t* p    = edge_ids_.data() + begin;
+            const size_t ncl     = std::min<size_t>(4, (static_cast<size_t>(cnt) * 4 + 63) / 64);
+            for (size_t c = 0; c < ncl; ++c)
+                __builtin_prefetch(p + 16 * c, 0, 2);
         }
     }
     void prefetchOffset(uint32_t node_id) const {
@@ -802,7 +809,7 @@ private:
     mutable bool          any_tombstone_     = false;
     // CSR edge list: node i's neighbors are edge_ids_[offsets_[i]..offsets_[i+1]-1].
     std::vector<uint32_t> offsets_;
-    std::vector<uint32_t> edge_ids_;
+    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> edge_ids_;
     // FINGER per-edge overlay: edge_lens_[k] = fp16(d(node_i, neighbor_k)²), parallel to edge_ids_.
     // Empty unless buildEdgeLens() was called. Cleared by resetEdges().
     std::vector<uint16_t> edge_lens_;
@@ -832,7 +839,7 @@ private:
     // Packed neighbor RoutingPQ code blocks, 16 neighbors per block.
     // Block layout: ((M+1)/2)*16 bytes of 4-bit codes + 32 bytes of 16 × bf16 norms.
     // Enables vpshufb batch scoring of 16 neighbors with M/2 shuffles per block.
-    std::vector<uint8_t>  rpq_blocks_;
+    std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> rpq_blocks_;
 
     // SymphonyQG co-located neighbor codes:
     // neighbor_codes_[neighbor_codes_offsets_[i] .. neighbor_codes_offsets_[i+1]-1] holds

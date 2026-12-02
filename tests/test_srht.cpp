@@ -33,6 +33,7 @@ static void test_norm_preservation_d(int D) {
 static void test_norm_preservation() { test_norm_preservation_d(128); }
 static void test_norm_preservation_d256() { test_norm_preservation_d(256); }
 static void test_norm_preservation_d512() { test_norm_preservation_d(512); }
+static void test_norm_preservation_d1024() { test_norm_preservation_d(1024); }
 
 static void test_deterministic_with_same_seed_d(int D) {
     ArcFlare::SRHT a(D, 99), b(D, 99);
@@ -45,6 +46,39 @@ static void test_deterministic_with_same_seed_d(int D) {
 static void test_deterministic_with_same_seed()      { test_deterministic_with_same_seed_d(128); }
 static void test_deterministic_with_same_seed_d256() { test_deterministic_with_same_seed_d(256); }
 static void test_deterministic_with_same_seed_d512() { test_deterministic_with_same_seed_d(512); }
+static void test_deterministic_with_same_seed_d1024() { test_deterministic_with_same_seed_d(1024); }
+
+static void test_d1024_exact_vs_scalar() {
+    const int D = 1024;
+    ArcFlare::SRHT srht(D, 42);
+    const auto& diag = srht.diag();
+    const float inv_sqrt_d = 1.f / std::sqrt(static_cast<float>(D));
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.f, 1.f);
+    for (int trial = 0; trial < 16; ++trial) {
+        std::vector<float> x(D), y(D), ref(D);
+        for (int i = 0; i < D; ++i) {
+            x[i] = dist(rng);
+            ref[i] = diag[i] * x[i];
+        }
+        for (int len = D >> 1; len >= 1; len >>= 1) {
+            for (int i = 0; i < D; i += len << 1) {
+                for (int j = 0; j < len; ++j) {
+                    const float a = ref[i + j];
+                    const float b = ref[i + j + len];
+                    ref[i + j] = a + b;
+                    ref[i + j + len] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < D; ++i) ref[i] *= inv_sqrt_d;
+        srht.apply(x.data(), y.data());
+        double max_err = 0.0;
+        for (int i = 0; i < D; ++i)
+            max_err = std::max(max_err, static_cast<double>(std::abs(y[i] - ref[i])));
+        EXPECT_TRUE(max_err < 1e-4);
+    }
+}
 
 static void test_different_seeds_differ() {
     const int D = 128;
@@ -71,11 +105,14 @@ int main() {
     test_norm_preservation();
     test_norm_preservation_d256();
     test_norm_preservation_d512();
+    test_norm_preservation_d1024();
     test_deterministic_with_same_seed();
     test_deterministic_with_same_seed_d256();
     test_deterministic_with_same_seed_d512();
+    test_deterministic_with_same_seed_d1024();
+    test_d1024_exact_vs_scalar();
     test_different_seeds_differ();
     test_walshhadamard_d4();
-    if (failures == 0) { printf("OK (8 tests)\n"); return 0; }
+    if (failures == 0) { printf("OK (11 tests)\n"); return 0; }
     fprintf(stderr, "%d test(s) FAILED\n", failures); return 1;
 }

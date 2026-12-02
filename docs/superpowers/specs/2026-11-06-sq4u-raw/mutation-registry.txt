@@ -1,0 +1,7 @@
+# mutation (b): AF_INDEX_PER_NODE_STORES row for sq4u_rec_ removed AND clearSQ4U() removed from buildMultiTier(); test_sq4u stdout (paths shortened).
+# FAIL lines grouped by assertion (standalone numbers replaced by N):
+    595 rec(idx, i) == old[ext[i]]: reorder: record at N is not that of external N
+    594 rec(idx, n) == old[i]: rebuild: record of old id N not at new id N
+      1 idx.hasSQ4U() && idx.sq4u_rec_.size() == idx.nodeCount() * (size_t)idx.sq4u_stride_: rebuild: store size N
+      1 !idx.hasSQ4U() && idx.sq4u_rec_.empty(): buildMultiTier left a stale sq4u store
+# total FAIL lines: 1191

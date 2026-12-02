@@ -1,0 +1,31 @@
+A IDENTICAL  sift ef=24 flags=''  base_md5=c0aca684ff06 new_md5=c0aca684ff06
+A IDENTICAL  sift ef=24 flags='--hnsw-seed=1'  base_md5=024f7a19afa1 new_md5=024f7a19afa1
+A IDENTICAL  sift ef=24 flags='--hnsw-seed=1 --sq4u=1'  base_md5=cabce0e1075c new_md5=cabce0e1075c
+A IDENTICAL  sift ef=24 flags='--hnsw-seed=1 --sq4u=1 --pf2hop=1'  base_md5=cabce0e1075c new_md5=cabce0e1075c
+A IDENTICAL  sift ef=64 flags=''  base_md5=de492e9f24f2 new_md5=de492e9f24f2
+A IDENTICAL  sift ef=64 flags='--hnsw-seed=1'  base_md5=84250899200e new_md5=84250899200e
+A IDENTICAL  sift ef=64 flags='--hnsw-seed=1 --sq4u=1'  base_md5=231c9cb7c460 new_md5=231c9cb7c460
+A IDENTICAL  sift ef=64 flags='--hnsw-seed=1 --sq4u=1 --pf2hop=1'  base_md5=231c9cb7c460 new_md5=231c9cb7c460
+A IDENTICAL  sift ef=256 flags=''  base_md5=312d8d3a7781 new_md5=312d8d3a7781
+A IDENTICAL  sift ef=256 flags='--hnsw-seed=1'  base_md5=37683fc6fb03 new_md5=37683fc6fb03
+A IDENTICAL  sift ef=256 flags='--hnsw-seed=1 --sq4u=1'  base_md5=cad157452545 new_md5=cad157452545
+A IDENTICAL  sift ef=256 flags='--hnsw-seed=1 --sq4u=1 --pf2hop=1'  base_md5=cad157452545 new_md5=cad157452545
+SUMMARY IDENTICAL=12 DIFFERENT=0 INVALID=0
+B agg(R=32) vs T0R32 ef=24: OK/OK IDENTICAL rows_with_different_idset=0/10000 agg:recall_annb=0.9179 t0r:recall_annb=0.9179
+C agg(R=0) vs T1 ef=24: OK/OK IDENTICAL rows_with_different_idset=0/10000 agg0:recall_annb=0.9179 t1:recall_annb=0.9179
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/B_agg_ef24.bin.err:[D6b3] d6b3_agg=1 rerank_n(R)=32 pf=1 (acts only w
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/B_agg_ef24.bin.err:[D6b3] probe: exact_trav=0 exact_rerank=2578 pool=
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/C_agg0_ef24.bin.err:[D6b3] d6b3_agg=1 rerank_n(R)=0 pf=1 (acts only w
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/C_agg0_ef24.bin.err:[D6b3] probe: exact_trav=0 exact_rerank=2578 pool
+B agg(R=32) vs T0R32 ef=64: OK/OK IDENTICAL rows_with_different_idset=0/10000 agg:recall_annb=0.9836 t0r:recall_annb=0.9836
+C agg(R=0) vs T1 ef=64: OK/OK IDENTICAL rows_with_different_idset=0/10000 agg0:recall_annb=0.9848 t1:recall_annb=0.9848
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/B_agg_ef64.bin.err:[D6b3] d6b3_agg=1 rerank_n(R)=32 pf=1 (acts only w
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/B_agg_ef64.bin.err:[D6b3] probe: exact_trav=0 exact_rerank=3200 pool=
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/C_agg0_ef64.bin.err:[D6b3] d6b3_agg=1 rerank_n(R)=0 pf=1 (acts only w
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/C_agg0_ef64.bin.err:[D6b3] probe: exact_trav=0 exact_rerank=6480 pool
+B agg(R=32) vs T0R32 ef=256: OK/OK IDENTICAL rows_with_different_idset=0/10000 agg:recall_annb=0.9977 t0r:recall_annb=0.9977
+C agg(R=0) vs T1 ef=256: OK/OK IDENTICAL rows_with_different_idset=0/10000 agg0:recall_annb=0.9995 t1:recall_annb=0.9995
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/B_agg_ef256.bin.err:[D6b3] d6b3_agg=1 rerank_n(R)=32 pf=1 (acts only 
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/B_agg_ef256.bin.err:[D6b3] probe: exact_trav=0 exact_rerank=3200 pool
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/C_agg0_ef256.bin.err:[D6b3] d6b3_agg=1 rerank_n(R)=0 pf=1 (acts only 
+/tmp/claude-1000/-home-kpango-go-src-github-com-vdaas-ArcFlare/5b1d35c6-355f-42ac-843e-d3331d7ed924/scratchpad/d6b3meas/cmp-remedy/C_agg0_ef256.bin.err:[D6b3] probe: exact_trav=0 exact_rerank=25630 po

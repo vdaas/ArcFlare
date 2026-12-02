@@ -1,0 +1,9 @@
+file conf.jsonl num=AGG_.* den=T1 problem runs: []
+band 24    n=10 ef(num)=[24] ef(den)=[24]  median 1.0457 CI95 [1.0423, 1.0469] min 1.0024 max 1.0720  recall num [0.9179] den [0.9179]  core-mismatch 1  num arms ['AGG_R96_pf1']
+band 40    n=10 ef(num)=[40] ef(den)=[40]  median 1.0452 CI95 [1.0425, 1.0529] min 0.9245 max 1.0763  recall num [0.964] den [0.964]  core-mismatch 1  num arms ['AGG_R48_pf1']
+band 48    n=10 ef(num)=[48] ef(den)=[48]  median 1.0483 CI95 [1.0456, 1.0521] min 1.0251 max 1.0790  recall num [0.9743] den [0.9743]  core-mismatch 0  num arms ['AGG_R64_pf1']
+band 128   n=10 ef(num)=[128] ef(den)=[128]  median 1.0711 CI95 [1.0706, 1.0733] min 1.0453 max 1.0795  recall num [0.9969] den [0.9969]  core-mismatch 0  num arms ['AGG_R96_pf1']
+pooled median 1.0479 over 40 pairs
+RULE solo: bands with median >= 1.05: 1/4 -> FAIL
+  boundary band 40 (CI contains 1.05)
+  boundary band 48 (CI contains 1.05)

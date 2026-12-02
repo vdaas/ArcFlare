@@ -1,0 +1,63 @@
+[buildMultiTier] N=600 D=128 d_eff=128 m_pq=16 D_sub_t2=8 routing_pq_m=16 D_sub_rpq=8
+[buildMultiTier] SRHT rotation done
+[buildMultiTier] Training KMeans K=32 on 600 vectors...
+[buildMultiTier] KMeans done
+[buildMultiTier] Training tier-2 PQ (M=16 K=256 D_sub=8)...
+[buildMultiTier] Tier-2 PQ done
+[buildMultiTier] BAPQ: variance-sorted 128 dims for RoutingPQ
+[buildMultiTier] Training RoutingPQ (M=16 K=16 D_sub=8)...
+[buildMultiTier] SAQ: per-subspace PCA rotation done (M=16 D_sub=8)
+[buildMultiTier] RoutingPQ done
+[buildMultiTier] Encoding 600 vectors...
+[buildMultiTier] Encoding done
+[buildMultiTier] Done. has_routing_pq=1 has_sq8=1
+[buildSQ4U] N=600 live=600 stride=64 step=0.363163 sigma_ratio=1.240 isa=avx2
+[arcflare] d6b3_agg requested but not applicable (needs an active sq4u); using the default rerank path
+[arcflare] sq4u requested but not applicable (needs an active hnsw_seed); using the SQ4 path
+[arcflare] hnsw_seed requested but not applicable (needs L2 + beam_mode=sq4 + SQ4/SQ8 stores + RoutingPQ batch path); using legacy seeding
+[buildMultiTier] N=600 D=128 d_eff=128 m_pq=16 D_sub_t2=8 routing_pq_m=16 D_sub_rpq=8
+[buildMultiTier] SRHT rotation done
+[buildMultiTier] Training KMeans K=32 on 600 vectors...
+[buildMultiTier] KMeans done
+[buildMultiTier] Training tier-2 PQ (M=16 K=256 D_sub=8)...
+[buildMultiTier] Tier-2 PQ done
+[buildMultiTier] BAPQ: variance-sorted 128 dims for RoutingPQ
+[buildMultiTier] Training RoutingPQ (M=16 K=16 D_sub=8)...
+[buildMultiTier] SAQ: per-subspace PCA rotation done (M=16 D_sub=8)
+[buildMultiTier] RoutingPQ done
+[buildMultiTier] Encoding 600 vectors...
+[buildMultiTier] Encoding done
+[buildMultiTier] Done. has_routing_pq=1 has_sq8=1
+[buildSQ4U] N=600 live=600 stride=64 step=0.363163 sigma_ratio=1.240 isa=avx2
+[buildMultiTier] N=600 D=128 d_eff=128 m_pq=16 D_sub_t2=8 routing_pq_m=16 D_sub_rpq=8
+[buildMultiTier] SRHT rotation done
+[buildMultiTier] Training KMeans K=32 on 600 vectors...
+[buildMultiTier] KMeans done
+[buildMultiTier] Training tier-2 PQ (M=16 K=256 D_sub=8)...
+[buildMultiTier] Tier-2 PQ done
+[buildMultiTier] BAPQ: variance-sorted 128 dims for RoutingPQ
+[buildMultiTier] Training RoutingPQ (M=16 K=16 D_sub=8)...
+[buildMultiTier] SAQ: per-subspace PCA rotation done (M=16 D_sub=8)
+[buildMultiTier] RoutingPQ done
+[buildMultiTier] Encoding 600 vectors...
+[buildMultiTier] Encoding done
+[buildMultiTier] Done. has_routing_pq=1 has_sq8=1
+[buildSQ4U] N=600 live=600 stride=64 step=0.363163 sigma_ratio=1.240 isa=avx2
+[buildMultiTier] N=500 D=80 d_eff=128 m_pq=16 D_sub_t2=8 routing_pq_m=16 D_sub_rpq=8
+[buildMultiTier] SRHT rotation done
+[buildMultiTier] Training KMeans K=32 on 500 vectors...
+[buildMultiTier] KMeans done
+[buildMultiTier] Training tier-2 PQ (M=16 K=256 D_sub=8)...
+[buildMultiTier] Tier-2 PQ done
+[buildMultiTier] BAPQ: variance-sorted 128 dims for RoutingPQ
+[buildMultiTier] Training RoutingPQ (M=16 K=16 D_sub=8)...
+[buildMultiTier] SAQ: per-subspace PCA rotation done (M=16 D_sub=8)
+[buildMultiTier] RoutingPQ done
+[buildMultiTier] Encoding 500 vectors...
+[buildMultiTier] Encoding done
+[buildMultiTier] Done. has_routing_pq=1 has_sq8=1
+[buildSQ4U] N=500 live=500 stride=64 step=0.291157 sigma_ratio=1.382 isa=avx2
+T12 D=80: 8x vs scalar bit-different lanes 3/8, max rel diff 1.13e-07
+T12 D=128: 8x vs scalar bit-different lanes 1/8, max rel diff 6.39e-08
+T12 D=960: 8x vs scalar bit-different lanes 1/8, max rel diff 6.51e-08
+test_d6b3_agg: OK

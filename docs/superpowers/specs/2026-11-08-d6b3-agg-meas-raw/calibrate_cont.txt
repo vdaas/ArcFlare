@@ -1,0 +1,8 @@
+ef 24 n= 10 median qps 22676.0
+ef 40 n= 10 median qps 15679.5
+ef 48 n= 10 median qps 13779.5
+ef 128 n= 10 median qps 6422.5
+true effect 1.00: pass rate 0.0000  pooled median 2.5/50/97.5% 0.987/1.000/1.014
+true effect 1.03: pass rate 0.4911  pooled median 2.5/50/97.5% 1.016/1.030/1.044
+true effect 1.05: pass rate 0.9968  pooled median 2.5/50/97.5% 1.036/1.050/1.064
+true effect 1.08: pass rate 1.0000  pooled median 2.5/50/97.5% 1.065/1.080/1.095

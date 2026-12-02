@@ -60,15 +60,17 @@ public:
     // Dispatches to D=32/64/128 SIMD path (AVX-512 or AVX2) when available, else generic.
     void apply(const float* __restrict__ x, float* __restrict__ y) const {
 #if defined(__AVX512F__)
-        if (D_ == 32)  { apply_avx2_d32(x, y);   return; }
-        if (D_ == 64)  { apply_avx2_d64(x, y);   return; }
-        if (D_ == 128) { apply_avx512_d128(x, y); return; }
-        if (D_ == 256) { apply_avx512_d256(x, y); return; }
-        if (D_ == 512) { apply_avx512_d512(x, y); return; }
+        if (D_ == 32)   { apply_avx2_d32(x, y);    return; }
+        if (D_ == 64)   { apply_avx2_d64(x, y);    return; }
+        if (D_ == 128)  { apply_avx512_d128(x, y); return; }
+        if (D_ == 256)  { apply_avx512_d256(x, y); return; }
+        if (D_ == 512)  { apply_avx512_d512(x, y); return; }
+        if (D_ == 1024) { apply_avx512_d1024(x, y); return; }
 #elif defined(__AVX2__)
-        if (D_ == 32)  { apply_avx2_d32(x, y);  return; }
-        if (D_ == 64)  { apply_avx2_d64(x, y);  return; }
-        if (D_ == 128) { apply_avx2_d128(x, y); return; }
+        if (D_ == 32)   { apply_avx2_d32(x, y);   return; }
+        if (D_ == 64)   { apply_avx2_d64(x, y);   return; }
+        if (D_ == 128)  { apply_avx2_d128(x, y);  return; }
+        if (D_ == 1024) { apply_avx2_d1024(x, y); return; }
 #endif
         static thread_local std::vector<float> tmp;
         // WHT requires power-of-2 size; zero-pad to next power-of-2 if needed.
@@ -341,79 +343,50 @@ private:
         _mm512_storeu_ps(y+224,  d14); _mm512_storeu_ps(y+240, d15);
     }
 
-    // D=512 SRHT via AVX-512F. 512 floats fill all 32 ZMM registers (zmm0..zmm31).
-    // 9 WHT stages: stages 1-5 inter-register add/sub butterflies,
-    // stages 6-9 in-register using permutes/blends (same as D=256 stages 5-8).
-    //
-    // Uses a 32-element __m512 array; with AVX-512's 32 physical ZMM registers and
-    // -O3, the compiler keeps all 32 in hardware registers with no stack spills.
-    void apply_avx512_d512(const float* __restrict__ x, float* __restrict__ y) const {
-        const float* __restrict__ diag = diag_.data();
-
-        // Load all 512 floats into 32 ZMM registers with D_rand applied
-        __m512 r[32];
-        for (int i = 0; i < 32; ++i)
-            r[i] = _mm512_mul_ps(_mm512_loadu_ps(diag + i*16), _mm512_loadu_ps(x + i*16));
-
-        // Stage 1 (stride=256): r[0..15] ↔ r[16..31]
+    // In-register 512-element WHT (9 stages) + scale, shared by D=512 and D=1024.
+    static void wht512_avx512(__m512 r[32], __m512 sc) {
+        // Stage (stride=256): r[0..15] ↔ r[16..31]
         for (int i = 0; i < 16; ++i) {
             __m512 s = _mm512_add_ps(r[i], r[i+16]);
             __m512 d = _mm512_sub_ps(r[i], r[i+16]);
             r[i] = s; r[i+16] = d;
         }
-
-        // Stage 2 (stride=128): within each 16-register half
         for (int base = 0; base < 32; base += 16)
             for (int i = 0; i < 8; ++i) {
                 __m512 s = _mm512_add_ps(r[base+i], r[base+i+8]);
                 __m512 d = _mm512_sub_ps(r[base+i], r[base+i+8]);
                 r[base+i] = s; r[base+i+8] = d;
             }
-
-        // Stage 3 (stride=64): within each 8-register group
         for (int base = 0; base < 32; base += 8)
             for (int i = 0; i < 4; ++i) {
                 __m512 s = _mm512_add_ps(r[base+i], r[base+i+4]);
                 __m512 d = _mm512_sub_ps(r[base+i], r[base+i+4]);
                 r[base+i] = s; r[base+i+4] = d;
             }
-
-        // Stage 4 (stride=32): within each 4-register group
         for (int base = 0; base < 32; base += 4)
             for (int i = 0; i < 2; ++i) {
                 __m512 s = _mm512_add_ps(r[base+i], r[base+i+2]);
                 __m512 d = _mm512_sub_ps(r[base+i], r[base+i+2]);
                 r[base+i] = s; r[base+i+2] = d;
             }
-
-        // Stage 5 (stride=16): butterfly between adjacent register pairs
         for (int i = 0; i < 32; i += 2) {
             __m512 s = _mm512_add_ps(r[i], r[i+1]);
             __m512 d = _mm512_sub_ps(r[i], r[i+1]);
             r[i] = s; r[i+1] = d;
         }
-
-        // Stage 6 (stride=8): in-register via shuffle_f32x4(0x4E), blend 0xFF00
         for (int i = 0; i < 32; ++i) {
             __m512 p = _mm512_shuffle_f32x4(r[i], r[i], 0x4E);
             r[i] = _mm512_mask_blend_ps(0xFF00, _mm512_add_ps(r[i], p), _mm512_sub_ps(p, r[i]));
         }
-
-        // Stage 7 (stride=4): in-register via shuffle_f32x4(0xB1), blend 0xF0F0
         for (int i = 0; i < 32; ++i) {
             __m512 p = _mm512_shuffle_f32x4(r[i], r[i], 0xB1);
             r[i] = _mm512_mask_blend_ps(0xF0F0, _mm512_add_ps(r[i], p), _mm512_sub_ps(p, r[i]));
         }
-
-        // Stage 8 (stride=2): in-register via permute_ps(0x44/0xEE), blend 0xCCCC
         for (int i = 0; i < 32; ++i) {
             __m512 ga = _mm512_permute_ps(r[i], 0x44);
             __m512 gb = _mm512_permute_ps(r[i], 0xEE);
             r[i] = _mm512_mask_blend_ps(0xCCCC, _mm512_add_ps(ga, gb), _mm512_sub_ps(ga, gb));
         }
-
-        // Stage 9 (stride=1) + 1/√D scale (fused): permute_ps(0xA0/0xF5), blend 0xAAAA
-        const __m512 sc = _mm512_set1_ps(inv_sqrt_D_);
         for (int i = 0; i < 32; ++i) {
             __m512 ga = _mm512_permute_ps(r[i], 0xA0);
             __m512 gb = _mm512_permute_ps(r[i], 0xF5);
@@ -421,9 +394,38 @@ private:
                 _mm512_mul_ps(_mm512_add_ps(ga, gb), sc),
                 _mm512_mul_ps(_mm512_sub_ps(ga, gb), sc));
         }
+    }
 
+    // D=512 SRHT via AVX-512F. 512 floats fill all 32 ZMM registers (zmm0..zmm31).
+    void apply_avx512_d512(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+        __m512 r[32];
+        for (int i = 0; i < 32; ++i)
+            r[i] = _mm512_mul_ps(_mm512_loadu_ps(diag + i*16), _mm512_loadu_ps(x + i*16));
+        wht512_avx512(r, _mm512_set1_ps(inv_sqrt_D_));
         for (int i = 0; i < 32; ++i)
             _mm512_storeu_ps(y + i*16, r[i]);
+    }
+
+    // D=1024 SRHT via AVX-512F: stride=512 fused diag pass, then two register-resident 512-blocks.
+    void apply_avx512_d1024(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+        for (int i = 0; i < 512; i += 16) {
+            __m512 a = _mm512_mul_ps(_mm512_loadu_ps(diag + i),       _mm512_loadu_ps(x + i));
+            __m512 b = _mm512_mul_ps(_mm512_loadu_ps(diag + i + 512), _mm512_loadu_ps(x + i + 512));
+            _mm512_storeu_ps(y + i,       _mm512_add_ps(a, b));
+            _mm512_storeu_ps(y + i + 512, _mm512_sub_ps(a, b));
+        }
+        const __m512 sc = _mm512_set1_ps(inv_sqrt_D_);
+        for (int half = 0; half < 1024; half += 512) {
+            float* p = y + half;
+            __m512 r[32];
+            for (int i = 0; i < 32; ++i)
+                r[i] = _mm512_loadu_ps(p + i * 16);
+            wht512_avx512(r, sc);
+            for (int i = 0; i < 32; ++i)
+                _mm512_storeu_ps(p + i * 16, r[i]);
+        }
     }
 #endif // __AVX512F__
 
@@ -668,6 +670,42 @@ private:
         _mm256_storeu_ps(y + 40, c5);
         _mm256_storeu_ps(y + 48, c6);
         _mm256_storeu_ps(y + 56, c7);
+    }
+
+    // D=1024 SRHT via AVX2: fused diag + stages 1..7 on y, then in-register stages 8..10.
+    void apply_avx2_d1024(const float* __restrict__ x, float* __restrict__ y) const {
+        const float* __restrict__ diag = diag_.data();
+        for (int i = 0; i < 512; i += 8) {
+            __m256 a = _mm256_mul_ps(_mm256_loadu_ps(diag + i),       _mm256_loadu_ps(x + i));
+            __m256 b = _mm256_mul_ps(_mm256_loadu_ps(diag + i + 512), _mm256_loadu_ps(x + i + 512));
+            _mm256_storeu_ps(y + i,       _mm256_add_ps(a, b));
+            _mm256_storeu_ps(y + i + 512, _mm256_sub_ps(a, b));
+        }
+        for (int len = 256; len >= 8; len >>= 1) {
+            for (int blk = 0; blk < 1024; blk += len << 1) {
+                for (int i = 0; i < len; i += 8) {
+                    __m256 a = _mm256_loadu_ps(y + blk + i);
+                    __m256 b = _mm256_loadu_ps(y + blk + i + len);
+                    _mm256_storeu_ps(y + blk + i,       _mm256_add_ps(a, b));
+                    _mm256_storeu_ps(y + blk + i + len, _mm256_sub_ps(a, b));
+                }
+            }
+        }
+        const __m256 sc = _mm256_set1_ps(inv_sqrt_D_);
+        for (int i = 0; i < 1024; i += 8) {
+            __m256 v = _mm256_loadu_ps(y + i);
+            __m256 p = _mm256_permute2f128_ps(v, v, 1);
+            v = _mm256_blend_ps(_mm256_add_ps(v, p), _mm256_sub_ps(p, v), 0xF0);
+            __m256 ga2 = _mm256_permute_ps(v, 0x44);
+            __m256 gb2 = _mm256_permute_ps(v, 0xEE);
+            v = _mm256_blend_ps(_mm256_add_ps(ga2, gb2), _mm256_sub_ps(ga2, gb2), 0xCC);
+            __m256 ga1 = _mm256_permute_ps(v, 0xA0);
+            __m256 gb1 = _mm256_permute_ps(v, 0xF5);
+            v = _mm256_blend_ps(
+                _mm256_mul_ps(_mm256_add_ps(ga1, gb1), sc),
+                _mm256_mul_ps(_mm256_sub_ps(ga1, gb1), sc), 0xAA);
+            _mm256_storeu_ps(y + i, v);
+        }
     }
 #endif // __AVX2__
 };

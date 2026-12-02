@@ -1,0 +1,4 @@
+# mutation (c): beam block 'if (sq4u_active) {' -> 'if (false && sq4u_active) {' (scratch copy of the tree, own build dir); test_sq4u stdout (paths shortened)
+FAIL tests/test_sq4u.cpp:174 on.beam > 0 && on.beam < on.evals && on.beam > on.evals / 2: sq4u BEAM block not taken (beam evals 0 of 970 total)
+test_sq4u: 1 failure(s)
+# control (unmutated tree, same test): test_sq4u: OK

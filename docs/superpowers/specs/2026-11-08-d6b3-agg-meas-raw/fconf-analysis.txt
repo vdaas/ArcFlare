@@ -1,0 +1,7 @@
+file fconf.jsonl num=AGG_R0_pf1 den=T1 problem runs: []
+band 0.90  n= 5 ef(num)=[6] ef(den)=[6]  median 1.0191 CI95 [1.0073, 1.0201] min 1.0073 max 1.0201  recall num [0.9125] den [0.9125]  core-mismatch 0  num arms ['AGG_R0_pf1']
+band 0.95  n= 5 ef(num)=[12] ef(den)=[12]  median 1.0125 CI95 [1.0099, 1.0152] min 1.0099 max 1.0152  recall num [0.9558] den [0.9558]  core-mismatch 0  num arms ['AGG_R0_pf1']
+band 0.97  n= 5 ef(num)=[16] ef(den)=[16]  median 1.0230 CI95 [1.0183, 1.0271] min 1.0183 max 1.0271  recall num [0.9783] den [0.9783]  core-mismatch 0  num arms ['AGG_R0_pf1']
+band 0.99  n= 5 ef(num)=[24] ef(den)=[24]  median 1.0348 CI95 [1.0318, 1.0368] min 1.0318 max 1.0368  recall num [0.9912] den [0.9912]  core-mismatch 0  num arms ['AGG_R0_pf1']
+pooled median 1.0198 over 20 pairs
+RULE floor: all band medians >= 0.97 (0.90:1.0191 0.95:1.0125 0.97:1.0230 0.99:1.0348) -> PASS

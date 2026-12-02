@@ -1,0 +1,1 @@
+test_sq4u_kernel: OK (isa=scalar)

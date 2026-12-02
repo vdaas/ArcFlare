@@ -19,12 +19,16 @@
 #include <string>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
 #endif
 #include <utility>
 #include "arcflare/AsymDistTable.hpp"    // ArcFlare::AsymDistQueryState
-#include "arcflare/RoutingPQ.hpp"   // ArcFlare::RoutingPQLUT
+#include "arcflare/BeamSearcher.hpp"     // ArcFlare::SearchResult
+#include "arcflare/RoutingPQ.hpp"        // ArcFlare::RoutingPQLUT
 
 namespace ArcFlare {
 
@@ -34,16 +38,25 @@ namespace ArcFlare {
 // cur_ tracks the leftmost unchecked node for O(1) pop of the next candidate.
 struct BeamPool {
     struct Node { uint32_t id; float dist; };
-    std::vector<Node> data_;
+    std::vector<Node>  data_;
+    std::vector<float> dists_;    // parallel distance array for branchless SIMD find_bsearch
     int size_     = 0;   // current number of candidates
     int cur_      = 0;   // index of next candidate to pop
     int ef_       = 0;   // beam width (max candidates retained)
-    int capacity_ = 0;   // allocated capacity (== ef_)
+    int capacity_ = 0;   // allocated capacity (== ef_ + pool_extra)
 
     // MSB mask: strips the checked bit to recover the true node ID.
     static constexpr uint32_t kMask = 0x7fffffffu;
     static inline uint32_t rawid(uint32_t id)   { return id & kMask; }
     static inline bool      checked(uint32_t id){ return (id >> 31) & 1u; }
+
+    static inline bool simd_bsearch_enabled() {
+        static const bool on = []() -> bool {
+            const char* s = std::getenv("AF_BEAM_SIMD");
+            return !s || std::atoi(s) != 0;
+        }();
+        return on;
+    }
 
     // Reset for a new query with beam width ef.
     // pool_extra: extra capacity beyond ef — candidates beyond ef are scored but not expanded,
@@ -53,13 +66,56 @@ struct BeamPool {
         capacity_ = ef + pool_extra;
         size_ = cur_ = 0;
         if ((int)data_.size() < capacity_ + 1) data_.resize(capacity_ + 1);
+        if ((int)dists_.size() < capacity_ + 17) dists_.resize(capacity_ + 17, std::numeric_limits<float>::infinity());
     }
 
-    // Binary search for the insertion position (first index where data_[i].dist <= dist).
+    void extend(int new_ef, int pool_extra = 0) {
+        ef_ = new_ef;
+        capacity_ = new_ef + pool_extra;
+        if ((int)data_.size() < capacity_ + 1) data_.resize(capacity_ + 1);
+        if ((int)dists_.size() < capacity_ + 17) dists_.resize(capacity_ + 17, std::numeric_limits<float>::infinity());
+    }
+
+    // Position of first element > dist (= count of elements <= dist).
     inline int find_bsearch(float dist) const {
+        if (!simd_bsearch_enabled()) {
+            int lo = 0, hi = size_;
+            while (lo < hi) { int mid = (lo + hi) >> 1;
+                if (data_[mid].dist > dist) hi = mid; else lo = mid + 1; }
+            return lo;
+        }
+#if defined(__AVX512F__)
+        if (size_ <= 64) {
+            const __m512 vd = _mm512_set1_ps(dist);
+            int cnt = 0;
+            for (int i = 0; i < size_; i += 16) {
+                const __mmask16 km = (i + 16 <= size_) ? static_cast<__mmask16>(0xFFFFu)
+                                                       : static_cast<__mmask16>((1u << (size_ - i)) - 1u);
+                const __mmask16 m = _mm512_mask_cmp_ps_mask(km, _mm512_loadu_ps(&dists_[i]), vd, _CMP_LE_OQ);
+                cnt += __builtin_popcount(static_cast<unsigned>(m));
+            }
+            return cnt;
+        }
+#elif defined(__AVX2__)
+        if (size_ <= 64) {
+            const __m256 vd = _mm256_set1_ps(dist);
+            int cnt = 0;
+            for (int i = 0; i < size_; i += 8) {
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(
+                    _mm256_cmp_ps(_mm256_loadu_ps(&dists_[i]), vd, _CMP_LE_OQ)));
+                if (i + 8 > size_) m &= (1u << (size_ - i)) - 1u;
+                cnt += __builtin_popcount(m);
+            }
+            return cnt;
+        }
+#endif
         int lo = 0, hi = size_;
-        while (lo < hi) { int mid = (lo + hi) >> 1;
-            if (data_[mid].dist > dist) hi = mid; else lo = mid + 1; }
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            const bool gt = dists_[mid] > dist;
+            hi = gt ? mid : hi;
+            lo = gt ? lo : mid + 1;
+        }
         return lo;
     }
 
@@ -75,16 +131,26 @@ struct BeamPool {
               _mm512_storeu_si512((__m512i*)(&data_[i - 7]),
                                   _mm512_loadu_si512((__m512i*)(&data_[i - 8])));
           for (; i > lo; --i) data_[i] = data_[i - 1]; }
+        { int i = lo + n;
+          for (; i - lo >= 16; i -= 16)
+              _mm512_storeu_ps(&dists_[i - 15], _mm512_loadu_ps(&dists_[i - 16]));
+          for (; i > lo; --i) dists_[i] = dists_[i - 1]; }
 #elif defined(__AVX2__)
         { int i = lo + n;
           for (; i - lo >= 4; i -= 4)
               _mm256_storeu_si256((__m256i*)(&data_[i - 3]),
                                   _mm256_loadu_si256((__m256i*)(&data_[i - 4])));
           for (; i > lo; --i) data_[i] = data_[i - 1]; }
+        { int i = lo + n;
+          for (; i - lo >= 8; i -= 8)
+              _mm256_storeu_ps(&dists_[i - 7], _mm256_loadu_ps(&dists_[i - 8]));
+          for (; i > lo; --i) dists_[i] = dists_[i - 1]; }
 #else
         std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+        std::memmove(&dists_[lo + 1], &dists_[lo], n * sizeof(float));
 #endif
-        data_[lo] = {u, dist};
+        data_[lo]  = {u, dist};
+        dists_[lo] = dist;
         if (size_ < capacity_) ++size_;
         if (lo < cur_) cur_ = lo;
         return true;
@@ -95,16 +161,28 @@ struct BeamPool {
     // Fast-rejects all 8 with a single worst-check before sorting.
     // data_ is allocated with capacity_+1 slots (see reset()), giving safe shift headroom.
     inline void insert8(const uint32_t* __restrict__ ids, const float* __restrict__ dists) {
-        // Fast reject: all 8 worse than current pool worst (SIMD comparison)
+        // Fast reject / single-survivor shortcut (SIMD comparison)
         if (size_ == capacity_) {
             const float worst = data_[size_ - 1].dist;
 #if defined(__AVX2__)
-            if (!_mm256_movemask_ps(_mm256_cmp_ps(
-                    _mm256_loadu_ps(dists), _mm256_set1_ps(worst), _CMP_LT_OQ))) return;
+            const int mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                    _mm256_loadu_ps(dists), _mm256_set1_ps(worst), _CMP_LT_OQ));
+            if (!mask) return;
+            if ((mask & (mask - 1)) == 0) {
+                const int idx = __builtin_ctz(mask);
+                insert(ids[idx], dists[idx]);
+                return;
+            }
 #else
-            int any = 0;
-            for (int i = 0; i < 8; ++i) any |= (dists[i] < worst);
-            if (!any) return;
+            int mask = 0;
+            for (int i = 0; i < 8; ++i)
+                if (dists[i] < worst) mask |= (1 << i);
+            if (!mask) return;
+            if ((mask & (mask - 1)) == 0) {
+                const int idx = __builtin_ctz(mask);
+                insert(ids[idx], dists[idx]);
+                return;
+            }
 #endif
         }
         // Build local array and sort with Batcher's odd-even merge network (19 comparators)
@@ -121,11 +199,21 @@ struct BeamPool {
         // Insert sorted candidates with lower-bound hint: each subsequent search
         // starts at the previous insertion point (dist[i+1] >= dist[i] → lo[i+1] >= lo[i]).
         int hint = 0;
+        const bool bs_simd = simd_bsearch_enabled();
         for (int i = 0; i < 8; ++i) {
             if (size_ == capacity_ && c[i].dist >= data_[size_ - 1].dist) break;
             int lo = hint, hi = size_;
-            while (lo < hi) { int mid = (lo + hi) >> 1;
-                if (data_[mid].dist > c[i].dist) hi = mid; else lo = mid + 1; }
+            if (bs_simd) {
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    const bool gt = dists_[mid] > c[i].dist;
+                    hi = gt ? mid : hi;
+                    lo = gt ? lo : mid + 1;
+                }
+            } else {
+                while (lo < hi) { int mid = (lo + hi) >> 1;
+                    if (data_[mid].dist > c[i].dist) hi = mid; else lo = mid + 1; }
+            }
             int n = size_ - lo;
 #if defined(__AVX512F__)
             { int k = lo + n;
@@ -133,16 +221,26 @@ struct BeamPool {
                   _mm512_storeu_si512((__m512i*)(&data_[k - 7]),
                                       _mm512_loadu_si512((__m512i*)(&data_[k - 8])));
               for (; k > lo; --k) data_[k] = data_[k - 1]; }
+            { int k = lo + n;
+              for (; k - lo >= 16; k -= 16)
+                  _mm512_storeu_ps(&dists_[k - 15], _mm512_loadu_ps(&dists_[k - 16]));
+              for (; k > lo; --k) dists_[k] = dists_[k - 1]; }
 #elif defined(__AVX2__)
             { int k = lo + n;
               for (; k - lo >= 4; k -= 4)
                   _mm256_storeu_si256((__m256i*)(&data_[k - 3]),
                                       _mm256_loadu_si256((__m256i*)(&data_[k - 4])));
               for (; k > lo; --k) data_[k] = data_[k - 1]; }
+            { int k = lo + n;
+              for (; k - lo >= 8; k -= 8)
+                  _mm256_storeu_ps(&dists_[k - 7], _mm256_loadu_ps(&dists_[k - 8]));
+              for (; k > lo; --k) dists_[k] = dists_[k - 1]; }
 #else
             std::memmove(&data_[lo + 1], &data_[lo], n * sizeof(Node));
+            std::memmove(&dists_[lo + 1], &dists_[lo], n * sizeof(float));
 #endif
-            data_[lo] = c[i];
+            data_[lo]  = c[i];
+            dists_[lo] = c[i].dist;
             if (size_ < capacity_) ++size_;
             if (lo < cur_) cur_ = lo;
             hint = lo;
@@ -193,6 +291,16 @@ enum class BeamMode : uint8_t {
     SQ8  = 2,  // SQ8 asymmetric beam   — 2× less bandwidth, L2 + Angular
     SQ4  = 3,  // SQ4 4-bit nibble beam — 4× less bandwidth, L2 + Angular
     SQ2  = 4,  // SQ2 2-bit beam        — 8× less bandwidth, routing_pq_m ≥ 32
+    // QCB (quantized-complete beam): traversal uses ONLY RoutingPQ 4-bit neighbor-block distances.
+    // No exact fp16 distance, implicit rerank, or fp16 gate inside the beam; the top
+    // result_expansion×k pool entries are fp16-reranked once after termination. Opt-in only
+    // (never chosen by Auto); needs a RoutingPQ index (without one a one-time stderr warning is printed and
+    // the default beam runs). Accuracy is tuned via routing_pq_m.
+    // Exceptions to "no exact distance in the beam": (1) online-inserted overflow backlinks are still pushed
+    // with exact fp16 (they have no RoutingPQ entry; zero cost on a static index); (2) rerank_sq8 > 0 is NOT
+    // gated off for rpq: it still SQ8-rescores and prefilters the pool to rerank_sq8 entries BEFORE the final
+    // fp16 rerank, so leave it 0 with rpq.
+    RPQ  = 5,
 };
 
 struct SearchParameters {
@@ -324,6 +432,24 @@ struct SearchParameters {
     int   sq2_pfah    = 0;   // SQ2 beam node-ahead                     (constexpr default 48)
     int   scan_pf_dist= 0;   // scan_tier partition block-ahead (po)    (constexpr default 12)
     int   beam_pl     = 0;   // fp16 beam cachelines/vec SW-prefetched  (0 = full vector, default)
+    // beam_mode=RPQ only (never read otherwise): final fp16 rerank pool = result_expansion × k.
+    // 0 = default (10). An explicit rerank_n > 0 takes precedence.
+    int   result_expansion = 0;
+    // B1 (CONTEXT.md D6): seed the beam from the HNSW upper layers instead of centroid probe + cluster scan.
+    // Greedy descent from the hnswlib entry point (SQ4 ADC distances), then a level-0 beam from that one
+    // node. Active only for an L2 SQ4 batch beam (beam_mode=SQ4) on an index carrying mt_hnsw_upper.bin;
+    // otherwise the legacy seeding runs and one warning is printed. n_probe/seeds/cap_* are ignored when on.
+    bool  hnsw_seed        = false;
+    // D6/B2 stage 1: hop-end SQ4 record prefetch (next frontier + 2nd-best candidate neighbours, adjacency
+    // re-prefetch on a mispredicted frontier). Prefetch only; acts only when hnsw_seed is active. Default off.
+    bool  pf2hop           = false;
+    // D6/B2 stage 2 (opt-in): rank the beam and the upper-layer descent with the meta-less global-scale SQ4U store
+    // (1 cache line/eval on D_eff<=128) instead of per-vector-meta SQ4. Acts only when hnsw_seed is active, the
+    // index carries a SQ4U store (buildSQ4U / mt_sq4u.bin), finger_gate_factor < 0 and beam_rpq_filter_k == 0;
+    // otherwise the default path runs and one warning is printed. Default off.
+    bool  sq4u             = false;
+    // Per-dim zero-metadata SQ8 (uint8[d_main], 1 cache line/vec on D<=64) VNNI beam for angular FP16 indices.
+    bool  perdim_sq8       = false;
 };
 
 // Round-5C: memory-only tuned prefetch depths (NO index-format change; held in a
@@ -371,7 +497,119 @@ struct PrefetchTuneResult {
 };
 
 // Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
+// term_eps stop rule on the beam pool's own distances: stop when the frontier distance dx exceeds
+// (1+eps)*d_k, coeff = 1+eps. Under beam_mode=rpq the pool holds RoutingPQ estimates, which can be <= 0 in
+// IP-LUT mode (quantization noise on near-duplicates); there (1+eps)*d_k inverts and an unguarded rule would
+// stop at the first node. So for rpq the rule only applies while d_k > 0. Non-rpq: exactly `dx > coeff*d_k`.
+inline bool pool_eps_stop(float dx, float coeff, float d_k, bool rpq) {
+    return (!rpq || d_k > 0.0f) && dx > coeff * d_k;
+}
+#define AF_HAS_POOL_EPS_STOP 1   // feature probe for tests
+
+// Per-query counters of the most recent search() on a SearchContext (overwritten every call; 0 on paths that
+// do not reach the beam, e.g. scan_tier). Used by the QCB tests; cheap enough to stay always on.
+struct SearchStats {
+    uint64_t exact_trav   = 0;   // exact fp16 vectors scored from query start up to the end of the beam
+    uint64_t exact_rerank = 0;   // exact fp16 vectors scored by the final rerank / expansion stage
+    uint64_t visits       = 0;   // nodes expanded by the beam
+    uint64_t pool         = 0;   // candidates in `results` when the final rerank pool was selected
+    uint64_t hnsw_seed_evals = 0; // B1: SQ4 distances evaluated by the upper-layer descent (0 = path not taken)
+    uint64_t pf2hop_hops     = 0; // B2: hops that issued the pf2hop prefetch (0 = flag off / not active)
+    uint64_t sq4u_evals      = 0; // B2 stage 2: SQ4U distances evaluated (descent + beam + fallback; 0 = path not taken)
+    uint64_t sq4u_beam_evals = 0; // ... of which in the sq4u BEAM block (0 = the beam block did not run)
+    uint64_t sq4u_beam_tomb_evals = 0; // tombstoned ids the sq4u beam evaluated (must be 0; only counted when the graph has tombstones)
+    uint32_t hnsw_seed_id    = 0;     // B1: node the upper-layer descent ended on (the one level-0 entry); valid when hnsw_seed_evals > 0
+    float    hnsw_seed_dist  = 0.f;   // ... and its distance in the active quantizer (SQ4 or SQ4U): lets tests tell which one ranked it
+};
+
+// L1D-resident open-addressing hash table for per-query visited tracking.
+// Avoids scattered cache misses into large N-bit bitsets during beam traversal;
+// callers fall back to `ctx.vis` bitset on fill (`full()`).
+struct VisitedHashTable {
+    static constexpr uint32_t kEmpty = UINT32_MAX;
+    std::vector<uint32_t> table_;
+    uint32_t mask_     = 0;
+    int      shift_    = 0;
+    size_t   count_    = 0;
+    size_t   max_load_ = 0;
+
+    static inline bool enabled() {
+        static const bool on = []() -> bool {
+            const char* s = std::getenv("AF_VIS_HT");
+            return !s || std::atoi(s) != 0;
+        }();
+        return on;
+    }
+
+    inline void reset(size_t cap) {
+        if (cap < 64) cap = 64;
+        // Ensure power of two
+        if ((cap & (cap - 1)) != 0) {
+            size_t p = 64;
+            while (p < cap) p <<= 1;
+            cap = p;
+        }
+        table_.resize(cap);
+        std::memset(table_.data(), 0xFF, cap * sizeof(uint32_t));
+        mask_     = static_cast<uint32_t>(cap - 1);
+        shift_    = 32 - __builtin_ctz(static_cast<unsigned>(cap));
+        count_    = 0;
+        max_load_ = (cap * 3) / 4;
+    }
+
+    inline bool full() const { return count_ >= max_load_; }
+
+    inline bool can_fit(size_t extra) const {
+        return count_ < max_load_ && (count_ + extra) < table_.size();
+    }
+
+    inline void spill_to_bitset(size_t vis_words, std::vector<uint64_t>& vis,
+                                std::vector<uint32_t>& vis_list) const {
+        if (vis.size() != vis_words) {
+            vis.assign(vis_words, 0ULL);
+        } else {
+            for (uint32_t id : vis_list) vis[id >> 6] = 0ULL;
+        }
+        vis_list.clear();
+        if (vis_list.capacity() < 16384) vis_list.reserve(16384);
+        for (uint32_t id : table_) {
+            if (id != kEmpty) {
+                vis[id >> 6] |= 1ULL << (id & 63);
+                vis_list.push_back(id);
+            }
+        }
+    }
+
+    // Returns true if already visited; otherwise inserts `id` and returns false.
+    // Caller must check `!full()` (or trigger spill) before calling on unbounded loops;
+    // since cap >= max_load + max_load/3, a single burst after !full() still terminates.
+    inline bool check_and_mark(uint32_t id) {
+        uint32_t slot = (id * 2654435761u) >> shift_;
+        for (;;) {
+            const uint32_t v = table_[slot];
+            if (v == id) return true;
+            if (v == kEmpty) {
+                table_[slot] = id;
+                ++count_;
+                return false;
+            }
+            slot = (slot + 1u) & mask_;
+        }
+    }
+
+    inline bool contains(uint32_t id) const {
+        uint32_t slot = (id * 2654435761u) >> shift_;
+        for (;;) {
+            const uint32_t v = table_[slot];
+            if (v == id) return true;
+            if (v == kEmpty) return false;
+            slot = (slot + 1u) & mask_;
+        }
+    }
+};
+
 struct SearchContext {
+    SearchStats stats;
     // Query vector buffers
     std::vector<float>  q_normalized;        // L2-normalized query (Angular metric)
     std::vector<float>  q_padded;            // query zero-padded to rotation dimension
@@ -403,6 +641,13 @@ struct SearchContext {
 
     // SQ8 routing
     std::vector<int8_t> q_sq8;              // SQ8-quantized query for dot-product routing
+    std::vector<int8_t> q_sq4u;             // SQ4U half-step query: [2*sq4u_stride_ permuted][sq4u_dim natural]
+    std::vector<float>  q_sq4u_proj;        // projected float query when SQ4U uses PCA+SRHT projection
+    std::vector<float>  q_vperm;            // variance-permuted query for progressive early-exit FP16 rerank
+    std::vector<SearchResult> final_results; // reusable output scratch for zero-alloc searchBatchFlat
+    // Test hook (nullptr in production): when set, every distance the sq4u BEAM computes is appended as (id, dist).
+    std::vector<std::pair<uint32_t, float>>* sq4u_trace = nullptr;
+    std::vector<uint8_t>                     q_u8;
 
     // BQ beam routing
     std::vector<uint64_t> q_global_sign;    // packed SRHT full-vector sign bits (D/64 words)
@@ -420,12 +665,16 @@ struct SearchContext {
     // Seeding buffers
     std::vector<NbrCand>    nbr_buf;         // neighbor candidates from coarse seeding
     std::vector<SeedScore>  scored;          // scored candidates before beam start
+    std::vector<uint64_t>   scan_acc;        // packed (uint32_t score << 32) | uint32_t id for ScanTier
+    int32_t                 scan_eps_q32{0x7FFFFFFF};
+    std::vector<int32_t>    scan_cid_bias;   // [K] per-cluster quantized centroid bias for residual RPQ
     std::vector<uint32_t>   probe_clusters;  // cluster IDs to probe
     std::vector<float>      probe_dists;     // centroid distances parallel to probe_clusters
     std::vector<SeedScore>  clus_buf;        // cluster-level scores for seeding
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
     std::vector<uint32_t>   vis_list;        // dirty node IDs — lazy-clear instead of full memset per query
+    VisitedHashTable        vis_ht;          // L1D-resident open-addressing visited table (optional fast path)
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch
 };
 

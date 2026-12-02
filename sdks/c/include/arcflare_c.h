@@ -69,6 +69,12 @@ typedef struct {
     // existing callers using arcflare_params_default() + field-name assignment, or Go/Rust
     // bindings that build this struct via keyed/explicit-field construction, are unaffected.
     int   scan_reorder;
+
+    // QCB (appended for the same ABI reason as scan_reorder). beam_mode: 0=auto (default),
+    // 1=fp16, 2=sq8, 3=sq4, 4=sq2, 5=rpq (RoutingPQ-only beam, then fp16 rerank of the top
+    // result_expansion*k). result_expansion is read only when beam_mode==5; 0 = default (10).
+    int   beam_mode;
+    int   result_expansion;
 } ArcFlare_SearchParams;
 
 ArcFlare_SearchParams arcflare_params_default(void);
@@ -140,6 +146,29 @@ int    arcflare_reorder_locality(ArcFlare_Index* idx, const char* mode);
 int    arcflare_compact_tombstones(ArcFlare_Index* idx);
 size_t arcflare_size(const ArcFlare_Index* idx);
 int    arcflare_dim(const ArcFlare_Index* idx);
+
+/*
+ * SetIndex: Jaccard ANN over sets of uint32 ids (independent of ArcFlare_Index).
+ * build() takes CSR input: offsets[n+1] (uint64), items[offsets[n]]; rows may be unsorted /
+ * hold duplicates. search() writes min(k, size) results (ascending 1-Jaccard) and returns
+ * that count, or -1 on error (arcflare_last_error()). search() is safe to call concurrently with
+ * other search() calls; build() and load() must not overlap search() or each other. load() replaces
+ * the construction params (R, nn_k, sig_bits, alpha, seed, n_landmark) with those stored in the file.
+ * sig_bits: 0 = exact beam (default), else a multiple of 64 (1-bit MinHash routing).
+ */
+typedef struct ArcFlare_SetIndex ArcFlare_SetIndex;
+
+ArcFlare_SetIndex* arcflare_set_new(int R, int nn_k, float alpha, int sig_bits,
+                                    int n_landmark, uint64_t seed);
+void               arcflare_set_free(ArcFlare_SetIndex* idx);
+int                arcflare_set_build(ArcFlare_SetIndex* idx, const uint64_t* offsets,
+                                      const uint32_t* items, uint32_t n, int n_threads);
+int                arcflare_set_search(const ArcFlare_SetIndex* idx, const uint32_t* q, uint32_t qlen,
+                                       int k, int ef, int rerank, int n_entry,
+                                       uint32_t* ids_out, float* dist_out);
+int                arcflare_set_save(const ArcFlare_SetIndex* idx, const char* dir);
+int                arcflare_set_load(ArcFlare_SetIndex* idx, const char* dir);
+size_t             arcflare_set_size(const ArcFlare_SetIndex* idx);
 
 const char* arcflare_last_error(void);
 

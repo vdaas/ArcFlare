@@ -616,7 +616,8 @@ private:
                                  SearchContext& ctx,
                                  bool use_fp16_beam,
                                  bool q_u8_ok, int32_t q_u8_nsq, int32_t q_u8_sum128,
-                                 uint32_t* flat_ids, float* flat_dists) const;
+                                 uint32_t* flat_ids, float* flat_dists,
+                                 int q_u8_dpad_eff = -1) const;
     template <int G, int STRIDE, bool COLOC, bool IP_MODE>
     void runBatchSq4uInterleaved(const float* queries, int nq, int dim,
                                  const SearchParameters& params, int nt,
@@ -626,6 +627,10 @@ private:
     void runBatchPdsq8Interleaved(const float* queries, int nq, int dim,
                                   const SearchParameters& params, int nt,
                                   uint32_t* out_ids, float* out_dists) const;
+    bool runPdsq8DirectOne(const float* query, int dim,
+                           const SearchParameters& params,
+                           SearchContext& ctx,
+                           uint32_t* flat_ids, float* flat_dists) const;
     void runBatchPdsq8Direct(const float* queries, int nq, int dim,
                              const SearchParameters& params, int nt,
                              uint32_t* out_ids, float* out_dists) const;
@@ -648,6 +653,7 @@ private:
     mutable int                                              raw_u8_dpad_ = 0;
     mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>>    raw_s8_;
     mutable std::vector<int32_t>                             raw_u8_nsq_;
+    mutable std::vector<uint32_t>                            raw_u8_perm_;
     // Per-dim zero-metadata SQ8 (uint8[d_main]) store for angular FP16 datasets (e.g. lastfm-64-dot).
     void ensureRawPerDimU8() const;
     mutable std::unique_ptr<std::once_flag>                  raw_pdsq8_once_{std::make_unique<std::once_flag>()};
@@ -671,6 +677,13 @@ private:
         raw_u8_dpad_ = 0;
         raw_s8_.clear();
         raw_u8_nsq_.clear();
+        raw_u8_perm_.clear();
+        sq4u_proj_i8_once_ = std::make_unique<std::once_flag>();
+        sq4u_proj_i8_.clear();
+        sq4u_proj_row_scale_.clear();
+        sq4u_proj_row_sum_.clear();
+        sq4u_proj_cpad_ = 0;
+        sq4u_proj_uses_u8_perm_ = false;
         resetRawPerDimU8();
     }
 
@@ -934,11 +947,13 @@ private:
     mutable std::vector<float>                               sq4u_proj_row_scale_;
     mutable std::vector<int32_t>                             sq4u_proj_row_sum_;
     mutable int                                              sq4u_proj_cpad_ = 0;
+    mutable bool                                             sq4u_proj_uses_u8_perm_ = false;
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> sq4u_rec_;
     const uint8_t* sq4uAt(uint32_t id) const { return sq4u_rec_.data() + (size_t)id * sq4u_stride_; }
     int sq4uDim() const { return (has_sq4u_proj_ && sq4u_dim_ > 0) ? sq4u_dim_ : dEff(); }
     void ensureSq4uProjI8() const;
-    void sq4uProjectQuery(const float* q_in, float* out, const uint8_t* q_u8_exact = nullptr) const;
+    void sq4uProjectQuery(const float* q_in, float* out, const uint8_t* q_u8_exact = nullptr,
+                          int q_u8_dpad_eff = -1) const;
     void sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch) const;
     void clearSQ4U() {
         has_sq4u_ = false; sq4u_stride_ = 0; sq4u_dim_ = 0; has_sq4u_proj_ = false; sq4u_step_ = 0.f;
@@ -946,6 +961,7 @@ private:
         sq4u_proj_i8_once_ = std::make_unique<std::once_flag>();
         sq4u_proj_i8_.clear(); sq4u_proj_row_scale_.clear(); sq4u_proj_row_sum_.clear();
         sq4u_proj_cpad_ = 0;
+        sq4u_proj_uses_u8_perm_ = false;
         sq4u_nbr_once_ = std::make_unique<std::once_flag>();
         sq4u_nbr_blocks_.clear();
         upper_sq4u_once_ = std::make_unique<std::once_flag>();

@@ -33,9 +33,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "scann": {"dist": "squared_l2", "angular": False, "n_leaves": 300, "avq": 0.2, "dpb": 4,
                   "sweeps": [(4, 40), (6, 60), (10, 100), (15, 160), (25, 250), (40, 400)]},
         "af": {"mode": "sq4u", "M": 48, "hnsw_m": 24, "K": 256, "alpha": 1.4, "metric": "l2", "reorder": "gorder",
-               "graft_reorder": "bfs", "pca_dim": 256, "implicit_rerank": 0, "rerank_n": 48,
-               "sweeps_quick": [(12, 40, -1.0), (13, 44, -1.0), (16, 48, -1.0), (20, 48, -1.0), (29, 64, -1.0), (32, 64, -1.0)],
-               "sweeps_full": [(10, 32, -1.0), (12, 40, -1.0), (13, 44, -1.0), (16, 48, -1.0), (20, 48, -1.0), (26, 64, -1.0), (29, 64, -1.0), (32, 64, -1.0), (40, 64, -1.0)]},
+               "graft_reorder": "bfs", "pca_dim": 256, "implicit_rerank": 0, "rerank_n": 24,
+               "sweeps_quick": [(12, 24, -1.0), (13, 28, -1.0), (16, 24, -1.0), (20, 28, -1.0), (29, 32, -1.0), (32, 36, -1.0)],
+               "sweeps_full": [(10, 24, -1.0), (12, 24, -1.0), (13, 28, -1.0), (16, 24, -1.0), (20, 28, -1.0), (26, 32, -1.0), (29, 32, -1.0), (32, 36, -1.0), (40, 48, -1.0)]},
     },
     "mnist-784-euclidean": {
         "hdf5": "mnist-784-euclidean.hdf5",
@@ -60,7 +60,7 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps_quick": [(60, 200), (200, 700), (400, 1400), (700, 2500)],
                   "sweeps": [(30, 120), (60, 200), (120, 400), (200, 700), (350, 1200), (700, 2500)]},
         "af": {"mode": "fp16_hs", "M": 32, "hnsw_m": 16, "K": 256, "alpha": 1.4, "metric": "angular", "reorder": "gorder",
-               "graft_reorder": "bfs", "perdim_sq8": 1, "rerank_n": 16,
+               "graft_reorder": "bfs", "perdim_sq8": 1, "rerank_n": 12,
                "sweeps_quick": [18, 19, 30, 31, 33, 102, 104, 106], "sweeps_full": [18, 19, 24, 30, 31, 33, 48, 80, 102, 104, 106, 110, 140]},
     },
     "nytimes-256-angular": {

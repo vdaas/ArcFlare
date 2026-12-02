@@ -1916,17 +1916,50 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
             const int w = std::min(W, nq - base);
             const int B = std::max(1, (w + nt - 1) / nt);
             const int n_stripes = (w + B - 1) / B;
+            const int w8 = use_route_4q ? (w & ~7) : 0;
             const int w4 = use_route_4q ? (w & ~3) : 0;
             const int start = (tid * w) / nt;
             const int end   = ((tid + 1) * w) / nt;
 
-            // Stage A: parallel per-query prepare (4Q-batched centroid route when eligible) + scan initial R0 partitions.
+            // Stage A: parallel per-query prepare (8Q/4Q-batched centroid route when eligible) + scan initial R0 partitions.
             if (tid == 0 && scan_timing_on) tpA = tp_now();
-            if (w4 > 0) {
-                const int n_quads = w4 / 4;
+            if (w8 > 0) {
+                const int n_octs = w8 / 8;
+                #pragma omp for schedule(dynamic, 1)
+                for (int q8 = 0; q8 < n_octs; ++q8) {
+                    const int qi = q8 * 8;
+                    const float* qrot_ptrs[8];
+                    uint32_t* out_ptrs[8];
+                    for (int j = 0; j < 8; ++j) {
+                        SearchContext& c = ctxs[static_cast<size_t>(qi + j)];
+                        const auto qp = query_at(base + qi + j);
+                        scanTierPrepareNormRot(qp.first, qp.second, c);
+                        c.probe_dists.clear();
+                        c.probe_clusters.resize(static_cast<size_t>(n_probe_eff));
+                        qrot_ptrs[j] = c.q_rot.data();
+                        out_ptrs[j]  = c.probe_clusters.data();
+                    }
+                    kmeans_->nearest_n_sq8_8q(qrot_ptrs, n_probe_eff, out_ptrs, is_inner_product_);
+                    for (int j = 0; j < 8; ++j) {
+                        SearchContext& c = ctxs[static_cast<size_t>(qi + j)];
+                        scanTierPreparePostRoute(params, c);
+                        const auto& pc = c.probe_clusters;
+                        size_t r = 0;
+                        const size_t r0_lim = std::min<size_t>(pc.size(), static_cast<size_t>(scan_r0_cfg));
+                        while (r < r0_lim || (r < pc.size() && r < 40 && c.scan_eps_q32 == 0x7FFFFFFF)) {
+                            scanTierScanPartitionImpl(pc[r], params, c, batch_pf_mode);
+                            ++r;
+                        }
+                        band_r_of[static_cast<size_t>(qi + j)] = static_cast<uint32_t>(r);
+                        eps_stage[static_cast<size_t>(qi + j)] = c.scan_eps_q32;
+                    }
+                }
+            }
+            if (w4 > w8) {
+                const int n_quads = (w4 - w8) / 4;
                 #pragma omp for schedule(dynamic, 1)
                 for (int q4 = 0; q4 < n_quads; ++q4) {
-                    const int qi = q4 * 4;
+                    const int qi = w8 + q4 * 4;
                     const float* qrot_ptrs[4];
                     uint32_t* out_ptrs[4];
                     for (int j = 0; j < 4; ++j) {

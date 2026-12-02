@@ -1965,7 +1965,7 @@ inline void gpq4_scan_block32_2q_avx2(
 }
 
 // 1-pass 4-query shared-block (1x32 vectors vs 4 queries): loads each 32B block plane ONCE
-// and evaluates against lut0..lut3 in pure branchless lockstep (no mid-loop early-exit branches).
+// and evaluates against lut0..lut3 with monotonic 8-plane early exit and 1/2-survivor pruning.
 template <int QChunk>
 inline void gpq4_scan_block32_4q_avx2(
         const uint8_t* __restrict b0,
@@ -1977,10 +1977,16 @@ inline void gpq4_scan_block32_4q_avx2(
         __m256i& a0_lo, __m256i& a0_hi, __m256i& a1_lo, __m256i& a1_hi,
         __m256i& a2_lo, __m256i& a2_hi, __m256i& a3_lo, __m256i& a3_hi) {
     const int planes = (lut0.M + 1) / 2;
-    const uint8_t* lp0 = lut0.planes.data();
-    const uint8_t* lp1 = lut1.planes.data();
-    const uint8_t* lp2 = lut2.planes.data();
-    const uint8_t* lp3 = lut3.planes.data();
+    const uint8_t* lps[4] = {
+        lut0.planes.data(), lut1.planes.data(), lut2.planes.data(), lut3.planes.data()
+    };
+    const int16_t eps[4] = {eps0, eps1, eps2, eps3};
+    const int min_ee = gpq4_scan_ee_min_planes();
+    const bool chk0 = (eps0 < 32767) && (planes >= min_ee);
+    const bool chk1 = (eps1 < 32767) && (planes >= min_ee);
+    const bool chk2 = (eps2 < 32767) && (planes >= min_ee);
+    const bool chk3 = (eps3 < 32767) && (planes >= min_ee);
+    const bool any_chk = chk0 || chk1 || chk2 || chk3;
     const __m256i mask0F = _mm256_set1_epi8(0x0f);
     __m256i t[8];
     for (int i = 0; i < 8; ++i) t[i] = _mm256_setzero_si256();
@@ -1989,24 +1995,72 @@ inline void gpq4_scan_block32_4q_avx2(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(u)),
             _mm256_cvtepu8_epi16(_mm256_extracti128_si256(u, 1))));
     };
+    auto check_ee = [&](int p_next) __attribute__((always_inline)) -> bool {
+        if (!any_chk || (p_next & 7) != 0 || p_next + 1 >= planes) return false;
+        const uint32_t s[4] = {
+            chk0 ? gpq4_cmp_mask32(t[0], t[1], _mm256_set1_epi16(eps0), valid_mask32) : valid_mask32,
+            chk1 ? gpq4_cmp_mask32(t[2], t[3], _mm256_set1_epi16(eps1), valid_mask32) : valid_mask32,
+            chk2 ? gpq4_cmp_mask32(t[4], t[5], _mm256_set1_epi16(eps2), valid_mask32) : valid_mask32,
+            chk3 ? gpq4_cmp_mask32(t[6], t[7], _mm256_set1_epi16(eps3), valid_mask32) : valid_mask32
+        };
+        const unsigned alive = (s[0] ? 1u : 0u) | (s[1] ? 2u : 0u) | (s[2] ? 4u : 0u) | (s[3] ? 8u : 0u);
+        const int n_alive = __builtin_popcount(alive);
+        if (n_alive == 0) {
+            surv0 = 0u; surv1 = 0u; surv2 = 0u; surv3 = 0u;
+            a0_lo = t[0]; a0_hi = t[1]; a1_lo = t[2]; a1_hi = t[3];
+            a2_lo = t[4]; a2_hi = t[5]; a3_lo = t[6]; a3_hi = t[7];
+            return true;
+        }
+        if (n_alive <= 2) {
+            uint32_t* const sp[4] = {&surv0, &surv1, &surv2, &surv3};
+            __m256i*  const ap_lo[4] = {&a0_lo, &a1_lo, &a2_lo, &a3_lo};
+            __m256i*  const ap_hi[4] = {&a0_hi, &a1_hi, &a2_hi, &a3_hi};
+            for (int q = 0; q < 4; ++q) {
+                if (!(alive & (1u << q))) {
+                    *sp[q] = 0u;
+                    *ap_lo[q] = t[2 * q];
+                    *ap_hi[q] = t[2 * q + 1];
+                }
+            }
+            if (n_alive == 1) {
+                const int q0 = __builtin_ctz(alive);
+                *ap_lo[q0] = t[2 * q0];
+                *ap_hi[q0] = t[2 * q0 + 1];
+                *sp[q0] = gpq4_finish_block32_q_avx2<QChunk>(
+                    b0, lps[q0], p_next, planes, _mm256_set1_epi16(eps[q0]), valid_mask32, *ap_lo[q0], *ap_hi[q0]);
+                return true;
+            }
+            unsigned m = alive;
+            const int q0 = __builtin_ctz(m); m &= m - 1;
+            const int q1 = __builtin_ctz(m);
+            *ap_lo[q0] = t[2 * q0]; *ap_hi[q0] = t[2 * q0 + 1];
+            *ap_lo[q1] = t[2 * q1]; *ap_hi[q1] = t[2 * q1 + 1];
+            gpq4_finish_block32_2q_avx2<QChunk>(
+                b0, lps[q0], lps[q1], p_next, planes, eps[q0], eps[q1], valid_mask32,
+                *sp[q0], *sp[q1], *ap_lo[q0], *ap_hi[q0], *ap_lo[q1], *ap_hi[q1]);
+            return true;
+        }
+        return false;
+    };
     if constexpr (QChunk == 1) {
         for (int p = 0; p < planes; ++p) {
             const size_t off = static_cast<size_t>(p) * 32;
             const __m256i pk   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
             const __m256i i_lo = _mm256_and_si256(pk, mask0F);
             const __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F);
-            __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp0 + off));
+            __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[0] + off));
             fold32(t[0], _mm256_shuffle_epi8(lu, i_lo));
             fold32(t[1], _mm256_shuffle_epi8(lu, i_hi));
-            lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp1 + off));
+            lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[1] + off));
             fold32(t[2], _mm256_shuffle_epi8(lu, i_lo));
             fold32(t[3], _mm256_shuffle_epi8(lu, i_hi));
-            lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp2 + off));
+            lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[2] + off));
             fold32(t[4], _mm256_shuffle_epi8(lu, i_lo));
             fold32(t[5], _mm256_shuffle_epi8(lu, i_hi));
-            lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp3 + off));
+            lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[3] + off));
             fold32(t[6], _mm256_shuffle_epi8(lu, i_lo));
             fold32(t[7], _mm256_shuffle_epi8(lu, i_hi));
+            if (check_ee(p + 1)) return;
         }
     } else {
         for (int p = 0; p < planes; ) {
@@ -2021,16 +2075,16 @@ inline void gpq4_scan_block32_4q_avx2(
                 const __m256i pk   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
                 const __m256i i_lo = _mm256_and_si256(pk, mask0F);
                 const __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F);
-                __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp0 + off));
+                __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[0] + off));
                 u0_lo = _mm256_adds_epu8(u0_lo, _mm256_shuffle_epi8(lu, i_lo));
                 u0_hi = _mm256_adds_epu8(u0_hi, _mm256_shuffle_epi8(lu, i_hi));
-                lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp1 + off));
+                lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[1] + off));
                 u1_lo = _mm256_adds_epu8(u1_lo, _mm256_shuffle_epi8(lu, i_lo));
                 u1_hi = _mm256_adds_epu8(u1_hi, _mm256_shuffle_epi8(lu, i_hi));
-                lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp2 + off));
+                lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[2] + off));
                 u2_lo = _mm256_adds_epu8(u2_lo, _mm256_shuffle_epi8(lu, i_lo));
                 u2_hi = _mm256_adds_epu8(u2_hi, _mm256_shuffle_epi8(lu, i_hi));
-                lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp3 + off));
+                lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[3] + off));
                 u3_lo = _mm256_adds_epu8(u3_lo, _mm256_shuffle_epi8(lu, i_lo));
                 u3_hi = _mm256_adds_epu8(u3_hi, _mm256_shuffle_epi8(lu, i_hi));
             }
@@ -2038,6 +2092,7 @@ inline void gpq4_scan_block32_4q_avx2(
             fold32(t[2], u1_lo); fold32(t[3], u1_hi);
             fold32(t[4], u2_lo); fold32(t[5], u2_hi);
             fold32(t[6], u3_lo); fold32(t[7], u3_hi);
+            if (check_ee(p)) return;
         }
     }
     a0_lo = t[0]; a0_hi = t[1]; a1_lo = t[2]; a1_hi = t[3];
@@ -2431,34 +2486,35 @@ inline void gpq4_scan_block32_2q_avx512(
         eps0, eps1, valid_mask32, surv0, surv1, a0_lo, a0_hi, a1_lo, a1_hi);
 }
 
-// 1-pass 4-query shared-block (1x32 vectors vs 4 queries): loads each 32B block plane
-// pair ONCE and evaluates against lut0..lut3 using ZMM registers in branchless lockstep.
+// 1-pass 4-query shared-block continuation from p_start..planes with monotonic early exit & 0/1/2-query pruning.
 template <int QChunk>
-inline void gpq4_scan_block32_4q_avx512(
+inline void gpq4_finish_block32_4q_avx512(
         const uint8_t* __restrict b0,
-        const RoutingPQLUT& lut0, const RoutingPQLUT& lut1,
-        const RoutingPQLUT& lut2, const RoutingPQLUT& lut3,
+        const uint8_t* __restrict lp0, const uint8_t* __restrict lp1,
+        const uint8_t* __restrict lp2, const uint8_t* __restrict lp3,
+        int p, int planes,
         int16_t eps0, int16_t eps1, int16_t eps2, int16_t eps3,
         uint32_t valid_mask32,
         uint32_t& surv0, uint32_t& surv1, uint32_t& surv2, uint32_t& surv3,
-        __m256i& a0_lo, __m256i& a0_hi, __m256i& a1_lo, __m256i& a1_hi,
-        __m256i& a2_lo, __m256i& a2_hi, __m256i& a3_lo, __m256i& a3_hi) {
-    const int planes = (lut0.M + 1) / 2;
-    const uint8_t* lp0 = lut0.planes.data();
-    const uint8_t* lp1 = lut1.planes.data();
-    const uint8_t* lp2 = lut2.planes.data();
-    const uint8_t* lp3 = lut3.planes.data();
+        __m256i& t0_lo, __m256i& t0_hi, __m256i& t1_lo, __m256i& t1_hi,
+        __m256i& t2_lo, __m256i& t2_hi, __m256i& t3_lo, __m256i& t3_hi) {
+    const uint8_t* lps[4] = {lp0, lp1, lp2, lp3};
+    const int16_t eps[4] = {eps0, eps1, eps2, eps3};
+    const int min_ee = gpq4_scan_ee_min_planes();
+    const bool chk0 = (eps0 < 32767) && (planes >= min_ee);
+    const bool chk1 = (eps1 < 32767) && (planes >= min_ee);
+    const bool chk2 = (eps2 < 32767) && (planes >= min_ee);
+    const bool chk3 = (eps3 < 32767) && (planes >= min_ee);
+    const bool any_chk = chk0 || chk1 || chk2 || chk3;
     const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
-    __m256i t[8];
-    for (int i = 0; i < 8; ++i) t[i] = _mm256_setzero_si256();
     auto fold512 = [](__m256i& dst, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(dst, u); };
     auto fold256 = [](__m256i& dst, __m256i v) __attribute__((always_inline)) {
         dst = _mm256_adds_epu16(dst, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
             _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
     };
-    for (int p = 0; p < planes; ) {
+    for (; p < planes; ) {
         const int pe = std::min(planes, p + 2 * QChunk);
         __m512i u0_lo = _mm512_setzero_si512(), u0_hi = _mm512_setzero_si512();
         __m512i u1_lo = _mm512_setzero_si512(), u1_hi = _mm512_setzero_si512();
@@ -2482,40 +2538,149 @@ inline void gpq4_scan_block32_4q_avx512(
             u3_lo = _mm512_adds_epu8(u3_lo, _mm512_shuffle_epi8(lu, i_lo));
             u3_hi = _mm512_adds_epu8(u3_hi, _mm512_shuffle_epi8(lu, i_hi));
         }
-        fold512(t[0], u0_lo); fold512(t[1], u0_hi);
-        fold512(t[2], u1_lo); fold512(t[3], u1_hi);
-        fold512(t[4], u2_lo); fold512(t[5], u2_hi);
-        fold512(t[6], u3_lo); fold512(t[7], u3_hi);
+        fold512(t0_lo, u0_lo); fold512(t0_hi, u0_hi);
+        fold512(t1_lo, u1_lo); fold512(t1_hi, u1_hi);
+        fold512(t2_lo, u2_lo); fold512(t2_hi, u2_hi);
+        fold512(t3_lo, u3_lo); fold512(t3_hi, u3_hi);
         if (p < pe) {
             const size_t off = static_cast<size_t>(p) * 32;
             const __m256i pk   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
             const __m256i i_lo = _mm256_and_si256(pk, mask0F2);
             const __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2);
             __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp0 + off));
-            fold256(t[0], _mm256_shuffle_epi8(lu, i_lo));
-            fold256(t[1], _mm256_shuffle_epi8(lu, i_hi));
+            fold256(t0_lo, _mm256_shuffle_epi8(lu, i_lo));
+            fold256(t0_hi, _mm256_shuffle_epi8(lu, i_hi));
             lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp1 + off));
-            fold256(t[2], _mm256_shuffle_epi8(lu, i_lo));
-            fold256(t[3], _mm256_shuffle_epi8(lu, i_hi));
+            fold256(t1_lo, _mm256_shuffle_epi8(lu, i_lo));
+            fold256(t1_hi, _mm256_shuffle_epi8(lu, i_hi));
             lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp2 + off));
-            fold256(t[4], _mm256_shuffle_epi8(lu, i_lo));
-            fold256(t[5], _mm256_shuffle_epi8(lu, i_hi));
+            fold256(t2_lo, _mm256_shuffle_epi8(lu, i_lo));
+            fold256(t2_hi, _mm256_shuffle_epi8(lu, i_hi));
             lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp3 + off));
-            fold256(t[6], _mm256_shuffle_epi8(lu, i_lo));
-            fold256(t[7], _mm256_shuffle_epi8(lu, i_hi));
+            fold256(t3_lo, _mm256_shuffle_epi8(lu, i_lo));
+            fold256(t3_hi, _mm256_shuffle_epi8(lu, i_hi));
             ++p;
         }
+        if (any_chk && (p & 7) == 0 && p + 1 < planes) {
+            const uint32_t s[4] = {
+                chk0 ? gpq4_cmp_mask32(t0_lo, t0_hi, _mm256_set1_epi16(eps0), valid_mask32) : valid_mask32,
+                chk1 ? gpq4_cmp_mask32(t1_lo, t1_hi, _mm256_set1_epi16(eps1), valid_mask32) : valid_mask32,
+                chk2 ? gpq4_cmp_mask32(t2_lo, t2_hi, _mm256_set1_epi16(eps2), valid_mask32) : valid_mask32,
+                chk3 ? gpq4_cmp_mask32(t3_lo, t3_hi, _mm256_set1_epi16(eps3), valid_mask32) : valid_mask32
+            };
+            const unsigned alive = (s[0] ? 1u : 0u) | (s[1] ? 2u : 0u) | (s[2] ? 4u : 0u) | (s[3] ? 8u : 0u);
+            const int n_alive = __builtin_popcount(alive);
+            if (n_alive == 0) {
+                surv0 = 0u; surv1 = 0u; surv2 = 0u; surv3 = 0u;
+                return;
+            }
+            if (n_alive <= 2) {
+                uint32_t* const sp[4]    = {&surv0, &surv1, &surv2, &surv3};
+                __m256i*  const ap_lo[4] = {&t0_lo, &t1_lo, &t2_lo, &t3_lo};
+                __m256i*  const ap_hi[4] = {&t0_hi, &t1_hi, &t2_hi, &t3_hi};
+                for (int q = 0; q < 4; ++q) {
+                    if (!(alive & (1u << q))) *sp[q] = 0u;
+                }
+                if (n_alive == 1) {
+                    const int q0 = __builtin_ctz(alive);
+                    *sp[q0] = gpq4_finish_block32_q_avx512<QChunk>(
+                        b0, lps[q0], p, planes, _mm256_set1_epi16(eps[q0]), valid_mask32, *ap_lo[q0], *ap_hi[q0]);
+                    return;
+                }
+                unsigned m = alive;
+                const int q0 = __builtin_ctz(m); m &= m - 1;
+                const int q1 = __builtin_ctz(m);
+                gpq4_finish_block32_2q_avx512<QChunk>(
+                    b0, lps[q0], lps[q1], p, planes, eps[q0], eps[q1], valid_mask32,
+                    *sp[q0], *sp[q1], *ap_lo[q0], *ap_hi[q0], *ap_lo[q1], *ap_hi[q1]);
+                return;
+            }
+        }
     }
-    a0_lo = t[0]; a0_hi = t[1]; a1_lo = t[2]; a1_hi = t[3];
-    a2_lo = t[4]; a2_hi = t[5]; a3_lo = t[6]; a3_hi = t[7];
-    surv0 = gpq4_cmp_mask32(t[0], t[1], _mm256_set1_epi16(eps0), valid_mask32);
-    surv1 = gpq4_cmp_mask32(t[2], t[3], _mm256_set1_epi16(eps1), valid_mask32);
-    surv2 = gpq4_cmp_mask32(t[4], t[5], _mm256_set1_epi16(eps2), valid_mask32);
-    surv3 = gpq4_cmp_mask32(t[6], t[7], _mm256_set1_epi16(eps3), valid_mask32);
+    surv0 = gpq4_cmp_mask32(t0_lo, t0_hi, _mm256_set1_epi16(eps0), valid_mask32);
+    surv1 = gpq4_cmp_mask32(t1_lo, t1_hi, _mm256_set1_epi16(eps1), valid_mask32);
+    surv2 = gpq4_cmp_mask32(t2_lo, t2_hi, _mm256_set1_epi16(eps2), valid_mask32);
+    surv3 = gpq4_cmp_mask32(t3_lo, t3_hi, _mm256_set1_epi16(eps3), valid_mask32);
+}
+
+// 1-pass 4-query shared-block (1x32 vectors vs 4 queries): loads each 32B block plane
+// pair ONCE and evaluates against lut0..lut3 with early termination & query pruning.
+template <int QChunk>
+inline void gpq4_scan_block32_4q_avx512(
+        const uint8_t* __restrict b0,
+        const RoutingPQLUT& lut0, const RoutingPQLUT& lut1,
+        const RoutingPQLUT& lut2, const RoutingPQLUT& lut3,
+        int16_t eps0, int16_t eps1, int16_t eps2, int16_t eps3,
+        uint32_t valid_mask32,
+        uint32_t& surv0, uint32_t& surv1, uint32_t& surv2, uint32_t& surv3,
+        __m256i& a0_lo, __m256i& a0_hi, __m256i& a1_lo, __m256i& a1_hi,
+        __m256i& a2_lo, __m256i& a2_hi, __m256i& a3_lo, __m256i& a3_hi) {
+    a0_lo = _mm256_setzero_si256(); a0_hi = _mm256_setzero_si256();
+    a1_lo = _mm256_setzero_si256(); a1_hi = _mm256_setzero_si256();
+    a2_lo = _mm256_setzero_si256(); a2_hi = _mm256_setzero_si256();
+    a3_lo = _mm256_setzero_si256(); a3_hi = _mm256_setzero_si256();
+    gpq4_finish_block32_4q_avx512<QChunk>(
+        b0, lut0.planes.data(), lut1.planes.data(), lut2.planes.data(), lut3.planes.data(),
+        0, (lut0.M + 1) / 2, eps0, eps1, eps2, eps3, valid_mask32,
+        surv0, surv1, surv2, surv3, a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi);
+}
+
+// Cold early-exit continuation when <=4 of 8 queries survive at a mid-block plane check.
+template <int QChunk>
+__attribute__((noinline)) inline void gpq4_finish_alive_lt5_avx512(
+        const uint8_t* __restrict b0,
+        const uint8_t* const lps[8],
+        int p, int planes,
+        const int16_t eps[8],
+        uint32_t valid_mask32,
+        unsigned alive,
+        const uint16_t acc_lo_mem[8][16], const uint16_t acc_hi_mem[8][16],
+        uint32_t surv[8],
+        __m256i a_lo[8], __m256i a_hi[8]) {
+    int aq[4], ak = 0;
+    for (int q = 0; q < 8; ++q) {
+        if (alive & (1u << q)) {
+            aq[ak++] = q;
+            a_lo[q] = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_lo_mem[q]));
+            a_hi[q] = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_hi_mem[q]));
+        } else {
+            surv[q] = 0u;
+        }
+    }
+    if (ak == 1) {
+        const int q0 = aq[0];
+        surv[q0] = gpq4_finish_block32_q_avx512<QChunk>(
+            b0, lps[q0], p, planes, _mm256_set1_epi16(eps[q0]), valid_mask32, a_lo[q0], a_hi[q0]);
+        return;
+    }
+    if (ak == 2) {
+        const int q0 = aq[0], q1 = aq[1];
+        gpq4_finish_block32_2q_avx512<QChunk>(
+            b0, lps[q0], lps[q1], p, planes, eps[q0], eps[q1], valid_mask32,
+            surv[q0], surv[q1], a_lo[q0], a_hi[q0], a_lo[q1], a_hi[q1]);
+        return;
+    }
+    if (ak == 3) {
+        const int q0 = aq[0], q1 = aq[1], q2 = aq[2];
+        gpq4_finish_block32_2q_avx512<QChunk>(
+            b0, lps[q0], lps[q1], p, planes, eps[q0], eps[q1], valid_mask32,
+            surv[q0], surv[q1], a_lo[q0], a_hi[q0], a_lo[q1], a_hi[q1]);
+        surv[q2] = gpq4_finish_block32_q_avx512<QChunk>(
+            b0, lps[q2], p, planes, _mm256_set1_epi16(eps[q2]), valid_mask32, a_lo[q2], a_hi[q2]);
+        return;
+    }
+    const int q0 = aq[0], q1 = aq[1], q2 = aq[2], q3 = aq[3];
+    gpq4_finish_block32_4q_avx512<QChunk>(
+        b0, lps[q0], lps[q1], lps[q2], lps[q3], p, planes,
+        eps[q0], eps[q1], eps[q2], eps[q3], valid_mask32,
+        surv[q0], surv[q1], surv[q2], surv[q3],
+        a_lo[q0], a_hi[q0], a_lo[q1], a_hi[q1],
+        a_lo[q2], a_hi[q2], a_lo[q3], a_hi[q3]);
 }
 
 // 1-pass 8-query shared-block (1x32 vectors vs 8 queries): loads each 32B block plane
-// pair ONCE and evaluates against 8 LUTs using 16 ZMM accumulators.
+// pair ONCE and evaluates against 8 LUTs using 16 ZMM accumulators, with monotonic
+// 8-plane early exit and active-query narrowing to 4Q/2Q/1Q when <= 4 queries survive.
 template <int QChunk>
 inline void gpq4_scan_block32_8q_avx512(
         const uint8_t* __restrict b0,
@@ -2531,10 +2696,9 @@ inline void gpq4_scan_block32_8q_avx512(
         luts[4]->planes.data(), luts[5]->planes.data(),
         luts[6]->planes.data(), luts[7]->planes.data()
     };
+    const int min_ee = gpq4_scan_ee_min_planes();
     const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
-    // Keep 16-bit totals in L1D stack buffers outside the p+=2 loop so the inner loop holds
-    // only 21 ZMMs (u_lo/hi[8] + pk/i_lo/i_hi/mask0F5/lu), avoiding 37-reg ZMM spills.
     alignas(32) uint16_t acc_lo_mem[8][16] = {};
     alignas(32) uint16_t acc_hi_mem[8][16] = {};
     auto fold512_mem = [](uint16_t* dst_ptr, __m512i u) __attribute__((always_inline)) {
@@ -2582,6 +2746,30 @@ inline void gpq4_scan_block32_8q_avx512(
                 fold256_mem(acc_hi_mem[q], _mm256_shuffle_epi8(lu, i_hi));
             }
             ++p;
+        }
+        if (planes >= min_ee && (p & 7) == 0 && p + 1 < planes) {
+            unsigned alive = 0u;
+            for (int q = 0; q < 8; ++q) {
+                if (eps[q] >= 32767) {
+                    alive |= (1u << q);
+                } else {
+                    const __m256i lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_lo_mem[q]));
+                    const __m256i hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_hi_mem[q]));
+                    if (gpq4_cmp_mask32(lo, hi, _mm256_set1_epi16(eps[q]), valid_mask32) != 0u)
+                        alive |= (1u << q);
+                }
+            }
+            const int n_alive = __builtin_popcount(alive);
+            if (n_alive == 0) {
+                for (int q = 0; q < 8; ++q) surv[q] = 0u;
+                return;
+            }
+            if (n_alive <= 4) {
+                gpq4_finish_alive_lt5_avx512<QChunk>(
+                    b0, lps, p, planes, eps, valid_mask32, alive,
+                    acc_lo_mem, acc_hi_mem, surv, a_lo, a_hi);
+                return;
+            }
         }
     }
     for (int q = 0; q < 8; ++q) {

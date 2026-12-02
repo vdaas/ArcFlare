@@ -656,17 +656,22 @@ private:
     mutable std::vector<uint32_t>                            raw_u8_perm_;
     // Per-dim zero-metadata SQ8 (uint8[d_main]) store for angular FP16 datasets (e.g. lastfm-64-dot).
     void ensureRawPerDimU8() const;
+    void ensurePdsq8NbrBlocks() const;
     mutable std::unique_ptr<std::once_flag>                  raw_pdsq8_once_{std::make_unique<std::once_flag>()};
     mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  raw_pdsq8_codes_;
     mutable std::vector<float>                               raw_pdsq8_lo_;
     mutable std::vector<float>                               raw_pdsq8_step_;
     mutable int                                              raw_pdsq8_dmain_ = 0;
+    mutable std::unique_ptr<std::once_flag>                  pdsq8_nbr_once_{std::make_unique<std::once_flag>()};
+    mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  pdsq8_nbr_blocks_;
     inline void resetRawPerDimU8() const {
         raw_pdsq8_once_ = std::make_unique<std::once_flag>();
         raw_pdsq8_codes_.clear();
         raw_pdsq8_lo_.clear();
         raw_pdsq8_step_.clear();
         raw_pdsq8_dmain_ = 0;
+        pdsq8_nbr_once_ = std::make_unique<std::once_flag>();
+        pdsq8_nbr_blocks_.clear();
         upper_pdsq8_once_ = std::make_unique<std::once_flag>();
         upper_pdsq8_codes_.clear();
     }

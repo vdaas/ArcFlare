@@ -626,6 +626,9 @@ private:
     void runBatchPdsq8Interleaved(const float* queries, int nq, int dim,
                                   const SearchParameters& params, int nt,
                                   uint32_t* out_ids, float* out_dists) const;
+    void runBatchPdsq8Direct(const float* queries, int nq, int dim,
+                             const SearchParameters& params, int nt,
+                             uint32_t* out_ids, float* out_dists) const;
 
     // Exact variance-sorted runtime view of raw_flat_ for progressive early-exit FP16 rerank.
     void ensureRawVarSorted() const;
@@ -700,7 +703,7 @@ private:
         upper_pdsq8_codes_.clear();
         resetRawVarSorted();
         resetRawU8();
-        rpq_raw_centroids_fp16_.clear();
+        clearRpqRawCentroidCaches();
     }
 
     // Concurrency model:
@@ -802,6 +805,17 @@ private:
     // when rpq_residual_ is enabled; persisted in mt_rpq_res.bin.
     std::vector<float>   rpq_raw_centroids_;
     mutable std::vector<uint16_t> rpq_raw_centroids_fp16_;
+    mutable std::vector<int8_t, AlignedAlloc<int8_t, 64>> rpq_raw_c_s8_;
+    mutable std::vector<float>    rpq_raw_c_scale_;
+    mutable std::vector<int32_t>  rpq_raw_c_sum128_;
+    mutable int                   rpq_raw_c_dpad_ = 0;
+    inline void clearRpqRawCentroidCaches() const {
+        rpq_raw_centroids_fp16_.clear();
+        rpq_raw_c_s8_.clear();
+        rpq_raw_c_scale_.clear();
+        rpq_raw_c_sum128_.clear();
+        rpq_raw_c_dpad_ = 0;
+    }
     // [routing_pq_m_][16][D_sub] row-major codebook (SRHT-rotated space).
     std::vector<float>   routing_pq_codebook_;
     // [routing_pq_m_][D_sub][16] transposed for fast per-query LUT build.
@@ -936,7 +950,7 @@ private:
         sq4u_nbr_blocks_.clear();
         upper_sq4u_once_ = std::make_unique<std::once_flag>();
         upper_sq4u_codes_.clear();
-        rpq_raw_centroids_fp16_.clear();
+        clearRpqRawCentroidCaches();
     }
     // Part 7C-1: co-located SQ4U neighbor blocks [edge_total * sq4u_stride_] for L1/L2 sequential beam scan.
     void ensureSq4uNbrBlocks() const;

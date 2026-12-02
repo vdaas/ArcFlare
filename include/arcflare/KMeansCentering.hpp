@@ -718,6 +718,73 @@ public:
         };
 #endif
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        for (; k + 4 <= cnt; k += 4) {
+            if (k + 16 < cnt) {
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 12) * Ds, 0, 1);
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 13) * Ds, 0, 1);
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 14) * Ds, 0, 1);
+                __builtin_prefetch(cbase + static_cast<size_t>(k + 15) * Ds, 0, 1);
+            }
+            const int8_t* p0 = cbase + static_cast<size_t>(k)     * Ds;
+            const int8_t* p1 = cbase + static_cast<size_t>(k + 1) * Ds;
+            const int8_t* p2 = cbase + static_cast<size_t>(k + 2) * Ds;
+            const int8_t* p3 = cbase + static_cast<size_t>(k + 3) * Ds;
+            __m512i z00 = _mm512_setzero_si512(), z01 = _mm512_setzero_si512(),
+                    z02 = _mm512_setzero_si512(), z03 = _mm512_setzero_si512();
+            __m512i z10 = _mm512_setzero_si512(), z11 = _mm512_setzero_si512(),
+                    z12 = _mm512_setzero_si512(), z13 = _mm512_setzero_si512();
+            __m512i z20 = _mm512_setzero_si512(), z21 = _mm512_setzero_si512(),
+                    z22 = _mm512_setzero_si512(), z23 = _mm512_setzero_si512();
+            __m512i z30 = _mm512_setzero_si512(), z31 = _mm512_setzero_si512(),
+                    z32 = _mm512_setzero_si512(), z33 = _mm512_setzero_si512();
+            int d = 0;
+            for (; d + 64 <= Ds; d += 64) {
+                const __m512i c0 = _mm512_loadu_si512(reinterpret_cast<const void*>(p0 + d));
+                const __m512i c1 = _mm512_loadu_si512(reinterpret_cast<const void*>(p1 + d));
+                const __m512i c2 = _mm512_loadu_si512(reinterpret_cast<const void*>(p2 + d));
+                const __m512i c3 = _mm512_loadu_si512(reinterpret_cast<const void*>(p3 + d));
+                const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[0] + d));
+                z00 = _mm512_dpbusd_epi32(z00, q0, c0); z10 = _mm512_dpbusd_epi32(z10, q0, c1);
+                z20 = _mm512_dpbusd_epi32(z20, q0, c2); z30 = _mm512_dpbusd_epi32(z30, q0, c3);
+                const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[1] + d));
+                z01 = _mm512_dpbusd_epi32(z01, q1, c0); z11 = _mm512_dpbusd_epi32(z11, q1, c1);
+                z21 = _mm512_dpbusd_epi32(z21, q1, c2); z31 = _mm512_dpbusd_epi32(z31, q1, c3);
+                const __m512i q2 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[2] + d));
+                z02 = _mm512_dpbusd_epi32(z02, q2, c0); z12 = _mm512_dpbusd_epi32(z12, q2, c1);
+                z22 = _mm512_dpbusd_epi32(z22, q2, c2); z32 = _mm512_dpbusd_epi32(z32, q2, c3);
+                const __m512i q3 = _mm512_loadu_si512(reinterpret_cast<const void*>(u_q[3] + d));
+                z03 = _mm512_dpbusd_epi32(z03, q3, c0); z13 = _mm512_dpbusd_epi32(z13, q3, c1);
+                z23 = _mm512_dpbusd_epi32(z23, q3, c2); z33 = _mm512_dpbusd_epi32(z33, q3, c3);
+            }
+            if (d + 32 <= Ds) {
+                constexpr __mmask64 km32 = 0x00000000FFFFFFFFULL;
+                const __m512i c0 = _mm512_maskz_loadu_epi8(km32, p0 + d);
+                const __m512i c1 = _mm512_maskz_loadu_epi8(km32, p1 + d);
+                const __m512i c2 = _mm512_maskz_loadu_epi8(km32, p2 + d);
+                const __m512i c3 = _mm512_maskz_loadu_epi8(km32, p3 + d);
+                const __m512i q0 = _mm512_maskz_loadu_epi8(km32, u_q[0] + d);
+                z00 = _mm512_dpbusd_epi32(z00, q0, c0); z10 = _mm512_dpbusd_epi32(z10, q0, c1);
+                z20 = _mm512_dpbusd_epi32(z20, q0, c2); z30 = _mm512_dpbusd_epi32(z30, q0, c3);
+                const __m512i q1 = _mm512_maskz_loadu_epi8(km32, u_q[1] + d);
+                z01 = _mm512_dpbusd_epi32(z01, q1, c0); z11 = _mm512_dpbusd_epi32(z11, q1, c1);
+                z21 = _mm512_dpbusd_epi32(z21, q1, c2); z31 = _mm512_dpbusd_epi32(z31, q1, c3);
+                const __m512i q2 = _mm512_maskz_loadu_epi8(km32, u_q[2] + d);
+                z02 = _mm512_dpbusd_epi32(z02, q2, c0); z12 = _mm512_dpbusd_epi32(z12, q2, c1);
+                z22 = _mm512_dpbusd_epi32(z22, q2, c2); z32 = _mm512_dpbusd_epi32(z32, q2, c3);
+                const __m512i q3 = _mm512_maskz_loadu_epi8(km32, u_q[3] + d);
+                z03 = _mm512_dpbusd_epi32(z03, q3, c0); z13 = _mm512_dpbusd_epi32(z13, q3, c1);
+                z23 = _mm512_dpbusd_epi32(z23, q3, c2); z33 = _mm512_dpbusd_epi32(z33, q3, c3);
+            }
+            alignas(16) int32_t d0[4], d1[4], d2[4], d3[4];
+            hsum4_i32_avx512(z00, z01, z02, z03, d0);
+            hsum4_i32_avx512(z10, z11, z12, z13, d1);
+            hsum4_i32_avx512(z20, z21, z22, z23, d2);
+            hsum4_i32_avx512(z30, z31, z32, z33, d3);
+            store_row(k,     _mm_load_si128(reinterpret_cast<const __m128i*>(d0)));
+            store_row(k + 1, _mm_load_si128(reinterpret_cast<const __m128i*>(d1)));
+            store_row(k + 2, _mm_load_si128(reinterpret_cast<const __m128i*>(d2)));
+            store_row(k + 3, _mm_load_si128(reinterpret_cast<const __m128i*>(d3)));
+        }
         const __m256i ones = _mm256_set1_epi16(1);
         auto fold512 = [](__m512i v) __attribute__((always_inline)) -> __m256i {
             return _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));

@@ -2231,6 +2231,120 @@ inline void gpq4_scan_2block32_q_avx512(
 }
 
 template <int QChunk>
+inline void gpq4_scan_4block32_q_avx512(
+        const uint8_t* __restrict b0, const uint8_t* __restrict b1,
+        const uint8_t* __restrict b2, const uint8_t* __restrict b3,
+        const RoutingPQLUT& lut, int16_t eps_q,
+        uint32_t vm0, uint32_t vm1, uint32_t vm2, uint32_t vm3,
+        uint32_t& surv0, uint32_t& surv1, uint32_t& surv2, uint32_t& surv3,
+        __m256i& a0_lo, __m256i& a0_hi,
+        __m256i& a1_lo, __m256i& a1_hi,
+        __m256i& a2_lo, __m256i& a2_hi,
+        __m256i& a3_lo, __m256i& a3_hi) {
+    const int planes = (lut.M + 1) / 2;
+    const uint8_t* lp = lut.planes.data();
+    const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
+    const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
+    const __m256i veps_q = _mm256_set1_epi16(eps_q);
+    const bool chk = (eps_q < 32767) && (planes >= gpq4_scan_ee_min_planes());
+    __m256i t0_lo = _mm256_setzero_si256(), t0_hi = _mm256_setzero_si256();
+    __m256i t1_lo = _mm256_setzero_si256(), t1_hi = _mm256_setzero_si256();
+    __m256i t2_lo = _mm256_setzero_si256(), t2_hi = _mm256_setzero_si256();
+    __m256i t3_lo = _mm256_setzero_si256(), t3_hi = _mm256_setzero_si256();
+    auto fold512 = [](__m256i& t, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(t, u); };
+    auto fold256 = [](__m256i& t, __m256i v) __attribute__((always_inline)) {
+        t = _mm256_adds_epu16(t, _mm256_adds_epu16(
+            _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
+            _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
+    };
+    for (int p = 0; p < planes; ) {
+        const int pe = std::min(planes, p + 2 * QChunk);
+        __m512i u0_lo = _mm512_setzero_si512(), u0_hi = _mm512_setzero_si512();
+        __m512i u1_lo = _mm512_setzero_si512(), u1_hi = _mm512_setzero_si512();
+        __m512i u2_lo = _mm512_setzero_si512(), u2_hi = _mm512_setzero_si512();
+        __m512i u3_lo = _mm512_setzero_si512(), u3_hi = _mm512_setzero_si512();
+        for (; p + 1 < pe; p += 2) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m512i lookup = _mm512_loadu_si512(reinterpret_cast<const void*>(lp + off));
+            {
+                const __m512i pk = _mm512_loadu_si512(reinterpret_cast<const void*>(b0 + off));
+                u0_lo = _mm512_adds_epu8(u0_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(pk, mask0F5)));
+                u0_hi = _mm512_adds_epu8(u0_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask0F5)));
+            }
+            {
+                const __m512i pk = _mm512_loadu_si512(reinterpret_cast<const void*>(b1 + off));
+                u1_lo = _mm512_adds_epu8(u1_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(pk, mask0F5)));
+                u1_hi = _mm512_adds_epu8(u1_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask0F5)));
+            }
+            {
+                const __m512i pk = _mm512_loadu_si512(reinterpret_cast<const void*>(b2 + off));
+                u2_lo = _mm512_adds_epu8(u2_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(pk, mask0F5)));
+                u2_hi = _mm512_adds_epu8(u2_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask0F5)));
+            }
+            {
+                const __m512i pk = _mm512_loadu_si512(reinterpret_cast<const void*>(b3 + off));
+                u3_lo = _mm512_adds_epu8(u3_lo, _mm512_shuffle_epi8(lookup, _mm512_and_si512(pk, mask0F5)));
+                u3_hi = _mm512_adds_epu8(u3_hi, _mm512_shuffle_epi8(lookup, _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask0F5)));
+            }
+        }
+        fold512(t0_lo, u0_lo); fold512(t0_hi, u0_hi);
+        fold512(t1_lo, u1_lo); fold512(t1_hi, u1_hi);
+        fold512(t2_lo, u2_lo); fold512(t2_hi, u2_hi);
+        fold512(t3_lo, u3_lo); fold512(t3_hi, u3_hi);
+        if (p < pe) {
+            const size_t off = static_cast<size_t>(p) * 32;
+            const __m256i lookup = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lp + off));
+            {
+                const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + off));
+                fold256(t0_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk, mask0F2)));
+                fold256(t0_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2)));
+            }
+            {
+                const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + off));
+                fold256(t1_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk, mask0F2)));
+                fold256(t1_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2)));
+            }
+            {
+                const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2 + off));
+                fold256(t2_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk, mask0F2)));
+                fold256(t2_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2)));
+            }
+            {
+                const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b3 + off));
+                fold256(t3_lo, _mm256_shuffle_epi8(lookup, _mm256_and_si256(pk, mask0F2)));
+                fold256(t3_hi, _mm256_shuffle_epi8(lookup, _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2)));
+            }
+            ++p;
+        }
+        if (chk && (p & 7) == 0 && p + 1 < planes) {
+            const uint32_t s0 = gpq4_cmp_mask32(t0_lo, t0_hi, veps_q, vm0);
+            const uint32_t s1 = gpq4_cmp_mask32(t1_lo, t1_hi, veps_q, vm1);
+            const uint32_t s2 = gpq4_cmp_mask32(t2_lo, t2_hi, veps_q, vm2);
+            const uint32_t s3 = gpq4_cmp_mask32(t3_lo, t3_hi, veps_q, vm3);
+            if (!(s0 && s1 && s2 && s3)) {
+                surv0 = s0 ? gpq4_finish_block32_q_avx512<QChunk>(b0, lp, p, planes, veps_q, vm0, t0_lo, t0_hi) : 0u;
+                surv1 = s1 ? gpq4_finish_block32_q_avx512<QChunk>(b1, lp, p, planes, veps_q, vm1, t1_lo, t1_hi) : 0u;
+                surv2 = s2 ? gpq4_finish_block32_q_avx512<QChunk>(b2, lp, p, planes, veps_q, vm2, t2_lo, t2_hi) : 0u;
+                surv3 = s3 ? gpq4_finish_block32_q_avx512<QChunk>(b3, lp, p, planes, veps_q, vm3, t3_lo, t3_hi) : 0u;
+                a0_lo = t0_lo; a0_hi = t0_hi;
+                a1_lo = t1_lo; a1_hi = t1_hi;
+                a2_lo = t2_lo; a2_hi = t2_hi;
+                a3_lo = t3_lo; a3_hi = t3_hi;
+                return;
+            }
+        }
+    }
+    a0_lo = t0_lo; a0_hi = t0_hi;
+    a1_lo = t1_lo; a1_hi = t1_hi;
+    a2_lo = t2_lo; a2_hi = t2_hi;
+    a3_lo = t3_lo; a3_hi = t3_hi;
+    surv0 = gpq4_cmp_mask32(t0_lo, t0_hi, veps_q, vm0);
+    surv1 = gpq4_cmp_mask32(t1_lo, t1_hi, veps_q, vm1);
+    surv2 = gpq4_cmp_mask32(t2_lo, t2_hi, veps_q, vm2);
+    surv3 = gpq4_cmp_mask32(t3_lo, t3_hi, veps_q, vm3);
+}
+
+template <int QChunk>
 inline void gpq4_finish_block32_2q_avx512(
         const uint8_t* __restrict b0,
         const uint8_t* __restrict lp0, const uint8_t* __restrict lp1,
@@ -2419,15 +2533,21 @@ inline void gpq4_scan_block32_8q_avx512(
     };
     const __m512i mask0F5 = _mm512_set1_epi8(0x0f);
     const __m256i mask0F2 = _mm256_set1_epi8(0x0f);
-    for (int q = 0; q < 8; ++q) {
-        a_lo[q] = _mm256_setzero_si256();
-        a_hi[q] = _mm256_setzero_si256();
-    }
-    auto fold512 = [](__m256i& dst, __m512i u) __attribute__((always_inline)) { gpq4_fold512_u8_to_u16(dst, u); };
-    auto fold256 = [](__m256i& dst, __m256i v) __attribute__((always_inline)) {
+    // Keep 16-bit totals in L1D stack buffers outside the p+=2 loop so the inner loop holds
+    // only 21 ZMMs (u_lo/hi[8] + pk/i_lo/i_hi/mask0F5/lu), avoiding 37-reg ZMM spills.
+    alignas(32) uint16_t acc_lo_mem[8][16] = {};
+    alignas(32) uint16_t acc_hi_mem[8][16] = {};
+    auto fold512_mem = [](uint16_t* dst_ptr, __m512i u) __attribute__((always_inline)) {
+        __m256i dst = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst_ptr));
+        gpq4_fold512_u8_to_u16(dst, u);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ptr), dst);
+    };
+    auto fold256_mem = [](uint16_t* dst_ptr, __m256i v) __attribute__((always_inline)) {
+        __m256i dst = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst_ptr));
         dst = _mm256_adds_epu16(dst, _mm256_adds_epu16(
             _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v)),
             _mm256_cvtepu8_epi16(_mm256_extracti128_si256(v, 1))));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst_ptr), dst);
     };
     for (int p = 0; p < planes; ) {
         const int pe = std::min(planes, p + 2 * QChunk);
@@ -2448,8 +2568,8 @@ inline void gpq4_scan_block32_8q_avx512(
             }
         }
         for (int q = 0; q < 8; ++q) {
-            fold512(a_lo[q], u_lo[q]);
-            fold512(a_hi[q], u_hi[q]);
+            fold512_mem(acc_lo_mem[q], u_lo[q]);
+            fold512_mem(acc_hi_mem[q], u_hi[q]);
         }
         if (p < pe) {
             const size_t off = static_cast<size_t>(p) * 32;
@@ -2458,14 +2578,17 @@ inline void gpq4_scan_block32_8q_avx512(
             const __m256i i_hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), mask0F2);
             for (int q = 0; q < 8; ++q) {
                 const __m256i lu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lps[q] + off));
-                fold256(a_lo[q], _mm256_shuffle_epi8(lu, i_lo));
-                fold256(a_hi[q], _mm256_shuffle_epi8(lu, i_hi));
+                fold256_mem(acc_lo_mem[q], _mm256_shuffle_epi8(lu, i_lo));
+                fold256_mem(acc_hi_mem[q], _mm256_shuffle_epi8(lu, i_hi));
             }
             ++p;
         }
     }
-    for (int q = 0; q < 8; ++q)
+    for (int q = 0; q < 8; ++q) {
+        a_lo[q] = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_lo_mem[q]));
+        a_hi[q] = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_hi_mem[q]));
         surv[q] = gpq4_cmp_mask32(a_lo[q], a_hi[q], _mm256_set1_epi16(eps[q]), valid_mask32);
+    }
 }
 #endif // __AVX512BW__
 

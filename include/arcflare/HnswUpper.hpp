@@ -89,14 +89,30 @@ struct HnswUpper {
             }
             if (n_up == 0) return;
             std::vector<uint32_t> gid_to_uid(N, kNone);
-            dense_.uid_to_gid.reserve(n_up);
+            dense_.uid_to_gid.resize(n_up);
             dense_.dense_off.assign(n_up, 0);
             dense_.dense_pool.reserve(pool.size());
-            uint32_t uid = 0;
+            // Pack upper nodes by descending level so high-level hubs stay contiguous in L1/L2.
+            const int ml = std::max(1, maxlevel);
+            std::vector<uint32_t> level_cnt(static_cast<size_t>(ml) + 1, 0);
             for (uint32_t gid = 0; gid < N; ++gid) {
                 if (off[gid] != kNone) {
-                    gid_to_uid[gid] = uid++;
-                    dense_.uid_to_gid.push_back(gid);
+                    const uint32_t nl = std::clamp<uint32_t>(pool[off[gid]], 1u, static_cast<uint32_t>(ml));
+                    ++level_cnt[nl];
+                }
+            }
+            std::vector<uint32_t> level_pos(static_cast<size_t>(ml) + 1, 0);
+            uint32_t acc_uid = 0;
+            for (int l = ml; l >= 1; --l) {
+                level_pos[static_cast<size_t>(l)] = acc_uid;
+                acc_uid += level_cnt[static_cast<size_t>(l)];
+            }
+            for (uint32_t gid = 0; gid < N; ++gid) {
+                if (off[gid] != kNone) {
+                    const uint32_t nl = std::clamp<uint32_t>(pool[off[gid]], 1u, static_cast<uint32_t>(ml));
+                    const uint32_t uid = level_pos[static_cast<size_t>(nl)]++;
+                    gid_to_uid[gid] = uid;
+                    dense_.uid_to_gid[uid] = gid;
                 }
             }
             dense_.entry_uid = gid_to_uid[entry];

@@ -212,6 +212,32 @@ void ArcFlareIndex::ensureClusterTables() const {
             rpq_raw_centroids_fp16_.resize(rpq_raw_centroids_.size());
             for (size_t i = 0; i < rpq_raw_centroids_.size(); ++i)
                 rpq_raw_centroids_fp16_[i] = float_to_fp16(rpq_raw_centroids_[i]);
+            if (K > 0 && (rpq_raw_centroids_.size() % K) == 0) {
+                const size_t rdim = rpq_raw_centroids_.size() / K;
+                const int dpad = (static_cast<int>(rdim) + 63) & ~63;
+                rpq_raw_c_dpad_ = dpad;
+                rpq_raw_c_s8_.assign(static_cast<size_t>(K) * static_cast<size_t>(dpad), int8_t(0));
+                rpq_raw_c_scale_.assign(K, 0.f);
+                rpq_raw_c_sum128_.assign(K, 0);
+                for (uint32_t c = 0; c < K; ++c) {
+                    const float* src = rpq_raw_centroids_.data() + static_cast<size_t>(c) * rdim;
+                    float max_a = 0.f;
+                    for (size_t d = 0; d < rdim; ++d) max_a = std::max(max_a, std::fabs(src[d]));
+                    if (max_a <= 1e-20f) continue;
+                    const float scale = max_a / 127.0f;
+                    const float inv_s = 127.0f / max_a;
+                    int8_t* dst = rpq_raw_c_s8_.data() + static_cast<size_t>(c) * static_cast<size_t>(dpad);
+                    int32_t sum = 0;
+                    for (size_t d = 0; d < rdim; ++d) {
+                        const long qv = std::lround(static_cast<double>(src[d]) * static_cast<double>(inv_s));
+                        const int8_t iq = static_cast<int8_t>(std::clamp<long>(qv, -127L, 127L));
+                        dst[d] = iq;
+                        sum += static_cast<int32_t>(iq);
+                    }
+                    rpq_raw_c_scale_[c]  = scale;
+                    rpq_raw_c_sum128_[c] = sum * 128;
+                }
+            }
         }
     });
 }
@@ -384,7 +410,125 @@ void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
             const size_t np_c = probe_clusters.size();
             tl_cip.resize(np_c);
             float max_cip = -std::numeric_limits<float>::infinity();
-            if (rpq_raw_centroids_fp16_.size() == K_res * rpq_dim) {
+            static const int env_bias_sq8 = []() -> int {
+                const char* s = std::getenv("AF_SCAN_BIAS_SQ8");
+                return s ? std::atoi(s) : 1;
+            }();
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            const bool use_bias_sq8 = (env_bias_sq8 != 0) && rpq_raw_c_dpad_ > 0 &&
+                                      static_cast<size_t>(rpq_raw_c_dpad_) >= rpq_dim &&
+                                      rpq_raw_c_s8_.size() == K_res * static_cast<size_t>(rpq_raw_c_dpad_);
+#else
+            const bool use_bias_sq8 = (env_bias_sq8 == 2) && rpq_raw_c_dpad_ > 0 &&
+                                      static_cast<size_t>(rpq_raw_c_dpad_) >= rpq_dim &&
+                                      rpq_raw_c_s8_.size() == K_res * static_cast<size_t>(rpq_raw_c_dpad_);
+#endif
+            if (use_bias_sq8) {
+                const int dpad = rpq_raw_c_dpad_;
+                const int rpq_d_int = static_cast<int>(rpq_dim);
+                static thread_local std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> tl_qu8;
+                if (static_cast<int>(tl_qu8.size()) < dpad) tl_qu8.resize(static_cast<size_t>(dpad), uint8_t(0));
+                std::memset(tl_qu8.data(), 0, static_cast<size_t>(dpad));
+                float q_max_a = 0.f;
+                for (int d = 0; d < rpq_d_int; ++d) q_max_a = std::max(q_max_a, std::fabs(q_ptr[d]));
+                const float q_step = (q_max_a > 1e-20f) ? (q_max_a / 127.0f) : 0.f;
+                const float inv_qs = (q_step > 0.f) ? (127.0f / q_max_a) : 0.f;
+                for (int d = 0; d < rpq_d_int; ++d) {
+                    const long qv = std::lround(static_cast<double>(q_ptr[d]) * static_cast<double>(inv_qs));
+                    tl_qu8[d] = static_cast<uint8_t>(128L + std::clamp<long>(qv, -127L, 127L));
+                }
+                const uint8_t* qu8 = tl_qu8.data();
+                const int8_t* cs8 = rpq_raw_c_s8_.data();
+                const float* csc = rpq_raw_c_scale_.data();
+                const int32_t* csum = rpq_raw_c_sum128_.data();
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                auto score_one_sq8 = [&](uint32_t cid) -> float {
+                    const int8_t* p0 = cs8 + static_cast<size_t>(cid) * dpad;
+                    __m512i a0 = _mm512_setzero_si512();
+                    for (int d = 0; d < dpad; d += 64)
+                        a0 = _mm512_dpbusd_epi32(a0, _mm512_loadu_si512(qu8 + d), _mm512_loadu_si512(p0 + d));
+                    return static_cast<float>(_mm512_reduce_add_epi32(a0) - csum[cid]) * (q_step * csc[cid]);
+                };
+                size_t pi = 0;
+                for (; pi + 8 <= np_c; pi += 8) {
+                    if (pi + 16 <= np_c) {
+                        for (int k = 0; k < 8; ++k) {
+                            const uint32_t pfc = probe_clusters[pi + 8 + k];
+                            if (pfc < K_res)
+                                __builtin_prefetch(cs8 + static_cast<size_t>(pfc) * dpad, 0, 1);
+                        }
+                    }
+                    const uint32_t cids[8] = {
+                        probe_clusters[pi],     probe_clusters[pi + 1], probe_clusters[pi + 2], probe_clusters[pi + 3],
+                        probe_clusters[pi + 4], probe_clusters[pi + 5], probe_clusters[pi + 6], probe_clusters[pi + 7]
+                    };
+                    if ((cids[0] | cids[1] | cids[2] | cids[3] | cids[4] | cids[5] | cids[6] | cids[7]) < K_res) {
+                        const int8_t* p0 = cs8 + static_cast<size_t>(cids[0]) * dpad;
+                        const int8_t* p1 = cs8 + static_cast<size_t>(cids[1]) * dpad;
+                        const int8_t* p2 = cs8 + static_cast<size_t>(cids[2]) * dpad;
+                        const int8_t* p3 = cs8 + static_cast<size_t>(cids[3]) * dpad;
+                        const int8_t* p4 = cs8 + static_cast<size_t>(cids[4]) * dpad;
+                        const int8_t* p5 = cs8 + static_cast<size_t>(cids[5]) * dpad;
+                        const int8_t* p6 = cs8 + static_cast<size_t>(cids[6]) * dpad;
+                        const int8_t* p7 = cs8 + static_cast<size_t>(cids[7]) * dpad;
+                        __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+                        __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+                        __m512i a4 = _mm512_setzero_si512(), a5 = _mm512_setzero_si512();
+                        __m512i a6 = _mm512_setzero_si512(), a7 = _mm512_setzero_si512();
+                        for (int d = 0; d < dpad; d += 64) {
+                            const __m512i vq = _mm512_loadu_si512(reinterpret_cast<const void*>(qu8 + d));
+                            a0 = _mm512_dpbusd_epi32(a0, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p0 + d)));
+                            a1 = _mm512_dpbusd_epi32(a1, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p1 + d)));
+                            a2 = _mm512_dpbusd_epi32(a2, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p2 + d)));
+                            a3 = _mm512_dpbusd_epi32(a3, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p3 + d)));
+                            a4 = _mm512_dpbusd_epi32(a4, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p4 + d)));
+                            a5 = _mm512_dpbusd_epi32(a5, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p5 + d)));
+                            a6 = _mm512_dpbusd_epi32(a6, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p6 + d)));
+                            a7 = _mm512_dpbusd_epi32(a7, vq, _mm512_loadu_si512(reinterpret_cast<const void*>(p7 + d)));
+                        }
+                        alignas(16) int32_t dots[8];
+                        hsum4_i32_avx512(a0, a1, a2, a3, dots);
+                        hsum4_i32_avx512(a4, a5, a6, a7, dots + 4);
+                        for (int k = 0; k < 8; ++k) {
+                            const uint32_t ck = cids[k];
+                            const float cip = static_cast<float>(dots[k] - csum[ck]) * (q_step * csc[ck]);
+                            tl_cip[pi + k] = cip;
+                            if (cip > max_cip) max_cip = cip;
+                        }
+                    } else {
+                        for (int k = 0; k < 8; ++k) {
+                            const uint32_t cid = cids[k];
+                            if (cid < K_res) {
+                                const float cip = score_one_sq8(cid);
+                                tl_cip[pi + k] = cip;
+                                if (cip > max_cip) max_cip = cip;
+                            }
+                        }
+                    }
+                }
+                for (; pi < np_c; ++pi) {
+                    const uint32_t cid = probe_clusters[pi];
+                    if (cid < K_res) {
+                        const float cip = score_one_sq8(cid);
+                        tl_cip[pi] = cip;
+                        if (cip > max_cip) max_cip = cip;
+                    }
+                }
+#else
+                for (size_t pi = 0; pi < np_c; ++pi) {
+                    const uint32_t cid = probe_clusters[pi];
+                    if (cid < K_res) {
+                        const int8_t* p0 = cs8 + static_cast<size_t>(cid) * dpad;
+                        int32_t acc = 0;
+                        for (int d = 0; d < rpq_d_int; ++d)
+                            acc += static_cast<int32_t>(qu8[d]) * static_cast<int32_t>(p0[d]);
+                        const float cip = static_cast<float>(acc - csum[cid]) * (q_step * csc[cid]);
+                        tl_cip[pi] = cip;
+                        if (cip > max_cip) max_cip = cip;
+                    }
+                }
+#endif
+            } else if (rpq_raw_centroids_fp16_.size() == K_res * rpq_dim) {
                 const uint16_t* cfp16 = rpq_raw_centroids_fp16_.data();
                 const int rpq_d_int = static_cast<int>(rpq_dim);
                 size_t pi = 0;
@@ -778,6 +922,41 @@ void ArcFlareIndex::scanTierScanPartitionImpl(uint32_t cid, const SearchParamete
 #endif
                 __m256i a0_lo, a0_hi, a1_lo, a1_hi;
                 int b = 0;
+#if defined(__AVX512BW__)
+                __m256i a2_lo, a2_hi, a3_lo, a3_hi;
+                for (; b + 3 < n_blocks32; b += 4) {
+                    const int16_t eps16 = scan_local_eps16(eps_q32, bias);
+                    if (eps16 < 0) break;
+                    if (pf_mode > 0 && b + pf32_dist + 3 < n_blocks32) {
+                        for (int j = 0; j < 4; ++j) {
+                            prefetch_blk32(base + static_cast<size_t>(b + pf32_dist + j) * blk32_bytes,
+                                           blk32_bytes, pf_mode);
+                        }
+                    }
+                    const int c0 = std::min(32, total - b * 32);
+                    const int c1 = std::min(32, total - (b + 1) * 32);
+                    const int c2 = std::min(32, total - (b + 2) * 32);
+                    const int c3 = std::min(32, total - (b + 3) * 32);
+                    const uint8_t* blk0 = base + static_cast<size_t>(b)     * blk32_bytes;
+                    const uint8_t* blk1 = base + static_cast<size_t>(b + 1) * blk32_bytes;
+                    const uint8_t* blk2 = base + static_cast<size_t>(b + 2) * blk32_bytes;
+                    const uint8_t* blk3 = base + static_cast<size_t>(b + 3) * blk32_bytes;
+                    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                    gpq4_scan_4block32_q_avx512<QC>(
+                        blk0, blk1, blk2, blk3, lut, eps16,
+                        valid32_of(c0), valid32_of(c1), valid32_of(c2), valid32_of(c3),
+                        s0, s1, s2, s3,
+                        a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi);
+                    if (s0) scan_emit_block_surv(acc_buf, eps_q32, bias, cap, s0, a0_lo, a0_hi,
+                                                 mbase + static_cast<size_t>(b) * 32, accbuf32);
+                    if (s1) scan_emit_block_surv(acc_buf, eps_q32, bias, cap, s1, a1_lo, a1_hi,
+                                                 mbase + static_cast<size_t>(b + 1) * 32, accbuf32);
+                    if (s2) scan_emit_block_surv(acc_buf, eps_q32, bias, cap, s2, a2_lo, a2_hi,
+                                                 mbase + static_cast<size_t>(b + 2) * 32, accbuf32);
+                    if (s3) scan_emit_block_surv(acc_buf, eps_q32, bias, cap, s3, a3_lo, a3_hi,
+                                                 mbase + static_cast<size_t>(b + 3) * 32, accbuf32);
+                }
+#endif
                 for (; b + 1 < n_blocks32; b += 2) {
                     const int16_t eps16 = scan_local_eps16(eps_q32, bias);
                     if (eps16 < 0) break;
@@ -1911,6 +2090,35 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
                     const __m256i veps = _mm256_set1_epi16(e0);
                     __m256i a0_lo, a0_hi, a1_lo, a1_hi;
                     int b = 0;
+#if defined(__AVX512BW__)
+                    __m256i a2_lo, a2_hi, a3_lo, a3_hi;
+                    for (; b + 3 < n_blocks32; b += 4) {
+                        if (do_pf && b + pf32_dist + 3 < n_blocks32) {
+                            for (int j = 0; j < 4; ++j) {
+                                prefetch_blk32(cbase + static_cast<size_t>(b + pf32_dist + j) * blk32_bytes,
+                                               blk32_bytes, batch_pf_mode);
+                            }
+                        }
+                        const int c0 = std::min(32, total - b * 32);
+                        const int c1 = std::min(32, total - (b + 1) * 32);
+                        const int c2 = std::min(32, total - (b + 2) * 32);
+                        const int c3 = std::min(32, total - (b + 3) * 32);
+                        const uint8_t* blk0 = cbase + static_cast<size_t>(b)     * blk32_bytes;
+                        const uint8_t* blk1 = cbase + static_cast<size_t>(b + 1) * blk32_bytes;
+                        const uint8_t* blk2 = cbase + static_cast<size_t>(b + 2) * blk32_bytes;
+                        const uint8_t* blk3 = cbase + static_cast<size_t>(b + 3) * blk32_bytes;
+                        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                        gpq4_scan_4block32_q_avx512<QC>(
+                            blk0, blk1, blk2, blk3, lut0, e0,
+                            valid32_of(c0), valid32_of(c1), valid32_of(c2), valid32_of(c3),
+                            s0, s1, s2, s3,
+                            a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi);
+                        if (s0) emit_surv(q0, b0, s0, a0_lo, a0_hi, mbase + static_cast<size_t>(b)     * 32);
+                        if (s1) emit_surv(q0, b0, s1, a1_lo, a1_hi, mbase + static_cast<size_t>(b + 1) * 32);
+                        if (s2) emit_surv(q0, b0, s2, a2_lo, a2_hi, mbase + static_cast<size_t>(b + 2) * 32);
+                        if (s3) emit_surv(q0, b0, s3, a3_lo, a3_hi, mbase + static_cast<size_t>(b + 3) * 32);
+                    }
+#endif
                     for (; b + 1 < n_blocks32; b += 2) {
                         if (do_pf && b + pf32_dist + 1 < n_blocks32) {
                             prefetch_blk32(cbase + static_cast<size_t>(b + pf32_dist)     * blk32_bytes,

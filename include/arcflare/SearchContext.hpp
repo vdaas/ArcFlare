@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #if defined(__AVX512F__) || defined(__AVX2__)
 #  include <immintrin.h>
@@ -521,6 +522,92 @@ struct SearchStats {
     float    hnsw_seed_dist  = 0.f;   // ... and its distance in the active quantizer (SQ4 or SQ4U): lets tests tell which one ranked it
 };
 
+// L1D-resident open-addressing hash table for per-query visited tracking.
+// Avoids scattered cache misses into large N-bit bitsets during beam traversal;
+// callers fall back to `ctx.vis` bitset on fill (`full()`).
+struct VisitedHashTable {
+    static constexpr uint32_t kEmpty = UINT32_MAX;
+    std::vector<uint32_t> table_;
+    uint32_t mask_     = 0;
+    int      shift_    = 0;
+    size_t   count_    = 0;
+    size_t   max_load_ = 0;
+
+    static inline bool enabled() {
+        static const bool on = []() -> bool {
+            const char* s = std::getenv("AF_VIS_HT");
+            return !s || std::atoi(s) != 0;
+        }();
+        return on;
+    }
+
+    inline void reset(size_t cap) {
+        if (cap < 64) cap = 64;
+        // Ensure power of two
+        if ((cap & (cap - 1)) != 0) {
+            size_t p = 64;
+            while (p < cap) p <<= 1;
+            cap = p;
+        }
+        table_.resize(cap);
+        std::memset(table_.data(), 0xFF, cap * sizeof(uint32_t));
+        mask_     = static_cast<uint32_t>(cap - 1);
+        shift_    = 32 - __builtin_ctz(static_cast<unsigned>(cap));
+        count_    = 0;
+        max_load_ = (cap * 3) / 4;
+    }
+
+    inline bool full() const { return count_ >= max_load_; }
+
+    inline bool can_fit(size_t extra) const {
+        return count_ < max_load_ && (count_ + extra) < table_.size();
+    }
+
+    inline void spill_to_bitset(size_t vis_words, std::vector<uint64_t>& vis,
+                                std::vector<uint32_t>& vis_list) const {
+        if (vis.size() != vis_words) {
+            vis.assign(vis_words, 0ULL);
+        } else {
+            for (uint32_t id : vis_list) vis[id >> 6] = 0ULL;
+        }
+        vis_list.clear();
+        if (vis_list.capacity() < 16384) vis_list.reserve(16384);
+        for (uint32_t id : table_) {
+            if (id != kEmpty) {
+                vis[id >> 6] |= 1ULL << (id & 63);
+                vis_list.push_back(id);
+            }
+        }
+    }
+
+    // Returns true if already visited; otherwise inserts `id` and returns false.
+    // Caller must check `!full()` (or trigger spill) before calling on unbounded loops;
+    // since cap >= max_load + max_load/3, a single burst after !full() still terminates.
+    inline bool check_and_mark(uint32_t id) {
+        uint32_t slot = (id * 2654435761u) >> shift_;
+        for (;;) {
+            const uint32_t v = table_[slot];
+            if (v == id) return true;
+            if (v == kEmpty) {
+                table_[slot] = id;
+                ++count_;
+                return false;
+            }
+            slot = (slot + 1u) & mask_;
+        }
+    }
+
+    inline bool contains(uint32_t id) const {
+        uint32_t slot = (id * 2654435761u) >> shift_;
+        for (;;) {
+            const uint32_t v = table_[slot];
+            if (v == id) return true;
+            if (v == kEmpty) return false;
+            slot = (slot + 1u) & mask_;
+        }
+    }
+};
+
 struct SearchContext {
     SearchStats stats;
     // Query vector buffers
@@ -587,6 +674,7 @@ struct SearchContext {
     // Visited-set
     std::vector<uint64_t>   vis;             // bitset visited array (1 bit per node)
     std::vector<uint32_t>   vis_list;        // dirty node IDs — lazy-clear instead of full memset per query
+    VisitedHashTable        vis_ht;          // L1D-resident open-addressing visited table (optional fast path)
     std::atomic<uint64_t>   epoch{0};        // monotonically increasing query epoch
 };
 

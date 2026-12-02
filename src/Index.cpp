@@ -3827,9 +3827,10 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
     };
     auto eval_raw_1x = [&](uint32_t id) -> float {
         if (q_u8_ok) {
-            return l2_sq_u8_s8(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128,
-                               raw_s8_.data() + static_cast<size_t>(id) * raw_u8_dpad_,
-                               raw_u8_nsq_[id], q_u8_dpad_eff);
+            const int8_t* p = raw_s8_.data() + static_cast<size_t>(id) * raw_u8_dpad_;
+            return (q_u8_dpad_eff >= 256)
+                ? l2_sq_u8_s8<true>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p, raw_u8_nsq_[id], q_u8_dpad_eff)
+                : l2_sq_u8_s8<false>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p, raw_u8_nsq_[id], q_u8_dpad_eff);
         }
         return eval_fp16_1x(q_ptr, raw_flat_.data() + static_cast<size_t>(id) * Draw, Draw);
     };
@@ -3837,12 +3838,14 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
         if (q_u8_ok) {
             const int32_t nsq4[4] = {raw_u8_nsq_[ids[0]], raw_u8_nsq_[ids[1]],
                                      raw_u8_nsq_[ids[2]], raw_u8_nsq_[ids[3]]};
-            l2_sq_u8_s8_4x(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128,
-                           raw_s8_.data() + static_cast<size_t>(ids[0]) * raw_u8_dpad_,
-                           raw_s8_.data() + static_cast<size_t>(ids[1]) * raw_u8_dpad_,
-                           raw_s8_.data() + static_cast<size_t>(ids[2]) * raw_u8_dpad_,
-                           raw_s8_.data() + static_cast<size_t>(ids[3]) * raw_u8_dpad_,
-                           nsq4, q_u8_dpad_eff, out);
+            const int8_t* p0 = raw_s8_.data() + static_cast<size_t>(ids[0]) * raw_u8_dpad_;
+            const int8_t* p1 = raw_s8_.data() + static_cast<size_t>(ids[1]) * raw_u8_dpad_;
+            const int8_t* p2 = raw_s8_.data() + static_cast<size_t>(ids[2]) * raw_u8_dpad_;
+            const int8_t* p3 = raw_s8_.data() + static_cast<size_t>(ids[3]) * raw_u8_dpad_;
+            if (q_u8_dpad_eff >= 256)
+                l2_sq_u8_s8_4x<true>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p0, p1, p2, p3, nsq4, q_u8_dpad_eff, out);
+            else
+                l2_sq_u8_s8_4x<false>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p0, p1, p2, p3, nsq4, q_u8_dpad_eff, out);
             return;
         }
         eval_fp16_4x(q_ptr,
@@ -3868,7 +3871,10 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
                 raw_u8_nsq_[ids[0]], raw_u8_nsq_[ids[1]], raw_u8_nsq_[ids[2]], raw_u8_nsq_[ids[3]],
                 raw_u8_nsq_[ids[4]], raw_u8_nsq_[ids[5]], raw_u8_nsq_[ids[6]], raw_u8_nsq_[ids[7]]
             };
-            l2_sq_u8_s8_8x(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, ptrs, nsq8, q_u8_dpad_eff, out);
+            if (q_u8_dpad_eff >= 256)
+                l2_sq_u8_s8_8x<true>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, ptrs, nsq8, q_u8_dpad_eff, out);
+            else
+                l2_sq_u8_s8_8x<false>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, ptrs, nsq8, q_u8_dpad_eff, out);
             return;
         }
         eval_fp16_8x(q_ptr,
@@ -8561,14 +8567,14 @@ post_dabs:
                     if (static_cast<size_t>(pid) < N) {
                         const uint8_t* p = reinterpret_cast<const uint8_t*>(
                             raw_s8_.data() + static_cast<size_t>(pid) * raw_u8_dpad_);
-                        const int ncl = std::min(8, static_cast<int>((rr_bytes + 63) / 64));
+                        const int ncl = std::min(16, static_cast<int>((rr_bytes + 63) / 64));
                         for (int cl = 0; cl < ncl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
                     }
                     return;
                 }
                 if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(raw_flat_.data() + static_cast<size_t>(pid) * Draw);
-                    const int ncl = std::min(8, static_cast<int>((((uintptr_t)p & 63) + rr_bytes + 63) / 64));
+                    const int ncl = std::min(16, static_cast<int>((((uintptr_t)p & 63) + rr_bytes + 63) / 64));
                     for (int cl = 0; cl < ncl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
                 }
             };
@@ -8813,9 +8819,10 @@ void ArcFlareIndex::finalizeInterleavedSlot(
 
     auto eval_raw_1x = [&](uint32_t id) __attribute__((always_inline)) -> float {
         if (q_u8_ok) {
-            return l2_sq_u8_s8(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128,
-                               raw_s8_.data() + static_cast<size_t>(id) * raw_u8_dpad_,
-                               raw_u8_nsq_[id], u8_dpad_eff);
+            const int8_t* p = raw_s8_.data() + static_cast<size_t>(id) * raw_u8_dpad_;
+            return (u8_dpad_eff >= 256)
+                ? l2_sq_u8_s8<true>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p, raw_u8_nsq_[id], u8_dpad_eff)
+                : l2_sq_u8_s8<false>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p, raw_u8_nsq_[id], u8_dpad_eff);
         }
         const uint16_t* vp = raw_flat_.data() + static_cast<size_t>(id) * Draw;
         if (is_angular_) return std::max(0.0f, 2.0f - 2.0f * ip_f32_fp16(q_ptr, vp, Draw));
@@ -8825,12 +8832,14 @@ void ArcFlareIndex::finalizeInterleavedSlot(
         if (q_u8_ok) {
             const int32_t nsq4[4] = {raw_u8_nsq_[ids[0]], raw_u8_nsq_[ids[1]],
                                      raw_u8_nsq_[ids[2]], raw_u8_nsq_[ids[3]]};
-            l2_sq_u8_s8_4x(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128,
-                           raw_s8_.data() + static_cast<size_t>(ids[0]) * raw_u8_dpad_,
-                           raw_s8_.data() + static_cast<size_t>(ids[1]) * raw_u8_dpad_,
-                           raw_s8_.data() + static_cast<size_t>(ids[2]) * raw_u8_dpad_,
-                           raw_s8_.data() + static_cast<size_t>(ids[3]) * raw_u8_dpad_,
-                           nsq4, u8_dpad_eff, out);
+            const int8_t* p0 = raw_s8_.data() + static_cast<size_t>(ids[0]) * raw_u8_dpad_;
+            const int8_t* p1 = raw_s8_.data() + static_cast<size_t>(ids[1]) * raw_u8_dpad_;
+            const int8_t* p2 = raw_s8_.data() + static_cast<size_t>(ids[2]) * raw_u8_dpad_;
+            const int8_t* p3 = raw_s8_.data() + static_cast<size_t>(ids[3]) * raw_u8_dpad_;
+            if (u8_dpad_eff >= 256)
+                l2_sq_u8_s8_4x<true>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p0, p1, p2, p3, nsq4, u8_dpad_eff, out);
+            else
+                l2_sq_u8_s8_4x<false>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, p0, p1, p2, p3, nsq4, u8_dpad_eff, out);
             return;
         }
         const uint16_t* v0 = raw_flat_.data() + static_cast<size_t>(ids[0]) * Draw;
@@ -8860,7 +8869,10 @@ void ArcFlareIndex::finalizeInterleavedSlot(
                 raw_u8_nsq_[ids[0]], raw_u8_nsq_[ids[1]], raw_u8_nsq_[ids[2]], raw_u8_nsq_[ids[3]],
                 raw_u8_nsq_[ids[4]], raw_u8_nsq_[ids[5]], raw_u8_nsq_[ids[6]], raw_u8_nsq_[ids[7]]
             };
-            l2_sq_u8_s8_8x(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, ptrs, nsq8, u8_dpad_eff, out);
+            if (u8_dpad_eff >= 256)
+                l2_sq_u8_s8_8x<true>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, ptrs, nsq8, u8_dpad_eff, out);
+            else
+                l2_sq_u8_s8_8x<false>(ctx.q_u8.data(), q_u8_nsq, q_u8_sum128, ptrs, nsq8, u8_dpad_eff, out);
             return;
         }
         const uint16_t* v0 = raw_flat_.data() + static_cast<size_t>(ids[0]) * Draw;
@@ -8891,14 +8903,14 @@ void ArcFlareIndex::finalizeInterleavedSlot(
                 if (static_cast<size_t>(pid) < N) {
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(
                         raw_s8_.data() + static_cast<size_t>(pid) * raw_u8_dpad_);
-                    const int ncl = std::min(8, static_cast<int>((rr_bytes + 63) / 64));
+                    const int ncl = std::min(16, static_cast<int>((rr_bytes + 63) / 64));
                     for (int cl = 0; cl < ncl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
                 }
                 return;
             }
             if (static_cast<size_t>(pid) * Draw + Draw <= raw_flat_.size()) {
                 const uint8_t* p = reinterpret_cast<const uint8_t*>(raw_flat_.data() + static_cast<size_t>(pid) * Draw);
-                const int ncl = std::min(8, static_cast<int>((((uintptr_t)p & 63) + rr_bytes + 63) / 64));
+                const int ncl = std::min(16, static_cast<int>((((uintptr_t)p & 63) + rr_bytes + 63) / 64));
                 for (int cl = 0; cl < ncl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
             }
         };
@@ -9091,6 +9103,15 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
         std::vector<float> preproj_tile;
         if (can_preproj_sq4u)
             preproj_tile.resize(static_cast<size_t>(kTile) * sq4u_dim_);
+        std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> qu8_tile;
+        std::array<uint8_t, kTile> qu8_ok_tile{};
+        std::array<int32_t, kTile> qu8_nsq_tile{};
+        std::array<int32_t, kTile> qu8_sum128_tile{};
+        std::array<int, kTile>     qu8_dpad_tile{};
+        const bool prequant_u8 = can_preproj_sq4u && raw_u8_ready &&
+                                 (sq4u_proj_cpad_ > 0) && (raw_u8_dpad_ == sq4u_proj_cpad_);
+        if (prequant_u8)
+            qu8_tile.resize(static_cast<size_t>(kTile) * raw_u8_dpad_);
 
         auto alive_id = [&](uint32_t id) __attribute__((always_inline)) { return id < N; };
 
@@ -9100,8 +9121,15 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
         for (int ti = 0; ti < n_tiles; ++ti) {
             const int q0 = ti * kTile;
             const int b  = std::min(kTile, nq - q0);
-            if (can_preproj_sq4u)
-                sq4uProjectQueryBatch(queries + static_cast<size_t>(q0) * dim, b, dim, preproj_tile.data());
+            if (can_preproj_sq4u) {
+                sq4uProjectQueryBatch(
+                    queries + static_cast<size_t>(q0) * dim, b, dim, preproj_tile.data(),
+                    prequant_u8 ? qu8_tile.data() : nullptr,
+                    prequant_u8 ? qu8_ok_tile.data() : nullptr,
+                    prequant_u8 ? qu8_nsq_tile.data() : nullptr,
+                    prequant_u8 ? qu8_sum128_tile.data() : nullptr,
+                    prequant_u8 ? qu8_dpad_tile.data() : nullptr);
+            }
 
             int next_bi = 0;
             int active_cnt = 0;
@@ -9184,11 +9212,21 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
 
                     if (raw_u8_ready) {
                         ctx.q_u8.resize(static_cast<size_t>(raw_u8_dpad_));
-                        const uint32_t* perm_ptr = (raw_u8_perm_.size() == static_cast<size_t>(Draw))
-                            ? raw_u8_perm_.data() : nullptr;
-                        st.q_u8_ok = try_quantize_query_u8_exact_perm(
-                            q_ptr, Draw, raw_u8_dpad_, perm_ptr, ctx.q_u8.data(),
-                            &st.q_u8_nsq, &st.q_u8_sum128, &st.q_u8_dpad_eff);
+                        if (prequant_u8 && qu8_ok_tile[bi] != 0) {
+                            std::memcpy(ctx.q_u8.data(),
+                                        qu8_tile.data() + static_cast<size_t>(bi) * raw_u8_dpad_,
+                                        static_cast<size_t>(raw_u8_dpad_));
+                            st.q_u8_ok = true;
+                            st.q_u8_nsq = qu8_nsq_tile[bi];
+                            st.q_u8_sum128 = qu8_sum128_tile[bi];
+                            st.q_u8_dpad_eff = qu8_dpad_tile[bi];
+                        } else {
+                            const uint32_t* perm_ptr = (raw_u8_perm_.size() == static_cast<size_t>(Draw))
+                                ? raw_u8_perm_.data() : nullptr;
+                            st.q_u8_ok = try_quantize_query_u8_exact_perm(
+                                q_ptr, Draw, raw_u8_dpad_, perm_ptr, ctx.q_u8.data(),
+                                &st.q_u8_nsq, &st.q_u8_sum128, &st.q_u8_dpad_eff);
+                        }
                     }
 
                     const float* q_u = nullptr;
@@ -12007,7 +12045,10 @@ void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out,
     sq4u_project_fp32_row4(sq4u_proj_mat_.data(), R, C, q_in, out);
 }
 
-void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch) const {
+void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch,
+                                          [[maybe_unused]] uint8_t* out_qu8, uint8_t* out_qu8_ok,
+                                          [[maybe_unused]] int32_t* out_qu8_nsq, [[maybe_unused]] int32_t* out_qu8_sum128,
+                                          [[maybe_unused]] int* out_qu8_dpad_eff) const {
     if (B <= 0) return;
     const int R = sq4u_dim_;
     const int C = prop_.dimension;
@@ -12044,17 +12085,26 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
                     uint8_t* qu_dst = qu_base + static_cast<size_t>(b) * c_pad;
                     bool used_exact_u8 = false;
                     dpad_eff[b] = c_pad;
+                    if (out_qu8_ok) out_qu8_ok[b0 + b] = 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
                     if (has_raw_u8_ && raw_u8_dpad_ >= c_pad &&
                         (!sq4u_proj_uses_u8_perm_ || use_perm)) {
-                        int32_t dummy_nsq = 0, dummy_sum128 = 0;
+                        int32_t nsq_u8 = 0, sum128_u8 = 0;
                         if (try_quantize_query_u8_exact_perm(
                                 qb, C, c_pad, use_perm ? raw_u8_perm_.data() : nullptr,
-                                qu_dst, &dummy_nsq, &dummy_sum128, &dpad_eff[b])) {
+                                qu_dst, &nsq_u8, &sum128_u8, &dpad_eff[b])) {
                             q_mins[b] = 0.f;
                             q_steps[b] = 1.f;
                             nonconst[b] = 1;
                             used_exact_u8 = true;
+                            if (out_qu8) {
+                                std::memcpy(out_qu8 + static_cast<size_t>(b0 + b) * c_pad,
+                                            qu_dst, static_cast<size_t>(c_pad));
+                                if (out_qu8_ok)       out_qu8_ok[b0 + b]       = 1;
+                                if (out_qu8_nsq)      out_qu8_nsq[b0 + b]      = nsq_u8;
+                                if (out_qu8_sum128)   out_qu8_sum128[b0 + b]   = sum128_u8;
+                                if (out_qu8_dpad_eff) out_qu8_dpad_eff[b0 + b] = dpad_eff[b];
+                            }
                         }
                     }
 #endif
@@ -12173,6 +12223,7 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
             return;
         }
     }
+    if (out_qu8_ok) std::memset(out_qu8_ok, 0, static_cast<size_t>(B));
     for (int b = 0; b < B; ++b)
         sq4uProjectQuery(q_batch + static_cast<size_t>(b) * qdim, out_batch + static_cast<size_t>(b) * R);
 }

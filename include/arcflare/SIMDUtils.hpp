@@ -1553,8 +1553,9 @@ inline bool try_quantize_query_u8_exact_perm(const float* __restrict__ q, int D,
 #endif
         for (; d < D; ++d) {
             const float v = q[d];
-            if (!(v >= 0.f && v <= 255.f) || v != std::floor(v)) return false;
+            if (!(v >= 0.f && v <= 255.f)) return false;
             const int iv = static_cast<int>(v);
+            if (static_cast<float>(iv) != v) return false;
             q_u8[d] = static_cast<uint8_t>(iv);
             nsq += iv * iv;
             sum += iv;
@@ -1581,7 +1582,7 @@ inline bool try_quantize_query_u8_exact_perm(const float* __restrict__ q, int D,
             const __m512i vi = _mm512_cvttps_epi32(vf);
             const __mmask16 m_int = _mm512_cmp_ps_mask(_mm512_cvtepi32_ps(vi), vf, _CMP_EQ_OQ);
             if ((m_ge & m_le & m_int) != 0xFFFF) return false;
-            if (_mm512_test_epi32_mask(vi, vi) != 0) last_nz_d = d + 15;
+            last_nz_d = (_mm512_test_epi32_mask(vi, vi) != 0) ? (d + 15) : last_nz_d;
             vsum = _mm512_add_epi32(vsum, vi);
             vnsq = _mm512_add_epi32(vnsq, _mm512_mullo_epi32(vi, vi));
             _mm_storeu_si128(reinterpret_cast<__m128i*>(q_u8 + d), _mm512_cvtepi32_epi8(vi));
@@ -1604,7 +1605,7 @@ inline bool try_quantize_query_u8_exact_perm(const float* __restrict__ q, int D,
                               _mm256_cmp_ps(vf, v255, _CMP_LE_OQ)),
                 _mm256_cmp_ps(_mm256_cvtepi32_ps(vi), vf, _CMP_EQ_OQ));
             if (_mm256_movemask_ps(ok_v) != 0xFF) return false;
-            if (!_mm256_testz_si256(vi, vi)) last_nz_d = d + 7;
+            last_nz_d = (!_mm256_testz_si256(vi, vi)) ? (d + 7) : last_nz_d;
             vsum = _mm256_add_epi32(vsum, vi);
             vnsq = _mm256_add_epi32(vnsq, _mm256_mullo_epi32(vi, vi));
             const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(vi), _mm256_extracti128_si256(vi, 1));
@@ -1622,8 +1623,9 @@ inline bool try_quantize_query_u8_exact_perm(const float* __restrict__ q, int D,
 #endif
     for (; d < D; ++d) {
         const float v = q[perm[d]];
-        if (!(v >= 0.f && v <= 255.f) || v != std::floor(v)) return false;
+        if (!(v >= 0.f && v <= 255.f)) return false;
         const int iv = static_cast<int>(v);
+        if (static_cast<float>(iv) != v) return false;
         q_u8[d] = static_cast<uint8_t>(iv);
         if (iv != 0) last_nz_d = d;
         nsq += iv * iv;

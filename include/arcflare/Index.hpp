@@ -959,7 +959,10 @@ private:
     void ensureSq4uProjI8() const;
     void sq4uProjectQuery(const float* q_in, float* out, const uint8_t* q_u8_exact = nullptr,
                           int q_u8_dpad_eff = -1) const;
-    void sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch) const;
+    void sq4uProjectQueryBatch(const float* q_batch, int B, int qdim, float* out_batch,
+                               uint8_t* out_qu8 = nullptr, uint8_t* out_qu8_ok = nullptr,
+                               int32_t* out_qu8_nsq = nullptr, int32_t* out_qu8_sum128 = nullptr,
+                               int* out_qu8_dpad_eff = nullptr) const;
     void clearSQ4U() {
         has_sq4u_ = false; sq4u_stride_ = 0; sq4u_dim_ = 0; has_sq4u_proj_ = false; sq4u_step_ = 0.f;
         sq4u_lo_.clear(); sq4u_proj_mat_.clear(); sq4u_rec_.clear();

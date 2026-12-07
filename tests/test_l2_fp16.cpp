@@ -1,8 +1,10 @@
 // tests/arcflare/test_l2_fp16.cpp — fp32-query vs fp16-stored squared-L2 distance.
 #include "arcflare/SIMDUtils.hpp"
 #include "arcflare/VectorRecord.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 using namespace ArcFlare;
@@ -114,6 +116,56 @@ int main() {
             if (pruned != std::numeric_limits<float>::max()) {
                 ++g_fail;
                 std::fprintf(stderr, "  FAIL D=%d: expected FLT_MAX for tiny threshold, got %g\n", D, pruned);
+            }
+        }
+    }
+    // --- l2_sq_f32_fp16_early_exit ---
+    for (int D : {512, 784, 960, 1024}) {
+        std::vector<float> q(D);
+        for (int i = 0; i < D; ++i) q[i] = U(rng);
+        constexpr int N_VEC = 128;
+        constexpr int K_TOP = 10;
+        std::vector<uint16_t> db(static_cast<size_t>(N_VEC) * D);
+        std::vector<float> exact_d(N_VEC);
+        std::vector<int> exact_ord(N_VEC);
+        for (int v = 0; v < N_VEC; ++v) {
+            uint16_t* row = db.data() + static_cast<size_t>(v) * D;
+            for (int i = 0; i < D; ++i) row[i] = float_to_fp16(U(rng));
+            exact_d[v] = l2_sq_f32_fp16(q.data(), row, D);
+            exact_ord[v] = v;
+        }
+        // Parity when dist <= thresh
+        const float full0 = exact_d[0];
+        const float pass0 = l2_sq_f32_fp16_early_exit(q.data(), db.data(), D, full0 + 1.0f);
+        CHECK_REL(std::fabs(pass0 - full0) / (full0 + 1e-9f), "early_exit mismatch when dist <= thresh");
+        // Early prune when thresh is smaller than prefix sum
+        const float prefix128 = l2_sq_f32_fp16(q.data(), db.data(), 128);
+        const float pruned0 = l2_sq_f32_fp16_early_exit(q.data(), db.data(), D, prefix128 * 0.5f);
+        if (!(pruned0 > prefix128 * 0.5f)) {
+            ++g_fail;
+            std::fprintf(stderr, "  FAIL early_exit D=%d: expected pruned > thresh, got %g\n", D, pruned0);
+        }
+        // Exact top-k=10 parity using running k-th best threshold
+        std::sort(exact_ord.begin(), exact_ord.end(), [&](int a, int b) {
+            return (exact_d[a] != exact_d[b]) ? (exact_d[a] < exact_d[b]) : (a < b);
+        });
+        std::vector<std::pair<float, int>> heap;
+        heap.reserve(K_TOP + 1);
+        float thresh = std::numeric_limits<float>::infinity();
+        for (int v = 0; v < N_VEC; ++v) {
+            const float d = l2_sq_f32_fp16_early_exit(q.data(), db.data() + static_cast<size_t>(v) * D, D, thresh);
+            if (d <= thresh || static_cast<int>(heap.size()) < K_TOP) {
+                heap.emplace_back(d, v);
+                std::sort(heap.begin(), heap.end());
+                if (static_cast<int>(heap.size()) > K_TOP) heap.pop_back();
+                if (static_cast<int>(heap.size()) == K_TOP) thresh = heap.back().first;
+            }
+        }
+        for (int i = 0; i < K_TOP; ++i) {
+            if (heap[i].second != exact_ord[i]) {
+                ++g_fail;
+                std::fprintf(stderr, "  FAIL early_exit top-%d D=%d rank %d: got id=%d (%.6f) exp id=%d (%.6f)\n",
+                             K_TOP, D, i, heap[i].second, heap[i].first, exact_ord[i], exact_d[exact_ord[i]]);
             }
         }
     }

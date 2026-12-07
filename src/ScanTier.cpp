@@ -366,8 +366,17 @@ void ArcFlareIndex::scanTierPrepareNormRot(const std::vector<float>& query,
     scanTierPrepareNormRot(query.data(), static_cast<int>(query.size()), ctx);
 }
 
+namespace {
+thread_local uint64_t tl_st2_lut_ns = 0;
+thread_local uint64_t tl_st2_cip_ns = 0;
+} // namespace
+
 void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
                                               SearchContext& ctx) const {
+    static const int scan_timing_lvl = []() -> int {
+        const char* s = getenv("AF_SCAN_TIMING");
+        return s ? atoi(s) : 0;
+    }();
     const float* q_ptr = ctx.q_padded.data();
     auto& probe_clusters = ctx.probe_clusters;
 
@@ -376,6 +385,7 @@ void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
         std::reverse(probe_clusters.begin(), probe_clusters.end());
 
     // --- dist-mode LUT16 (or negated-IP LUT for Angular / MIPS) ----------------
+    const auto tp_lut = (scan_timing_lvl >= 2) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int M_rpq_lut = routingPQM();
     ctx.batch_ip.resize(static_cast<size_t>(M_rpq_lut) * ROUTING_PQ_K);
     const bool use_neg_ip_lut = is_angular_ || is_inner_product_;
@@ -397,9 +407,14 @@ void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
     (void)buildGlobalLUT16FromPrepared(
         q_ptr, ctx.q_rot.data(), ctx.batch_lut, ctx, ctx.batch_ip.data(),
         /*dist_lut=*/!use_neg_ip_lut, /*negate_ip=*/use_neg_ip_lut, max_q);
+    if (scan_timing_lvl >= 2) {
+        tl_st2_lut_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp_lut).count());
+    }
 
     // Non-negative cluster centroid bias in quantized LUT units when Residual-PQ is active.
     // Only populate entries for probed clusters; callers never query non-probed cids.
+    const auto tp_cip = (scan_timing_lvl >= 2) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (rpq_residual_ && !rpq_raw_centroids_.empty() && use_neg_ip_lut &&
         ctx.batch_lut.scale > 0.f && !probe_clusters.empty()) {
         const int D_sub_res = routingPQDSub();
@@ -430,12 +445,56 @@ void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
                 if (static_cast<int>(tl_qu8.size()) < dpad) tl_qu8.resize(static_cast<size_t>(dpad), uint8_t(0));
                 std::memset(tl_qu8.data(), 0, static_cast<size_t>(dpad));
                 float q_max_a = 0.f;
-                for (int d = 0; d < rpq_d_int; ++d) q_max_a = std::max(q_max_a, std::fabs(q_ptr[d]));
+                int qd = 0;
+#if defined(__AVX512F__)
+                const __m512 vabs_mask5 = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+                __m512 vmax5 = _mm512_setzero_ps();
+                for (; qd + 16 <= rpq_d_int; qd += 16)
+                    vmax5 = _mm512_max_ps(vmax5, _mm512_and_ps(_mm512_loadu_ps(q_ptr + qd), vabs_mask5));
+                q_max_a = _mm512_reduce_max_ps(vmax5);
+#elif defined(__AVX2__)
+                const __m256 vabs_mask8 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+                __m256 vmax8 = _mm256_setzero_ps();
+                for (; qd + 8 <= rpq_d_int; qd += 8)
+                    vmax8 = _mm256_max_ps(vmax8, _mm256_and_ps(_mm256_loadu_ps(q_ptr + qd), vabs_mask8));
+                alignas(32) float amax8[8];
+                _mm256_store_ps(amax8, vmax8);
+                for (int j = 0; j < 8; ++j) q_max_a = std::max(q_max_a, amax8[j]);
+#endif
+                for (; qd < rpq_d_int; ++qd) q_max_a = std::max(q_max_a, std::fabs(q_ptr[qd]));
                 const float q_step = (q_max_a > 1e-20f) ? (q_max_a / 127.0f) : 0.f;
                 const float inv_qs = (q_step > 0.f) ? (127.0f / q_max_a) : 0.f;
-                for (int d = 0; d < rpq_d_int; ++d) {
-                    const long qv = std::lround(static_cast<double>(q_ptr[d]) * static_cast<double>(inv_qs));
-                    tl_qu8[d] = static_cast<uint8_t>(128L + std::clamp<long>(qv, -127L, 127L));
+                int qq = 0;
+#if defined(__AVX512F__)
+                const __m512 vinv_qs5 = _mm512_set1_ps(inv_qs);
+                const __m512i v128_5  = _mm512_set1_epi32(128);
+                const __m512i vlo_5   = _mm512_set1_epi32(1);
+                const __m512i vhi_5   = _mm512_set1_epi32(255);
+                for (; qq + 16 <= rpq_d_int; qq += 16) {
+                    const __m512i qi = _mm512_add_epi32(v128_5, _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(q_ptr + qq), vinv_qs5)));
+                    const __m512i qc = _mm512_min_epi32(vhi_5, _mm512_max_epi32(vlo_5, qi));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(tl_qu8.data() + qq), _mm512_cvtusepi32_epi8(qc));
+                }
+#elif defined(__AVX2__)
+                const __m256 vinv_qs8 = _mm256_set1_ps(inv_qs);
+                const __m256i v128_8  = _mm256_set1_epi32(128);
+                const __m256i vlo_8   = _mm256_set1_epi32(1);
+                const __m256i vhi_8   = _mm256_set1_epi32(255);
+                for (; qq + 8 <= rpq_d_int; qq += 8) {
+                    const __m256i qi = _mm256_add_epi32(v128_8, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(q_ptr + qq), vinv_qs8)));
+                    const __m256i qc = _mm256_min_epi32(vhi_8, _mm256_max_epi32(vlo_8, qi));
+                    const __m256i p16 = _mm256_packus_epi32(qc, qc);
+                    const __m128i lo16 = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+                    uint64_t packed8;
+                    const uint32_t w0 = static_cast<uint32_t>(_mm_cvtsi128_si32(lo16));
+                    const uint32_t w1 = static_cast<uint32_t>(_mm_extract_epi32(lo16, 2));
+                    packed8 = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+                    std::memcpy(tl_qu8.data() + qq, &packed8, 8);
+                }
+#endif
+                for (; qq < rpq_d_int; ++qq) {
+                    const long qv = std::lround(static_cast<double>(q_ptr[qq]) * static_cast<double>(inv_qs));
+                    tl_qu8[qq] = static_cast<uint8_t>(128L + std::clamp<long>(qv, -127L, 127L));
                 }
                 const uint8_t* qu8 = tl_qu8.data();
                 const int8_t* cs8 = rpq_raw_c_s8_.data();
@@ -616,6 +675,10 @@ void ArcFlareIndex::scanTierPreparePostRoute(const SearchParameters& params,
         }
     } else {
         ctx.scan_cid_bias.clear();
+    }
+    if (scan_timing_lvl >= 2) {
+        tl_st2_cip_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp_cip).count());
     }
 
     // --- Dynamic-ε top-N: lazy top-N over ctx.scan_acc (AVX2) / heap (scalar) ----
@@ -1772,7 +1835,11 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
         return s ? std::max(256, atoi(s)) : 2048;
     }();
     const int W = std::min(nq, scan_wave_cfg);
-    static const bool scan_timing_on = (getenv("AF_SCAN_TIMING") != nullptr);
+    static const int scan_timing_lvl = []() -> int {
+        const char* s = getenv("AF_SCAN_TIMING");
+        return s ? atoi(s) : 0;
+    }();
+    static const bool scan_timing_on = (scan_timing_lvl > 0);
     static const int scan_r0_cfg = []() -> int {
         const char* s = getenv("AF_SCAN_R0");
         return s ? std::max(1, atoi(s)) : 4;
@@ -1885,9 +1952,14 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
 
     uint32_t total_refs = 0;
     std::atomic<uint64_t> fin_cpu_ns{0};
+    std::atomic<uint64_t> st2_normrot_ns{0}, st2_rscore_ns{0}, st2_rselect_ns{0},
+                          st2_post_ns{0}, st2_lut_ns{0}, st2_cip_ns{0}, st2_r0_ns{0};
 
     #pragma omp parallel num_threads(nt)
     {
+        uint64_t my_nr_ns = 0, my_rs_ns = 0, my_rsel_ns = 0, my_post_ns = 0, my_r0_ns = 0;
+        tl_st2_lut_ns = 0;
+        tl_st2_cip_ns = 0;
         const int tid = omp_get_thread_num();
 #ifdef __linux__
         struct AffGuard {
@@ -1930,6 +2002,7 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
                     const int qi = q8 * 8;
                     const float* qrot_ptrs[8];
                     uint32_t* out_ptrs[8];
+                    const auto tp_nr = (scan_timing_lvl >= 2) ? tp_now() : std::chrono::steady_clock::time_point{};
                     for (int j = 0; j < 8; ++j) {
                         SearchContext& c = ctxs[static_cast<size_t>(qi + j)];
                         const auto qp = query_at(base + qi + j);
@@ -1939,16 +2012,30 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
                         qrot_ptrs[j] = c.q_rot.data();
                         out_ptrs[j]  = c.probe_clusters.data();
                     }
-                    kmeans_->nearest_n_sq8_8q(qrot_ptrs, n_probe_eff, out_ptrs, is_inner_product_);
+                    if (scan_timing_lvl >= 2) {
+                        my_nr_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tp_now() - tp_nr).count());
+                    }
+                    kmeans_->nearest_n_sq8_8q(
+                        qrot_ptrs, n_probe_eff, out_ptrs, is_inner_product_,
+                        (scan_timing_lvl >= 2) ? &my_rs_ns : nullptr,
+                        (scan_timing_lvl >= 2) ? &my_rsel_ns : nullptr);
                     for (int j = 0; j < 8; ++j) {
                         SearchContext& c = ctxs[static_cast<size_t>(qi + j)];
+                        const auto tp_po = (scan_timing_lvl >= 2) ? tp_now() : std::chrono::steady_clock::time_point{};
                         scanTierPreparePostRoute(params, c);
+                        const auto tp_r0 = (scan_timing_lvl >= 2) ? tp_now() : std::chrono::steady_clock::time_point{};
+                        if (scan_timing_lvl >= 2) {
+                            my_post_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tp_r0 - tp_po).count());
+                        }
                         const auto& pc = c.probe_clusters;
                         size_t r = 0;
                         const size_t r0_lim = std::min<size_t>(pc.size(), static_cast<size_t>(scan_r0_cfg));
                         while (r < r0_lim || (r < pc.size() && r < 40 && c.scan_eps_q32 == 0x7FFFFFFF)) {
                             scanTierScanPartitionImpl(pc[r], params, c, batch_pf_mode);
                             ++r;
+                        }
+                        if (scan_timing_lvl >= 2) {
+                            my_r0_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tp_now() - tp_r0).count());
                         }
                         band_r_of[static_cast<size_t>(qi + j)] = static_cast<uint32_t>(r);
                         eps_stage[static_cast<size_t>(qi + j)] = c.scan_eps_q32;
@@ -2401,12 +2488,34 @@ void ArcFlareIndex::searchScanTierBatchGlobalImpl(
                 }
             }
         }
+        if (scan_timing_lvl >= 2) {
+            st2_normrot_ns.fetch_add(my_nr_ns, std::memory_order_relaxed);
+            st2_rscore_ns.fetch_add(my_rs_ns, std::memory_order_relaxed);
+            st2_rselect_ns.fetch_add(my_rsel_ns, std::memory_order_relaxed);
+            st2_post_ns.fetch_add(my_post_ns, std::memory_order_relaxed);
+            st2_lut_ns.fetch_add(tl_st2_lut_ns, std::memory_order_relaxed);
+            st2_cip_ns.fetch_add(tl_st2_cip_ns, std::memory_order_relaxed);
+            st2_r0_ns.fetch_add(my_r0_ns, std::memory_order_relaxed);
+        }
     }
     if (scan_timing_on) {
         fprintf(stderr,
                 "[scan_timing] nq=%d nt=%d np=%d W=%d r0=%d b1=%d b2=%d 4q=%d 8q=%d bands=%d | StageA=%.2fms CSR=%.2fms ScanB=%.2fms MergeC=%.2fms Fin=%.2fms\n",
                 nq, nt, params.n_probe, W, scan_r0_cfg, scan_b1_cfg, scan_b2_cfg, (int)scan_4q_on, (int)scan_8q_on, n_bands,
                 t_stageA_ms, t_csr_ms, t_scanB_ms, t_mergeC_ms, t_fin_ms);
+        if (scan_timing_lvl >= 2) {
+            const double d = 1e6 * static_cast<double>(nt);
+            const double p_nr   = static_cast<double>(st2_normrot_ns.load()) / d;
+            const double p_rs   = static_cast<double>(st2_rscore_ns.load()) / d;
+            const double p_rsel = static_cast<double>(st2_rselect_ns.load()) / d;
+            const double p_post = static_cast<double>(st2_post_ns.load()) / d;
+            const double p_lut  = static_cast<double>(st2_lut_ns.load()) / d;
+            const double p_cip  = static_cast<double>(st2_cip_ns.load()) / d;
+            const double p_r0   = static_cast<double>(st2_r0_ns.load()) / d;
+            fprintf(stderr,
+                    "[scan_timing2] (wall-equiv) normrot=%.2fms route_score=%.2fms route_sel=%.2fms post=%.2fms(lut=%.2fms cip=%.2fms oth=%.2fms) r0=%.2fms\n",
+                    p_nr, p_rs, p_rsel, p_post, p_lut, p_cip, std::max(0.0, p_post - p_lut - p_cip), p_r0);
+        }
     }
 #else
     SearchContext ctx;

@@ -101,8 +101,9 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "sweeps_quick": [(130, 150), (310, 300), (500, 500), (800, 1000)],
                   "sweeps": [(60, 110), (130, 150), (170, 200), (310, 300), (500, 500), (800, 1000)]},
         "af": {"mode": "scantier_res", "M": 64, "K": 2048, "alpha": 1.2, "metric": "angular", "reorder": "gorder",
-               "sweeps_quick": [(50, 100), (114, 195), (220, 260), (405, 310), (500, 400)],
-               "sweeps_full": [(40, 80), (50, 100), (80, 150), (114, 195), (220, 260), (405, 310), (500, 400)]},
+               "scan_qbits": 4,
+               "sweeps_quick": [(54, 100), (58, 100), (116, 205), (120, 205), (220, 260), (410, 330), (425, 320), (500, 400)],
+               "sweeps_full": [(40, 80), (54, 100), (58, 100), (80, 150), (116, 205), (120, 205), (220, 260), (410, 330), (425, 320), (500, 400)]},
     },
     "glove-25-angular": {
         "hdf5": "glove-25-angular.hdf5",
@@ -137,7 +138,8 @@ DATASETS: dict[str, dict[str, Any]] = {
         "is_set": True,
         "shape": "74.9K sets",
         "af": {"R": 48, "nnk": 64, "alpha": 1.2, "sig": 0, "landmark": 64,
-               "sweeps_quick": [32, 38, 40, 48, 72, 96, 320, 400], "sweeps_full": [16, 24, 32, 38, 40, 48, 64, 72, 96, 140, 192, 320, 400]},
+               "sweeps_quick": [32, 38, 40, 48, 72, 96, 290, 300, 310, 320, 400],
+               "sweeps_full": [16, 24, 32, 38, 40, 48, 64, 72, 96, 140, 192, 260, 275, 290, 300, 310, 320, 400]},
     },
 }
 
@@ -551,8 +553,9 @@ def benchmark_arcflare(
         elif mode == "scantier_res":
             np_v, sr_v = sw
             soar_flags = ["--soar-on=1"] if int(af_cfg.get("soar", 0)) > 0 else []
-            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, soar_flags, make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=1, scan_reorder=sr_v), single_core)
-            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, soar_flags, make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=sr_v), all_cores)
+            extra_env = {"AF_SCAN_QBITS": str(af_cfg["scan_qbits"])} if "scan_qbits" in af_cfg else None
+            q1, rec = run_arcflare_cmd(cli, idx_dir, hdf5_path, soar_flags, make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=1, scan_reorder=sr_v), single_core, extra_env)
+            qb, _ = run_arcflare_cmd(cli, idx_dir, hdf5_path, soar_flags, make_arcflare_pos(np_=np_v, ef=10, ncs=0, psm=0, threads=nthr, scan_reorder=sr_v), all_cores, extra_env)
             label = f"scantier_res np={np_v} sr={sr_v}"
         else:
             raise ValueError(f"Unknown ArcFlare mode: {mode}")

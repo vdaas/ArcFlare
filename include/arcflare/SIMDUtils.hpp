@@ -586,6 +586,102 @@ inline float l2_sq_f32_fp16_prog(const float* __restrict__ a,
 #endif
 }
 
+// Sound progressive early-exit squared L2 returning FLT_MAX when cumulative sum at any
+// 256-dim checkpoint exceeds threshold (exact lower bound since all squared terms >= 0).
+inline float l2_sq_f32_fp16_early_exit(const float* __restrict__ a,
+                                        const uint16_t* __restrict__ x, int D, float threshold) {
+#if defined(__AVX512F__)
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 256 <= D; i += 256) {
+        for (int k = 0; k < 256; k += 64) {
+            const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i + k),
+                                  _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + k))));
+            const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + k + 16),
+                                  _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + k + 16))));
+            const __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + k + 32),
+                                  _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + k + 32))));
+            const __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + k + 48),
+                                  _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + k + 48))));
+            s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+            s2 = _mm512_fmadd_ps(d2, d2, s2); s3 = _mm512_fmadd_ps(d3, d3, s3);
+        }
+        if (i + 256 < D) {
+            const float partial = _mm512_reduce_add_ps(
+                _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
+            if (partial > threshold) return std::numeric_limits<float>::max();
+        }
+    }
+    for (; i + 64 <= D; i += 64) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 16))));
+        const __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 32),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 32))));
+        const __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 48),
+                              _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i + 48))));
+        s0 = _mm512_fmadd_ps(d0, d0, s0); s1 = _mm512_fmadd_ps(d1, d1, s1);
+        s2 = _mm512_fmadd_ps(d2, d2, s2); s3 = _mm512_fmadd_ps(d3, d3, s3);
+    }
+    for (; i + 16 <= D; i += 16) {
+        const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(a + i),
+                             _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(x + i))));
+        s0 = _mm512_fmadd_ps(d, d, s0);
+    }
+    float r = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
+    for (; i < D; ++i) { float d = a[i] - fp16_to_float(x[i]); r += d * d; }
+    return r;
+#elif defined(__AVX2__) && defined(__F16C__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    int i = 0;
+    auto hsum8 = [](__m256 v) __attribute__((always_inline)) -> float {
+        const __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+        __m128 sv = _mm_add_ps(lo, hi);
+        sv = _mm_add_ps(sv, _mm_movehl_ps(sv, sv));
+        sv = _mm_add_ss(sv, _mm_shuffle_ps(sv, sv, 1));
+        return _mm_cvtss_f32(sv);
+    };
+    for (; i + 256 <= D; i += 256) {
+        for (int k = 0; k < 256; k += 32) {
+            const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i + k),
+                                  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + k))));
+            const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + k + 8),
+                                  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + k + 8))));
+            const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(a + i + k + 16),
+                                  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + k + 16))));
+            const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(a + i + k + 24),
+                                  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i + k + 24))));
+            s0 = _mm256_fmadd_ps(d0, d0, s0); s1 = _mm256_fmadd_ps(d1, d1, s1);
+            s2 = _mm256_fmadd_ps(d2, d2, s2); s3 = _mm256_fmadd_ps(d3, d3, s3);
+        }
+        if (i + 256 < D) {
+            const float partial = hsum8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+            if (partial > threshold) return std::numeric_limits<float>::max();
+        }
+    }
+    for (; i + 8 <= D; i += 8) {
+        const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i),
+                             _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i))));
+        s0 = _mm256_fmadd_ps(d, d, s0);
+    }
+    float r = hsum8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    for (; i < D; ++i) { float d = a[i] - fp16_to_float(x[i]); r += d * d; }
+    return r;
+#else
+    float r = 0.f;
+    for (int i = 0; i < D; ++i) {
+        const float d = a[i] - fp16_to_float(x[i]);
+        r += d * d;
+        if (((i + 1) & 255) == 0 && i + 1 < D && r > threshold)
+            return std::numeric_limits<float>::max();
+    }
+    return r;
+#endif
+}
+
 // 4-way batch squared L2: float32 query vs four fp16 DB vectors simultaneously.
 // Amortises the query load across 4 DB vectors.
 // AVX-512F: 2x-unrolled, 32 fp16/iter per vector (8 acc, D=960: 30 iters exact).
@@ -1676,8 +1772,8 @@ inline void hsum4_i32_avx2(__m256i b0, __m256i b1, __m256i b2, __m256i b3, int32
 #endif
 
 template <bool CHECK_ZERO = false>
-inline float l2_sq_u8_s8(const uint8_t* __restrict__ q_u8, int32_t q_nsq, int32_t q_sum128,
-                         const int8_t* __restrict__ x_s8, int32_t x_nsq, int d_pad) {
+inline int32_t dot_u8_s8(const uint8_t* __restrict__ q_u8,
+                         const int8_t* __restrict__ x_s8, int d_pad) {
     int32_t dot = 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
     __m512i acc = _mm512_setzero_si512();
@@ -1687,8 +1783,7 @@ inline float l2_sq_u8_s8(const uint8_t* __restrict__ q_u8, int32_t q_nsq, int32_
             const __m512i vq1 = _mm512_loadu_si512(reinterpret_cast<const void*>(q_u8 + 64));
             acc = _mm512_dpbusd_epi32(acc, vq0, _mm512_loadu_si512(reinterpret_cast<const void*>(x_s8)));
             acc = _mm512_dpbusd_epi32(acc, vq1, _mm512_loadu_si512(reinterpret_cast<const void*>(x_s8 + 64)));
-            dot = _mm512_reduce_add_epi32(acc);
-            return static_cast<float>(q_nsq + x_nsq - 2 * (dot + q_sum128));
+            return _mm512_reduce_add_epi32(acc);
         }
     }
     for (int i = 0; i + 64 <= d_pad; i += 64) {
@@ -1737,8 +1832,7 @@ inline float l2_sq_u8_s8(const uint8_t* __restrict__ q_u8, int32_t q_nsq, int32_
             __m128i s = _mm_add_epi32(_mm256_castsi256_si128(tot), _mm256_extracti128_si256(tot, 1));
             s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
             s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
-            dot = _mm_cvtsi128_si32(s);
-            return static_cast<float>(q_nsq + x_nsq - 2 * (dot + q_sum128));
+            return _mm_cvtsi128_si32(s);
         }
     }
     for (int i = 0; i + 32 <= d_pad; i += 32) {
@@ -1761,6 +1855,13 @@ inline float l2_sq_u8_s8(const uint8_t* __restrict__ q_u8, int32_t q_nsq, int32_
     for (int i = 0; i < d_pad; ++i)
         dot += static_cast<int32_t>(q_u8[i]) * static_cast<int32_t>(x_s8[i]);
 #endif
+    return dot;
+}
+
+template <bool CHECK_ZERO = false>
+inline float l2_sq_u8_s8(const uint8_t* __restrict__ q_u8, int32_t q_nsq, int32_t q_sum128,
+                         const int8_t* __restrict__ x_s8, int32_t x_nsq, int d_pad) {
+    const int32_t dot = dot_u8_s8<CHECK_ZERO>(q_u8, x_s8, d_pad);
     return static_cast<float>(q_nsq + x_nsq - 2 * (dot + q_sum128));
 }
 

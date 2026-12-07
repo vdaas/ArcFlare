@@ -158,6 +158,58 @@ static void test_sq8_2level_routing() {
     EXPECT_TRUE(hits_ip >= 29);
 }
 
+static void test_select_top_n_fast() {
+    constexpr int K = 2048;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-50.f, 50.f);
+
+    auto check_case = [&](const std::vector<float>& scores, int n, int sort_k) {
+        std::vector<uint32_t> ref_ids(K);
+        for (int i = 0; i < K; ++i) ref_ids[i] = static_cast<uint32_t>(i);
+        std::sort(ref_ids.begin(), ref_ids.end(), [&](uint32_t a, uint32_t b) {
+            const float sa = (scores[a] == 0.f) ? 0.f : scores[a];
+            const float sb = (scores[b] == 0.f) ? 0.f : scores[b];
+            return (sa != sb) ? (sa < sb) : (a < b);
+        });
+
+        std::vector<uint32_t> out(n, 0xFFFFFFFFu);
+        ArcFlare::KMeansCentering::select_top_n_fast(scores.data(), K, n, out.data(), sort_k);
+
+        const int prefix = std::min(sort_k, n);
+        for (int i = 0; i < prefix; ++i) EXPECT_EQ(out[i], ref_ids[i]);
+
+        std::vector<uint32_t> got_sorted = out;
+        std::vector<uint32_t> ref_sorted(ref_ids.begin(), ref_ids.begin() + n);
+        std::sort(got_sorted.begin(), got_sorted.end());
+        std::sort(ref_sorted.begin(), ref_sorted.end());
+        for (int i = 0; i < n; ++i) EXPECT_EQ(got_sorted[i], ref_sorted[i]);
+    };
+
+    // Case 1: mixed negative/positive, -0.0f/+0.0f, and duplicates.
+    std::vector<float> mixed(K);
+    for (int i = 0; i < K; ++i) {
+        if (i % 17 == 0) mixed[i] = -0.0f;
+        else if (i % 19 == 0) mixed[i] = +0.0f;
+        else if (i % 11 == 0) mixed[i] = -3.25f;
+        else mixed[i] = dist(rng);
+    }
+    for (int n : {1, 4, 32, 50, 116, 410}) {
+        for (int sort_k : {0, 4, 32, 50}) {
+            check_case(mixed, n, sort_k);
+        }
+    }
+
+    // Case 2: all-equal scores (boundary condition on histogram min == max).
+    std::vector<float> equal_pos(K, 1.5f);
+    std::vector<float> equal_negzero(K, -0.0f);
+    for (int n : {1, 4, 32, 50, 116, 410}) {
+        for (int sort_k : {0, 4, 32, 50}) {
+            check_case(equal_pos, n, sort_k);
+            check_case(equal_negzero, n, sort_k);
+        }
+    }
+}
+
 int main() {
     test_k_selection();
     test_separable_clusters();
@@ -165,6 +217,7 @@ int main() {
     test_residual_subtraction();
     test_sq8_centroid_routing();
     test_sq8_2level_routing();
-    if (failures == 0) { printf("OK (6 tests)\n"); return 0; }
+    test_select_top_n_fast();
+    if (failures == 0) { printf("OK (7 tests)\n"); return 0; }
     fprintf(stderr, "%d test(s) FAILED\n", failures); return 1;
 }

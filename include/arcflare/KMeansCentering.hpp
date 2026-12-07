@@ -647,48 +647,134 @@ public:
                         centroids_sq8_.data(), centroids_sq8_scale_.data(),
                         centroids_sq8_isum_.data(), centroids_sq8_normsq_.data(),
                         K_, tl_d.data());
-        tl_scores.clear();
+        select_top_n_fast(tl_d.data(), K, n, out, route_sort_k(32));
+        return n;
+    }
+
+    static inline uint64_t pack_score_key(float d, uint32_t id) noexcept {
+        if (d == 0.f) d = 0.f;
+        uint32_t u;
+        std::memcpy(&u, &d, 4);
+        const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(u >> 31)) | 0x80000000u;
+        return (static_cast<uint64_t>(u ^ mask) << 32) | static_cast<uint64_t>(id);
+    }
+
+    static inline void select_top_n_fast(const float* __restrict td, int K, int n,
+                                           uint32_t* __restrict out, int sort_k) {
+        static thread_local std::vector<uint64_t> tl_keys;
+        tl_keys.clear();
         if (K >= 512 && n < K / 2) {
-            float dmin = tl_d[0], dmax = tl_d[0];
-            for (int k = 1; k < K; ++k) {
-                if (tl_d[k] < dmin) dmin = tl_d[k];
-                if (tl_d[k] > dmax) dmax = tl_d[k];
+            float dmin = td[0], dmax = td[0];
+            int k = 0;
+#if defined(__AVX512F__)
+            __m512 vmin5 = _mm512_set1_ps(td[0]), vmax5 = vmin5;
+            for (; k + 16 <= K; k += 16) {
+                const __m512 v = _mm512_loadu_ps(td + k);
+                vmin5 = _mm512_min_ps(vmin5, v);
+                vmax5 = _mm512_max_ps(vmax5, v);
+            }
+            dmin = _mm512_reduce_min_ps(vmin5);
+            dmax = _mm512_reduce_max_ps(vmax5);
+#elif defined(__AVX2__)
+            __m256 vmin8 = _mm256_set1_ps(td[0]), vmax8 = vmin8;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 v = _mm256_loadu_ps(td + k);
+                vmin8 = _mm256_min_ps(vmin8, v);
+                vmax8 = _mm256_max_ps(vmax8, v);
+            }
+            alignas(32) float mn8[8], mx8[8];
+            _mm256_store_ps(mn8, vmin8);
+            _mm256_store_ps(mx8, vmax8);
+            for (int j = 0; j < 8; ++j) {
+                if (mn8[j] < dmin) dmin = mn8[j];
+                if (mx8[j] > dmax) dmax = mx8[j];
+            }
+#endif
+            for (; k < K; ++k) {
+                if (td[k] < dmin) dmin = td[k];
+                if (td[k] > dmax) dmax = td[k];
             }
             const float range = dmax - dmin;
             if (range > 1e-12f) {
-                const float inv_w = 63.0f / range;
-                int bins[64] = {};
-                for (int k = 0; k < K; ++k) {
-                    int b = static_cast<int>((tl_d[static_cast<size_t>(k)] - dmin) * inv_w);
+                const float inv_w = 255.0f / range;
+                int b0[256] = {}, b1[256] = {}, b2[256] = {}, b3[256] = {};
+                int hk = 0;
+#if defined(__AVX2__)
+                const __m256 vdmin = _mm256_set1_ps(dmin);
+                const __m256 vinvw = _mm256_set1_ps(inv_w);
+                const __m256i vzero = _mm256_setzero_si256();
+                const __m256i v255  = _mm256_set1_epi32(255);
+                for (; hk + 8 <= K; hk += 8) {
+                    const __m256 x = _mm256_loadu_ps(td + hk);
+                    const __m256i bi = _mm256_min_epi32(v255, _mm256_max_epi32(vzero,
+                        _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(x, vdmin), vinvw))));
+                    alignas(32) int idx8[8];
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(idx8), bi);
+                    ++b0[idx8[0]]; ++b1[idx8[1]]; ++b2[idx8[2]]; ++b3[idx8[3]];
+                    ++b0[idx8[4]]; ++b1[idx8[5]]; ++b2[idx8[6]]; ++b3[idx8[7]];
+                }
+#endif
+                for (; hk < K; ++hk) {
+                    int b = static_cast<int>((td[static_cast<size_t>(hk)] - dmin) * inv_w);
                     if (b < 0) b = 0;
-                    else if (b > 63) b = 63;
-                    ++bins[b];
+                    else if (b > 255) b = 255;
+                    ++b0[b];
                 }
                 int cum = 0, b_cut = 0;
-                while (b_cut < 63) {
-                    cum += bins[b_cut];
+                while (b_cut < 255) {
+                    cum += b0[b_cut] + b1[b_cut] + b2[b_cut] + b3[b_cut];
                     if (cum >= n) break;
                     ++b_cut;
                 }
-                const float thresh = dmin + static_cast<float>(b_cut + 1) * (range / 63.0f) + 1e-5f * range;
-                if (static_cast<int>(tl_scores.capacity()) < cum + 16)
-                    tl_scores.reserve(static_cast<size_t>(cum + 16));
-                for (uint32_t k = 0; k < K_; ++k) {
-                    if (tl_d[k] <= thresh) tl_scores.push_back({tl_d[k], k});
+                const float thresh = dmin + static_cast<float>(b_cut + 1) * (range / 255.0f) + 1e-5f * range;
+                if (static_cast<int>(tl_keys.capacity()) < cum + 32)
+                    tl_keys.reserve(static_cast<size_t>(cum + 32));
+                uint32_t ek = 0;
+#if defined(__AVX512F__)
+                const __m512 vth5 = _mm512_set1_ps(thresh);
+                for (; ek + 16 <= static_cast<uint32_t>(K); ek += 16) {
+                    uint32_t m = static_cast<uint32_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(td + ek), vth5, _CMP_LE_OQ));
+                    while (m) {
+                        const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(m));
+                        m &= m - 1;
+                        tl_keys.push_back(pack_score_key(td[ek + idx], ek + idx));
+                    }
+                }
+#elif defined(__AVX2__)
+                const __m256 vth8 = _mm256_set1_ps(thresh);
+                for (; ek + 8 <= static_cast<uint32_t>(K); ek += 8) {
+                    int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(td + ek), vth8, _CMP_LE_OQ));
+                    while (m) {
+                        const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(m));
+                        m &= m - 1;
+                        tl_keys.push_back(pack_score_key(td[ek + idx], ek + idx));
+                    }
+                }
+#endif
+                for (; ek < static_cast<uint32_t>(K); ++ek) {
+                    if (td[ek] <= thresh) tl_keys.push_back(pack_score_key(td[ek], ek));
                 }
             }
         }
-        if (static_cast<int>(tl_scores.size()) < n) {
-            tl_scores.resize(K_);
-            auto* sp = tl_scores.data();
-            for (uint32_t k = 0; k < K_; ++k) sp[k] = {tl_d[k], k};
+        if (static_cast<int>(tl_keys.size()) < n) {
+            tl_keys.resize(static_cast<size_t>(K));
+            auto* sp = tl_keys.data();
+            for (uint32_t k = 0; k < static_cast<uint32_t>(K); ++k) sp[k] = pack_score_key(td[k], k);
         }
-        if (n < static_cast<int>(tl_scores.size()))
-            std::nth_element(tl_scores.begin(), tl_scores.begin() + n, tl_scores.end());
-        const int s_k = std::min(n, 32);
-        std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
-        for (int i = 0; i < n; ++i) out[i] = tl_scores[static_cast<size_t>(i)].second;
-        return n;
+        if (n < static_cast<int>(tl_keys.size()))
+            std::nth_element(tl_keys.begin(), tl_keys.begin() + n, tl_keys.end());
+        const int s_k = std::min(n, sort_k);
+        if (s_k > 1)
+            std::partial_sort(tl_keys.begin(), tl_keys.begin() + s_k, tl_keys.begin() + n);
+        for (int i = 0; i < n; ++i) out[i] = static_cast<uint32_t>(tl_keys[static_cast<size_t>(i)]);
+    }
+
+    static inline int route_sort_k(int def_k = 32) {
+        static const int env_sk = []() -> int {
+            const char* s = getenv("AF_ROUTE_SORTK");
+            return s ? std::max(1, atoi(s)) : 0;
+        }();
+        return (env_sk > 0) ? env_sk : def_k;
     }
 
     // 4-query shared-centroid SQ8 block scorer: loads each centroid row once for 4 queries.
@@ -919,52 +1005,9 @@ public:
                            centroids_sq8_isum_.data(), centroids_sq8_normsq_.data(),
                            K_, d_ptrs);
 
-        using Entry = std::pair<float, uint32_t>;
-        static thread_local std::vector<Entry> tl_scores;
-        for (int q = 0; q < 4; ++q) {
-            const float* td = d_ptrs[q];
-            tl_scores.clear();
-            if (K >= 512 && n < K / 2) {
-                float dmin = td[0], dmax = td[0];
-                for (int k = 1; k < K; ++k) {
-                    if (td[k] < dmin) dmin = td[k];
-                    if (td[k] > dmax) dmax = td[k];
-                }
-                const float range = dmax - dmin;
-                if (range > 1e-12f) {
-                    const float inv_w = 63.0f / range;
-                    int bins[64] = {};
-                    for (int k = 0; k < K; ++k) {
-                        int b = static_cast<int>((td[static_cast<size_t>(k)] - dmin) * inv_w);
-                        if (b < 0) b = 0;
-                        else if (b > 63) b = 63;
-                        ++bins[b];
-                    }
-                    int cum = 0, b_cut = 0;
-                    while (b_cut < 63) {
-                        cum += bins[b_cut];
-                        if (cum >= n) break;
-                        ++b_cut;
-                    }
-                    const float thresh = dmin + static_cast<float>(b_cut + 1) * (range / 63.0f) + 1e-5f * range;
-                    if (static_cast<int>(tl_scores.capacity()) < cum + 16)
-                        tl_scores.reserve(static_cast<size_t>(cum + 16));
-                    for (uint32_t k = 0; k < K_; ++k) {
-                        if (td[k] <= thresh) tl_scores.push_back({td[k], k});
-                    }
-                }
-            }
-            if (static_cast<int>(tl_scores.size()) < n) {
-                tl_scores.resize(K_);
-                auto* sp = tl_scores.data();
-                for (uint32_t k = 0; k < K_; ++k) sp[k] = {td[k], k};
-            }
-            if (n < static_cast<int>(tl_scores.size()))
-                std::nth_element(tl_scores.begin(), tl_scores.begin() + n, tl_scores.end());
-            const int s_k = std::min(n, 32);
-            std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
-            for (int i = 0; i < n; ++i) out[q][i] = tl_scores[static_cast<size_t>(i)].second;
-        }
+        const int s_k = route_sort_k(4);
+        for (int q = 0; q < 4; ++q)
+            select_top_n_fast(d_ptrs[q], K, n, out[q], s_k);
         return n;
     }
 
@@ -1073,7 +1116,9 @@ public:
 
     // 8-query batched SQ8 coarse routing (bit-identical to 8x nearest_n_sq8).
     int nearest_n_sq8_8q(const float* const x[8], int n, uint32_t* const out[8],
-                         bool is_ip = false) const {
+                         bool is_ip = false,
+                         uint64_t* score_ns = nullptr,
+                         uint64_t* select_ns = nullptr) const {
         if (n <= 0) return 0;
         const int K = static_cast<int>(K_);
         static const int use_2l_env = []() { const char* s = getenv("AF_ROUTE_2L"); return s ? atoi(s) : 0; }();
@@ -1084,6 +1129,7 @@ public:
         }
         std::call_once(once_sq8_, [this]{ build_sq8_cache(); });
         n = std::min(n, K);
+        const auto tp0 = score_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         static thread_local std::vector<uint8_t> tl_uq8;
         static thread_local std::vector<float>   tl_d8;
         if ((int)tl_uq8.size() < 8 * D_sq8_) tl_uq8.resize(static_cast<size_t>(8) * D_sq8_, 0);
@@ -1101,52 +1147,18 @@ public:
                            centroids_sq8_.data(), centroids_sq8_scale_.data(),
                            centroids_sq8_isum_.data(), centroids_sq8_normsq_.data(),
                            K_, d_ptrs);
+        if (score_ns) {
+            *score_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp0).count());
+        }
 
-        using Entry = std::pair<float, uint32_t>;
-        static thread_local std::vector<Entry> tl_scores;
-        for (int q = 0; q < 8; ++q) {
-            const float* td = d_ptrs[q];
-            tl_scores.clear();
-            if (K >= 512 && n < K / 2) {
-                float dmin = td[0], dmax = td[0];
-                for (int k = 1; k < K; ++k) {
-                    if (td[k] < dmin) dmin = td[k];
-                    if (td[k] > dmax) dmax = td[k];
-                }
-                const float range = dmax - dmin;
-                if (range > 1e-12f) {
-                    const float inv_w = 63.0f / range;
-                    int bins[64] = {};
-                    for (int k = 0; k < K; ++k) {
-                        int b = static_cast<int>((td[static_cast<size_t>(k)] - dmin) * inv_w);
-                        if (b < 0) b = 0;
-                        else if (b > 63) b = 63;
-                        ++bins[b];
-                    }
-                    int cum = 0, b_cut = 0;
-                    while (b_cut < 63) {
-                        cum += bins[b_cut];
-                        if (cum >= n) break;
-                        ++b_cut;
-                    }
-                    const float thresh = dmin + static_cast<float>(b_cut + 1) * (range / 63.0f) + 1e-5f * range;
-                    if (static_cast<int>(tl_scores.capacity()) < cum + 16)
-                        tl_scores.reserve(static_cast<size_t>(cum + 16));
-                    for (uint32_t k = 0; k < K_; ++k) {
-                        if (td[k] <= thresh) tl_scores.push_back({td[k], k});
-                    }
-                }
-            }
-            if (static_cast<int>(tl_scores.size()) < n) {
-                tl_scores.resize(K_);
-                auto* sp = tl_scores.data();
-                for (uint32_t k = 0; k < K_; ++k) sp[k] = {td[k], k};
-            }
-            if (n < static_cast<int>(tl_scores.size()))
-                std::nth_element(tl_scores.begin(), tl_scores.begin() + n, tl_scores.end());
-            const int s_k = std::min(n, 32);
-            std::partial_sort(tl_scores.begin(), tl_scores.begin() + s_k, tl_scores.begin() + n);
-            for (int i = 0; i < n; ++i) out[q][i] = tl_scores[static_cast<size_t>(i)].second;
+        const auto tp1 = select_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const int s_k = route_sort_k(4);
+        for (int q = 0; q < 8; ++q)
+            select_top_n_fast(d_ptrs[q], K, n, out[q], s_k);
+        if (select_ns) {
+            *select_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp1).count());
         }
         return n;
     }

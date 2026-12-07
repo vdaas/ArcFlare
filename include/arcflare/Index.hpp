@@ -618,6 +618,11 @@ private:
                                  bool q_u8_ok, int32_t q_u8_nsq, int32_t q_u8_sum128,
                                  uint32_t* flat_ids, float* flat_dists,
                                  int q_u8_dpad_eff = -1) const;
+    void rerankRawExactPool(const float* q_ptr, int Draw, int k_out,
+                            std::vector<std::pair<float, uint32_t>>& results,
+                            const uint8_t* q_u8, bool q_u8_ok, int32_t q_u8_nsq,
+                            int32_t q_u8_sum128, int u8_dpad_eff,
+                            std::vector<SearchResult>& final_results) const;
     template <int G, int STRIDE, bool COLOC, bool IP_MODE>
     void runBatchSq4uInterleaved(const float* queries, int nq, int dim,
                                  const SearchParameters& params, int nt,

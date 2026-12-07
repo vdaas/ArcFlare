@@ -1125,6 +1125,50 @@ static void test_search_batch() {
     }
 }
 
+static void test_adaptive_exact_and_h512_parity() {
+    std::mt19937_64 rng(9001);
+    std::vector<Set> rows(1200);
+    // Mix dense popular items (0..620) to trigger head512=512 + tail, and rare clusters (1000..1100) to trigger adaptive inv-index shortcut.
+    for (uint32_t i = 0; i < 1200; ++i) {
+        Set s;
+        if (i < 120) {
+            for (uint32_t j = 0; j < 4u; ++j) s.push_back(1000u + ((i + j * 7u) % 60u));
+        } else {
+            const uint32_t sz = 4u + (uint32_t)(rng() % 18u);
+            for (uint32_t j = 0; j < sz; ++j) s.push_back((uint32_t)(rng() % 620u));
+        }
+        std::sort(s.begin(), s.end());
+        s.erase(std::unique(s.begin(), s.end()), s.end());
+        rows[i] = std::move(s);
+    }
+    Csr c = toCsr(rows);
+    SetIndexParams p; p.R = 64; p.nn_k = 64; p.alpha = 1.05f; p.sig_bits = 0;
+    SetIndex idx(p);
+    idx.build(c.off.data(), c.items.data(), c.n, 2);
+
+    const uint32_t k = 10;
+    SetSearchParams sp; sp.ef = 160;
+    for (uint32_t qi = 0; qi < 40; ++qi) {
+        // First 20 queries hit rare-item inverted list shortcut; next 20 traverse head512 + tail beam.
+        const uint32_t row_id = (qi < 20) ? (qi * 5u) : (200u + (qi - 20u) * 37u);
+        const Set& q = rows[row_id];
+        uint32_t ids[10]; float ds[10];
+        const uint32_t got = idx.search(q.data(), (uint32_t)q.size(), k, sp, ids, ds);
+        CHECK(got == k, "got < k");
+        std::vector<float> all_d(rows.size());
+        for (size_t r = 0; r < rows.size(); ++r) all_d[r] = oracleDist(q, rows[r]);
+        std::vector<float> sorted_d = all_d;
+        std::sort(sorted_d.begin(), sorted_d.end());
+        for (uint32_t j = 0; j < k; ++j) {
+            CHECK(ids[j] < rows.size(), "id out of range");
+            CHECK(std::fabs(ds[j] - all_d[ids[j]]) < 1e-6f, "oracle distance mismatch qi=%u j=%u", qi, j);
+            if (j > 0) CHECK(ds[j - 1] <= ds[j], "unsorted dist qi=%u", qi);
+            // Queries dominated by rare items hit the exact inv-index shortcut (exact top-k match).
+            if (qi < 20) CHECK(ds[j] <= sorted_d[j] + 1e-6f, "shortcut non-exact top-%u qi=%u", j, qi);
+        }
+    }
+}
+
 int main() {
     struct T { const char* name; std::function<void()> fn; };
     const T tests[] = {
@@ -1161,6 +1205,7 @@ int main() {
         {"intersect_disjoint_and_4x4", test_intersect_disjoint_and_4x4},
         {"pruning_and_qbits", test_pruning_and_qbits},
         {"search_batch", test_search_batch},
+        {"adaptive_exact_and_h512_parity", test_adaptive_exact_and_h512_parity},
     };
     int failed_tests = 0;
     for (const auto& t : tests) {

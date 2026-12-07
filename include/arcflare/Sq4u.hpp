@@ -88,6 +88,26 @@ inline int32_t hsum_i32(__m256i v) {
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
     return _mm_cvtsi128_si32(s);
 }
+
+// 1-uop horizontal sum of 4 x 256-bit int32 vectors -> 4 x int32 (avoids microcoded vphaddd).
+inline void hsum4_i32_256(__m256i b0, __m256i b1, __m256i b2, __m256i b3, int32_t out4[4]) {
+    const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(b0, b1), _mm256_unpackhi_epi32(b0, b1));
+    const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(b2, b3), _mm256_unpackhi_epi32(b2, b3));
+    const __m256i sum = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+    const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out4), res);
+}
+#endif
+
+#if defined(__AVX512F__)
+inline void hsum_128lanes_avx512(__m512i p, int32_t out4[4]) {
+    const __m256i p_lo = _mm512_castsi512_si256(p);
+    const __m256i p_hi = _mm512_extracti64x4_epi64(p, 1);
+    const __m256i u    = _mm256_add_epi32(_mm256_unpacklo_epi32(p_lo, p_hi), _mm256_unpackhi_epi32(p_lo, p_hi));
+    const __m256i vsum = _mm256_add_epi32(u, _mm256_shuffle_epi32(u, _MM_SHUFFLE(1, 0, 3, 2)));
+    const __m128i vs   = _mm_unpacklo_epi32(_mm256_castsi256_si128(vsum), _mm256_extracti128_si256(vsum, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out4), vs);
+}
 #endif
 
 // Chunking shared by permute_query and the kernels: 64-byte chunks on AVX-512BW (else 32-byte),
@@ -433,14 +453,9 @@ inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
 #else
         const __m512i a = _mm512_maddubs_epi16(lo, we);
         const __m512i b = _mm512_maddubs_epi16(hi, wo);
-        const __m512i p = _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
+        const __m512i p     = _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
 #endif
-        const __m256i p_lo = _mm512_castsi512_si256(p);
-        const __m256i p_hi = _mm512_extracti64x4_epi64(p, 1);
-        const __m256i h1   = _mm256_hadd_epi32(p_lo, p_hi);
-        const __m256i h2   = _mm256_hadd_epi32(h1, h1);
-        const __m128i vs   = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), vs);
+        hsum_128lanes_avx512(p, out);
         return;
     }
     auto eval64 = [&](const uint8_t* rp, __m512i qe, __m512i qo, __m512i acc) __attribute__((always_inline)) -> __m512i {
@@ -462,11 +477,7 @@ inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
         return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
     };
     auto hsum4_256 = [](__m256i b0, __m256i b1, __m256i b2, __m256i b3, int32_t out4[4]) __attribute__((always_inline)) {
-        const __m256i h01 = _mm256_hadd_epi32(b0, b1);
-        const __m256i h23 = _mm256_hadd_epi32(b2, b3);
-        const __m256i h   = _mm256_hadd_epi32(h01, h23);
-        const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4), res);
+        hsum4_i32_256(b0, b1, b2, b3, out4);
     };
     if (stride == 32) {
         const __m512i qe = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qperm)));
@@ -491,11 +502,8 @@ inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
         };
         const __m512i p01 = eval_pair32(v01);
         const __m512i p23 = eval_pair32(v23);
-        const __m256i h01 = _mm256_hadd_epi32(_mm512_castsi512_si256(p01), _mm512_extracti64x4_epi64(p01, 1));
-        const __m256i h23 = _mm256_hadd_epi32(_mm512_castsi512_si256(p23), _mm512_extracti64x4_epi64(p23, 1));
-        const __m256i h   = _mm256_hadd_epi32(h01, h23);
-        const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), res);
+        hsum4_i32_256(_mm512_castsi512_si256(p01), _mm512_extracti64x4_epi64(p01, 1),
+                      _mm512_castsi512_si256(p23), _mm512_extracti64x4_epi64(p23, 1), out);
         return;
     }
     if (stride == 64) {
@@ -611,11 +619,7 @@ inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
         const __m256i qo = _mm256_loadu_si256((const __m256i*)(qperm + 32));
         const __m256i b0 = eval32(r0, qe, qo), b1 = eval32(r1, qe, qo);
         const __m256i b2 = eval32(r2, qe, qo), b3 = eval32(r3, qe, qo);
-        const __m256i h01 = _mm256_hadd_epi32(b0, b1);
-        const __m256i h23 = _mm256_hadd_epi32(b2, b3);
-        const __m256i h   = _mm256_hadd_epi32(h01, h23);
-        const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), res);
+        hsum4_i32_256(b0, b1, b2, b3, out);
         return;
     }
     if (stride == 64) {
@@ -629,8 +633,7 @@ inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
         a1 = _mm256_add_epi32(a1, eval32(r1 + 32, qe1, qo1));
         a2 = _mm256_add_epi32(a2, eval32(r2 + 32, qe1, qo1));
         a3 = _mm256_add_epi32(a3, eval32(r3 + 32, qe1, qo1));
-        out[0] = hsum_i32(a0); out[1] = hsum_i32(a1);
-        out[2] = hsum_i32(a2); out[3] = hsum_i32(a3);
+        hsum4_i32_256(a0, a1, a2, a3, out);
         return;
     }
     __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
@@ -662,8 +665,7 @@ inline void S4x_kernel_impl(const uint8_t* __restrict__ r0,
         a2 = _mm256_add_epi32(a2, eval16(r2 + o));
         a3 = _mm256_add_epi32(a3, eval16(r3 + o));
     }
-    out[0] = hsum_i32(a0); out[1] = hsum_i32(a1);
-    out[2] = hsum_i32(a2); out[3] = hsum_i32(a3);
+    hsum4_i32_256(a0, a1, a2, a3, out);
 #else
     out[0] = S_kernel_impl<IPMode>(r0, qperm, stride);
     out[1] = S_kernel_impl<IPMode>(r1, qperm, stride);
@@ -721,12 +723,7 @@ inline void S4x_contig_kernel(const uint8_t* __restrict__ blk,
         const __m512i b     = _mm512_maddubs_epi16(hi, wo);
         const __m512i p     = _mm512_madd_epi16(_mm512_add_epi16(a, b), ones5);
 #endif
-        const __m256i p_lo = _mm512_castsi512_si256(p);
-        const __m256i p_hi = _mm512_extracti64x4_epi64(p, 1);
-        const __m256i h1   = _mm256_hadd_epi32(p_lo, p_hi);
-        const __m256i h2   = _mm256_hadd_epi32(h1, h1);
-        const __m128i vs   = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), vs);
+        hsum_128lanes_avx512(p, out);
         return;
     } else if constexpr (STRIDE == 32) {
         const __m512i m0F5 = _mm512_set1_epi8(0x0F);
@@ -751,11 +748,8 @@ inline void S4x_contig_kernel(const uint8_t* __restrict__ blk,
         };
         const __m512i p01 = eval_pair32(v01);
         const __m512i p23 = eval_pair32(v23);
-        const __m256i h01 = _mm256_hadd_epi32(_mm512_castsi512_si256(p01), _mm512_extracti64x4_epi64(p01, 1));
-        const __m256i h23 = _mm256_hadd_epi32(_mm512_castsi512_si256(p23), _mm512_extracti64x4_epi64(p23, 1));
-        const __m256i h   = _mm256_hadd_epi32(h01, h23);
-        const __m128i res = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), res);
+        hsum4_i32_256(_mm512_castsi512_si256(p01), _mm512_extracti64x4_epi64(p01, 1),
+                      _mm512_castsi512_si256(p23), _mm512_extracti64x4_epi64(p23, 1), out);
         return;
     }
 #elif defined(__AVX2__)

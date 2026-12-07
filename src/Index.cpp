@@ -1402,6 +1402,19 @@ inline void pdsq8_score_unvis_lp(
 #endif
         const __m256 vbias8  = _mm256_set1_ps(pdsq8_bias);
         const __m256 vscale8 = _mm256_set1_ps(pdsq8_scale);
+        const double inv_pd_scale = 1.0 / static_cast<double>(pdsq8_scale);
+        float cached_worst = std::numeric_limits<float>::quiet_NaN();
+        __m256i vmin8 = _mm256_set1_epi32(INT32_MIN);
+        auto update_min8 = [&](float w) __attribute__((always_inline)) {
+            if (w != cached_worst) {
+                cached_worst = w;
+                const double td = (static_cast<double>(pdsq8_bias) - static_cast<double>(w)) * inv_pd_scale;
+                const int32_t md = (td <= -2.14e9) ? INT32_MIN
+                                 : (td >=  2.14e9) ? INT32_MAX
+                                 : static_cast<int32_t>(std::floor(td)) - 1;
+                vmin8 = _mm256_set1_epi32(md);
+            }
+        };
         int ui = 0;
         alignas(32) float d8[8];
         for (; ui + 8 <= unvis_cnt; ui += 8) {
@@ -1410,9 +1423,16 @@ inline void pdsq8_score_unvis_lp(
             const __m128i s_hi = eval4_i32(unvis_ptrs[ui + 4], unvis_ptrs[ui + 5],
                                            unvis_ptrs[ui + 6], unvis_ptrs[ui + 7]);
             const __m256i vs8  = _mm256_set_m128i(s_hi, s_lo);
-            const __m256  vd8  = _mm256_sub_ps(vbias8, _mm256_mul_ps(vscale8, _mm256_cvtepi32_ps(vs8)));
             if (lp.size_ >= lp.capacity_) {
-                const __m256 vw8 = _mm256_set1_ps(lp.data_[lp.size_ - 1].dist);
+                update_min8(lp.data_[lp.size_ - 1].dist);
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+                int imask = static_cast<int>(_mm256_cmpgt_epi32_mask(vs8, vmin8));
+#else
+                int imask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vs8, vmin8)));
+#endif
+                if (!imask) continue;
+                const __m256 vd8 = _mm256_sub_ps(vbias8, _mm256_mul_ps(vscale8, _mm256_cvtepi32_ps(vs8)));
+                const __m256 vw8 = _mm256_set1_ps(cached_worst);
 #if defined(__AVX512F__) && defined(__AVX512VL__)
                 int mask = static_cast<int>(_mm256_cmp_ps_mask(vd8, vw8, _CMP_LT_OQ));
 #else
@@ -1428,6 +1448,7 @@ inline void pdsq8_score_unvis_lp(
                         lp.insert(unvis_ids[ui + idx], dist_u);
                 }
             } else {
+                const __m256 vd8 = _mm256_sub_ps(vbias8, _mm256_mul_ps(vscale8, _mm256_cvtepi32_ps(vs8)));
                 _mm256_store_ps(d8, vd8);
                 insert8_filtered_lp(lp, unvis_ids + ui, d8);
             }

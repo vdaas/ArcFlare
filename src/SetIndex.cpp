@@ -294,6 +294,33 @@ inline uint32_t popcnt512(const uint64_t* __restrict a, const uint64_t* __restri
 #endif
 }
 
+inline void popcnt512_4x(const uint64_t* __restrict q_head,
+                         const uint64_t* __restrict h0, const uint64_t* __restrict h1,
+                         const uint64_t* __restrict h2, const uint64_t* __restrict h3,
+                         uint32_t out[4]) {
+#if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)
+    const __m512i vq = _mm512_loadu_si512(q_head);
+    auto p256 = [&](const uint64_t* h) __attribute__((always_inline)) -> __m256i {
+        const __m512i pc = _mm512_popcnt_epi64(_mm512_and_si512(vq, _mm512_loadu_si512(h)));
+        return _mm256_add_epi64(_mm512_castsi512_si256(pc), _mm512_extracti64x4_epi64(pc, 1));
+    };
+    const __m256i c0 = p256(h0), c1 = p256(h1), c2 = p256(h2), c3 = p256(h3);
+    const __m256i p01 = _mm256_add_epi64(_mm256_unpacklo_epi64(c0, c1), _mm256_unpackhi_epi64(c0, c1));
+    const __m256i p23 = _mm256_add_epi64(_mm256_unpacklo_epi64(c2, c3), _mm256_unpackhi_epi64(c2, c3));
+    const __m128i s01 = _mm_add_epi64(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1));
+    const __m128i s23 = _mm_add_epi64(_mm256_castsi256_si128(p23), _mm256_extracti128_si256(p23, 1));
+    out[0] = static_cast<uint32_t>(_mm_cvtsi128_si64(s01));
+    out[1] = static_cast<uint32_t>(_mm_cvtsi128_si64(_mm_srli_si128(s01, 8)));
+    out[2] = static_cast<uint32_t>(_mm_cvtsi128_si64(s23));
+    out[3] = static_cast<uint32_t>(_mm_cvtsi128_si64(_mm_srli_si128(s23, 8)));
+#else
+    out[0] = popcnt512(q_head, h0);
+    out[1] = popcnt512(q_head, h1);
+    out[2] = popcnt512(q_head, h2);
+    out[3] = popcnt512(q_head, h3);
+#endif
+}
+
 inline uint32_t intersectSortedU16U32(const uint16_t* a, uint32_t la, const uint32_t* b, uint32_t lb) {
     if (la == 0 || lb == 0) return 0;
     if (static_cast<uint32_t>(a[la - 1]) < b[0] || b[lb - 1] < static_cast<uint32_t>(a[0])) return 0;
@@ -937,6 +964,7 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
         q_tail_ptr = S.q_tail.data();
         q_tail_len = static_cast<uint32_t>(S.q_tail.size());
     }
+    const uint32_t q_head_pop = use_h512 ? popcnt512(q_head, q_head) : 0u;
 
     // Per-query L1 bitset for small-universe exact intersection (<= 32 KB; cleared per-word on exit).
     const bool use_qbits = (I.max_item_r < 262144u && q_tail_len > 0);
@@ -1053,13 +1081,27 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
     };
 
     if (!W && !I.inv_off.empty() && ql > 0) {
-        static const uint32_t sc_thr = []() -> uint32_t {
+        static const uint32_t sc_thr_env = []() -> uint32_t {
             const char* s = std::getenv("AF_SET_EXACT_DF");
-            return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 256u;
+            return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : UINT32_MAX;
         }();
+        static const uint32_t sc_mult = []() -> uint32_t {
+            const char* s = std::getenv("AF_SET_EXACT_MULT");
+            return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 8u;
+        }();
+        static const uint32_t sc_cap = []() -> uint32_t {
+            const char* s = std::getenv("AF_SET_EXACT_CAP");
+            return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 2048u;
+        }();
+        const uint32_t sc_thr = (sc_thr_env != UINT32_MAX) ? sc_thr_env
+            : (sc_mult == 0u ? 256u : std::clamp<uint32_t>(static_cast<uint32_t>(ef) * sc_mult, 256u, sc_cap));
         static const uint32_t rare_cap = []() -> uint32_t {
             const char* s = std::getenv("AF_SET_RARE_CAP");
             return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 64u;
+        }();
+        static const uint32_t rare_scale = []() -> uint32_t {
+            const char* s = std::getenv("AF_SET_RARE_SCALE");
+            return s ? static_cast<uint32_t>(std::atoi(s)) : 1u;
         }();
         const uint32_t inv_u = static_cast<uint32_t>(I.inv_off.size() - 1);
         uint32_t sum_df = 0;
@@ -1079,6 +1121,19 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
             }
         }
         if (sum_df > 0u && sum_df <= sc_thr) {
+            float sc_need_ratio = 0.0f;
+            uint32_t sc_min_len = 0u, sc_max_len = UINT32_MAX;
+            auto update_sc_bounds = [&]() {
+                if (pool.size() >= kk && pool.back().d < 1.0f) {
+                    const double smin = std::max(0.0, 1.0 - static_cast<double>(pool.back().d) - 1e-6);
+                    if (smin > 0.0) {
+                        sc_need_ratio = static_cast<float>(smin / (1.0 + smin));
+                        sc_min_len = static_cast<uint32_t>(std::floor(static_cast<double>(ql) * smin));
+                        if (smin > 1e-6)
+                            sc_max_len = static_cast<uint32_t>(std::ceil(static_cast<double>(ql) / smin));
+                    }
+                }
+            };
             for (uint32_t i = 0; i < ql; ++i) {
                 const uint32_t x = qp[i];
                 if (x >= inv_u) break;
@@ -1088,7 +1143,24 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                     const uint32_t v = I.inv_ids[t];
                     if (S.vis[v] == ep) continue;
                     S.vis[v] = ep;
-                    S.add(kk, v, exactTo(v));
+                    const uint32_t lv = I.len_r[v];
+                    if (lv == 0u || lv < sc_min_len || lv > sc_max_len) continue;
+                    float dv = 1.0f;
+                    if (use_h512) {
+                        const uint32_t vt = I.tail_len[v];
+                        const uint32_t vh = (lv >= vt) ? (lv - vt) : 0u;
+                        const uint32_t need = (sc_need_ratio > 0.0f)
+                            ? static_cast<uint32_t>(sc_need_ratio * static_cast<float>(ql + lv))
+                            : 0u;
+                        if (need > 0u && std::min(q_head_pop, vh) + std::min(q_tail_len, vt) < need) continue;
+                        uint32_t c = popcnt512(q_head, &I.head512[static_cast<size_t>(v) * 8u]);
+                        if (need > 0u && c + std::min(q_tail_len, vt) < need) continue;
+                        c += tailIntersect(v, vt);
+                        dv = (c == 0u) ? 1.0f : (1.0f - static_cast<float>(c) / static_cast<float>(ql + lv - c));
+                    } else {
+                        dv = exactTo(v);
+                    }
+                    if (S.add(kk, v, dv) != SIZE_MAX) update_sc_bounds();
                 }
             }
             if (pool.size() < kk) {
@@ -1102,7 +1174,9 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
             return kk;
         }
         if (ef >= 48) {
-            if (x1 != UINT32_MAX && df1 <= 48u) {
+            const uint32_t df1_cap = (rare_scale && ef >= 96) ? std::min<uint32_t>(static_cast<uint32_t>(ef), 128u) : 48u;
+            const uint32_t df12_cap = (rare_scale && ef >= 96) ? std::min<uint32_t>(static_cast<uint32_t>(ef), 192u) : rare_cap;
+            if (x1 != UINT32_MAX && df1 <= df1_cap) {
                 const uint32_t beg = I.inv_off[x1];
                 for (uint32_t t = 0; t < df1; ++t) {
                     const uint32_t v = I.inv_ids[beg + t];
@@ -1111,7 +1185,7 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                     S.add(ef, v, exactTo(v));
                 }
             }
-            if (x2 != UINT32_MAX && df1 + df2 <= rare_cap) {
+            if (x2 != UINT32_MAX && df1 + df2 <= df12_cap) {
                 const uint32_t beg = I.inv_off[x2];
                 for (uint32_t t = 0; t < df2; ++t) {
                     const uint32_t v = I.inv_ids[beg + t];
@@ -1252,34 +1326,50 @@ uint32_t SetIndex::search(const uint32_t* q, uint32_t qlen, uint32_t k, const Se
                 }
             }
             constexpr uint32_t PFAH = 8;
-            const uint32_t pf_init = std::min(PFAH, cnt);
             if (use_h512) {
-                for (uint32_t p = 0; p < pf_init; ++p)
+                const uint32_t pf_h = std::min<uint32_t>(PFAH, cnt);
+                for (uint32_t p = 0; p < pf_h; ++p)
                     __builtin_prefetch(&I.head512[static_cast<size_t>(nb[p]) * 8u], 0, 1);
-                for (uint32_t j = 0; j < cnt; ++j) {
-                    if (j + PFAH < cnt)
-                        __builtin_prefetch(&I.head512[static_cast<size_t>(nb[j + PFAH]) * 8u], 0, 1);
-                    const uint32_t v = nb[j];
+                auto handle_h512_cand = [&](uint32_t v, uint32_t c) __attribute__((always_inline)) {
                     const uint32_t lv = I.len_r[v];
-                    if (lv == 0u) continue;
-                    uint32_t c = popcnt512(q_head, &I.head512[static_cast<size_t>(v) * 8u]);
+                    if (lv == 0u) return;
                     const uint32_t v_tlen = I.tail_len[v];
                     const uint32_t need = (need_ratio > 0.0f)
                         ? static_cast<uint32_t>(need_ratio * static_cast<float>(ql + lv))
                         : 0u;
-                    if (need > 0u && c + std::min(q_tail_len, v_tlen) < need) continue;
+                    if (need > 0u && c + std::min(q_tail_len, v_tlen) < need) return;
                     c += tailIntersect(v, v_tlen);
                     const float d = (c == 0u) ? 1.0f : (1.0f - static_cast<float>(c) / static_cast<float>(ql + lv - c));
                     const size_t pos = S.add(ef, v, d);
                     if (pos != SIZE_MAX) {
                         if (pos < minpos) minpos = pos;
-                        if (pool.size() >= ef) {
-                            const double smin = std::max(0.0, 1.0 - static_cast<double>(pool.back().d) - 1e-6);
-                            need_ratio = (smin > 0.0) ? static_cast<float>(smin / (1.0 + smin)) : 0.0f;
-                        }
+                        if (pool.size() >= ef) refresh_bounds();
                     }
+                };
+                uint32_t j = 0;
+                uint32_t c4[4];
+                for (; j + 4 <= cnt; j += 4) {
+                    const uint32_t pf_lim = std::min(j + 12u, cnt);
+                    for (uint32_t p = j + 8u; p < pf_lim; ++p)
+                        __builtin_prefetch(&I.head512[static_cast<size_t>(nb[p]) * 8u], 0, 1);
+                    const uint32_t v0 = nb[j], v1 = nb[j + 1], v2 = nb[j + 2], v3 = nb[j + 3];
+                    popcnt512_4x(q_head,
+                                 &I.head512[static_cast<size_t>(v0) * 8u],
+                                 &I.head512[static_cast<size_t>(v1) * 8u],
+                                 &I.head512[static_cast<size_t>(v2) * 8u],
+                                 &I.head512[static_cast<size_t>(v3) * 8u],
+                                 c4);
+                    handle_h512_cand(v0, c4[0]);
+                    handle_h512_cand(v1, c4[1]);
+                    handle_h512_cand(v2, c4[2]);
+                    handle_h512_cand(v3, c4[3]);
+                }
+                for (; j < cnt; ++j) {
+                    const uint32_t v = nb[j];
+                    handle_h512_cand(v, popcnt512(q_head, &I.head512[static_cast<size_t>(v) * 8u]));
                 }
             } else {
+                const uint32_t pf_init = std::min(PFAH, cnt);
                 for (uint32_t p = 0; p < pf_init; ++p)
                     __builtin_prefetch(I.rowR(nb[p]), 0, 1);
                 for (uint32_t j = 0; j < cnt; ++j) {

@@ -371,7 +371,8 @@ def render_report(report):
     return "\n".join(lines) + "\n"
 
 
-def run_driver(build_dir, dataset, data_dir, isa, arch, march, evidence, cfg):
+def drive_arcflare(build_dir, dataset, data_dir, march, cfg):
+    """Run the shared driver for ArcFlare only and return its validated report."""
     with tempfile.TemporaryDirectory(prefix="work-", dir=build_dir) as tmp:
         work = Path(tmp)
         driver_json = work / "driver.json"
@@ -382,22 +383,30 @@ def run_driver(build_dir, dataset, data_dir, isa, arch, march, evidence, cfg):
             "--build-dir", str(build_dir), "--data-dir", str(data_dir), "--work-dir", str(work),
             "--out-json", str(driver_json), "--out-md", str(work / "driver.md"),
         ], check=True, env={**os.environ, "ARCFLARE_MARCH": march})
-        report = validate_report(driver_json, dataset, cfg)
+        return validate_report(driver_json, dataset, cfg)
 
+
+def publish_reports(build_dir, dataset, report, isa, arch, march, evidence):
+    """Stage both reports and publish them with one rename; returns the published directory."""
     results = build_dir / "results"
     results.mkdir(exist_ok=True)
-    json_name, md_name = f"{dataset}.json", f"{dataset}.md"
     # Scratch cleanup is complete. Rename staging itself so no tree remains to clean on success.
     with tempfile.TemporaryDirectory(prefix=".run-", dir=results, ignore_cleanup_errors=True) as stage:
         reports = Path(stage)
         report.update(isa=isa, arch=arch, target_march=march, archive_codegen=evidence)
-        (reports / json_name).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        (reports / md_name).write_text(render_report(report), encoding="utf-8")
+        (reports / f"{dataset}.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        (reports / f"{dataset}.md").write_text(render_report(report), encoding="utf-8")
         published = results / reports.name.removeprefix(".")
         if os.path.lexists(published):
             raise FileExistsError(f"run directory already exists: {published}")
         reports.rename(published)  # Single same-filesystem publish while holding the build lock.
-    return published / json_name, published / md_name
+    return published
+
+
+def run_driver(build_dir, dataset, data_dir, isa, arch, march, evidence, cfg):
+    published = publish_reports(build_dir, dataset, drive_arcflare(build_dir, dataset, data_dir, march, cfg),
+                                isa, arch, march, evidence)
+    return published / f"{dataset}.json", published / f"{dataset}.md"
 
 
 def run_benchmark(args, isa, arch):
@@ -422,11 +431,14 @@ def run_benchmark(args, isa, arch):
         fcntl.flock(fd, fcntl.LOCK_EX)
         build_targets(build_dir, march, flags, args.jobs, bool(cfg.get("is_set")))
         evidence = verify_archive(build_dir, isa, arch)
-        out_json, out_md = run_driver(build_dir, args.dataset, args.data_dir.resolve(), isa, arch, march,
-                                      evidence, cfg)
+        published = run_driver(build_dir, args.dataset, args.data_dir.resolve(), isa, arch, march,
+                               evidence, cfg)[0].parent
     finally:
         os.close(fd)
-    print(f"[bench] Results: {out_json}\n[bench] Report:  {out_md}")
+    if args.publish_path_file:
+        # CI binds artifact upload to this exact directory, not a glob over the workspace.
+        args.publish_path_file.write_text(f"{published.relative_to(ROOT)}\n", encoding="utf-8")
+    print(f"[bench] Published: {published}")
 
 
 def main(argv=None):
@@ -437,6 +449,8 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=4, help="parallel build jobs (default: 4; not query threads)")
     parser.add_argument("--data-dir", type=Path, default=ROOT / ".cache" / "bench-isa" / "data",
                         help="HDF5 cache directory (default: .cache/bench-isa/data in the repo)")
+    parser.add_argument("--publish-path-file", type=Path,
+                        help="write the published report directory (relative to the repo) to this file")
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be positive")

@@ -253,10 +253,25 @@ class Codegen(unittest.TestCase):
 
 
 class Pipeline(unittest.TestCase):
+    def test_publish_path_file_names_the_exact_published_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            published = root / "build-bench-avx2" / "results" / "run-abc"
+            args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"),
+                                      publish_path_file=root / "published")
+            with patch.object(bench, "ROOT", root), patch.object(bench.shutil, "which", return_value="available"), \
+                 patch.object(bench, "dataset_config", return_value=self.cfg), \
+                 patch.object(bench, "build_targets"), patch.object(bench, "verify_archive", return_value="YMM=1"), \
+                 patch.object(bench, "run_driver", return_value=(published / "a.json", published / "a.md")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                bench.run_benchmark(args, "avx2", "x86_64")
+            self.assertEqual((root / "published").read_text(encoding="utf-8"),
+                             "build-bench-avx2/results/run-abc\n")
+
     cfg = {"af": {"mode": "sq4u", "sweeps_quick": [(16, 24, -1.0), (20, 28, -1.0)]}}
 
     def test_codegen_failure_prevents_driver_run(self):
-        args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"))
+        args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"), publish_path_file=None)
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "ROOT", Path(tmp)), \
              patch.object(bench.shutil, "which", return_value="available"), \
              patch.object(bench, "dataset_config", return_value=self.cfg), \
@@ -276,7 +291,7 @@ class Pipeline(unittest.TestCase):
             driver.assert_not_called()
 
     def test_build_lock_covers_configure_verification_and_directory_rename(self):
-        args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"))
+        args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"), publish_path_file=None)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             build = root / "build-bench-avx2"
@@ -352,7 +367,7 @@ class Pipeline(unittest.TestCase):
                 try_lock(build)
 
     def test_build_lock_rejects_untrusted_build_dir(self):
-        args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"))
+        args = argparse.Namespace(dataset=bench.DEFAULT_DATASET, jobs=2, data_dir=Path("data"), publish_path_file=None)
         for symlink in (True, False):
             with self.subTest(symlink=symlink), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)

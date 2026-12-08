@@ -54,22 +54,26 @@ runs:
         .venv-isa-bench/bin/python -m pip install numpy h5py hnswlib==0.8.0
 
     - name: Run ArcFlare Fashion-MNIST quick sweep
+      id: bench
       if: steps.preflight.outputs.status == 'ready'
       shell: bash
       env:
         ISA: ${{ inputs.isa }}
       run: |
         set -euo pipefail
-        .venv-isa-bench/bin/python scripts/bench_isa.py --isa "$ISA" --dataset fashion-mnist-784-euclidean
+        publish_file="$RUNNER_TEMP/published-dir"
+        .venv-isa-bench/bin/python scripts/bench_isa.py --isa "$ISA" --dataset fashion-mnist-784-euclidean \
+          --publish-path-file "$publish_file"
+        printf 'published=%s\n' "$(cat "$publish_file")" >> "$GITHUB_OUTPUT"
 
     - name: Upload validated ISA reports
       if: success() && steps.preflight.outputs.status == 'ready'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: arcflare-isa-quick-${{ inputs.isa }}-run-attempt-${{ github.run_attempt }}
-        # This job runs the launcher once in a clean checkout.
+        # Upload only the directory this run published, never a workspace glob.
         path: |
-          build-bench-${{ inputs.isa }}/results/run-*/fashion-mnist-784-euclidean.json
-          build-bench-${{ inputs.isa }}/results/run-*/fashion-mnist-784-euclidean.md
+          ${{ steps.bench.outputs.published }}/fashion-mnist-784-euclidean.json
+          ${{ steps.bench.outputs.published }}/fashion-mnist-784-euclidean.md
         if-no-files-found: error
         retention-days: 7

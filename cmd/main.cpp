@@ -4,6 +4,7 @@
 #include "sub_build.hpp"
 #include "sub_config.hpp"
 #include "sub_get_object.hpp"
+#include "sub_hnsw_build.hpp"
 #include "sub_info.hpp"
 #include "sub_insert.hpp"
 #include "sub_remove.hpp"
@@ -31,6 +32,7 @@ static void usage(const char* prog) {
         "  config        Show index parameters\n"
         "  bench         Run ANN-Benchmarks recall/QPS evaluation\n"
         "  sq4u-build    Add the optional SQ4U sidecar (mt_sq4u.bin) to an index\n"
+        "  hnsw-build    Build a native HNSW graph + upper layers from the stored vectors\n"
         "\nRun '%s <subcommand>' with no args for per-command usage.\n",
         prog, prog);
 }
@@ -51,6 +53,7 @@ int main(int argc, char** argv) {
     if (cmd == "config")       return run_config(argc-1, argv+1);
     if (cmd == "bench")        return run_bench(argc-1, argv+1);
     if (cmd == "sq4u-build")   return run_sq4u_build(argc-1, argv+1);
+    if (cmd == "hnsw-build")   return run_hnsw_build(argc-1, argv+1);
     fprintf(stderr, "[Error] Unknown subcommand: %s\n", argv[1]);
     usage(argv[0]);
     return 1;

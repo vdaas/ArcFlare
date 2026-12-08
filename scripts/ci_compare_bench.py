@@ -482,7 +482,11 @@ def benchmark_arcflare(
         hnsw_m = int(af_cfg.get("hnsw_m", 24 if af_cfg["M"] == 48 else 32))
         ef_con = int(af_cfg.get("ef_construction", 400))
         graft_reorder = str(af_cfg.get("graft_reorder", "none"))
-        build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m, ef_construction=ef_con, graft_reorder=graft_reorder)
+        if af_cfg.get("hnsw_source", "native") == "hnswlib":
+            build_hnsw_graft_if_needed(graft, idx_dir, hdf5_path, af_cfg["metric"], nthr, hnsw_m=hnsw_m, ef_construction=ef_con, graft_reorder=graft_reorder)
+        elif not (idx_dir / "mt_hnsw_upper.bin").exists():
+            # Native HNSW construction (ArcFlare's own level-0 graph + upper layers); no hnswlib involved.
+            subprocess.run([str(cli), "hnsw-build", str(idx_dir), str(hnsw_m), str(ef_con), graft_reorder, str(nthr)], check=True)
         if mode == "sq4u" and not (idx_dir / "mt_sq4u.bin").exists():
             pca_dim = int(af_cfg.get("pca_dim", 0))
             sq_cmd = [str(cli), "sq4u-build", str(idx_dir)] + ([f"--pca-dim={pca_dim}"] if pca_dim > 0 else [])

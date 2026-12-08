@@ -158,6 +158,10 @@ public:
     // size() returns only ACTIVE nodes; adjacency-shaped arrays (replaceGraphEdges,
     // id_to_external_) are sized by nodeCount().
     size_t nodeCount() const;
+    // True when `id` exists in the node space and is not a tombstone.
+    bool isNodeAlive(uint32_t id) const {
+        return graph_ && id < graph_->size() && !graph_->isTombstone(id);
+    }
 
     // Serialize graph, BQ quantizer, raw vectors, and entry points to a single binary
     // file. Not thread-safe: must be called without concurrent insert/remove/rebuild.

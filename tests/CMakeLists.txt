@@ -25,6 +25,7 @@ foreach(TEST_SRC
     test_set_index
     test_assert_active
     test_hnsw_upper
+    test_hnsw_build
     test_sq4u_kernel
     test_sq4u
     test_topk_dedup

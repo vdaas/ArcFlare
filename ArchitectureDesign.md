@@ -126,6 +126,19 @@ Node IDs are permuted so that nodes visited consecutively by the beam are adjace
 - `save` / `load`: graph, SignQuantizer, raw vectors, and entry points in one file.
 - `saveMultiTier` / `loadMultiTier`: a directory of `mt_*.bin` files (SRHT, KMeans, RoutingPQ codebook/codes/store, `mt_idmap.bin`, `mt_hnsw_upper.bin`, `mt_sq4u.bin`, and others). `mt_hnsw_upper.bin` and `mt_sq4u.bin` are optional; an index without them loads as before. On load, sizes, ranges, and dimensions are validated, and an inconsistent store is discarded (for example, a RoutingPQ with mismatched dimensions is disabled).
 
+### 3.7 Native HNSW construction (`buildHnswGraph`)
+
+`include/arcflare/HnswBuild.hpp` builds the level-0 graph and the upper layers used by `hnsw_seed` from the index's own fp16 vectors, so no external HNSW library is needed. It follows the standard HNSW insertion procedure:
+
+1. Draw each node's top level as `floor(-ln(U) / ln(M))`, with `U` a pure function of `(seed, node id)`.
+2. For a new node, descend greedily from the entry point through the layers above its level.
+3. On each layer from `min(level, maxlevel)` down to 0, run a beam search of width `ef_construction`, keep up to `M` neighbors with the diversity heuristic (a candidate is kept only if it is closer to the query than to every already kept neighbor), link both ways, and re-prune any neighbor list that overflows (`2*M` at level 0, `M` above).
+4. A node taller than the current maximum becomes the entry point.
+
+Nodes are inserted in parallel (OpenMP). Neighbor lists are guarded by striped mutexes and a thread never holds two of them at once, so the scheme cannot deadlock; the entry point is protected by a global mutex. A single-threaded build is deterministic. Distances use float copies of the vectors (unit-normalized for Angular/Cosine); tombstoned nodes and zero vectors under Angular are excluded. The result is installed with `replaceGraphEdges` (which rebuilds the RoutingPQ neighbor blocks and SQ4U colocation) followed by `setHnswUpper`. It must run after `buildMultiTier()` and before `reorderForLocality()`. `insert` / `insertBatch` do not update the upper layers afterwards.
+
+In local single-core A/B runs against hnswlib-grafted graphs (same parameters, same sweeps), sift-128 and glove-25 matched within noise and lastfm was 3-6% faster with equal or slightly higher recall.
+
 ## 4. Search Pipeline
 
 ### 4.1 Overview
@@ -149,7 +162,7 @@ Supported metrics: L2, Angular, Cosine, InnerProduct. Angular uses normalization
 3. With `presort_seed_mult` (PSM) set, only the top `ef x PSM` by RPQ score are re-scored and pushed into the frontier.
 
 **A2: HNSW upper-layer descent (`hnsw_seed`, opt-in)**
-Using `HnswUpper` (hnswlib levels >= 1 converted to ArcFlare IDs), a greedy descent yields a single entry point and the beam starts there. It fully replaces the centroid probe and cluster scan. Descent distances use the active beam store (fp16, per-dim SQ8, or SQ4U). ArcFlare has no native builder for the upper layers: they are imported together with the level-0 graph from an hnswlib `saveIndex` file (`graftHnswGraph`, the `graft_hnsw_graph` tool, or Python `graft_hnsw`). The path is active only when `hnsw_seed` is set, the index has an `HnswUpper`, RoutingPQ exists, the metric is not InnerProduct, and the beam is fp16 (with `beam_mode="fp16"`) or SQ4U. Otherwise the index falls back to the default seeding and warns once. CONTEXT.md records solo 1T QPS gains of +12.3-22.1% on sift and +8.5-13.4% on fashion-mnist for L2 with the SQ4 batch beam.
+Using `HnswUpper` (hnswlib levels >= 1 converted to ArcFlare IDs), a greedy descent yields a single entry point and the beam starts there. It fully replaces the centroid probe and cluster scan. Descent distances use the active beam store (fp16, per-dim SQ8, or SQ4U). The upper layers come either from the native HNSW builder of section 3.7 (`buildHnswGraph`, `arcflare hnsw-build`, Python `build_hnsw`) or from an hnswlib `saveIndex` file (`graftHnswGraph`, the `graft_hnsw_graph` tool, or Python `graft_hnsw`). The path is active only when `hnsw_seed` is set, the index has an `HnswUpper`, RoutingPQ exists, the metric is not InnerProduct, and the beam is fp16 (with `beam_mode="fp16"`) or SQ4U. Otherwise the index falls back to the default seeding and warns once. CONTEXT.md records solo 1T QPS gains of +12.3-22.1% on sift and +8.5-13.4% on fashion-mnist for L2 with the SQ4 batch beam.
 
 ### 4.3 Graph beam
 
@@ -227,7 +240,7 @@ A standalone index for set search, independent of the dense index (CONTEXT.md D4
 
 | Data characteristics | Configuration |
 |---|---|
-| L2, low to medium dimension that fits the SIMD width (SIFT-like) | `sq4u` beam + `hnsw_seed` (graph and upper layers grafted from hnswlib) |
+| L2, low to medium dimension that fits the SIMD width (SIFT-like) | `sq4u` beam + `hnsw_seed` (HNSW graph and upper layers from `hnsw-build` or a graft) |
 | Angular, scanned directly in fp16 (low dimension, lastfm-like) | FP16 beam with `perdim_sq8` and `hnsw_seed` (the CI mode `fp16_hs`) |
 | High-dimensional angular (GloVe-100-like) | ScanTier (`scan_reorder`) + `rpq_raw` + `residual` |
 | Sets (Jaccard) | `SetIndex` |

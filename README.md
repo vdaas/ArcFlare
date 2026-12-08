@@ -57,7 +57,7 @@ Read these results with the following in mind:
 
 - **Shared CI hardware.** The jobs ran on GitHub-hosted runners with 4 vCPUs. Different jobs landed on different CPU models (for example Intel Xeon 6975P-C and AMD EPYC 9V45 / 9V74), so absolute QPS varies between jobs and engines of the same dataset can run on different CPUs. Treat the ratios as indicative; repeat the run on a dedicated machine before drawing fine-grained conclusions.
 - **Per-dataset ArcFlare configuration.** [`scripts/ci_compare_bench.py`](scripts/ci_compare_bench.py) defines the configuration and parameter sweep per dataset: `sq4u` (SQ4U beam with HNSW upper-layer seeding) on fashion-mnist, mnist, nytimes, sift, glove-25, and gist; `fp16_hs` (fp16 beam with per-dimension SQ8 and HNSW seeding) on lastfm; `scantier_res` (ScanTier with residual RoutingPQ) on glove-100; and `SetIndex` on kosarak.
-- **Grafted graphs.** In the `sq4u` and `fp16_hs` configurations the graph and the upper layers are built with hnswlib and imported into ArcFlare (see [Search engines](#search-engines-and-their-prerequisites)). ArcFlare does not build HNSW upper layers itself. Build times are not part of the QPS ranking.
+- **Graph source.** The `sq4u` and `fp16_hs` configurations search an HNSW-style graph (level 0 plus upper layers). The table above was produced with graphs built by hnswlib and imported into ArcFlare. ArcFlare can now build the same kind of graph itself (`arcflare hnsw-build`, see [Search engines](#search-engines-and-their-prerequisites)), and the CI script uses it by default (`hnsw_source` = `native`; set `hnsw_source` to `hnswlib` to import an hnswlib graph instead). In local single-core A/B runs on sift-128, glove-25 and lastfm, the native graph matched the imported one: QPS within run-to-run noise (one lastfm series was 3-6% faster) and recall between -0.0015 and +0.0036. The table has not been regenerated with native graphs yet. Build times are not part of the QPS ranking; the native build took 137 s versus 126 s for hnswlib on sift-128 and 149 s versus 61 s on glove-25 (32 threads).
 - The `quick` profile sweeps a small number of operating points per engine; `full` sweeps more.
 
 To reproduce: `gh workflow run benchmark.yml -f isa=avx512 -f profile=quick` (inputs `datasets`, `engines`, and `runner` are also available).
@@ -84,7 +84,7 @@ To reproduce: `gh workflow run benchmark.yml -f isa=avx512 -f profile=quick` (in
                                                         exact fp16 re-rank -> top-k
 ```
 
-1. **Graph construction.** Vectors are inserted one at a time (`insert`) or in parallel batches (`insertBatch`). Candidate neighbors come from a sign-distance beam over 2-bit sign/magnitude codes; α-RNG pruning, with an α that grows with the quantization noise, selects up to `max_edges` neighbors. Graph quality can be improved afterwards with `rebuildGraphBruteForce` or `rebuildGraphSelf`, or the graph can be imported from hnswlib.
+1. **Graph construction.** Vectors are inserted one at a time (`insert`) or in parallel batches (`insertBatch`). Candidate neighbors come from a sign-distance beam over 2-bit sign/magnitude codes; α-RNG pruning, with an α that grows with the quantization noise, selects up to `max_edges` neighbors. Graph quality can be improved afterwards with `rebuildGraphBruteForce` or `rebuildGraphSelf`. Alternatively `buildHnswGraph` replaces the graph with a natively built HNSW graph (level 0 plus the upper layers used by `hnsw_seed`), or the graph can be imported from hnswlib.
 2. **Multi-tier structures.** `buildMultiTier()` rotates all vectors with a structured random Hadamard transform (SRHT), trains a KMeans coarse quantizer and a 4-bit RoutingPQ codebook (16 centroids per subspace, so a subspace lookup table fits one `vpshufb` register), and packs each node's neighbor codes into 16-wide blocks.
 3. **Search.** A query is rotated, seeded (KMeans probe plus RoutingPQ scoring, or an HNSW upper-layer descent), expanded over the graph with a quantized or fp16 distance kernel, and the best candidates are re-scored exactly from the fp16 vectors. With `scan_reorder > 0` the graph is bypassed and quantized partitions are scanned instead.
 4. **Locality.** `reorderForLocality` (BFS, RCM, or GORDER) permutes node IDs so neighbors are close in memory. It does not change results.
@@ -158,7 +158,7 @@ target_link_libraries(my_app PRIVATE arcflare)   # propagates include path, C++2
 | Go (cgo) | [`sdks/go/arcflare`](sdks/go/arcflare) | `make -C sdks/go/arcflare test` builds the C library and runs `go test`. Module path `github.com/vdaas/arcflare-go`. |
 | Rust | [`sdks/rust`](sdks/rust) | `cargo test` in `sdks/rust`; `arcflare-sys` builds the C library with CMake. |
 
-The bindings expose a subset of the C++ API. In particular, the C, Go, and Rust interfaces do not expose `hnsw_seed`, `sq4u`, `pf2hop`, or `perdim_sq8`; the Python binding does not expose `perdim_sq8` or the `InnerProduct` metric.
+The bindings expose a subset of the C++ API. In particular, the C, Go, and Rust interfaces do not expose `hnsw_seed`, `sq4u`, `pf2hop`, or `perdim_sq8`; the Python binding does not expose the `InnerProduct` metric.
 
 ---
 
@@ -390,7 +390,7 @@ The Python constructor takes `dim, alpha=1.2, max_edges=64, angular=False, k_clu
 | `presort_seed_mult` | 0 | When > 0 (fp16 beam), keep the top `ef * presort_seed_mult` seeds by RoutingPQ score before the exact re-score. |
 | `beam_mode` | `Auto` | `Auto`, `FP16`, or `SQ4U`. See [Search engines](#search-engines-and-their-prerequisites). |
 | `scan_reorder` | -1 | `> 0` enables ScanTier with this candidate cap (needs RoutingPQ and fp16 vectors). |
-| `hnsw_seed` | false | Seed the beam by descending the grafted HNSW upper layers. |
+| `hnsw_seed` | false | Seed the beam by descending the HNSW upper layers (built with `hnsw-build` or grafted). |
 | `pf2hop` | false | Prefetch two hops ahead (only effective with `hnsw_seed`). |
 | `sq4u` | false | Request the SQ4U beam under `Auto` (same as `beam_mode = SQ4U`). |
 | `perdim_sq8` | false | Per-dimension SQ8 beam (angular only). |
@@ -416,8 +416,8 @@ All engines finish with an exact fp16 re-rank over `raw_flat_`. Which one runs d
 |---|---|---|
 | **fp16 beam** (default) | no flags | `buildMultiTier()` and the fp16 vectors (stored by `insert`/`save`). Seeded by the KMeans probe + RoutingPQ. For integer-valued L2 data an exact int8 store is built lazily and used for the beam. |
 | **fp16 beam with HNSW seeding** | `beam_mode = FP16` **and** `hnsw_seed = true` | Grafted HNSW upper layers (`mt_hnsw_upper.bin`), RoutingPQ, and a non-`InnerProduct` metric. With `beam_mode = Auto`, `hnsw_seed` alone does not activate (only an SQ4U request does); a warning is printed once and the default seeding runs. |
-| **SQ4U beam** | `beam_mode = SQ4U` (or `sq4u = true` with `Auto`) **and** `hnsw_seed = true` | An SQ4U store (`buildSQ4U()` / `arcflare sq4u-build`, persisted as `mt_sq4u.bin`), grafted HNSW upper layers (`mt_hnsw_upper.bin`), RoutingPQ, and a non-`InnerProduct` metric. If a prerequisite is missing, the engine warns once on stderr and the default beam runs. |
-| **Per-dimension SQ8 beam** | `perdim_sq8 = true`, `beam_mode = FP16`, and `hnsw_seed = true` | Angular metric, `term_eps < 0`, grafted upper layers, and a graph with no tombstones or overflow edges. For the fast paths the code dimension must be a multiple of 64 and at most 256 (a single trailing zero-padded dimension is handled). |
+| **SQ4U beam** | `beam_mode = SQ4U` (or `sq4u = true` with `Auto`) **and** `hnsw_seed = true` | An SQ4U store (`buildSQ4U()` / `arcflare sq4u-build`, persisted as `mt_sq4u.bin`), HNSW upper layers (`mt_hnsw_upper.bin`, from `hnsw-build` or a graft), RoutingPQ, and a non-`InnerProduct` metric. If a prerequisite is missing, the engine warns once on stderr and the default beam runs. |
+| **Per-dimension SQ8 beam** | `perdim_sq8 = true`, `beam_mode = FP16`, and `hnsw_seed = true` | Angular metric, `term_eps < 0`, HNSW upper layers, and a graph with no tombstones or overflow edges. For the fast paths the code dimension must be a multiple of 64 and at most 256 (a single trailing zero-padded dimension is handled). |
 | **ScanTier** | `scan_reorder > 0` (Python: `scan_tier=True`) | RoutingPQ and fp16 vectors. Partition scan with a dynamic cutoff, then exact re-rank. Works with any metric; `rebuildRoutingPQ(m, avq, raw_space, residual)` can retrain the codebook in raw space or on centroid residuals for higher accuracy. |
 | **Basic path** | `search(query, k)` before `buildMultiTier()` | Sign-distance beam over the construction-time codes, then fp16 re-rank. |
 
@@ -425,13 +425,32 @@ All engines finish with an exact fp16 re-rank over `raw_flat_`. Which one runs d
 
 ### Where HNSW upper layers come from
 
-ArcFlare has no native builder for the upper layers used by `hnsw_seed`. They are imported, together with the level-0 graph, from an hnswlib index written with `saveIndex`:
+The upper layers used by `hnsw_seed` (and the level-0 graph they sit on) can be built by ArcFlare itself or imported.
+
+**Native build (no external library).** `buildHnswGraph` (`arcflare/HnswBuild.hpp`) runs the standard HNSW insertion procedure over the index's own fp16 vectors: geometric level draw (`mL = 1/ln(M)`), greedy descent, an `ef_construction` beam search per layer, diversity-based neighbor selection, and re-pruning of full lists. Level 0 keeps up to `2*M` links and upper layers up to `M`. Nodes are inserted in parallel; a single-threaded build is deterministic for a given seed. It supports L2 and Angular/Cosine, skips tombstoned nodes and (for Angular) zero vectors, and must run after `buildMultiTier()` and before `reorderForLocality()`.
+
+- C++: `ArcFlare::buildHnswGraph(idx, HnswBuildParams{M, ef_construction, seed, n_threads})`.
+- CLI: `arcflare hnsw-build <idx_dir> [M=32] [ef_construction=200] [reorder=none] [n_threads=0] [seed=42]`.
+- Python: `idx.build_hnsw(M=32, ef_construction=200, n_threads=0, seed=42)`.
+
+```python
+idx = arcflare_ext.ArcFlare(dim=128, max_edges=0, k_clusters=256)   # max_edges=0: skip the Vamana edges
+idx.build(X)                                                        # insert + build_multi_tier
+idx.build_hnsw(M=32, ef_construction=400)                           # replaces edges, adds upper layers
+idx.reorder_locality("bfs")
+idx.build_sq4u()
+ids = idx.search_batch(Q, k=10, n_probe=1, ef=64, hnsw_seed=True, sq4u=True, beam_mode="sq4u")
+```
+
+`insert` / `insertBatch` do not update the upper layers; build them after the data is loaded, and rebuild after large changes.
+
+**Import from hnswlib.** An hnswlib index written with `saveIndex` can be imported instead:
 
 - C++: `ArcFlare::graftHnswGraph(idx, "index.bin")` (declared in `arcflare/HnswGraft.hpp`) and `graftAdjacencyFile` for a plain adjacency dump (`[uint64 N][uint32 deg, uint32 neighbors...]` per row).
 - Tool: `build/tests/graft_hnsw_graph <idx_dir> <hnswlib_bin> <out_idx_dir> [reorder]`, where `reorder` is `none` (default), `bfs`, `rcm`, or `gorder`.
 - Python: `idx.graft_hnsw(path)` (`graft_hnsw_upper` is an alias).
 
-Grafting replaces the graph edges and rebuilds the RoutingPQ neighbor blocks. Build the index first, then graft, then (optionally) `sq4u-build`. The hnswlib index must contain the same vectors in the same order as the ArcFlare index (labels map to row ids).
+Both paths replace the graph edges and rebuild the RoutingPQ neighbor blocks. Build the index first, then build or graft, then (optionally) `sq4u-build`. An imported hnswlib index must contain the same vectors in the same order as the ArcFlare index (labels map to row ids).
 
 ---
 
@@ -474,6 +493,7 @@ Run a subcommand without arguments to print its usage. `idx_dir` is a directory 
 | `build` | `<idx_dir> [k_clusters=256] [alpha=1.2] [reorder=gorder] [n_threads=0]` | Load `aqindex`, build the multi-tier structures, optionally reorder (`gorder`, `bfs`, `rcm`, `none`), and save. **Remaps internal IDs**; IDs from `get-object`, `remove`, or `update` before a `build` are invalidated. |
 | `search` | `<idx_dir> <hdf5> <row> [k=10] [n_probe=16] [ef=60] [beam_mode=auto]` | Search `test[row]`; prints `id,distance` per line. |
 | `bench` | see below | Recall and QPS against the HDF5 ground truth. |
+| `hnsw-build` | `<idx_dir> [M=32] [ef_construction=200] [reorder=none] [n_threads=0] [seed=42]` | Build a native HNSW graph (level 0 plus the `hnsw_seed` upper layers) from the stored vectors, optionally reorder, and save in place. Replaces the graph edges, so run it before `sq4u-build`. Reordering remaps IDs. |
 | `sq4u-build` | `<idx_dir> [out_dir=<idx_dir>] [--pca-dim=N]` | Build the optional SQ4U store and write `mt_sq4u.bin`. |
 | `update` | `<idx_dir> <id> <hdf5> <row>` | Replace a vector by id with `train[row]`. |
 | `remove` | `<idx_dir> <id>` | Mark a vector as a tombstone. |
@@ -527,7 +547,7 @@ my_index/
   saq_rots.bin                   per-subspace rotations (absent for raw-space RoutingPQ)
   mt_rpq_meta.bin                present for raw-space RoutingPQ
   mt_rpq_res.bin                 present for residual RoutingPQ
-  mt_hnsw_upper.bin              optional: grafted HNSW upper layers
+  mt_hnsw_upper.bin              optional: HNSW upper layers (native or grafted)
   mt_sq4u.bin                    optional: SQ4U store
 ```
 
@@ -554,7 +574,7 @@ include/arcflare/   public headers (header-only components and the Index / SetIn
 src/                Index.cpp, ScanTier.cpp, SetIndex.cpp
 cmd/                arcflare CLI (main.cpp, sub_*.hpp)
 tools/              cli_common.hpp (shared CLI helpers), hdf5_io.hpp (dataset reader and recall evaluation)
-tests/              CTest cases and the build_index / bench_set_index / graft_hnsw_graph tools
+tests/              CTest cases and the build_index / bench_set_index / graft_hnsw_graph tools (HnswBuild.hpp is exercised by test_hnsw_build)
 sdks/               c, go, python, rust bindings
 scripts/            CI benchmark driver and report merger
 .github/workflows/  benchmark, SIMD test, and container workflows

@@ -6,6 +6,7 @@
 #include <nanobind/stl/vector.h>
 
 #include "arcflare/Index.hpp"
+#include "arcflare/HnswBuild.hpp"
 #include "arcflare/HnswGraft.hpp"
 #include "arcflare/SignQuantizer.hpp"
 #include "arcflare/SoAGraph.hpp"
@@ -257,6 +258,20 @@ public:
         graft_hnsw(path);
     }
 
+    // Native HNSW construction (level 0 + upper layers for hnsw_seed) from the stored vectors.
+    // Call after build()/build_multi_tier() and before reorder_locality().
+    void build_hnsw(int M, int ef_construction, int n_threads, uint64_t seed)
+    {
+        if (M < 2 || ef_construction < 1 || n_threads < 0)
+            throw std::invalid_argument("build_hnsw: M must be >= 2, ef_construction >= 1, n_threads >= 0");
+        nb::gil_scoped_release release;
+        std::unique_lock<std::shared_mutex> lk(rw_mu_);
+        if (!index_) throw std::runtime_error("index not built");
+        ArcFlare::HnswBuildParams hp;
+        hp.M = M; hp.ef_construction = ef_construction; hp.n_threads = n_threads; hp.seed = seed;
+        ArcFlare::buildHnswGraph(*index_, hp);
+    }
+
     void set_raw_flat(nb::ndarray<float, nb::shape<-1,-1>, nb::c_contig, nb::device::cpu> data)
     {
         if (data.shape(0) > static_cast<size_t>(std::numeric_limits<int>::max()) ||
@@ -302,7 +317,7 @@ public:
             float term_eps, int n_cluster_seeds, float adaptive_probe_ratio,
             int presort_seed_mult, const std::string& beam_mode,
             int scan_reorder, bool hnsw_seed, bool sq4u,
-            bool pf2hop, bool scan_tier)
+            bool pf2hop, bool scan_tier, bool perdim_sq8)
     {
         ArcFlare::SearchParameters params;
         params.k             = k;
@@ -323,6 +338,7 @@ public:
         params.hnsw_seed = hnsw_seed;
         params.sq4u = sq4u;
         params.pf2hop = pf2hop;
+        params.perdim_sq8 = perdim_sq8;
         return params;
     }
 
@@ -337,7 +353,8 @@ public:
                     const std::string& beam_mode = "auto",
                     int scan_reorder = -1,
                     bool hnsw_seed = false, bool sq4u = false,
-                    bool pf2hop = false, bool scan_tier = false)
+                    bool pf2hop = false, bool scan_tier = false,
+                    bool perdim_sq8 = false)
     {
         if (k < 0) throw std::invalid_argument("k must be non-negative");
         const size_t d_sz = query.shape(0);
@@ -350,7 +367,7 @@ public:
             k, n_probe, max_visits, rerank_factor, n_cluster_probe, ef,
             cap_cluster_members, term_eps, n_cluster_seeds, adaptive_probe_ratio,
             presort_seed_mult, beam_mode, scan_reorder, hnsw_seed, sq4u,
-            pf2hop, scan_tier);
+            pf2hop, scan_tier, perdim_sq8);
 
         std::vector<ArcFlare::SearchResult> results;
         {
@@ -378,7 +395,8 @@ public:
                            const std::string& beam_mode = "auto",
                            int scan_reorder = -1,
                            bool hnsw_seed = false, bool sq4u = false,
-                           bool pf2hop = false, bool scan_tier = false)
+                           bool pf2hop = false, bool scan_tier = false,
+                    bool perdim_sq8 = false)
     {
         if (k < 0) throw std::invalid_argument("k must be non-negative");
         const size_t nq_sz = queries.shape(0);
@@ -397,7 +415,7 @@ public:
             k, n_probe, max_visits, rerank_factor, n_cluster_probe, ef,
             cap_cluster_members, term_eps, n_cluster_seeds, adaptive_probe_ratio,
             presort_seed_mult, beam_mode, scan_reorder, hnsw_seed, sq4u,
-            pf2hop, scan_tier);
+            pf2hop, scan_tier, perdim_sq8);
 
         const size_t total = static_cast<size_t>(nq) * static_cast<size_t>(k);
         std::vector<uint32_t> flat_ids(total);
@@ -575,6 +593,10 @@ NB_MODULE(arcflare_ext, m) {
              "rebuilding edges + RoutingPQ/neighbor overlays in place.")
         .def("graft_hnsw_upper", &PyArcFlare::graft_hnsw_upper, nb::arg("path"),
              "Graft an hnswlib graph + upper-layer seeding hierarchy onto the loaded index.")
+        .def("build_hnsw", &PyArcFlare::build_hnsw,
+             nb::arg("M") = 32, nb::arg("ef_construction") = 200,
+             nb::arg("n_threads") = 0, nb::arg("seed") = 42,
+             "Build an HNSW graph natively (level 0 + upper layers for hnsw_seed) from the stored vectors.")
         .def("set_raw_flat", &PyArcFlare::set_raw_flat, nb::arg("data"),
              "Inject fp16 raw vectors into a loaded index (enables fp16 beam).")
         .def("get_id_to_external", &PyArcFlare::get_id_to_external,
@@ -597,7 +619,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("hnsw_seed")            = false,
              nb::arg("sq4u")                 = false,
              nb::arg("pf2hop")               = false,
-             nb::arg("scan_tier")            = false)
+             nb::arg("scan_tier")            = false,
+             nb::arg("perdim_sq8")           = false)
         .def("search_batch", &PyArcFlare::search_batch,
              nb::arg("queries"),
              nb::arg("k"),
@@ -617,7 +640,8 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("hnsw_seed")            = false,
              nb::arg("sq4u")                 = false,
              nb::arg("pf2hop")               = false,
-             nb::arg("scan_tier")            = false)
+             nb::arg("scan_tier")            = false,
+             nb::arg("perdim_sq8")           = false)
         .def("rebuild_brute_force", &PyArcFlare::rebuild_brute_force,
              nb::arg("k_neighbors")  = 64,
              nb::arg("n_threads")    = 0,

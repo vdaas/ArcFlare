@@ -48,6 +48,78 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Fixed ArcFlare quick sweep, independent of the comparison matrix and dispatch inputs.
+  arcflare-isa-quick:
+    name: ArcFlare quick (${{ matrix.isa }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - isa: avx2
+            runner: ubuntu-24.04
+          - isa: neon # Compiler-generated NEON; the launcher verifies archive codegen.
+            runner: ubuntu-24.04-arm
+          - isa: non-simd
+            runner: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/run-isa-benchmark
+        with:
+          isa: ${{ matrix.isa }}
+
+  # Each retry draws a fresh hosted runner. Only preflight exit 77 can request one.
+  arcflare-avx512-quick:
+    name: ArcFlare quick (avx512)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      preflight: ${{ steps.bench.outputs.preflight }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/run-isa-benchmark
+        id: bench
+        with:
+          isa: avx512
+          retry_unavailable: 'true'
+
+  arcflare-avx512-quick-retry-1:
+    name: ArcFlare quick (avx512, retry 1)
+    needs: arcflare-avx512-quick
+    if: ${{ needs.arcflare-avx512-quick.result == 'success' && needs.arcflare-avx512-quick.outputs.preflight == 'retry' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      preflight: ${{ steps.bench.outputs.preflight }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/run-isa-benchmark
+        id: bench
+        with:
+          isa: avx512
+          retry_unavailable: 'true'
+
+  arcflare-avx512-quick-retry-2:
+    name: ArcFlare quick (avx512, final retry)
+    needs: arcflare-avx512-quick-retry-1
+    if: ${{ needs.arcflare-avx512-quick-retry-1.result == 'success' && needs.arcflare-avx512-quick-retry-1.outputs.preflight == 'retry' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/run-isa-benchmark
+        with:
+          isa: avx512
+
   plan:
     name: Resolve 2D Benchmark Matrix
     runs-on: ubuntu-24.04

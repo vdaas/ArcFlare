@@ -1,12 +1,14 @@
 # ArcFlare workspace maintenance helper.
 #
-# The actual build is owned by CMake (see CMakeLists.txt / README.md); this
-# Makefile only removes regenerable artifacts that accumulate outside of a
-# single CMake build directory (multiple experiment build-*/build_* trees,
-# per-SDK build outputs, tool caches, stray compiler output, ...). It never
-# touches version-controlled sources, git/CI metadata, or git worktrees.
+# CMake owns the build (see CMakeLists.txt / README.md). `clean` only removes
+# regenerable artifacts; it never touches version-controlled sources, git/CI
+# metadata, or git worktrees. `bench` delegates to the shared ISA launcher.
 
-.PHONY: clean
+.PHONY: clean bench
+
+ISA ?= auto
+# BENCH_ARGS is a list of trusted shell words, expanded directly in the recipe.
+BENCH_ARGS ?=
 
 # CMake out-of-source build directories: build/, Build/, build-*/, build_*/
 BUILD_DIRS := $(wildcard build Build build-* build_*)
@@ -35,3 +37,6 @@ clean:
 			-o -name '*.dwo' -o -name '*.d' \
 			-o -name '*.tmp' -o -name '*.bak'   -o -name '*.swp' \
 		\) -print -exec rm -f -- {} +
+
+bench:
+	python3 scripts/bench_isa.py --isa "$(ISA)" $(BENCH_ARGS)

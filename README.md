@@ -60,7 +60,62 @@ Read these results with the following in mind:
 - **Grafted graphs.** In the `sq4u` and `fp16_hs` configurations the graph and the upper layers are built with hnswlib and imported into ArcFlare (see [Search engines](#search-engines-and-their-prerequisites)). ArcFlare does not build HNSW upper layers itself. Build times are not part of the QPS ranking.
 - The `quick` profile sweeps a small number of operating points per engine; `full` sweeps more.
 
-To reproduce: `gh workflow run benchmark.yml -f isa=avx512 -f profile=quick` (inputs `datasets`, `engines`, and `runner` are also available).
+To reproduce the multi-engine comparison: `gh workflow run benchmark.yml -f isa=avx512 -f profile=quick` (inputs `datasets`, `engines`, and `runner` are also available).
+
+### Local ISA benchmark
+
+`make bench` runs the existing **ArcFlare-only quick sweep**, defaulting to
+`fashion-mnist-784-euclidean`. It uses the same launcher that CI can call directly:
+
+```bash
+make bench
+make bench ISA=avx2 BENCH_ARGS='--jobs 4 --data-dir ./data'
+python3 scripts/bench_isa.py --isa avx2 --check   # CPU probe only
+python3 scripts/bench_isa.py --isa avx2 --dataset fashion-mnist-784-euclidean
+```
+
+`BENCH_ARGS` is a list of trusted shell words that Make expands directly in the
+recipe. Quote arguments as you would in a shell; do not pass untrusted input.
+
+Profiles are `auto` (default), `avx2` (`haswell`), `avx512` (`icelake-server`),
+`neon` (`armv8-a+simd`), and `non-simd`. The launcher checks Linux CPU flags
+across the reported CPUs, including the target's prerequisites beyond AVX2 or
+AVX-512 alone. `auto` chooses AVX-512, then AVX2, then non-SIMD on x86-64;
+on AArch64 it chooses NEON if ASIMD and FP are present, otherwise non-SIMD if
+FP is present. An explicit profile never falls back. `--check` only probes the
+host: **0** means available, **77** means unavailable (CI can retry on another
+host), and other nonzero statuses are errors. A normal run fails if the requested
+profile is unavailable or the build, codegen check, driver, or report validation fails.
+
+The benchmark builds in `build-bench-<resolved-isa>/` and checks the actual
+`libarcflare.a` with `objdump` before running the driver: YMM without any
+AVX-512 instructions for AVX2, ZMM for AVX-512, and vector arithmetic for NEON.
+These are checks of emitted code, not per-query kernel traces. `non-simd` uses
+`x86-64 -mno-avx` or `armv8-a+nosimd` and disables both loop and SLP
+auto-vectorization. The AArch64 non-SIMD check rejects ASIMD instructions but
+allows scalar FP; x86-64 SSE register/ABI use is still allowed. These settings do
+not alter the regular CMake build. The launcher targets native Linux x86-64 and
+little-endian AArch64 only; the NEON profile enables the compiler to vectorize,
+not a separate set of hand-written NEON kernels.
+
+**Requirements:** For `--check`, only Python 3.10+ and Linux `/proc/cpuinfo`.
+For the benchmark, also install CMake, Make, a C++20 GCC or Clang toolchain,
+HDF5 development files, native GNU `objdump` (binutils), and `taskset` (util-linux).
+OpenMP is recommended for parallel runs. Install `numpy` and `h5py` for the
+Python interpreter in `PATH`, plus `hnswlib` for datasets that build an HNSW graft
+(including the default dataset), e.g. `python3 -m pip install numpy h5py hnswlib`
+in a virtual environment. No extra environment variables are required.
+
+The driver downloads a missing dataset from ANN-Benchmarks to
+`.cache/bench-isa/data/` by default; use `--data-dir` to point at an existing
+HDF5 cache or choose another download location. `--dataset` accepts the names
+in `scripts/ci_compare_bench.py`; `--jobs` controls build parallelism (default 4),
+not benchmark threads. Scratch indices are rebuilt for each run and discarded.
+On success the launcher prints the paths to `<dataset>.json` and `<dataset>.md`
+in `build-bench-<resolved-isa>/results/<unique-run>/`. Both reports become visible
+together through a single directory rename. Failures before the rename publish
+nothing; prior successful runs are kept. Compare recall and QPS on the same
+host, with the same dataset and CPU allocation.
 
 ---
 
@@ -568,6 +623,7 @@ CONTEXT.md              design decisions and invariants (history)
 
 ```bash
 ctest --test-dir build --output-on-failure
+python3 -m unittest discover -s scripts -p test_bench_isa.py
 ```
 
 The CTest suite covers the SIMD kernels, graph invariants, persistence and reorder equivalence (recall is bit-identical after `reorderForLocality`), ScanTier batch order independence, SQ4U, and `SetIndex`. A scalar fallback of the SQ4U kernel is built with `-mno-avx2` and tested separately. The `AVX-512 SIMD Kernel Tests` workflow builds with `-march=icelake-server` and with `-march=haswell` and runs the suite; the AVX-512 job runs natively when the runner supports every required feature and otherwise under Intel SDE (the SDE download must be pinned in `.github/workflows/avx512-simd-test.yml` before that job can run). Each SDK has its own tests (`sdks/c`, `sdks/go/arcflare`, `sdks/python/tests`, `sdks/rust/arcflare/tests`).

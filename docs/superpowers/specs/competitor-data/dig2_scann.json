@@ -1,0 +1,521 @@
+{
+  "engine": "scann",
+  "install_method": "docker",
+  "versions": "scann 1.4.2 (pip manylinux_2_27 cp312 wheel), python 3.12-slim, numpy 2.5.0, scann_ops_pybind standalone API (no TensorFlow)",
+  "results": {
+    "sift-128-euclidean": {
+      "1t": [
+        {
+          "params": "nl600_d2 leaves=9 reorder=78",
+          "recall": 0.88585,
+          "qps": 12374.3
+        },
+        {
+          "params": "nl600_d2 leaves=13 reorder=100",
+          "recall": 0.9328,
+          "qps": 9420.6
+        },
+        {
+          "params": "nl600_d2 leaves=16 reorder=120",
+          "recall": 0.95238,
+          "qps": 7899.5
+        },
+        {
+          "params": "nl600_d2 leaves=20 reorder=140",
+          "recall": 0.96788,
+          "qps": 6654.9
+        },
+        {
+          "params": "nl600_d2 leaves=30 reorder=180",
+          "recall": 0.9858,
+          "qps": 4801.3
+        },
+        {
+          "params": "nl600_d2 leaves=40 reorder=260",
+          "recall": 0.99302,
+          "qps": 3659.4
+        },
+        {
+          "params": "nl600_d2 leaves=50 reorder=360",
+          "recall": 0.99617,
+          "qps": 2349.2
+        },
+        {
+          "params": "nl600_d2 leaves=70 reorder=500",
+          "recall": 0.99847,
+          "qps": 1949.2
+        },
+        {
+          "params": "nl600_d2 leaves=100 reorder=800",
+          "recall": 0.99925,
+          "qps": 1258.0
+        },
+        {
+          "params": "nl600_d2 leaves=150 reorder=1200",
+          "recall": 0.99935,
+          "qps": 505.0
+        }
+      ],
+      "80t": [
+        {
+          "params": "nl600_d2 leaves=9 reorder=78",
+          "recall": 0.88585,
+          "qps": 135300.9
+        },
+        {
+          "params": "nl600_d2 leaves=13 reorder=100",
+          "recall": 0.9328,
+          "qps": 110941.8
+        },
+        {
+          "params": "nl600_d2 leaves=30 reorder=180",
+          "recall": 0.9858,
+          "qps": 98269.9
+        },
+        {
+          "params": "nl600_d2 leaves=50 reorder=360",
+          "recall": 0.99617,
+          "qps": 70482.0
+        },
+        {
+          "params": "nl600_d2 leaves=70 reorder=500",
+          "recall": 0.99847,
+          "qps": 47786.5
+        },
+        {
+          "params": "nl600_d2 leaves=100 reorder=800",
+          "recall": 0.99925,
+          "qps": 40863.7
+        },
+        {
+          "params": "nl600_d2 leaves=150 reorder=1200",
+          "recall": 0.99935,
+          "qps": 23959.6
+        }
+      ]
+    },
+    "glove-100-angular": {
+      "1t": [
+        {
+          "params": "nl2000_d2_avq02 leaves=30 reorder=120",
+          "recall": 0.85091,
+          "qps": 10542.5
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=45 reorder=80",
+          "recall": 0.87495,
+          "qps": 8665.2
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=60 reorder=110",
+          "recall": 0.90048,
+          "qps": 7041.6
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=90 reorder=110",
+          "recall": 0.92362,
+          "qps": 5225.0
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=130 reorder=150",
+          "recall": 0.94616,
+          "qps": 3895.4
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=170 reorder=200",
+          "recall": 0.95978,
+          "qps": 2973.6
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=220 reorder=500",
+          "recall": 0.97201,
+          "qps": 2266.6
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=310 reorder=300",
+          "recall": 0.98122,
+          "qps": 1830.1
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=500 reorder=500",
+          "recall": 0.99194,
+          "qps": 1183.3
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=800 reorder=1000",
+          "recall": 0.99771,
+          "qps": 728.5
+        }
+      ],
+      "80t": [
+        {
+          "params": "nl2000_d2_avq02 leaves=30 reorder=120",
+          "recall": 0.85091,
+          "qps": 119162.9
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=60 reorder=110",
+          "recall": 0.90048,
+          "qps": 109644.9
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=90 reorder=110",
+          "recall": 0.92362,
+          "qps": 100449.1
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=130 reorder=150",
+          "recall": 0.94616,
+          "qps": 87150.2
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=170 reorder=200",
+          "recall": 0.95978,
+          "qps": 79359.5
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=220 reorder=500",
+          "recall": 0.97201,
+          "qps": 65977.9
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=500 reorder=500",
+          "recall": 0.99194,
+          "qps": 56503.5
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=800 reorder=1000",
+          "recall": 0.99771,
+          "qps": 28514.4
+        }
+      ]
+    },
+    "gist-960-euclidean": {
+      "1t": [
+        {
+          "params": "nl2000_d4 leaves=50 reorder=360",
+          "recall": 0.8745,
+          "qps": 1400.5
+        },
+        {
+          "params": "nl2000_d4 leaves=70 reorder=500",
+          "recall": 0.9198,
+          "qps": 1110.0
+        },
+        {
+          "params": "nl2000_d4 leaves=100 reorder=800",
+          "recall": 0.9551,
+          "qps": 811.8
+        },
+        {
+          "params": "nl2000_d4 leaves=150 reorder=1200",
+          "recall": 0.9778,
+          "qps": 579.1
+        },
+        {
+          "params": "nl2000_d4 leaves=250 reorder=2000",
+          "recall": 0.9909,
+          "qps": 364.6
+        },
+        {
+          "params": "nl2000_d4 leaves=400 reorder=3000",
+          "recall": 0.9949,
+          "qps": 238.6
+        },
+        {
+          "params": "nl2000_d4 leaves=600 reorder=5000",
+          "recall": 0.9977,
+          "qps": 156.7
+        },
+        {
+          "params": "nl2000_d4 leaves=900 reorder=8000",
+          "recall": 0.9991,
+          "qps": 106.1
+        }
+      ],
+      "80t": [
+        {
+          "params": "nl2000_d4 leaves=50 reorder=360",
+          "recall": 0.8745,
+          "qps": 7671.5
+        },
+        {
+          "params": "nl2000_d4 leaves=70 reorder=500",
+          "recall": 0.9198,
+          "qps": 5426.9
+        },
+        {
+          "params": "nl2000_d4 leaves=100 reorder=800",
+          "recall": 0.9551,
+          "qps": 3539.8
+        },
+        {
+          "params": "nl2000_d4 leaves=150 reorder=1200",
+          "recall": 0.9778,
+          "qps": 2481.5
+        },
+        {
+          "params": "nl2000_d4 leaves=250 reorder=2000",
+          "recall": 0.9906,
+          "qps": 2308.9
+        },
+        {
+          "params": "nl2000_d4 leaves=400 reorder=3000",
+          "recall": 0.9947,
+          "qps": 1624.2
+        },
+        {
+          "params": "nl2000_d4 leaves=600 reorder=5000",
+          "recall": 0.9975,
+          "qps": 1307.0
+        },
+        {
+          "params": "nl2000_d4 leaves=900 reorder=8000",
+          "recall": 0.9991,
+          "qps": 899.1
+        }
+      ]
+    },
+    "nytimes-256-angular": {
+      "1t": [
+        {
+          "params": "nl2000_d2_avq02 leaves=120 reorder=400",
+          "recall": 0.8775,
+          "qps": 3453.9
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=220 reorder=700",
+          "recall": 0.90732,
+          "qps": 2142.9
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=400 reorder=1200",
+          "recall": 0.93566,
+          "qps": 1254.7
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=700 reorder=2000",
+          "recall": 0.9598,
+          "qps": 755.6
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=1200 reorder=3000",
+          "recall": 0.97734,
+          "qps": 468.1
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=2000 reorder=5000",
+          "recall": 0.98526,
+          "qps": 285.3
+        }
+      ],
+      "80t": [
+        {
+          "params": "nl2000_d2_avq02 leaves=120 reorder=400",
+          "recall": 0.8775,
+          "qps": 51358.2
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=220 reorder=700",
+          "recall": 0.90732,
+          "qps": 32352.8
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=400 reorder=1200",
+          "recall": 0.93566,
+          "qps": 19876.3
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=700 reorder=2000",
+          "recall": 0.9598,
+          "qps": 12465.6
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=1200 reorder=3000",
+          "recall": 0.97734,
+          "qps": 8285.0
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=2000 reorder=5000",
+          "recall": 0.98526,
+          "qps": 4722.1
+        }
+      ]
+    },
+    "fashion-mnist-784-euclidean": {
+      "1t": [
+        {
+          "params": "nl600_d2 leaves=6 reorder=60",
+          "recall": 0.9329,
+          "qps": 8913.9
+        },
+        {
+          "params": "nl600_d2 leaves=9 reorder=78",
+          "recall": 0.9698,
+          "qps": 7900.7
+        },
+        {
+          "params": "nl600_d2 leaves=13 reorder=100",
+          "recall": 0.98696,
+          "qps": 6986.2
+        },
+        {
+          "params": "nl600_d2 leaves=16 reorder=120",
+          "recall": 0.99224,
+          "qps": 6321.3
+        },
+        {
+          "params": "nl600_d2 leaves=20 reorder=140",
+          "recall": 0.99577,
+          "qps": 5706.8
+        },
+        {
+          "params": "nl600_d2 leaves=30 reorder=180",
+          "recall": 0.99859,
+          "qps": 4707.2
+        },
+        {
+          "params": "nl600_d2 leaves=40 reorder=260",
+          "recall": 0.99949,
+          "qps": 3833.8
+        },
+        {
+          "params": "nl600_d2 leaves=50 reorder=360",
+          "recall": 0.99974,
+          "qps": 3149.1
+        },
+        {
+          "params": "nl600_d2 leaves=70 reorder=500",
+          "recall": 0.99988,
+          "qps": 2429.6
+        }
+      ],
+      "80t": [
+        {
+          "params": "nl600_d2 leaves=9 reorder=78",
+          "recall": 0.9698,
+          "qps": 95389.0
+        },
+        {
+          "params": "nl600_d2 leaves=13 reorder=100",
+          "recall": 0.98696,
+          "qps": 78390.0
+        },
+        {
+          "params": "nl600_d2 leaves=20 reorder=140",
+          "recall": 0.99577,
+          "qps": 58872.3
+        },
+        {
+          "params": "nl600_d2 leaves=30 reorder=180",
+          "recall": 0.99859,
+          "qps": 49455.3
+        },
+        {
+          "params": "nl600_d2 leaves=40 reorder=260",
+          "recall": 0.99949,
+          "qps": 38357.2
+        },
+        {
+          "params": "nl600_d2 leaves=50 reorder=360",
+          "recall": 0.99974,
+          "qps": 26340.9
+        },
+        {
+          "params": "nl600_d2 leaves=70 reorder=500",
+          "recall": 0.99988,
+          "qps": 20199.7
+        }
+      ]
+    },
+    "glove-25-angular": {
+      "1t": [
+        {
+          "params": "nl2000_d2_avq02 leaves=80 reorder=200",
+          "recall": 0.89654,
+          "qps": 2129.8
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=150 reorder=400",
+          "recall": 0.95581,
+          "qps": 1226.2
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=300 reorder=800",
+          "recall": 0.98552,
+          "qps": 616.6
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=500 reorder=1500",
+          "recall": 0.99587,
+          "qps": 329.1
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=800 reorder=2500",
+          "recall": 0.99881,
+          "qps": 213.7
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=1200 reorder=4000",
+          "recall": 0.99972,
+          "qps": 153.7
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=2000 reorder=6000",
+          "recall": 0.99993,
+          "qps": 90.1
+        }
+      ],
+      "80t": [
+        {
+          "params": "nl2000_d2_avq02 leaves=150 reorder=400",
+          "recall": 0.95581,
+          "qps": 180904.8
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=300 reorder=800",
+          "recall": 0.98552,
+          "qps": 122151.4
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=500 reorder=1500",
+          "recall": 0.99587,
+          "qps": 63813.2
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=800 reorder=2500",
+          "recall": 0.99881,
+          "qps": 29915.4
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=1200 reorder=4000",
+          "recall": 0.99972,
+          "qps": 18424.4
+        },
+        {
+          "params": "nl2000_d2_avq02 leaves=2000 reorder=6000",
+          "recall": 0.99993,
+          "qps": 9721.9
+        }
+      ]
+    }
+  },
+  "build_times_sec": {
+    "sift-128-euclidean": 8.7,
+    "glove-100-angular": 7.8,
+    "gist-960-euclidean": 59.8,
+    "nytimes-256-angular": 43.7,
+    "fashion-mnist-784-euclidean": 11.2,
+    "glove-25-angular": 4.2
+  },
+  "caveats": [
+    "host Python is 3.14.6; scann has no cp314 wheel (requires_python <3.14) and no alt Python installed, so ran inside a minimal python:3.12-slim Docker image with the pip manylinux cp312 wheel. Bazel/TF source build avoided.",
+    "custom harness (not the ann-benchmarks runner): 1T = searcher.search() one query at a time after 200-query warmup; 80T = searcher.search_batched_parallel() over the full test set (warmup: one batched call). recall@10 vs hdf5 'neighbors'[:, :10]. This matches the dig2 protocol directly and has less overhead than the ann-benchmarks Docker harness.",
+    "thread control via docker --cpuset-cpus: 1T pinned to core 0; 80T confined to cores 0-79. ScaNN's internal search pool sizes to hardware_concurrency (may spawn >80 threads) but is cgroup-confined to the 80 physical cores, so 80T = throughput on 80 cores.",
+    "measurements serialized with flock -x /tmp/dig2_bench.lock; index builds done separately (nice, cores 1-110) with no measurement overlap.",
+    "build params from ann-benchmarks algos.yaml scann entries: euclidean=squared_l2, angular=dot_product with L2-normalized DB (spherical); tree(n_leaves), score_ah(dims_per_block, avq), reorder. query-time sweep of (leaves_to_search, pre_reorder_num_neighbors).",
+    "index configs (one per dataset, sweeping query params): sift/fashion nl=600 dims=2; gist nl=2000 dims=4 (960-dim, coarse AH -> deeper reorder needed); glove-100/glove-25/nytimes nl=2000 dims=2 avq=0.2.",
+    "80T QPS shows some non-monotonicity at low-recall operating points (tiny per-query work, batch scheduling variance, runs=1 per protocol); the reported Pareto front is the non-dominated subset so it reads monotonically.",
+    "ScaNN excels on angular batch (glove-100 80T ~25x ArcFlare) and sift (1T competitive, 80T ~2x); weaker on low-dim glove-25 and nytimes-256 (IVF+AH recall ceiling) and on graph-friendly fashion at mid-high recall, where ArcFlare leads."
+  ]
+}

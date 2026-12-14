@@ -1,0 +1,24 @@
+== docs/superpowers/specs/2026-12-09-reach-repair-raw/ab/fashion-mnist-784-euclidean.raw.jsonl  (null pooled over bands: p5=0.9912 min=0.9884)
+ band 0.90: n=10 B/A med=0.9997 [0.9916,1.0159]  null A2/A med=1.0070 [0.9931,1.0223]  best-of B/A=0.9972 A2/A=1.0039  medQPS A=71287 A2=71686 B=71446  recall A=[0.901] B=[0.901]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ band 0.95: n=10 B/A med=0.9983 [0.9836,1.0185]  null A2/A med=1.0035 [0.9974,1.0129]  best-of B/A=0.9982 A2/A=1.0033  medQPS A=62598 A2=62900 B=62480  recall A=[0.9578] B=[0.9578]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ band 0.97: n=10 B/A med=1.0018 [0.9710,1.0269]  null A2/A med=1.0031 [0.9893,1.0157]  best-of B/A=1.0024 A2/A=1.0046  medQPS A=55663 A2=55838 B=55660  recall A=[0.978] B=[0.978]  rule: med>=1.0 True med>=null_p5 True recall_ok True
+ band 0.99: n=10 B/A med=1.0004 [0.9708,1.0152]  null A2/A med=0.9994 [0.9884,1.0174]  best-of B/A=0.9897 A2/A=0.9979  medQPS A=48053 A2=48144 B=48021  recall A=[0.9893] B=[0.9893]  rule: med>=1.0 True med>=null_p5 True recall_ok True
+ RULE (all bands) : FAIL
+== docs/superpowers/specs/2026-12-09-reach-repair-raw/ab/gist-960-euclidean.raw.jsonl  (null pooled over bands: p5=0.9926 min=0.9764)
+ band 0.90: n=6 B/A med=0.9981 [0.9941,1.0019]  null A2/A med=1.0012 [0.9764,1.0048]  best-of B/A=0.9977 A2/A=1.0008  medQPS A=6423 A2=6424 B=6420  recall A=[0.9002] B=[0.8991]  rule: med>=1.0 False med>=null_p5 True recall_ok False
+ band 0.95: n=6 B/A med=0.9985 [0.9955,1.0015]  null A2/A med=0.9999 [0.9940,1.0030]  best-of B/A=0.9990 A2/A=0.9987  medQPS A=3970 A2=3966 B=3964  recall A=[0.9515] B=[0.9513]  rule: med>=1.0 False med>=null_p5 True recall_ok False
+ band 0.97: n=6 B/A med=0.9941 [0.9914,1.0018]  null A2/A med=1.0015 [0.9938,1.0125]  best-of B/A=0.9917 A2/A=1.0009  medQPS A=3380 A2=3386 B=3360  recall A=[0.9626] B=[0.963]  rule: med>=1.0 False med>=null_p5 True recall_ok False
+ band 0.99: n=6 B/A med=0.9967 [0.9920,1.0044]  null A2/A med=1.0022 [0.9978,1.0073]  best-of B/A=1.0015 A2/A=1.0044  medQPS A=1370 A2=1374 B=1366  recall A=[0.9907] B=[0.9908]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ RULE (all bands) : FAIL
+== docs/superpowers/specs/2026-12-09-reach-repair-raw/ab/lastfm-64-dot.raw.jsonl  (null pooled over bands: p5=0.9278 min=0.6488)
+ band 0.90: n=10 B/A med=0.9985 [0.9324,1.5312]  null A2/A med=0.9962 [0.9818,1.5805]  best-of B/A=0.9992 A2/A=0.9993  medQPS A=130355 A2=129810 B=129764  recall A=[0.8988] B=[0.8988]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ band 0.95: n=10 B/A med=0.9999 [0.9795,1.0901]  null A2/A med=0.9979 [0.9387,1.0096]  best-of B/A=0.9987 A2/A=0.9983  medQPS A=93716 A2=93438 B=93658  recall A=[0.9502] B=[0.9502]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ band 0.97: n=10 B/A med=1.0004 [0.6099,1.5420]  null A2/A med=0.9998 [0.7208,1.5460]  best-of B/A=1.0016 A2/A=1.0019  medQPS A=64750 A2=64790 B=64892  recall A=[0.9752] B=[0.9752]  rule: med>=1.0 True med>=null_p5 True recall_ok True
+ band 0.99: n=10 B/A med=0.9984 [0.6758,1.0194]  null A2/A med=0.9988 [0.6488,1.0171]  best-of B/A=1.0002 A2/A=1.0006  medQPS A=34078 A2=34017 B=34048  recall A=[0.9904] B=[0.9904]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ RULE (all bands) : FAIL
+== docs/superpowers/specs/2026-12-09-reach-repair-raw/ab/nytimes-256-angular.raw.jsonl  (null pooled over bands: p5=0.9953 min=0.9920)
+ band 0.90: n=5 B/A med=0.9993 [0.9943,1.0012]  null A2/A med=1.0003 [0.9920,1.0054]  best-of B/A=0.9995 A2/A=1.0013  medQPS A=13410 A2=13388 B=13387  recall A=[0.9049] B=[0.9049]  rule: med>=1.0 False med>=null_p5 True recall_ok True
+ band 0.95: n=5 B/A med=1.0004 [0.9986,1.0020]  null A2/A med=0.9998 [0.9963,1.0016]  best-of B/A=1.0000 A2/A=0.9994  medQPS A=5120 A2=5121 B=5123  recall A=[0.9515] B=[0.9515]  rule: med>=1.0 True med>=null_p5 True recall_ok True
+ band 0.97: n=5 B/A med=1.0028 [1.0011,1.0074]  null A2/A med=1.0028 [1.0011,1.0067]  best-of B/A=1.0014 A2/A=1.0014  medQPS A=2827 A2=2838 B=2839  recall A=[0.9698] B=[0.9698]  rule: med>=1.0 True med>=null_p5 True recall_ok True
+ band 0.99: n=5 B/A med=1.0000 [0.9977,1.0034]  null A2/A med=1.0000 [0.9989,1.0034]  best-of B/A=1.0000 A2/A=1.0000  medQPS A=884 A2=884 B=883  recall A=[0.9907] B=[0.9907]  rule: med>=1.0 True med>=null_p5 True recall_ok True
+ RULE (all bands) : FAIL

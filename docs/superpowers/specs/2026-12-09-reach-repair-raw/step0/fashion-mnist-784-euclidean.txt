@@ -1,0 +1,25 @@
+[fixHoleTombstones] tombstoned 0 zero-norm (hole) nodes
+N = 60000
+live = 60000
+edges = 992098
+avg_deg = 16.53
+has_overflow = 0
+zero_indeg_live = 33
+zero_outdeg_live = 0
+entry_points = 32
+has_hnsw_upper = 1
+has_sq4u = 1
+has_rpq = 1
+unreached[entry_points_] = 33  frac = 0.000550  (reached 59967)
+unreached[hnsw_upper_entry] = 33  frac = 0.000550  (reached 59967)
+queries = 10000
+queries_with_descent_seed = 10000
+distinct_descent_endpoints = 1939
+unreached[union_seed_set] = 33  frac = 0.000550  (reached 59967)
+single_endpoint_reach_min = 59967  frac_of_live = 0.999450  (over 200 sampled endpoints)
+gt_pairs = 100000
+gt_pairs_unmapped = 0
+gt_pairs_unreached_from_seeds = 1  frac = 0.0000100
+gt_pairs_zero_indeg = 1
+queries_with_unreached_gt = 1
+RESULT unreached_union = 33 of 60000 live

@@ -1,0 +1,25 @@
+/* Fixture for the README.md C block (see scripts/run_doc_code.py). */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* The README prints errors with fprintf and carries on; count them so the test fails. */
+static int doc_errors;
+#define fprintf(...) (doc_errors++, fprintf(__VA_ARGS__))
+
+int main(void) {
+  enum { DIM = 32, N = 500 };
+  const int n = N;
+  float* data = malloc(sizeof(float) * DIM * N);
+  if (!data) return 1;
+  srand(7);
+  for (int i = 0; i < DIM * N; ++i) data[i] = (float)rand() / (float)RAND_MAX;
+  const float* query = data;
+{{BLOCKS}}
+  free(data);
+  if (doc_errors != 0 || out[0].id >= (uint32_t)n) {
+    fputs("doctest: C block reported an error or returned an invalid id\n", stderr);
+    return 1;
+  }
+  return 0;
+}

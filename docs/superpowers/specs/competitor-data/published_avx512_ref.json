@@ -1,0 +1,30 @@
+{
+  "note": "Published AVX-512 reference targets (AWS r6i.16xlarge, parallelism=31). NOT same-machine comparable to local Threadripper 3990X (Zen 2 AVX2). Used as reference targets during AVX2 phase and direct comparison targets for Wave 6 GitHub Actions AVX-512 CI.",
+  "competitors": {
+    "descartes(01AI)": {
+      "source": "01-ai/Descartes README & ann-algo/config.yml (2024-03, r6i.16xlarge P=31, avx512f+avx512bw)",
+      "isa_required": ["avx512f", "fma", "avx512bw"],
+      "zmm_instructions_in_libdescartes": 4637,
+      "approximate_targets": {
+        "sift-128-euclidean": {"note": "Top-1 on ann-benchmarks 2024-03"},
+        "glove-100-angular": {"0.99": "~2500-3000 QPS (chart estimate from DeepResearch)"},
+        "glove-25-angular": {"note": "Top-1 on ann-benchmarks 2024-03"},
+        "nytimes-256-angular": {"note": "Top-1 on ann-benchmarks 2024-03"},
+        "fashion-mnist-784-euclidean": {"note": "Top-1 on ann-benchmarks 2024-03"},
+        "gist-960-euclidean": {"note": "Top-1 on ann-benchmarks 2024-03 (+286% over prior top)"}
+      }
+    },
+    "qsgngt": {
+      "source": "WPJiang/HWTL_SDU-ANNS qsgngt-5.0.0 wheel (r6i.16xlarge P=31, AVX-512)",
+      "isa_required": ["avx512f"],
+      "zmm_instructions": {"libngt.so.2.0.10": 752, "ngtpy.cpython-310.so": 370},
+      "local_zen2_probe": "Aborted with SIGILL (exit 132): NGT::Index: Fatal Error! Built with AVX512, CPU supports avx avx2"
+    },
+    "hnsw(nmslib)_jaccard": {
+      "source": "ann-benchmarks.com published kosarak-jaccard P=31",
+      "approximate_targets": {
+        "kosarak-jaccard": {"low_recall": "~1837 QPS", "high_recall": "~489 QPS"}
+      }
+    }
+  }
+}

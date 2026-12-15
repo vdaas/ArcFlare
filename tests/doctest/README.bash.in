@@ -1,0 +1,6 @@
+# Fixture for the README.md CLI quick start (see scripts/run_doc_code.py).
+# data.hdf5 stands in for an ANN-Benchmarks dataset; build/cmd/arcflare is the CLI built from this checkout.
+"$ARCFLARE_DOC_PYTHON" "$ARCFLARE_DOC_REPO/tests/doctest/make_ann_hdf5.py" data.hdf5
+mkdir -p build/cmd
+ln -s "$ARCFLARE_DOC_CORE/cmd/arcflare" build/cmd/arcflare
+{{BLOCKS}}

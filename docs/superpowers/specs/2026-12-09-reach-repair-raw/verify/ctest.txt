@@ -1,0 +1,70 @@
+Test project /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/build-new
+      Start  1: test_sign_distance
+      Start  2: test_sign_quantizer
+      Start  3: test_soa_graph
+      Start  4: test_overflow_edges
+      Start  5: test_alpha_rng
+      Start  6: test_beam_searcher
+      Start  7: test_vector_record
+      Start  8: test_fp16_encode
+ 1/31 Test  #1: test_sign_distance .......................   Passed    0.00 sec
+ 2/31 Test  #3: test_soa_graph ...........................   Passed    0.00 sec
+ 3/31 Test  #4: test_overflow_edges ......................   Passed    0.00 sec
+ 4/31 Test  #5: test_alpha_rng ...........................   Passed    0.00 sec
+ 5/31 Test  #6: test_beam_searcher .......................   Passed    0.00 sec
+ 6/31 Test  #7: test_vector_record .......................   Passed    0.00 sec
+      Start  9: test_srht
+      Start 10: test_kmeans
+      Start 11: test_pca
+      Start 12: test_l2_fp16
+      Start 13: test_routing_pq_kernel
+      Start 14: test_routing_pq_store
+ 7/31 Test  #9: test_srht ................................   Passed    0.00 sec
+      Start 15: test_avq_rpq
+ 8/31 Test #14: test_routing_pq_store ....................   Passed    0.00 sec
+      Start 16: test_index
+ 9/31 Test #12: test_l2_fp16 .............................   Passed    0.00 sec
+      Start 17: test_reorder_stores
+10/31 Test  #8: test_fp16_encode .........................   Passed    0.01 sec
+      Start 18: test_insert_batch
+11/31 Test  #2: test_sign_quantizer ......................   Passed    0.01 sec
+      Start 19: test_search_invariants
+12/31 Test #11: test_pca .................................   Passed    0.05 sec
+      Start 20: test_scantier_batch_order_independence
+13/31 Test #10: test_kmeans ..............................   Passed    0.12 sec
+      Start 21: test_set_index
+14/31 Test #13: test_routing_pq_kernel ...................   Passed    0.25 sec
+      Start 22: test_assert_active
+15/31 Test #22: test_assert_active .......................   Passed    0.06 sec
+      Start 23: test_hnsw_upper
+16/31 Test #15: test_avq_rpq .............................   Passed    1.39 sec
+      Start 24: test_sq4u_kernel
+17/31 Test #24: test_sq4u_kernel .........................   Passed    0.75 sec
+      Start 25: test_sq4u
+18/31 Test #19: test_search_invariants ...................   Passed    4.14 sec
+      Start 26: test_topk_dedup
+19/31 Test #17: test_reorder_stores ......................   Passed    5.26 sec
+      Start 27: test_reach_repair
+20/31 Test #26: test_topk_dedup ..........................   Passed    1.20 sec
+      Start 28: test_fuzz_oracle
+21/31 Test #27: test_reach_repair ........................   Passed    2.89 sec
+      Start 29: test_inner_product
+22/31 Test #29: test_inner_product .......................   Passed    0.17 sec
+      Start 30: test_sq4u_kernel_scalar
+23/31 Test #30: test_sq4u_kernel_scalar ..................   Passed    0.78 sec
+      Start 31: test_recall_annb
+24/31 Test #31: test_recall_annb .........................   Passed    0.00 sec
+25/31 Test #18: test_insert_batch ........................   Passed   11.86 sec
+26/31 Test #20: test_scantier_batch_order_independence ...   Passed   12.10 sec
+27/31 Test #23: test_hnsw_upper ..........................   Passed   17.27 sec
+28/31 Test #16: test_index ...............................   Passed   18.55 sec
+29/31 Test #25: test_sq4u ................................   Passed   19.83 sec
+30/31 Test #21: test_set_index ...........................   Passed   24.73 sec
+31/31 Test #28: test_fuzz_oracle .........................   Passed   31.26 sec
+
+100% tests passed, 0 tests failed out of 31
+
+Label Time Summary:
+fuzz    =  31.26 sec*proc (1 test)
+
+Total Test time (real) =  36.61 sec

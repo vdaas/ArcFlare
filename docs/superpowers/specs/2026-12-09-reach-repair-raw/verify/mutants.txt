@@ -1,0 +1,9 @@
+no-parent-protection: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:149 st.unreached_after == 0: after=192 
+skip-rpq-rebuild: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:165 same: RoutingPQ neighbor blocks dif
+early-return-when-unreached: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:99 st.unreached_before == N - 150 && st
+count-tombstones: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:198 idx.countUnreached() == 0: tombston
+ignore-overflow-in-bfs: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:178 idx.countUnreached() == 0: overflow
+no-round-limit-check: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:209 t0 && t1: max_rounds < 1 must throw
+drop-cap: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:150 st.edges_replaced >= 1: full rows m
+sources-include-tombstones: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:248 after[7] == a[7]: edge was attached
+no-pass2: KILLED  FAIL /home/kpango/go/src/github.com/vdaas/ArcFlare/.claude/worktrees/agent-ae568ceff146db694/tests/test_reach_repair.cpp:99 st.unreached_before == N - 150 && st

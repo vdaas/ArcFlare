@@ -1,0 +1,48 @@
+  repro zero-vector-load: size() 21 before save, 19 after load
+XFAIL repro zero-vector-load | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+  repro dim1-save-load: ArcFlareIndex::loadMultiTier: invalid mt_srht.bin header
+XFAIL repro dim1-save-load   | known: saveMultiTier()/loadMultiTier() fail for dimension 1 ("invalid mt_srht.bin header")
+XFAIL repro dim1-build-sq4u  (killed by signal) | known: buildSQ4U() segfaults for dimension 1
+  repro angular-tiny-query: top1 id=5 distance=1.414213 (want id 5, ~0)
+XFAIL repro angular-tiny-query | known: Index.cpp prepare_query_norm_pad() skips normalization when |q|^2 <= 1e-12, so Angular distances of tiny queries are wrong
+XFAIL seed=5 kind=lowrank metric=L2 beam=SQ4U dim=127 n0=500 sev=17 zeros=1 op=[save/load] load-drops-zero-vector: 8 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=5 kind=lowrank metric=L2 beam=SQ4U dim=127 n0=500 sev=17 zeros=1 op=[save/load] load-drops-zero-vector: 2 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=12 kind=longtail metric=Angular beam=Auto dim=5 n0=500 sev=31 zeros=1 op=[save/load] load-drops-zero-vector: 12 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=13 kind=lowrank metric=Angular beam=Auto dim=2 n0=150 sev=14 zeros=1 op=[save/load] load-drops-zero-vector: 9 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=18 kind=tightbit metric=IP beam=Auto dim=16 n0=300 sev=30 zeros=1 op=[save/load] load-drops-zero-vector: 5 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=18 kind=tightbit metric=IP beam=Auto dim=16 n0=300 sev=30 zeros=1 op=[save/load] load-drops-zero-vector: 2 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=25 kind=tight metric=L2 beam=Auto dim=64 n0=300 sev=36 zeros=1 op=[save/load] load-drops-zero-vector: 4 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=55 kind=smalln metric=L2 beam=SQ4U dim=3 n0=12 sev=32 zeros=1 op=[save/load] load-drops-zero-vector: 2 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=55 kind=smalln metric=L2 beam=SQ4U dim=3 n0=12 sev=32 zeros=1 op=[save/load] load-drops-zero-vector: 3 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=57 kind=tight metric=Angular beam=Auto dim=64 n0=1200 sev=44 zeros=1 op=[save/load] load-drops-zero-vector: 26 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=64 kind=dup metric=IP beam=SQ4U dim=33 n0=150 sev=35 zeros=0 op=[build] sq4u-build-degenerate: buildSQ4U: degenerate training sample (step <= 0) | known: buildSQ4U() throws on an all-identical sample (step <= 0) instead of degrading
+XFAIL seed=68 kind=longtail metric=IP beam=SQ4U dim=33 n0=500 sev=59 zeros=1 op=[save/load] load-drops-zero-vector: 23 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+XFAIL seed=85 kind=lowrank metric=Angular beam=Auto dim=64 n0=1200 sev=9 zeros=0 op=[save/load] load-drops-zero-vector: 1 zero vector(s) tombstoned by load() | known: load() -> fixHoleTombstones() tombstones every row with norm^2 < 1e-12 (Index.cpp:6281), i.e. zeros AND genuine tiny vectors, silently
+seeds 1..96  (min over all checks per cell)
+kind      metric     n   recallW  recallD     self unreached  status
+dup       L2         4     1.000    1.000    1.000     0.000  ok
+dup       Angular    4     1.000    1.000    1.000     0.000  ok
+dup       IP         4     1.000    1.000    1.000     0.000  ok
+tight     L2         4     1.000    1.000    1.000     0.000  ok
+tight     Angular    4     1.000    1.000    1.000     0.000  ok
+tight     IP         4     1.000    1.000    1.000     0.000  ok
+tightbit  L2         4     1.000    1.000    1.000     0.000  ok
+tightbit  Angular    4     1.000    1.000    1.000     0.000  ok
+tightbit  IP         4     1.000    1.000    1.000     0.000  ok
+grid      L2         4     0.989    1.000    1.000     0.000  ok
+grid      Angular    4     1.000    1.000    1.000     0.000  ok
+grid      IP         4     1.000    1.000    1.000     0.000  ok
+longtail  L2         4     0.995    1.000    1.000     0.000  ok
+longtail  Angular    4     1.000    1.000    1.000     0.000  ok
+longtail  IP         4     1.000    1.000    1.000     0.000  ok
+lowrank   L2         4     1.000    1.000    1.000     0.000  ok
+lowrank   Angular    4     0.984    0.997    1.000     0.000  ok
+lowrank   IP         4     1.000    1.000    1.000     0.000  ok
+mixture   L2         4     0.997    1.000    1.000     0.000  ok
+mixture   Angular    4     1.000    1.000    1.000     0.000  ok
+mixture   IP         4     0.995    1.000    1.000     0.000  ok
+smalln    L2         4     0.992    0.992    1.000     0.195  WEAK
+smalln    Angular    4     0.884    0.884    0.917     0.784  WEAK
+smalln    IP         4     1.000    1.000    1.000     0.650  WEAK
+cases=96 failed=0 crashed=0 xfail-cases=10 weak-cells=3
+all passed

@@ -1,0 +1,87 @@
+name: Documentation Code Tests
+
+# Executes every marked fenced code block of README.md, docs/, and sdks/
+# docs/ against this checkout's real build outputs (scripts/run_doc_code.py):
+#   bash (CLI quick start), cpp + cmake (libarcflare), c / go / rust (C SDK), python (nanobind).
+# Blocks that cannot run are marked `skip <reason>` in the Markdown; the per-language
+# run/skipped/failed table is printed and the skip count is ratcheted by
+# tests/doctest/skip_baseline.json. Trigger surface: pull_request + workflow_dispatch only
+# (no secrets, read-only token, nothing from the PR is interpolated into a shell).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'README.md'
+      - 'docs/**'
+      - 'sdks/**'
+      - 'include/**'
+      - 'src/**'
+      - 'cmd/**'
+      - 'CMakeLists.txt'
+      - 'scripts/run_doc_code.py'
+      - 'tests/doctest/**'
+      - '.github/workflows/doc-code-test.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  doctest:
+    name: Run documentation code blocks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang-23 lld-23 libomp-23-dev libclang-23-dev libhdf5-dev python3-dev python3-venv
+          echo "CC=clang-23" >> "$GITHUB_ENV"
+          echo "CXX=clang++-23" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-fuse-ld=lld-23" >> "$GITHUB_ENV"
+
+      # The C SDK is built with clang and links libomp (Go/Rust bindings hard-code -lomp).
+      - name: Locate libomp
+        run: |
+          omp="$(find /usr/lib/llvm-23 /usr/lib -name 'libomp.so' -print -quit)"
+          test -n "$omp"
+          echo "LIBRARY_PATH=$(dirname "$omp")" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$(dirname "$omp")" >> "$GITHUB_ENV"
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m venv .venv-doctest
+          .venv-doctest/bin/pip install --no-input -r tests/doctest/requirements.txt
+
+      - name: Toolchain versions
+        run: |
+          cmake --version | head -1
+          g++ --version | head -1
+          clang-23 --version | head -1
+          go version
+          cargo --version
+          python3 --version
+
+      - name: Runner self-test (includes negative cases)
+        run: python3 tests/doctest/test_run_doc_code.py
+
+      - name: Run documentation code blocks
+        run: python3 scripts/run_doc_code.py --python .venv-doctest/bin/python

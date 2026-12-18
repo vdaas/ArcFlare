@@ -1,0 +1,354 @@
+{
+ "engine": "NGT-ONNG (2.7.4)",
+ "install_method": "source (/tmp/research-ngt -> /tmp/ngtqg prefix; ngtpy cp314)",
+ "versions": "NGT 2.7.4, ngtpy cp314, Python 3.14.6",
+ "mode_detail": {
+  "1t": "single-thread sequential, ngtpy.Index.search per query, warmup 200, recall@10",
+  "80t": "fork process pool over query shards (ngtpy holds GIL). P=80 requested; auto fell back under vm.overcommit_memory=2 (sift P=64, glove P=48); actual P per point in each 80t entry's 'procs' field"
+ },
+ "results": {
+  "sift-128-euclidean": {
+   "1t": [
+    {
+     "params": "eps=-0.1",
+     "recall": 0.3816,
+     "qps": 32687.8
+    },
+    {
+     "params": "eps=-0.05",
+     "recall": 0.52366,
+     "qps": 25292.8
+    },
+    {
+     "params": "eps=0.0",
+     "recall": 0.75939,
+     "qps": 16180.0
+    },
+    {
+     "params": "eps=0.02",
+     "recall": 0.88987,
+     "qps": 10403.5
+    },
+    {
+     "params": "eps=0.05",
+     "recall": 0.98383,
+     "qps": 4058.8
+    },
+    {
+     "params": "eps=0.08",
+     "recall": 0.99717,
+     "qps": 2368.8
+    },
+    {
+     "params": "eps=0.12",
+     "recall": 0.99913,
+     "qps": 1162.5
+    },
+    {
+     "params": "eps=0.2",
+     "recall": 0.99925,
+     "qps": 337.8
+    },
+    {
+     "params": "eps=0.3",
+     "recall": 0.99927,
+     "qps": 105.6
+    },
+    {
+     "params": "eps=0.45",
+     "recall": 0.99928,
+     "qps": 29.8
+    }
+   ],
+   "80t": [
+    {
+     "params": "eps=-0.1",
+     "recall": 0.3816,
+     "qps": 246224.1,
+     "procs": 64
+    },
+    {
+     "params": "eps=-0.05",
+     "recall": 0.52366,
+     "qps": 189763.8,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.0",
+     "recall": 0.75939,
+     "qps": 133174.5,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.02",
+     "recall": 0.88987,
+     "qps": 71828.6,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.05",
+     "recall": 0.98383,
+     "qps": 28236.3,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.08",
+     "recall": 0.99717,
+     "qps": 16014.3,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.12",
+     "recall": 0.99913,
+     "qps": 8159.2,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.2",
+     "recall": 0.99925,
+     "qps": 2499.2,
+     "procs": 64
+    },
+    {
+     "params": "eps=0.3",
+     "recall": 0.99927,
+     "qps": 838.5,
+     "procs": 64
+    }
+   ]
+  },
+  "glove-100-angular": {
+   "1t": [
+    {
+     "params": "eps=0.05",
+     "recall": 0.86115,
+     "qps": 2818.6
+    },
+    {
+     "params": "eps=0.06",
+     "recall": 0.91017,
+     "qps": 1853.8
+    },
+    {
+     "params": "eps=0.07",
+     "recall": 0.94868,
+     "qps": 1181.6
+    },
+    {
+     "params": "eps=0.08",
+     "recall": 0.97604,
+     "qps": 720.2
+    },
+    {
+     "params": "eps=0.09",
+     "recall": 0.99095,
+     "qps": 428.6
+    },
+    {
+     "params": "eps=0.1",
+     "recall": 0.99695,
+     "qps": 260.9
+    },
+    {
+     "params": "eps=0.11",
+     "recall": 0.99879,
+     "qps": 167.4
+    },
+    {
+     "params": "eps=0.12",
+     "recall": 0.99943,
+     "qps": 113.9
+    },
+    {
+     "params": "eps=0.14",
+     "recall": 0.99988,
+     "qps": 62.7
+    },
+    {
+     "params": "eps=0.17",
+     "recall": 0.99995,
+     "qps": 32.0
+    }
+   ],
+   "80t": [
+    {
+     "params": "eps=0.05",
+     "recall": 0.86115,
+     "qps": 17973.2,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.06",
+     "recall": 0.91017,
+     "qps": 11332.3,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.07",
+     "recall": 0.94868,
+     "qps": 7295.8,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.08",
+     "recall": 0.97604,
+     "qps": 4261.5,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.09",
+     "recall": 0.99095,
+     "qps": 2495.0,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.1",
+     "recall": 0.99695,
+     "qps": 1524.6,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.11",
+     "recall": 0.99879,
+     "qps": 973.4,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.12",
+     "recall": 0.99943,
+     "qps": 668.6,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.14",
+     "recall": 0.99988,
+     "qps": 373.5,
+     "procs": 48
+    },
+    {
+     "params": "eps=0.17",
+     "recall": 0.99995,
+     "qps": 198.1,
+     "procs": 48
+    }
+   ]
+  },
+  "fashion-mnist-784-euclidean": {
+   "1t": [
+    {
+     "params": "eps=-0.1",
+     "recall": 0.53067,
+     "qps": 33689.0
+    },
+    {
+     "params": "eps=-0.05",
+     "recall": 0.65575,
+     "qps": 29547.2
+    },
+    {
+     "params": "eps=0.0",
+     "recall": 0.85019,
+     "qps": 18690.1
+    },
+    {
+     "params": "eps=0.02",
+     "recall": 0.96558,
+     "qps": 10868.1
+    },
+    {
+     "params": "eps=0.05",
+     "recall": 0.99849,
+     "qps": 3251.6
+    },
+    {
+     "params": "eps=0.08",
+     "recall": 0.99917,
+     "qps": 2393.1
+    },
+    {
+     "params": "eps=0.12",
+     "recall": 0.99935,
+     "qps": 1675.8
+    },
+    {
+     "params": "eps=0.2",
+     "recall": 0.9995,
+     "qps": 911.4
+    },
+    {
+     "params": "eps=0.3",
+     "recall": 0.99972,
+     "qps": 496.7
+    },
+    {
+     "params": "eps=0.45",
+     "recall": 0.99993,
+     "qps": 246.9
+    }
+   ],
+   "80t": [
+    {
+     "params": "eps=-0.1",
+     "recall": 0.53067,
+     "qps": 218877.6
+    },
+    {
+     "params": "eps=-0.05",
+     "recall": 0.65575,
+     "qps": 127426.0
+    },
+    {
+     "params": "eps=0.0",
+     "recall": 0.85019,
+     "qps": 115698.0
+    },
+    {
+     "params": "eps=0.02",
+     "recall": 0.96558,
+     "qps": 50545.6
+    },
+    {
+     "params": "eps=0.05",
+     "recall": 0.99849,
+     "qps": 13139.5
+    },
+    {
+     "params": "eps=0.08",
+     "recall": 0.99917,
+     "qps": 9374.2
+    },
+    {
+     "params": "eps=0.12",
+     "recall": 0.99935,
+     "qps": 6863.9
+    },
+    {
+     "params": "eps=0.2",
+     "recall": 0.9995,
+     "qps": 3865.4
+    },
+    {
+     "params": "eps=0.3",
+     "recall": 0.99972,
+     "qps": 2271.2
+    },
+    {
+     "params": "eps=0.45",
+     "recall": 0.99993,
+     "qps": 1288.9
+    }
+   ]
+  }
+ },
+ "build_times_sec": {
+  "sift-128-euclidean": 74.6,
+  "fashion-mnist-784-euclidean": 24.0
+ },
+ "caveats": [
+  "NGT-QG (quantized graph) is UNUSABLE on this build: create-qg/build-qg produce a defective quantization codec -> QuantizedIndex.search recall ~0.003-0.009 (see fashion .measure.json). Confirmed by prior agents; ONLY the non-quantized ONNG path is valid. All results here are ONNG.",
+  "80T P=80 fork hits OSError ENOMEM under vm.overcommit_memory=2 (strict) because each fork must reserve commit for the parent's COW pages; for 1M-vector indices x80 procs this exceeds the ~140GB commit headroom. Harness auto-falls-back to P=64. 80T QPS is therefore a P=64 measurement (labeled per-point via 'procs'), slightly conservative vs a true P=80 run on this 128-core host.",
+  "gist-960-euclidean ONNG SKIPPED: only an empty ANNG stub (8-byte obj) was cached; a full 1M x 960-dim ANNG insert + reconstruct exceeds the 1h build budget (per protocol, gist build >1h may be skipped).",
+  "epsilon sweep for glove-100 / nytimes was knee-focused (EPS override) to densely cover recall 0.86-0.9996 and skip the Pareto-dominated high-epsilon plateau tail; sift used the default sweep with eps=0.45 truncated (plateau, recall 0.99928).",
+  "nytimes-256 ONNG (bonus, pre-built cached index) EXCLUDED: recall collapsed to ~0.003 (near-random) across all epsilons while the identical harness+cached-ONNG location gave correct 0.99+ recall for glove-100 -> the cached nytimes ONNG index content is bad (likely train-order / dataset-version mismatch vs the hdf5 GT id-space, not a harness bug). Not debugged (out of scope, per 2-tries rule). fashion-mnist ONNG (bonus, pre-verified) IS included."
+ ]
+}

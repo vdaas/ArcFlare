@@ -1,0 +1,184 @@
+// include/arcflare/ArcFlare.hpp
+// Public, unified ArcFlare C++ API.
+//
+// Separates everyday user configuration (Config, SearchConfig) from rarely tuned
+// internal parameters (AdvancedConfig, AdvancedSearchConfig) while keeping zero
+// runtime overhead on the hot path.
+//
+// Supported metrics:
+//   - Metric::L2           : Euclidean distance (float32 or uint8 vectors)
+//   - Metric::Cosine       : Cosine / Angular distance (float32 vectors)
+//   - Metric::InnerProduct : Maximum Inner Product Search (MIPS via spherical transform)
+//   - Metric::Hamming      : Binary Hamming distance (`dimension` is in bits, multiple of 8)
+#pragma once
+
+#include "arcflare/BinaryIndex.hpp"
+#include "arcflare/Index.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ArcFlare {
+
+enum class Metric : int {
+    L2           = 0,
+    Cosine       = 1,
+    InnerProduct = 2,
+    Hamming      = 3,
+};
+
+enum class Quantization : int {
+    Auto      = 0, // SQ4U for dense metrics, native packed binary for Hamming
+    SQ4U      = 1, // 4-bit symmetric scalar quantization + fast-scan + FP16 rerank
+    PerDimSQ8 = 2, // Per-dimension 8-bit quantization (strong on OOD / high-dim IP)
+    FP16      = 3, // Uncompressed FP16 beam (no extra quantization store)
+};
+
+// Rarely tuned build-time parameters (defaults match VIBE / ANN-Benchmarks optima).
+struct AdvancedConfig {
+    float    alpha             = 1.0f;  // HNSW heuristic pruning multiplier
+    int      m0                = 0;     // Level-0 max degree (0 = 2 * m)
+    int      upper_m           = 16;    // Upper-layer max degree (0 = m)
+    bool     keep_pruned       = false; // Backfill pruned candidates during HNSW build
+    int      pca_dim           = -1;    // SQ4U PCA target dim (-1 = auto: 0 if dim<=256 else 256, 0 = off)
+    bool     reorder           = true;  // Locality reordering ("gorder" for dense, BFS for binary)
+    uint64_t seed              = 42;    // Deterministic RNG seed
+    int      n_threads         = 0;     // Build threads (0 = all available OpenMP threads)
+    int      batch_size        = 50000; // Staging batch size for dense insertBatch
+    int      k_clusters        = 32;    // Coarse cluster count (auto-capped to N/16)
+    int      n_entry_points    = 8;     // Entry points for base graph fallback
+    int      n_cluster_seeds   = 32;    // Cluster seeds for base graph fallback
+    int      ood_k_use         = 0;     // OOD co-occurrence neighbors per learn query (0 = m)
+    int      ood_max_extra_deg = 0;     // Max extra OOD degree per node (0 = m)
+    int      ood_max_total_deg = 0;     // Max total degree after OOD injection (0 = max(64, 3*m))
+};
+
+// Primary user configuration for index construction.
+struct Config {
+    int            dimension       = 128;          // Element count (or bits divisible by 8 for Hamming)
+    Metric         metric          = Metric::L2;
+    int            m               = 24;           // HNSW graph degree
+    int            ef_construction = 200;          // HNSW construction beam width
+    Quantization   quantization    = Quantization::Auto;
+    AdvancedConfig advanced{};
+};
+
+// Rarely tuned per-query parameters.
+struct AdvancedSearchConfig {
+    int   rerank_n             = 0;     // Rerank pool size (0 = auto: ef for SQ4U/FP16, max(k,128) for PerDimSQ8)
+    float term_eps             = -1.0f; // Early termination epsilon (-1.0 = disabled)
+    bool  hnsw_seed            = true;  // Descend HNSW upper layers to seed beam
+    bool  pf2hop               = true;  // 2-hop prefetching (auto-applied on SQ4U)
+    int   n_probe              = 1;     // Probe count when falling back to cluster seeding
+    int   max_visits           = 0;
+    int   rerank_factor        = 0;
+    int   n_cluster_probe      = 0;
+    int   n_cluster_seeds      = 0;
+    int   cap_cluster_members  = 0;
+    float adaptive_probe_ratio = 0.0f;
+    int   presort_seed_mult    = 0;
+    int   scan_reorder         = -1;
+};
+
+// Primary per-query configuration.
+struct SearchConfig {
+    int                  k         = 10; // Number of nearest neighbors to return
+    int                  ef        = 0;  // Search beam width (0 = auto: max(64, k))
+    int                  n_threads = 0;  // Batch query OpenMP threads (0 = all cores)
+    AdvancedSearchConfig advanced{};
+};
+
+// Unified ArcFlare index supporting dense (L2, Cosine, InnerProduct) and binary (Hamming) data.
+class Index {
+public:
+    explicit Index(const Config& cfg);
+    ~Index() = default;
+
+    Index(Index&&) noexcept = default;
+    Index& operator=(Index&&) noexcept = default;
+    Index(const Index&) = delete;
+    Index& operator=(const Index&) = delete;
+
+    // ── Bulk build (fastest out-of-the-box pipelines) ─────────────────────────
+    // Float32 build for Metric::L2, Metric::Cosine, or Metric::InnerProduct.
+    void build(const float* data, size_t n);
+
+    // Uint8 build for Metric::L2 (zero-copy u8 path), Cosine, or InnerProduct.
+    void buildUint8(const uint8_t* data, size_t n);
+
+    // Packed binary build for Metric::Hamming (row stride = dimension / 8 bytes).
+    void buildBinary(const uint8_t* data, size_t n);
+
+    // OOD-adapted build using sample query vectors [n_learn x dim] and their
+    // ground-truth neighbor IDs [n_learn x k_nbrs].
+    void buildOod(const float* data, size_t n,
+                  const float* learn_data, size_t n_learn,
+                  const int32_t* learn_nbrs, int k_nbrs);
+
+    // ── Dynamic updates ───────────────────────────────────────────────────────
+    uint32_t insert(const float* vec);
+    uint32_t insertBinary(const uint8_t* vec);
+    bool     remove(uint32_t id);
+
+    // ── Search ────────────────────────────────────────────────────────────────
+    std::vector<SearchResult> search(const float* query, const SearchConfig& cfg = {}) const;
+    std::vector<SearchResult> searchBinary(const uint8_t* query, const SearchConfig& cfg = {}) const;
+
+    // Zero-allocation single-query dense search (fastest 1T path).
+    void searchInto(const float* query, const SearchConfig& cfg,
+                    SearchContext& ctx, uint32_t* out_ids, float* out_dists) const;
+
+    // Parallel batch dense search (writes nq * cfg.k entries).
+    void searchBatch(const float* queries, size_t nq, const SearchConfig& cfg,
+                     uint32_t* out_ids, float* out_dists) const;
+
+    // Zero-allocation single-query and batch binary Hamming search.
+    // out_ids receives int64_t external IDs (-1 padded if live < k); out_dists may be nullptr.
+    void searchBinaryInto(const uint8_t* query, const SearchConfig& cfg,
+                          int64_t* out_ids, uint32_t* out_dists = nullptr) const;
+    void searchBinaryBatch(const uint8_t* queries, size_t nq, const SearchConfig& cfg,
+                           int64_t* out_ids, uint32_t* out_dists = nullptr) const;
+
+    // Resolve SearchConfig into low-level SearchParameters for raw/prepared paths.
+    SearchParameters resolveSearchParameters(const SearchConfig& cfg) const noexcept;
+
+    // ── Persistence ───────────────────────────────────────────────────────────
+    void         save(const std::string& dir) const;
+    static Index load(const std::string& dir);
+
+    // ── Inspection & expert escape hatches ────────────────────────────────────
+    size_t       size() const noexcept;
+    int          dimension() const noexcept { return cfg_.dimension; }
+    Metric       metric() const noexcept { return cfg_.metric; }
+    Quantization resolvedQuantization() const noexcept { return resolved_quant_; }
+    int          resolvedPcaDim() const noexcept { return resolved_pca_dim_; }
+    const Config& config() const noexcept { return cfg_; }
+    bool         isBinary() const noexcept { return cfg_.metric == Metric::Hamming; }
+    int          internalDim() const noexcept { return internal_dim_; }
+    float        ipMaxNorm() const noexcept { return ip_max_norm_; }
+
+    ArcFlareIndex*       rawDense() noexcept { return dense_.get(); }
+    const ArcFlareIndex* rawDense() const noexcept { return dense_.get(); }
+    BinaryIndex*         rawBinary() noexcept { return binary_.get(); }
+    const BinaryIndex*   rawBinary() const noexcept { return binary_.get(); }
+
+private:
+    Index() = default;
+
+    Config                         cfg_{};
+    Quantization                   resolved_quant_   = Quantization::SQ4U;
+    int                            resolved_pca_dim_ = 0;
+    int                            internal_dim_     = 0;
+    float                          ip_max_norm_      = 1.0f;
+    std::unique_ptr<ArcFlareIndex> dense_;
+    std::unique_ptr<BinaryIndex>   binary_;
+
+    void initEngine(size_t n_hint);
+    void finalizeDenseBuild(const float* pca_learn_data, size_t n_learn);
+    int  resolvePcaDim(int dim) const noexcept;
+};
+
+} // namespace ArcFlare

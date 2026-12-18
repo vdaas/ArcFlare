@@ -1,0 +1,10 @@
+{
+  "bash": 8,
+  "c": 2,
+  "cmake": 2,
+  "cpp": 2,
+  "go": 2,
+  "makefile": 1,
+  "rust": 1,
+  "sh": 1
+}

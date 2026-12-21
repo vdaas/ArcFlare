@@ -617,7 +617,7 @@ public:
         }
     }
 
-    // Wave 3: Flat 4-way AVX2 SQ8 coarse scoring across all K_ centroids (no heap inside loop).
+    // Flat 4-way AVX2 SQ8 coarse scoring across all K_ centroids (no heap inside loop).
     void score_all_sq8(const float* x, bool is_ip,
                        std::vector<std::pair<float, uint32_t>>& scores) const {
         std::call_once(once_sq8_, [this]{ build_sq8_cache(); });
@@ -1209,7 +1209,7 @@ public:
         }
     }
 
-    // Wave 3: Fast SQ8 int8 coarse scan selecting top cand_n candidates, then exact fp16 rescore.
+    // Fast SQ8 int8 coarse scan selecting top cand_n candidates, then exact fp16 rescore.
     int nearest_n_sq8_rerank(const float* x, int n, uint32_t* out,
                              float* out_dists = nullptr, bool is_ip = false) const {
         if (n <= 0) return 0;

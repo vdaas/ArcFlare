@@ -26,7 +26,7 @@ my_index/
   binary.afidx                   packed binary vectors, CSR graph, HNSW upper layers, id map
 ```
 
-Loading validates sizes, ranges, and cross-file consistency. Optional sidecars (`mt_hnsw_upper.bin`, `mt_sq4u.bin`) may be absent without breaking backward compatibility.
+Loading validates sizes, ranges, and cross-file consistency. Optional sidecars (`mt_hnsw_upper.bin`, `mt_sq4u.bin`) may be absent without breaking backward compatibility. `RaBitQ1` / `RaBitQ4` has no separate on-disk sidecar file: `arcflare_unified.meta` records `resolved_quant`, and `ArcFlare::Index::load()` rebuilds `RaBitQ1` / `RaBitQ4` in memory on load.
 
 ### Integrity Checksum (`AFIXSUM1`)
 
@@ -40,8 +40,8 @@ Loading validates sizes, ranges, and cross-file consistency. Optional sidecars (
 | --- | --- |
 | `search`, `searchBatch`, `searchBatchFlat`, `size` | Shared reader lock; arbitrary concurrent readers. |
 | `insert`, `insertBatch` (commit), `remove`, `rebuild*`, `reorderForLocality`, `replaceGraphEdges`, `setRawFlat` | Exclusive writer lock; blocks concurrent readers. |
-| `save` | Not internally locked; caller must serialize against concurrent writers. |
+| `save` | Not internally locked in C++; caller must serialize against concurrent writers. C/Go/Rust `arcflare_save` acquires a `shared_lock`. |
 
 - **`SearchContext`**: Not thread-safe across threads; allocate one `SearchContext` per worker thread (`searchBatch` manages per-thread contexts automatically).
-- **Bindings**: C and Python bindings wrap index access in a per-index `shared_mutex` (Python releases the GIL while waiting/searching).
+- **Bindings**: The C SDK (`arcflare_c.cpp`, used by C, Go, and Rust) wraps index access in a per-index `std::shared_mutex`. The Python binding (`PyUnifiedIndex`) holds per-instance scratch buffers and releases the GIL during `search*` / `run_batch_query` for C++ OpenMP parallelism, so concurrent Python threads must not share one `Index` instance without external synchronization.
 - **`SetIndex`**: `SetIndex::search` is safe concurrently with other searches; `build`, `load`, and `search` must not overlap.

@@ -31,7 +31,7 @@ enum class Metric : int {
 };
 
 enum class Quantization : int {
-    Auto      = 0, // SQ4U for dense metrics, native packed binary for Hamming
+    Auto      = 0, // SQ4U for dense (PerDimSQ8 for InnerProduct when dim <= 256), packed binary for Hamming
     SQ4U      = 1, // 4-bit symmetric scalar quantization + fast-scan + FP16 rerank (peak QPS default)
     PerDimSQ8 = 2, // Per-dimension 8-bit quantization (strong on OOD / high-dim IP)
     FP16      = 3, // Uncompressed FP16 beam (no extra quantization store)
@@ -40,7 +40,7 @@ enum class Quantization : int {
 };
 
 enum class ReorderMode : int {
-    Auto   = 0, // Gorder for dense, BFS for binary
+    Auto   = 0, // Gorder for dense and binary
     None   = 1, // Skip locality reordering
     BFS    = 2, // Breadth-first locality reordering
     RCM    = 3, // Reverse Cuthill-McKee reordering
@@ -79,19 +79,19 @@ struct Config {
 
 // Rarely tuned per-query parameters.
 struct AdvancedSearchConfig {
-    int   rerank_n             = 0;     // Rerank pool size (0 = auto: ef for SQ4U/FP16, max(k,128) for PerDimSQ8)
+    int   rerank_n             = 0;     // Rerank pool size (0 = auto: ef for SQ4U/FP16/RaBitQ; min(ef, k<=32 ? max(k*2,24) : max(k,128)) for PerDimSQ8)
     float term_eps             = -1.0f; // Early termination epsilon (-1.0 = disabled)
     bool  hnsw_seed            = true;  // Descend HNSW upper layers to seed beam
     bool  pf2hop               = true;  // 2-hop prefetching (auto-applied on SQ4U)
     int   n_probe              = 1;     // Probe count when falling back to cluster seeding
-    int   max_visits           = 0;
-    int   rerank_factor        = 0;
-    int   n_cluster_probe      = 0;
-    int   n_cluster_seeds      = 0;
-    int   cap_cluster_members  = 0;
-    float adaptive_probe_ratio = 0.0f;
-    int   presort_seed_mult    = 0;
-    int   scan_reorder         = -1;
+    int   max_visits           = 0;     // Legacy auto-ef estimator when ef == 0 (0 = auto)
+    int   rerank_factor        = 0;     // Legacy rerank pool multiplier (rerank_factor * k when rerank_n == 0)
+    int   n_cluster_probe      = 0;     // Initial centroid lookup cluster count for legacy 2-level probe (0 = default 4)
+    int   n_cluster_seeds      = 0;     // Legacy per-cluster seed override (0 = use AdvancedConfig::n_cluster_seeds)
+    int   cap_cluster_members  = 0;     // Cap on members scored per probed cluster (0 = all)
+    float adaptive_probe_ratio = 0.0f;  // Drop probed clusters exceeding (1 + ratio) * min_centroid_dist (0 = off)
+    int   presort_seed_mult    = 0;     // Pre-filter to top ef * mult RoutingPQ seeds in legacy FP16 beam (0 = off)
+    int   scan_reorder         = -1;    // > 0 activates ScanTier partition scan with this candidate cap
 };
 
 // Primary per-query configuration.
@@ -117,7 +117,7 @@ public:
     // Float32 build for Metric::L2, Metric::Cosine, or Metric::InnerProduct.
     void build(const float* data, size_t n);
 
-    // Uint8 build for Metric::L2 (zero-copy u8 path), Cosine, or InnerProduct.
+    // Uint8 build for Metric::L2, Cosine, InnerProduct, or Hamming (dispatches to buildBinary).
     void buildUint8(const uint8_t* data, size_t n);
 
     // Packed binary build for Metric::Hamming (row stride = dimension / 8 bytes).

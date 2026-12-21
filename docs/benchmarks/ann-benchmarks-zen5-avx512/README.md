@@ -1,5 +1,8 @@
 # Official ANN-Benchmarks — Dedicated Zen 5 AVX-512
 
+> [!NOTE]
+> The SVGs and `results.json` in this directory reflect the latest 9-dataset low-noise Zen 5 AVX-512 evaluation. The tables below are from the earlier 4-dataset `.hdf5` archive; see [`../../benchmarks.md`](../../benchmarks.md) for the complete, current 9 ANN-Benchmarks + 14 VIBE tables and all 23 per-dataset Pareto charts.
+
 Full [ANN-Benchmarks](https://github.com/erikbern/ann-benchmarks) evaluation run on a dedicated bare-metal host comparing **ArcFlare** against **Glass**, **ScaNN**, and **HNSWlib** across four standard datasets in both **Single-Query (1T)** and **Batch (All Cores)** modes.
 
 ## Environment & Methodology

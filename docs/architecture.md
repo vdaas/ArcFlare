@@ -14,31 +14,34 @@ This document explains the current algorithms, data structures, acceleration tec
 | Principle | Description |
 |---|---|
 | Graph-centric | A Vamana-style proximity graph with α-RNG pruning, stored as CSR with a maximum degree `max_edges` (default 64). |
-| Quantized distances while searching, exact only at the end | Beam traversal scores neighbors with low-bit quantization (SQ4U / per-dim SQ8 / 4-bit RoutingPQ). Only the final candidates are re-scored exactly from fp16 raw vectors. |
+| Quantized distances while searching, exact only at the end | Beam traversal scores neighbors with low-bit quantization (`SQ4U` / `per-dim SQ8` / `4-bit RoutingPQ`, or opt-in `RaBitQ1` / `RaBitQ4`). Only the final candidates are re-scored exactly from `fp16` raw vectors (or `int8` `raw_s8_` for integer `[0, 255]` L2 data). |
 | Memory bandwidth is the bottleneck | Everything pushes toward one cache line (64 B) per node evaluation, contiguous neighbor codes, and prefetching to hide latency. |
 | Shared components, per-workload engines | Preprocessing (SRHT, KMeans) and RoutingPQ are shared; the search engine is chosen per data characteristics. |
-| Default path unchanged, new paths opt-in | `hnsw_seed`, `sq4u`, `perdim_sq8`, and `scan_reorder` are enabled through `SearchParameters`. With the flags off, results do not change. |
+| Default path unchanged, new paths opt-in | `hnsw_seed`, `sq4u`, `perdim_sq8`, `scan_reorder`, and `RaBitQ` (`Quantization::RaBitQ1` / `RaBitQ4`) are enabled through `SearchParameters` / `Config`. With the flags off, results do not change. |
 | Reproducibility | Recall is bit-identical after `reorderForLocality`. ScanTier partition-major batching is bit-identical to query-major. |
 
 ### 1.3 Components
 
 ```text
-ArcFlareIndex (Index.hpp / Index.cpp)       dense-vector index (L2 / Angular / Cosine / InnerProduct)
- ├─ SoAGraph            graph: sign/mag bits, CSR, cluster ids, RoutingPQ neighbor-code blocks
- ├─ SignQuantizer       2-plane sign/magnitude encoding (construction-time beam only)
- ├─ SRHT                orthogonal transform (D_rand x Walsh-Hadamard)
- ├─ KMeansCentering     coarse quantizer, 2-level centroid routing
- ├─ RoutingPQ / AnisoPQ K=16 4-bit PQ (vpshufb FastScan), AVQ training
- ├─ Sq4u                metadata-free global-scale 4-bit SQ
- ├─ HnswUpper           opt-in upper-layer seeding hierarchy
- ├─ ScanTier            graph-free LUT16 partition scan
- ├─ raw_flat_ (fp16)    raw vectors for exact re-ranking
- └─ SearchContext       per-thread scratch (BeamPool, visited set, LUTs)
+ArcFlare::Index (ArcFlare.hpp / UnifiedIndex.cpp)   unified public wrapper (dense + BinaryIndex + RaBitQ)
+ ├─ ArcFlareIndex (Index.hpp / Index.cpp)           dense-vector index (L2 / Angular / Cosine / InnerProduct)
+ │   ├─ SoAGraph            graph: sign/mag bits, CSR, cluster ids, RoutingPQ neighbor-code blocks
+ │   ├─ SignQuantizer       2-plane sign/magnitude encoding (construction-time beam only)
+ │   ├─ SRHT                orthogonal transform (D_rand x Walsh-Hadamard)
+ │   ├─ KMeansCentering     coarse quantizer, 2-level centroid routing
+ │   ├─ RoutingPQ / AnisoPQ K=16 4-bit PQ (vpshufb FastScan), AVQ training
+ │   ├─ Sq4u                metadata-free global-scale 4-bit SQ (v4/v5 PCA)
+ │   ├─ RaBitQ              opt-in BlockOrthogonalTransform + Inline1bStore / Ex4bStore / 2-bit FastScan
+ │   ├─ HnswUpper           opt-in upper-layer seeding hierarchy
+ │   ├─ ScanTier            graph-free LUT16 partition scan
+ │   ├─ raw_flat_ (fp16)    raw vectors for exact re-ranking
+ │   └─ SearchContext       per-thread scratch (BeamPool, visited set, LUTs)
+ └─ BinaryIndex (BinaryIndex.hpp / BinaryIndex.cpp) packed 64-bit POPCNT Hamming index
 
-SetIndex (SetIndex.hpp / SetIndex.cpp)      standalone Jaccard index (independent of the dense index)
+SetIndex (SetIndex.hpp / SetIndex.cpp)              standalone Jaccard index (independent of the dense index)
 ```
 
-Source layout: `include/arcflare/` (headers), `src/Index*.cpp` (search, construction, dynamic updates, persistence, RaBitQ/disk tiers), `src/ScanTier.cpp` (LUT16 scan), `src/SetIndex.cpp`, `src/SmallN.cpp`, `cmd/` (CLI), `tools/` (CLI helpers, HDF5 I/O), `sdks/` (C, Go, Python, Rust).
+Source layout: `include/arcflare/` (headers), `src/UnifiedIndex.cpp` (unified API & auto-config), `src/BinaryIndex.cpp` (packed Hamming), `src/Index*.cpp` (search, construction, dynamic updates, persistence, `IndexRaBitQ.cpp` / `IndexDiskTier.cpp`), `src/ScanTier.cpp` (LUT16 scan), `src/SetIndex.cpp`, `src/SmallN.cpp`, `cmd/` (CLI), `tools/` (CLI helpers, HDF5 I/O), `sdks/` (C, Go, Python, Rust).
 
 ## 2. Data Structures
 
@@ -68,7 +71,7 @@ Concurrency uses a `shared_mutex`. Search APIs (`search`, `searchBatch`, `search
 | raw uint8 (`raw_s8_`) | int8 | exact scoring for integer [0,255] L2 data | lazily built |
 | RoutingPQ codes | 4-bit x M | seeding and ScanTier coarse scoring | `routing_pq_codes_` + SoAGraph blocks |
 | sign/mag | 1-bit x 2 planes | neighbor search during construction | SoAGraph |
-| RaBitQ (`Inline1bStore` / `Ex4bStore`) | 1-bit inline / ExRaBitQ 1+3 bit | opt-in low-memory / high-intrinsic-D quantization tier (`Quantization::RaBitQ1` / `RaBitQ4`, `buildRaBitQ` / `searchRaBitQ`) | opt-in (`RaBitQ.hpp`, `IndexRaBitQ.cpp`) |
+| RaBitQ (`Inline1bStore` / `Ex4bStore` / `SymArena`) | 1-bit inline (`d_pad/8 + 16 B` `InlineMeta1b`) / 2-bit FastScan (`QuantizerRing`) / ExRaBitQ 1+3 bit (`Ex4bMeta`) | opt-in low-memory / high-intrinsic-D quantization tier (`BlockOrthogonalTransform` `d_pad = 64*k`, `Quantization::RaBitQ1` / `RaBitQ4`) | opt-in (`RaBitQ.hpp`, `IndexRaBitQ.cpp`); `UnifiedIndex::load()` rebuilds `RaBitQ1`/`RaBitQ4` in memory from `arcflare_unified.meta` |
 
 Primary peak-performance search paths use `SQ4U`, `PerDimSQ8`, `RoutingPQ`, `ScanTier`, and `BinaryIndex`; `RaBitQ` (`Quantization::RaBitQ1` / `RaBitQ4`) is provided as an opt-in quantization tier for memory-constrained or high-intrinsic-dimension workloads (`D >= 512`) where PCA compression loses accuracy.
 
@@ -151,7 +154,7 @@ In local single-core A/B runs against hnswlib-grafted graphs (same parameters, s
 query float[D]
   -> SRHT (into d_eff space)
   -> [A] seeding:     HNSW upper-layer descent (hnsw_seed)  or  KMeans 2-level probe + RoutingPQ coarse scoring
-  -> [B] exploration: graph beam (fp16 / pdsq8 / sq4u)      or  ScanTier LUT16 partition scan
+  -> [B] exploration: graph beam (fp16 / pdsq8 / sq4u / rabitq) or ScanTier LUT16 partition scan
   -> [C] re-rank:     exact L2 / IP from raw_flat_ (fp16)
   -> id_to_external_ -> SearchResult{id, distance} (ascending)
 ```
@@ -166,11 +169,11 @@ Supported metrics: L2, Angular, Cosine, InnerProduct. Angular uses normalization
 3. With `presort_seed_mult` (PSM) set, only the top `ef x PSM` by RPQ score are re-scored and pushed into the frontier.
 
 **A2: HNSW upper-layer descent (`hnsw_seed`, opt-in)**
-Using `HnswUpper` (levels >= 1 mapped to ArcFlare IDs), a greedy descent yields a single entry point and the beam starts there. It fully replaces the centroid probe and cluster scan. Descent distances use the active beam store (fp16, per-dim SQ8, or SQ4U). The upper layers come either from the native HNSW builder of section 3.7 (`buildHnswGraph`, `arcflare hnsw-build`, Python `build_hnsw`), from native upper-only construction (`buildNativeUpper`, `arcflare upper-build`), or from an hnswlib `saveIndex` file (`graftHnswGraph`, the `graft_hnsw_graph` tool, or Python `graft_hnsw`). The path is active only when `hnsw_seed` is set, the index has an `HnswUpper`, the metric is not InnerProduct, and the beam is fp16 (with `beam_mode="fp16"`, or `"auto"` when `perdim_sq8` is active) or SQ4U (`RoutingPQ` is not required). Otherwise the index falls back to the default seeding and warns once. Solo 1T QPS gains are +12.3–22.1% on sift and +8.5–13.4% on fashion-mnist for L2 with the SQ4 batch beam.
+Using `HnswUpper` (levels >= 1 mapped to ArcFlare IDs), a greedy descent yields a single entry point and the beam starts there. It fully replaces the centroid probe and cluster scan. Descent distances use the active beam store (`fp16`, `per-dim SQ8`, `SQ4U`, or `RaBitQ` via `score1x_inline_1b` / `score4x_inline_1b` when `!is_inner_product_`). The upper layers come either from the native HNSW builder of section 3.7 (`buildHnswGraph`, `arcflare hnsw-build`, Python `build_hnsw`), from native upper-only construction (`buildNativeUpper`, `arcflare upper-build`), or from an hnswlib `saveIndex` file (`graftHnswGraph`, the `graft_hnsw_graph` tool, or Python `graft_hnsw`). The path is active when `hnsw_seed` is set, the index has an `HnswUpper`, the metric is not `InnerProduct`, and the beam is `fp16`, `perdim_sq8`, `SQ4U`, or `RaBitQ` (`RoutingPQ` is not required). Otherwise the index falls back to the default seeding and warns once. Solo 1T QPS gains are +12.3–22.1% on sift and +8.5–13.4% on fashion-mnist for L2 with the SQ4 batch beam.
 
 ### 4.3 Graph beam
 
-`BeamPool` is a sorted array of capacity ef. The top bit of an id (the "checked" bit) marks expanded nodes, so no separate visited set is needed for the frontier, and `cur_` points to the next unexpanded node (O(1) pop). Insertion position lookup (`find_bsearch`) uses AVX-512/AVX2 compare plus popcount for up to 64 entries, and a branchless binary search beyond that; the insertion shift is also SIMD. Visited tracking uses an L1D-resident open-addressing `VisitedHashTable`, which falls back to the `ctx.vis` bitset when it reaches 3/4 load.
+`BeamPool` is a sorted array of capacity `ef`. The top bit of an id (the "checked" bit) marks expanded nodes, so no separate visited set is needed for the frontier, and `cur_` points to the next unexpanded node (O(1) pop). Insertion position lookup (`find_bsearch`) uses AVX-512/AVX2 compare plus popcount for up to 128 entries (`IntBeamPool` uses up to 128 on AVX-512 and up to 64 on AVX2), and a branchless binary search beyond that; the insertion shift is also SIMD. Visited tracking uses an L1D-resident open-addressing `VisitedHashTable`, which falls back to the `ctx.vis` bitset when it reaches `5/8` (62.5%) load.
 
 ```text
 pop best node p
@@ -184,8 +187,9 @@ The distance kernel is selected by `beam_mode` and the flags. The default beam (
 | Engine | Distance | Main SIMD | Notes |
 |---|---|---|---|
 | FP16 beam | exact fp16 L2 / IP (`l2_sq_f32_fp16`, `ip_f32_fp16`, 4x/8x) | AVX2 + F16C + FMA | no approximation during traversal |
-| `perdim_sq8` (pdsq8) | uint8 codes with per-dimension lo/step against an int8 query (`pdsq8_dot_1x`, 4x, 8x) | AVX-512 VNNI (`dpbusd`) preferred, separate paths on other ISAs | angular metric only; requires an active `hnsw_seed`, `term_eps < 0`, and a graph with no tombstones or overflow edges; no per-vector metadata |
-| `sq4u` | 4-bit nibbles against a half-step integer query: `||q'-step*c||^2 = (step/2)^2 (sum qq^2 + 4S)`, `S = sum c(c-qq)` | `dpbusd` / `maddubs` | requested with `beam_mode="sq4u"` (or `sq4u=true` under `auto`); takes effect only when an SQ4U store exists and `hnsw_seed` is active, otherwise it warns once and the default beam runs; one record = stride bytes (sift: 64 B = one cache line), no per-vector metadata |
+| `perdim_sq8` (pdsq8) | uint8 codes with per-dimension lo/step against an int8 query (`pdsq8_dot_1x`, 4x, 8x) | AVX-512 VNNI (`dpbusd`) preferred, separate paths on other ISAs | angular metric only; requires an active `hnsw_seed`; supports `term_eps >= 0` (`pdsq8_term_stop`) in 1T and Batch, and tombstones/overflow (`HAS_DYN`) in batch interleaved mode (`raw_pdsq8_codes_.size() > 32 MiB`); no per-vector metadata |
+| `sq4u` | 4-bit nibbles against a half-step integer query: `||q'-step*c||^2 = (step/2)^2 (sum qq^2 + 4S)`, `S = sum c(c-qq)` | `dpbusd` / `maddubs` | requested with `beam_mode="sq4u"` (or `sq4u=true` under `auto`); uses `IntBeamPool` (int32 scoring + `ext_s_thr` `term_eps` pruning) and SQ4U PCA int8 tiled pre-projection (including Angular/Cosine via norm-rescaled `q_min`/`q_step`); one record = stride bytes (sift: 64 B = one cache line), no per-vector metadata |
+| `RaBitQ` (`BeamMode::RaBitQ`) | 1-bit inline (`Inline1bStore`, 4-bit query bit-planes) or 2-stage ExRaBitQ 1+3 bit (`Ex4bStore`) under `BlockOrthogonalTransform` (`d_pad = 64*k`) | AVX-512 `VPOPCNTDQ` / `VNNI`, AVX2 `vpshufb`+`sad_epu8` / `maddubs` | opt-in via `Quantization::RaBitQ1` / `RaBitQ4`; statistical error-bound rerank pruning (`err_scale = 2.1f`, deterministic Cauchy-Schwarz when `<= 0`) |
 
 SQ4U in brief: only a global `step` and per-dimension `lo` are stored (no per-vector scale or offset). The distance reduces to integer arithmetic on a quantized query, computed exactly in int32, and the `S4x_kernel` evaluates four records at once to saturate the execution ports. The query is stored with even dimensions first, then odd dimensions, so no nibble interleave is needed. The ranges (`c <= 15`, `|qq| <= 112`) are chosen so `maddubs` partial sums fit in int16.
 
@@ -202,7 +206,7 @@ Batch search (`searchScanTierBatch`) reorders (partition, query) pairs partition
 
 ### 4.5 Re-rank and finalization
 
-Final candidates are re-scored exactly from fp16 `raw_flat_`, the best k are sorted ascending, and IDs are mapped back through `id_to_external_`. Returned distances depend on the metric: L2 returns the Euclidean distance (not squared), Angular/Cosine returns the Euclidean distance between the unit-normalized vectors (`sqrt(2 (1 - cos))`), and InnerProduct returns `-dot(q, x)`. `rerank_factor` / `rerank_n` and `term_eps` control how many candidates the quantized stage hands to the re-rank and when it stops (`max_visits > 0` estimates `ef` when `ef == 0` and disables the direct fast-path bypass).
+Final candidates are re-scored exactly from `fp16` `raw_flat_` (or exact `int8` `raw_s8_` for integer L2), the best `k` are sorted ascending, and IDs are mapped back through `id_to_external_`. For `Draw >= 512`, `FP16` early-exit rerank (`l2_sq_f32_fp16_early_exit`, including Angular/Cosine with a `+0.008f` margin) and 1024-entry direct pool rerank (`rerankDirectPoolFp16`/`U8`) with `RerankEarlyStop` cut full-dimension work; `RaBitQ` also applies statistical error-bound rerank pruning (`IndexRaBitQ.cpp`). Returned distances depend on the metric: L2 returns the Euclidean distance (not squared), Angular/Cosine returns the Euclidean distance between the unit-normalized vectors (`sqrt(2 (1 - cos))`), and InnerProduct returns `-dot(q, x)`. `rerank_factor` / `rerank_n` and `term_eps` control how many candidates the quantized stage hands to the re-rank and when it stops (`max_visits > 0` estimates `ef` when `ef == 0` and disables the direct fast-path bypass).
 
 ## 5. SetIndex (Jaccard)
 
@@ -221,15 +225,15 @@ The unified public API (`include/arcflare/ArcFlare.hpp`, `ArcFlare::Index`) wrap
 
 | Area | Technique | Location |
 |---|---|---|
-| Quantization | 4-bit (SQ4U / RoutingPQ) or 8-bit (pdsq8) during the beam; fp16 exact only at the end | `Sq4u.hpp`, `Index.cpp`, `RoutingPQ.hpp` |
+| Quantization | 4-bit (`SQ4U` / `RoutingPQ`), 8-bit (`pdsq8`), or opt-in 1/2/4-bit (`RaBitQ`) during the beam; `fp16`/`int8` exact at the end | `Sq4u.hpp`, `RaBitQ.hpp`, `Index*.cpp`, `RoutingPQ.hpp` |
 | SIMD instructions | VNNI `dpbusd`, `maddubs`, vpshufb, `vpopcntq`, FMA, F16C | `SIMDUtils.hpp`, `RoutingPQ.hpp`, `Sq4u.hpp`, `SignDistance.hpp` |
 | Compile-time ISA selection | AVX-512 / AVX2 / scalar through `#if defined(__AVX512*__)`; FMA through `af_fmadd256`, which also works without FMA | all headers |
-| Conditional gating | LUT16 scan discards a block with two instructions when eps rules it out (`vcmpps` + movemask) | `ScanTier.cpp` |
-| Memory layout | one record per cache line, SoA, neighbor codes laid out transposed by subspace, 64 B alignment | `SoAGraph.hpp`, `AlignedAlloc.hpp` |
+| Conditional gating | LUT16 scan discards a block with two instructions (`vcmpps` + movemask); `FP16` early-exit rerank (`Draw >= 512`, L2 & Angular) and `RaBitQ` error-bound pruning | `ScanTier.cpp`, `IndexRerank.cpp`, `IndexRaBitQ.cpp` |
+| Memory layout | one record per cache line, SoA, neighbor codes laid out transposed by subspace, 64 B alignment, dynamic RAM-capped SQ4U neighbor colocation | `SoAGraph.hpp`, `AlignedAlloc.hpp`, `IndexQuant.cpp` |
 | Huge pages | `MADV_HUGEPAGE` on allocations of 2 MiB or more (fewer TLB misses) | `AlignedAlloc.hpp` |
 | Locality | `reorderForLocality` (BFS / RCM / GORDER) | `Index.cpp` |
 | Prefetch | neighbor lists, records, and partition blocks; `pf2hop` (2 hops ahead when `hnsw_seed` is active) | `Index.cpp`, `ScanTier.cpp` |
-| Instruction-level parallelism | 4x / 8x simultaneous evaluation kernels; batches processed several queries at a time (qchunk) | `Index.cpp`, `ScanTier.cpp` |
+| Instruction-level parallelism | 4x / 8x simultaneous evaluation kernels; batches processed several queries at a time (`qchunk`); Angular batch SQ4U int8 pre-projection | `IndexSearchBatch.cpp`, `IndexQuant.cpp`, `ScanTier.cpp` |
 | Less work per query | `hnsw_seed` skips the probe, `term_eps`, no-improve stop, PSM, `adaptive_probe_ratio` | `Index.cpp` |
 | Small resident sets | L1D-resident open-addressing visited set, sorted-array beam with SIMD insertion | `SearchContext.hpp` |
 | Zero allocation | reused `SearchContext`, `searchBatchFlat` (writes straight into caller buffers) | `SearchContext.hpp`, `Index.cpp` |
@@ -246,12 +250,14 @@ The unified public API (`include/arcflare/ArcFlare.hpp`, `ArcFlare::Index`) wrap
 
 | Data characteristics | Configuration |
 |---|---|
-| L2, low to medium dimension that fits the SIMD width (SIFT-like) | `sq4u` beam + `hnsw_seed` (HNSW graph and upper layers from `hnsw-build` or a graft) |
-| Angular, scanned directly in fp16 (low dimension, lastfm-like) | FP16 beam with `perdim_sq8` and `hnsw_seed` (the CI mode `fp16_hs`) |
-| High-dimensional angular (GloVe-100-like) | ScanTier (`scan_reorder`) + `rpq_raw` + `residual` |
-| Sets (Jaccard) | `SetIndex` |
+| L2 / Angular dense, peak QPS (default) | `Quantization::Auto` (`SQ4U` beam + `hnsw_seed`; PCA-256 for `D > 256`; `PerDimSQ8` for `InnerProduct` with `D <= 256`) |
+| OOD / skewed MIPS (`InnerProduct`) | `Quantization::PerDimSQ8` + `hnsw_seed` (`m = 32` for high recall) |
+| Memory-constrained or high-intrinsic-D (`D >= 512`) | `Quantization::RaBitQ1` (~4x smaller quantizer codes) or `Quantization::RaBitQ4` (higher recall ceiling) |
+| Packed binary vectors (`Metric::Hamming`) | `BinaryIndex` (`Metric::Hamming` in `ArcFlare::Index`) |
+| High-dimensional / partition-scan sweeps | `ScanTier` (`scan_reorder > 0`) + `rpq_raw` + `residual` |
+| Sets (`Jaccard`) | `SetIndex` |
 
-This table classifies the configurations used in the CI benchmarks (`scripts/ci_compare_bench.py`); it is not a fixed automatic selection. The choice is made through `beam_mode`, the flags, and how the index was built. For concrete recommended values see the Tuning Guide in the README.
+For concrete recommended values see [tuning.md](tuning.md) and [configuration.md](configuration.md).
 
 ## 8. Safety and Robustness
 
@@ -262,6 +268,6 @@ This table classifies the configurations used in the CI benchmarks (`scripts/ci_
 
 ## 9. Testing and Verification
 
-- `tests/` holds 49 CTest targets (47 unit test targets plus 2 scalar fallback targets; plus `test_recall_annb` when HDF5 is found) covering SIMD kernel agreement, graph invariants, persistence (golden on-disk fixtures, checksum trailer, corruption sweeps), bit-identical recall after reorder, ScanTier query-major versus partition-major equality, SQ4U, SetIndex, and more.
+- `tests/` holds 51 CTest targets (49 unit test targets plus 2 scalar fallback targets: `test_sq4u_kernel_scalar` and `test_phase3_rabitq_scalar`; plus `test_recall_annb` when HDF5 is found) covering SIMD kernel agreement, graph invariants, persistence (golden on-disk fixtures, checksum trailer, corruption sweeps), bit-identical recall after reorder, ScanTier query-major versus partition-major equality, SQ4U, RaBitQ, SetIndex, and more.
 - Verification matrix: AVX2, Clang scalar, zmm instruction counts for ICL/SPR, non-OpenMP builds, and nine GCC ISA combinations.
 - Benchmarks: the GitHub Actions `benchmark.yml` compares engines on AVX-512 over 9 ANN-Benchmarks datasets x Solo 1T / Batch x recall 0.99 / 0.95 / 0.90 (54 conditions). The CI result is the authority for AVX-512 performance numbers in CI ([design-decisions.md](design-decisions.md#verification--benchmarking-invariants)).

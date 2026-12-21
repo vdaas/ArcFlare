@@ -27,11 +27,17 @@ const (
 type Quantization int32
 
 const (
+	// QuantAuto selects SQ4U for dense metrics (PerDimSQ8 for IP when dim<=256) and packed binary for Hamming.
 	QuantAuto      Quantization = C.ARCFLARE_QUANT_AUTO
+	// QuantSQ4U selects 4-bit symmetric scalar quantization + fast-scan (peak QPS default).
 	QuantSQ4U      Quantization = C.ARCFLARE_QUANT_SQ4U
+	// QuantPerDimSQ8 selects per-dimension 8-bit quantization (strong on OOD / high-dim IP).
 	QuantPerDimSQ8 Quantization = C.ARCFLARE_QUANT_PERDIM_SQ8
+	// QuantFP16 selects uncompressed FP16 beam traversal.
 	QuantFP16      Quantization = C.ARCFLARE_QUANT_FP16
+	// QuantRaBitQ1 selects opt-in 1-bit inline RaBitQ (~4x lower quantizer RAM).
 	QuantRaBitQ1   Quantization = C.ARCFLARE_QUANT_RABITQ1
+	// QuantRaBitQ4 selects opt-in ExRaBitQ (1+3 bit) full-dim quantization (high-intrinsic-D / max recall).
 	QuantRaBitQ4   Quantization = C.ARCFLARE_QUANT_RABITQ4
 )
 

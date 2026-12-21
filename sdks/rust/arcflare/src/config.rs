@@ -9,14 +9,21 @@ pub enum Metric {
     Hamming = 3,
 }
 
+/// Navigation quantizer selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Quantization {
+    /// SQ4U for dense metrics (PerDimSQ8 for InnerProduct when dim <= 256), packed binary for Hamming.
     Auto = 0,
+    /// 4-bit symmetric scalar quantization + fast-scan (peak QPS default).
     Sq4u = 1,
+    /// Per-dimension 8-bit quantization (strong on OOD / high-dim IP).
     PerDimSq8 = 2,
+    /// Uncompressed FP16 beam (no extra quantization store).
     Fp16 = 3,
+    /// Opt-in 1-bit inline RaBitQ (~4x lower quantizer RAM).
     RaBitQ1 = 4,
+    /// Opt-in ExRaBitQ (1+3 bit) full-dim quantization (high-intrinsic-D / max recall).
     RaBitQ4 = 5,
 }
 

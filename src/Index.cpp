@@ -300,7 +300,7 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
     if (k <= 0)
         return;
 
-    // WS-A / A3: partition-scan search mode (ScanTier.cpp). Bypasses the graph beam
+    // Partition-scan search mode (ScanTier.cpp). Bypasses the graph beam
     // entirely — centroid route → gpq4 LUT16 dist-mode scan → dynamic-ε top-N → fp16 rerank.
     if (params.scan_reorder > 0 && rpq_deferred_) [[unlikely]] ensureRpqLoaded();
     if (params.scan_reorder > 0 && has_routing_pq_ && !routing_pq_codes_.empty() && !routing_pq_codebook_.empty() && !raw_flat_.empty()) {
@@ -1141,12 +1141,12 @@ void ArcFlareIndex::searchImplFlatSlow(const float* query, int qdim,
                 // from a 2048-point strided sample, compact in one predictable
                 // pass, then exact-select within the survivors.
                 //
-                // B2 (Round-5B): the legacy overshoot 1.3x let an unlucky sample keep
+                // Keep the 1.3x overshoot at large cap without letting small samples keep too many candidates
                 // w < cap survivors, losing recall (WS-1: sift np48 exact 0.7792 vs 0.7749
                 // = +0.0043). The undershoot is a SAMPLE-VARIANCE effect: when the target
                 // sample rank `srank` is tiny (small cap relative to n_sc), the quantile
                 // estimate from a handful of order statistics is noisy and biases low.
-                // B2 (Round-5B, adopted): keep the 1.3x overshoot at large cap (robust
+                // Keep the 1.3x overshoot at large cap (robust against sample variance)
                 // estimate, unchanged) but bump it to 2.0x ONLY when the config is
                 // undershoot-prone — i.e. when the 1.3x target sample rank is tiny
                 // (< B2_SMALL_SRANK), the small-cap / low-recall regime where a handful of

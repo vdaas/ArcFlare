@@ -10,12 +10,12 @@ Run a subcommand without arguments to print its usage. `idx_dir` is a directory 
 
 | Subcommand | Usage | Description |
 | --- | --- | --- |
-| `batch-insert` | `<idx_dir> <hdf5> [max_edges=64] [metric=l2] [n_threads=0] [batch_size=50000]` | Insert every `train` vector; creates `<idx_dir>/aqindex`. `metric`: `l2`, `angular`, or `cosine`. |
+| `batch-insert` | `<idx_dir> <hdf5> [max_edges=64] [metric=l2] [n_threads=0] [batch_size=50000]` | Insert every `train` vector; creates `<idx_dir>/aqindex`. `metric`: `l2`, `angular`, `cosine`, `ip`, `inner_product`, or `dot`. |
 | `insert` | `<idx_dir> <hdf5> <row>` | Insert `train[row]` and save the graph. |
 | `build` | `<idx_dir> [k_clusters=256] [alpha=1.2] [reorder=gorder] [n_threads=0]` | Load `aqindex`, build multi-tier structures, reorder (`gorder`, `bfs`, `rcm`, `none`), and save. **Remaps internal IDs**; IDs from prior `get-object`/`remove`/`update` calls are invalidated. |
-| `search` | `<idx_dir> <hdf5> <row> [k=10] [n_probe=16] [ef=60] [beam_mode=auto]` | Search `test[row]`; prints `id,distance` per line. |
+| `search` | `<idx_dir> <hdf5> <row> [k=10] [n_probe=16] [ef=60] [beam_mode=auto]` | Search `test[row]`; prints `id,distance` per line (`beam_mode`: `auto`, `fp16`, or `sq4u`; `RaBitQ` is configured via C++/SDK `Config::quantization`). |
 | `bench` | See below | Measure recall and QPS against HDF5 ground truth. |
-| `hnsw-build` | `<idx_dir> [M=32] [ef_construction=200] [reorder=none] [n_threads=0] [seed=42] [--alpha=1.0] [--keep-pruned=1] [--m0=0] [--upper-m=0]` | Build a native HNSW graph (level-0 + `mt_hnsw_upper.bin`) from stored vectors, optionally reorder, and save in place. |
+| `hnsw-build` | `<idx_dir> [M=32] [ef_construction=200] [reorder=none] [n_threads=0] [seed=42] [--alpha=1.0] [--keep-pruned=0] [--m0=0] [--upper-m=0]` | Build a native HNSW graph (level-0 + `mt_hnsw_upper.bin`) from stored vectors, optionally reorder, and save in place. |
 | `upper-build` | `<idx_dir> [out_dir=<idx_dir>] [--m=32] [--efc=200] [--seed=42]` | Build native HNSW upper layers on an existing graph and write `<out_dir>/mt_hnsw_upper.bin`. |
 | `sq4u-build` | `<idx_dir> [out_dir=<idx_dir>] [--pca-dim=N]` | Build the `SQ4U` store and write `<out_dir>/mt_sq4u.bin`. |
 | `update` | `<idx_dir> <id> <hdf5> <row>` | Replace a stored vector by ID with `train[row]`. |
@@ -40,7 +40,7 @@ arcflare bench <idx_dir> <hdf5_path>
 
 Positional arguments follow the order shown; `--key=value` flags may appear anywhere. Prints `recall@k`, `agg_QPS`, `P50(us)`, `P99(us)`, and `recall_id` / `recall_annb`, and exits with status `1` when `recall_id < 0.99`.
 
-- `--hnsw-seed`, `--pf2hop`, `--sq4u`, `--perdim-sq8`, `--cap-members`, `--rerank-*` map directly to `SearchParameters`.
+- `--hnsw-seed`, `--pf2hop`, `--sq4u`, `--perdim-sq8`, `--cap-members`, `--rerank-*` map directly to `SearchParameters` (boolean flags default to `0`/disabled in `arcflare bench`; `--batch` defaults to `-1` = auto when `n_threads > 1 && contend == 0`). `beam_mode` in CLI accepts `auto`, `fp16`, or `sq4u`.
 - `--rpq-raw=1` / `--rpq-res=1` retrain `RoutingPQ` in raw space / on residuals; `rpq_m_retrain` sets subspace count and `avq_threshold > 0` enables anisotropic training. `--retrain-k=N` retrains KMeans with `N` clusters. `--save-dir=DIR` saves the retrained index.
 - `--contend=N` pins the measured thread to one core and runs `N` pinned background threads on the same queries (forces `n_threads=1`).
 

@@ -18,7 +18,7 @@ import arcflare
 X = np.random.rand(2_000, 128).astype(np.float32)             # float32, uint8, or packed uint8 for "hamming"
 
 index = arcflare.Index(dimension=128, metric="l2", m=24, ef_construction=200)
-index.build(X)                                                # fastest default pipeline: HNSW + Gorder + SQ4U
+index.build(X)                                                # default Quantization.AUTO (SQ4U; PerDimSQ8 for IP dim<=256; opt-in rabitq1/rabitq4)
 
 ids = index.search(X[0], k=10, ef=64)                         # int64[10]
 batch = index.search_batch(X[:100], k=10, ef=64)              # int64[100, 10], parallel OpenMP
@@ -109,7 +109,7 @@ if (arcflare_query(idx, query, &sc, out) < 0)
 arcflare_free(idx);
 ```
 
-All C functions return `0` (or result count `>= 0` for `arcflare_query*`) on success and `-1` on error (see `arcflare_last_error()`). For zero-allocation flat C/Go/Rust paths writing into caller buffers, use `arcflare_query*_flat` (C), `QueryInto` / `QueryBatchInto` (Go), or `query_into` / `query_batch_into` (Rust). Link with `libarcflare_c.a`, `-lstdc++`, and your OpenMP runtime.
+`arcflare_query`, `arcflare_query_binary`, and `arcflare_set_search` return the result count `>= 0` on success; batch and `arcflare_query*_flat` functions return `0` on success (all return `-1` on error; see `arcflare_last_error()`). For zero-allocation flat C/Go/Rust paths writing into caller buffers, use `arcflare_query*_flat` (C), `QueryInto` / `QueryBatchInto` (Go), or `query_into` / `query_batch_into` (Rust). Link with `libarcflare_c.a`, `-lstdc++`, and your OpenMP runtime.
 
 ## Go and Rust
 
@@ -182,7 +182,7 @@ Search returns `SearchResult{id, distance, routing_distance}` (C++), IDs (Python
 | --- | --- | --- |
 | `L2` | Euclidean distance `sqrt(sum((q - x)^2))` | Computed from `fp16` stored vectors (small self-distance rounding possible). |
 | `Cosine` / `Angular` | `sqrt(2 * (1 - cos(q, x)))` in `[0, 2]` | Vectors are unit-normalized internally. |
-| `InnerProduct` | `-dot(q, x)` | Uses automatic Bachrach/Neyshabur spherical MIPS transform (`dim + 1`). |
+| `InnerProduct` | `sqrt(2 * (1 - cos([q, 0], x_sph)))` (unified `ArcFlare::Index`) or `-dot(q, x)` (low-level `ArcFlareIndex`) | Unified `ArcFlare::Index` uses the Bachrach/Neyshabur spherical MIPS transform (`dim + 1`), preserving exact `-dot(q, x)` ordering. |
 | `Hamming` | Integer bit distance (`popcount(q ^ x)`) | Returned as `uint32` / `float` depending on binding. |
 | `Jaccard` (`SetIndex`) | `1 - |A ∩ B| / |A ∪ B|` | Empty sets return `1.0`. |
 

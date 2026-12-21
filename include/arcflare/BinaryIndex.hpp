@@ -21,7 +21,7 @@ struct BinaryBuildParams {
     bool     keep_pruned     = false;
     uint64_t seed            = 42;
     int      n_threads       = 1;     // <= 0 uses omp_get_max_threads()
-    bool     reorder         = true;  // BFS locality reorder post-build
+    bool     reorder         = true;  // Gorder locality reorder post-build
 };
 
 class BinaryIndex {

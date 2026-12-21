@@ -8,11 +8,11 @@ ArcFlare separates **everyday parameters** (`Config`, `SearchConfig`) from **adv
 
 | Field | Type / Default | Valid Values | Detailed Behavior & Tuning Guidance |
 | --- | --- | --- | --- |
-| `dimension` | `int` / `128` | `1..65535` (or `bits % 8 == 0` for `Hamming`) | For `L2`, `Cosine`, `InnerProduct`: vector element count. For `Metric::Hamming`: **total bit count** (must be divisible by `8`; row stride is `dimension / 8` bytes). |
+| `dimension` | `int` / `128` | `> 0` (recommended `1..65535`; `bits % 8 == 0` for `Hamming`) | For `L2`, `Cosine`, `InnerProduct`: vector element count. For `Metric::Hamming`: **total bit count** (must be divisible by `8`; row stride is `dimension / 8` bytes). |
 | `metric` | `Metric` / `L2` | `L2`, `Cosine`, `InnerProduct`, `Hamming` | `L2`: Euclidean. `Cosine`: unit-normalized Angular. `InnerProduct`: MIPS via automatic Bachrach/Neyshabur spherical transform (`dim + 1`). `Hamming`: native packed binary `POPCNT` index. |
-| `m` | `int` / `24` | `8..64` | HNSW upper/level-0 base degree (`m0 = 2 * m` when `m0 == 0`). `16` builds fastest for lower recall targets; `24` is the balanced default; `32` improves high-recall (`>= 0.98`) dense/OOD graphs. |
-| `ef_construction` | `int` / `200` | `>= m` (`100..400`) | Beam width during graph construction. `200` is optimal across almost all ANN-Benchmarks and VIBE datasets; `100..150` speeds up build at slight recall cost; `300..400` helps extreme `0.99+` recall. |
-| `quantization` | `Quantization` / `Auto` | `Auto`, `SQ4U`, `PerDimSQ8`, `FP16` | `Auto` selects `SQ4U` for dense metrics (`L2`, `Cosine`, `InnerProduct`) and packed binary for `Hamming`. Choose `PerDimSQ8` for OOD or skewed `InnerProduct` workloads, or `FP16` to avoid extra quantization stores. |
+| `m` | `int` / `24` | `>= 2` (recommended `8..64`) | HNSW upper/level-0 base degree (`m0 = 2 * m` when `m0 == 0`). `16` builds fastest for lower recall targets; `24` is the balanced default; `32` improves high-recall (`>= 0.98`) dense/OOD graphs. |
+| `ef_construction` | `int` / `200` | `>= 1` (recommended `100..400`) | Beam width during graph construction. `200` is optimal across almost all ANN-Benchmarks and VIBE datasets; `100..150` speeds up build at slight recall cost; `300..400` helps extreme `0.99+` recall. |
+| `quantization` | `Quantization` / `Auto` | `Auto`, `SQ4U`, `PerDimSQ8`, `FP16`, `RaBitQ1`, `RaBitQ4` | `Auto` selects `PerDimSQ8` for `Metric::InnerProduct` when `dimension <= 256`, `SQ4U` for all other dense metrics (`L2`, `Cosine`, `InnerProduct` with `dimension > 256`), and native packed binary for `Hamming`. Choose `PerDimSQ8` for OOD/skewed `InnerProduct`, `FP16` to avoid extra quantization stores, `RaBitQ1` for ~4x lower quantizer RAM, or `RaBitQ4` for high-intrinsic-D (`D >= 512`) recall ceiling. |
 
 ---
 
@@ -55,7 +55,7 @@ Rarely modified; defaults reflect VIBE / ANN-Benchmarks sweeps.
 
 | Field | Default | Detailed Behavior |
 | --- | --- | --- |
-| `rerank_n` | `0` | Exact `FP16` rerank candidate pool size. `0` auto-selects `ef` for `SQ4U`/`FP16` and `max(k, 128)` for `PerDimSQ8`. Increasing `rerank_n` improves precision on high-compression quantized beams. |
+| `rerank_n` | `0` | Exact `FP16` rerank candidate pool size. `0` auto-selects `ef` for `SQ4U`/`FP16`/`RaBitQ1`/`RaBitQ4` (with `BeamMode::RaBitQ` selected automatically for `RaBitQ1`/`RaBitQ4`) and `min(ef, k <= 32 ? max(k * 2, 24) : max(k, 128))` for `PerDimSQ8`. Increasing `rerank_n` improves precision on high-compression quantized beams. |
 | `term_eps` | `-1.0f` | Early frontier termination threshold: stops expanding once best frontier distance exceeds `(1 + term_eps) * d_k`. `-1.0f` disables early exit. Values like `0.02..0.05` trade minor recall for extra QPS on `InnerProduct`/`Cosine`. |
 | `hnsw_seed` | `true` | Descend native HNSW upper layers to obtain the beam entry point (skips KMeans probe and RoutingPQ scoring). |
 | `pf2hop` | `true` | Prefetch two graph hops ahead during `SQ4U` beam expansion (effective when `hnsw_seed` is active). |

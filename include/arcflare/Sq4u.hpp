@@ -1,6 +1,6 @@
 // include/arcflare/Sq4u.hpp
 //
-// SQ4U (D6/B2 stage 2): meta-less global-scale 4-bit quantiser. One record = stride bytes of nibble codes
+// SQ4U: meta-less global-scale 4-bit quantiser. One record = stride bytes of nibble codes
 // (sift: 64 B = one cache line), NO per-vector meta.
 //
 //   decode      x_hat_d = lo_d + step * c_d,   c_d in [0,15]      (lo_d per dim, step global)

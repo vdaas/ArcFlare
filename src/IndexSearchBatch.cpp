@@ -89,9 +89,8 @@ std::vector<std::vector<SearchResult>> ArcFlareIndex::searchBatch(
         return out;
     }
 
-    // Beam path (or AF_SCAN_BATCH=0 fallback): ordinary per-query loop, one SearchContext
-    // per OpenMP worker thread, identical structure/scheduling to the existing python/C SDK
-    // bindings' manual loops (arcflare_binding.cpp, arcflare_c.cpp).
+    // Beam path: dispatches uniform queries to interleaved searchBatchFlat(), or falls back
+    // to per-query OpenMP loop with one SearchContext per worker thread.
     if (!has_multi_tier_)
         throw std::runtime_error("search: call buildMultiTier() first");
     if (nq >= 4 && params.k > 0 && (!graph_ || !graph_->hasPagedAdj())) {

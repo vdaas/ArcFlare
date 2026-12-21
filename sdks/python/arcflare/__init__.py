@@ -19,12 +19,14 @@ class Metric(IntEnum):
 
 
 class Quantization(IntEnum):
-    AUTO = 0
-    SQ4U = 1
-    PERDIM_SQ8 = 2
-    FP16 = 3
-    RABITQ1 = 4
-    RABITQ4 = 5
+    """Navigation quantizer mode (AUTO picks SQ4U; PerDimSQ8 for IP dim<=256; RABITQ1/4 opt-in)."""
+
+    AUTO = 0       # SQ4U for dense (PerDimSQ8 for InnerProduct dim<=256), binary for Hamming
+    SQ4U = 1       # 4-bit symmetric scalar quantization + fast-scan (peak QPS default)
+    PERDIM_SQ8 = 2 # Per-dimension 8-bit quantization (strong on OOD / high-dim IP)
+    FP16 = 3       # Uncompressed FP16 beam
+    RABITQ1 = 4    # Opt-in 1-bit inline RaBitQ (~4x lower quantizer RAM)
+    RABITQ4 = 5    # Opt-in ExRaBitQ (1+3 bit) full-dim quantization (high-D / max recall)
 
 
 class ReorderMode(IntEnum):

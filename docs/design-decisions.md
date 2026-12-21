@@ -6,8 +6,16 @@ Concise record of key architectural decisions, compatibility invariants, and mea
 
 ### SQ4U & Single-Cache-Line Co-location
 
-- **Decision**: `SQ4U` (`mt_sq4u.bin` v4) uses a per-dimension offset `lo_d` and a single global quantization step `s`, eliminating per-vector metadata (`max`/`norm`/`min`/`inv15`) so each node evaluation fits in a single 64-byte cache line for `d_eff <= 128`.
+- **Decision**: `SQ4U` (`mt_sq4u.bin` v4 full/SRHT, v5 PCA-projected) uses a per-dimension offset `lo_d` and a single global quantization step `s`, eliminating per-vector metadata (`max`/`norm`/`min`/`inv15`) so each node evaluation fits in a single 64-byte cache line for `d_eff <= 128`. Lazy neighbor co-location (`ensureSq4uNbrBlocks`) uses a dynamic RAM-aware cap for `stride == 64` (`min(5.5 GiB, max(2.5 GiB, RAM/4))`, while batch interleaved gates co-location at `<= 2.5 GiB`).
 - **Rationale**: Splitting per-vector metadata into a separate array keeps 2 cache-line misses per evaluation and regresses `solo 1T` throughput by ~26% relative to co-located SQ4.
+
+### Opt-In RaBitQ1 / RaBitQ4 Architecture
+
+- **Decision**: `RaBitQ1` (`Inline1bStore`) and `RaBitQ4` (`Ex4bStore`) use `BlockOrthogonalTransform` (`d_pad = ceil(D/64)*64` via 64-dim WHT blocks + Rademacher sign flips + transpose), inline 16B `InlineMeta1b` after `d_pad/8` 1-bit codes (exploiting `f_qbias == -0.5 * f_rescale` with 4-bit query bit-planes on AVX-512 `VPOPCNTDQ` / AVX2 `vpshufb`+`sad_epu8`), and 2-stage 1+3 bit refinement with statistical error-bound pruning (`err_scale = 2.1f`). Kept opt-in (`Quantization::RaBitQ1`/`RaBitQ4`, `BeamMode::RaBitQ`) so `SQ4U` remains the peak-QPS default.
+
+### Cosine / Angular Hot-Path Optimizations
+
+- **Decision**: Enabled Angular/Cosine batch `SQ4U` int8 tiled pre-projection (`can_preproj_sq4u`, rescaling `q_min`/`q_step` by `1 / ||q||`), `FP16` early-exit rerank for `Draw >= 512` (including Angular/Cosine with `+0.008f` margin), 1024-entry direct pool rerank (`RerankEarlyStop`), and external `term_eps` int32 threshold pruning (`ext_s_thr`) in `SQ4U` 1T and batch interleaved beams.
 
 ### Native HNSW Upper-Layer Seeding & 2-Hop Prefetch
 

@@ -794,7 +794,7 @@ inline __attribute__((always_inline)) void gpq4_batch_ip_2block(
 }
 
 // ===========================================================================
-// Wave 3: 32-vector FastScan block layout for ScanTier.
+// 32-vector FastScan block layout for ScanTier.
 //
 // Packing: 32 vectors stored per block, ceil(M/2) planes of 32 bytes each.
 // Within plane p = s/2:

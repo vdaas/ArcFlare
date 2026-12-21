@@ -352,7 +352,7 @@ inline void graftHnswGraph(ArcFlare::ArcFlareIndex& idx, const std::string& hnsw
     idx.replaceGraphEdges(adj);
     fprintf(stderr, "  replaceGraphEdges done in %.2fs\n", hnsw_graft_now_sec() - t0);
 
-    // B1: keep the hnswlib upper layers (re-keyed to ArcFlare ids) as the optional seeding hierarchy.
+    // Keep the hnswlib upper layers (re-keyed to ArcFlare ids) as the optional seeding hierarchy.
     // Must come after replaceGraphEdges(), which drops any previously attached hierarchy.
     if (g.upper_ok) {
         std::vector<uint32_t> h2af(g.cur_element_count, UINT32_MAX);

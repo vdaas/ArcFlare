@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate raw Zen 5 AVX-512 benchmark JSONs, generate Pareto SVGs, and build Markdown reports."""
+"""Validate raw Zen 5 AVX-512 benchmark JSONs and generate per-dataset Pareto SVGs and JSON summaries."""
 
 import argparse
 import glob
@@ -189,6 +189,8 @@ def render_svg(ds: str, subtitle: str, algos: list, panels: list, out_path: str,
 def load_suite(src_dir: str, modes: tuple):
     by_ds = defaultdict(dict)
     for p in sorted(glob.glob(os.path.join(src_dir, "*.json"))):
+        if p.endswith(".new.json"):
+            continue
         d = json.load(open(p))
         by_ds[d["dataset"]][d["algorithm"]] = d
     merged = {}
@@ -209,11 +211,12 @@ def load_suite(src_dir: str, modes: tuple):
             m_algos = {}
             for a, ad in algos.items():
                 raw = ad.get(m, [])
+                cvs = sorted(x["cv_pct"] for x in raw if "cv_pct" in x)
                 m_algos[a] = {
                     "pareto": compute_pareto(raw),
                     "raw_count": len(raw),
                     "min_bt_s": min((x["bt"] for x in raw if "bt" in x), default=None),
-                    "median_cv_pct": sorted(x["cv_pct"] for x in raw if "cv_pct" in x)[len(raw) // 2] if raw else None,
+                    "median_cv_pct": cvs[len(cvs) // 2] if cvs else None,
                 }
             ds_obj["modes"][m] = {"algorithms": m_algos}
         for a, ad in algos.items():

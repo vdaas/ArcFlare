@@ -32,7 +32,7 @@ python3 -m unittest discover -s scripts -p test_bench_isa.py
 
 ## Documentation Code Tests (`make doctest`)
 
-All runnable code blocks across `README.md`, `docs/`, and `sdks/` are executed against real compiled binaries and bindings by [`scripts/run_doc_code.py`](../scripts/run_doc_code.py):
+All runnable code blocks matching `*.md`, `docs/**/*.md`, and `sdks/**/*.md` (`examples/README.md` is not scanned) are executed against real compiled binaries and bindings by [`scripts/run_doc_code.py`](../scripts/run_doc_code.py):
 
 - `make doctest`: builds `libarcflare.a`, C SDK, and Python extension on demand and runs every `<!-- doctest: run -->` block.
 - `make doctest-selftest`: runs [`tests/doctest/test_run_doc_code.py`](../tests/doctest/test_run_doc_code.py) including negative syntax/failure tests.

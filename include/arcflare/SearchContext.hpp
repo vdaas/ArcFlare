@@ -38,7 +38,7 @@ struct BeamPool {
     int size_     = 0;   // current number of candidates
     int cur_      = 0;   // index of next candidate to pop
     int ef_       = 0;   // beam width (max candidates retained)
-    int capacity_ = 0;   // allocated capacity (== ef_)
+    int capacity_ = 0;   // allocated capacity (max(ef_, cap))
 
     // MSB mask: strips the checked bit to recover the true node ID.
     static constexpr uint32_t kMask = 0x7fffffffu;
@@ -645,10 +645,10 @@ inline __attribute__((always_inline)) bool pdsq8_term_stop(
 struct SeedScore { float score; uint32_t id; };
 
 // Runtime beam quantization mode for ANN search.
-// Auto picks SQ4U if sq4u is active/loaded and not forced to FP16, otherwise FP16.
+// Auto selects SQ4U / PerDimSQ8 / RaBitQ when active, otherwise FP16.
 enum class BeamMode : uint8_t {
     Auto   = 0,  // pick best available (default)
-    FP16   = 1,  // fp16 L2² / perdim_sq8 exact beam
+    FP16   = 1,  // fp16 exact beam (or perdim_sq8 8-bit quantized beam when perdim_sq8=true)
     SQ4U   = 2,  // meta-less global-scale 4-bit beam (SQ4U)
     RaBitQ = 3,  // inline 1-bit / ExRaBitQ 4-bit beam
 };
@@ -674,7 +674,6 @@ struct SearchParameters {
     bool  perdim_sq8          = false; // per-dim zero-metadata SQ8 VNNI beam for angular FP16 indices
 };
 
-// Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
 // term_eps stop rule on the beam pool's own distances: stop when the frontier distance dx exceeds
 // (1+eps)*d_k, coeff = 1+eps. For inner-product scores d_k can be <= 0, so guard with d_k > 0.
 inline bool pool_eps_stop(float dx, float coeff, float d_k, bool nonpos_guard) {
@@ -835,8 +834,8 @@ struct VisitedHashTable {
     }
 
     // Returns true if already visited; otherwise inserts `id` and returns false.
-    // Caller must check `!full()` (or trigger spill) before calling on unbounded loops;
-    // since cap >= max_load + max_load/3, a single burst after !full() still terminates.
+    // Caller must check `can_fit(...)` (or trigger spill) before calling on unbounded loops;
+    // since cap >= max_load + max_load/3, a single burst after can_fit() still terminates.
     inline bool check_and_mark(uint32_t id) {
         if (epoch_mode_) [[likely]] return check_and_mark_epoch(id);
         return check_and_mark_large(id);
@@ -863,6 +862,7 @@ struct VisitedHashTable {
     }
 };
 
+// Per-query scratch space. Allocated once per thread, reused across queries (capacity preserved).
 struct alignas(64) SearchContext {
     // Hot beam search state first
     BeamPool                               lp;           // sorted candidate frontier (ef-bounded)

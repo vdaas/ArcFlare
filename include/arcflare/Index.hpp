@@ -59,7 +59,7 @@
 #  include <immintrin.h>
 #endif
 
-#define AF_SQ4U_INDEX 1   // feature marker for tests (RED/GREEN gating)
+#define AF_SQ4U_INDEX 1   // compile-time feature marker for SQ4U index support
 
 namespace ArcFlare {
 
@@ -149,12 +149,11 @@ public:
     // omp_get_max_threads().
     void insertBatch(const float* flat, int n, int n_threads = 0);
 
-    // D7/T3, opt-in (default off: insert()/insertBatch() stay bit-identical). When on and the index has an SQ4U store
+    // Opt-in (default off: insert()/insertBatch() stay bit-identical). When on and the index has an SQ4U store
     // plus multi-tier codes, insert()/insertBatch() take their neighbour candidates from an SQ4U best-first beam over
     // the existing graph (seeded by the upper hierarchy when present) instead of BeamSearcher::route(); the candidates
-    // are then re-scored/pruned exactly as before. ef = beam width = number of candidates (0 = max_edges, the recall
-    // optimum measured in the T3 spec). Falls back to route() when the SQ4U store or multi-tier codes are missing and for
-    // raw inner product. Not persisted; set it before inserting.
+    // are then re-scored/pruned exactly as before. ef = beam width = number of candidates (0 = max_edges).
+    // Falls back to route() when the SQ4U store or multi-tier codes are missing and for raw inner product. Not persisted.
     void setInsertSq4uCandidates(bool on, int ef = 0) { insert_sq4u_cand_ = on; insert_sq4u_ef_ = ef; }
 
     // Mark node id as a tombstone. The node remains in the graph until the next
@@ -215,13 +214,14 @@ public:
     void     enableSlotReuse(bool on = true);
     void     update(uint32_t ext_id, const std::vector<float>& vec);
 
-    // Phase 3: Extended RaBitQ (1-bit inline / 2-bit FastScan / 4-bit ExRaBitQ 1+3), Mutable SymphonyQG, PDX, Error-Bound Pruning, QuantizerRing
-    void     buildRaBitQ(int bits = 2);
-    bool     hasRaBitQ() const noexcept;
-    void     enableSymphonyDynamic(bool on = true);
-    void     enableErrorBoundPruning(bool on = true);
-    void     setRaBitQErrorScale(float c_err) noexcept;
-    void     enableRaBitQColoc(bool on = true);
+    // Opt-in RaBitQ quantization tier (1-bit inline / 2-bit FastScan / 4-bit ExRaBitQ 1+3),
+    // SymphonyQG dynamic updates, statistical error-bound pruning, and QuantizerRing.
+    void     buildRaBitQ(int bits = 2);              // Build RaBitQ store (bits in {1, 2, 4})
+    bool     hasRaBitQ() const noexcept;             // True if a RaBitQ store is built and ready
+    void     enableSymphonyDynamic(bool on = true);  // Enable SymphonyQG dynamic mutable blocks (2-bit)
+    void     enableErrorBoundPruning(bool on = true);// Toggle distance error-bound rerank pruning
+    void     setRaBitQErrorScale(float c_err) noexcept; // Error scale (default 2.1f; <= 0 uses deterministic Cauchy-Schwarz)
+    void     enableRaBitQColoc(bool on = true);      // Co-locate 1-bit RaBitQ codes with level-0 CSR adjacency
     void     migrateQuantizerPage(uint32_t page_id, const std::vector<float>& new_centroid);
     uint32_t quantizerPageGen(uint32_t page_id) const noexcept;
     std::vector<SearchResult> searchRaBitQ(const std::vector<float>& query,
@@ -231,8 +231,8 @@ public:
                                const SearchParameters& params, int n_threads,
                                uint32_t* out_ids, float* out_dists) const;
 
-    // Phase 4: Hybrid NVMe disk-backed exact rerank (mmap/MADV_WILLNEED)
-    void     enableMmapRawStore(const std::string& path);
+    // Hybrid NVMe disk-backed exact rerank (mmap/MADV_WILLNEED)
+    void     enableMmapRawStore(const std::string& path); // Attach memory-mapped raw vector file for rerank
     bool     hasDiskRawStore() const noexcept { return disk_raw_store_ != nullptr; }
     std::vector<SearchResult> searchDiskRerank(const std::vector<float>& query,
                                                const SearchParameters& params,
@@ -307,7 +307,7 @@ public:
     bool isAngular()      const { return is_angular_; }
     // True when the index metric is raw InnerProduct (MIPS, distance = -dot(q, x)).
     bool isInnerProduct() const { return is_inner_product_; }
-    // Effective dimension after optional PCA reduction (0 → raw dimension prop_.dimension).
+    // SRHT padded dimension (power-of-2 >= prop_.dimension; 0 -> raw dimension prop_.dimension).
     int  dEff()          const { return d_eff_ > 0 ? d_eff_ : prop_.dimension; }
     // RoutingPQ subspace count (K=16, 4-bit). Legacy indices (meta_version < 4) store 0 -> infer dEff()/8.
     int  routingPQM()    const {
@@ -359,13 +359,12 @@ public:
     enum class ReorderMode { BFS, RCM, GORDER };
     void reorderForLocality(ReorderMode mode = ReorderMode::BFS);
 
-    // Rebuild graph edges using the index's own ADC search for candidate generation.
-    // For each node, search(node_vec, k_search, gamma, gamma) produces candidates; those
-    // candidates are then α-RNG pruned and written as the node's new adjacency list.
-    // Requires has_multi_tier_ == true (ADC search path must be available).
+    // Rebuild graph edges using the index's own beam search for candidate generation.
+    // For each node, search() produces k_search candidates which are then α-RNG pruned
+    // and written as the node's new adjacency list. `gamma` is retained for ABI compatibility.
+    // Requires has_multi_tier_ == true.
     // new_alpha < 0 : keep prop_.alpha unchanged.
     // new_max_edges < 0: keep prop_.max_edges unchanged.
-    // At gamma=0.30, k_search=40, n_threads=16: ~30 s on SIFT-1M (N=1M, D=128).
     void rebuildGraphSelf(int   k_search   = 40,
                           float gamma      = 0.30f,
                           int   n_threads  = 16,
@@ -412,7 +411,7 @@ public:
     void injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, int k_nbrs,
                         int k_use = 24, int max_extra_deg = 24, int max_total_deg = 96);
 
-    // B1: optional HNSW upper layers in ArcFlare internal ids (see HnswUpper.hpp). Attach AFTER the
+    // Optional HNSW upper layers in ArcFlare internal ids (see HnswUpper.hpp). Attach AFTER the
     // final graph/id layout (graft_hnsw sets it right after replaceGraphEdges). Persisted by
     // saveMultiTier() as the optional sidecar mt_hnsw_upper.bin; replaceGraphEdges/rebuildGraph* drop it,
     // reorderForLocality remaps it. Used only when SearchParameters::hnsw_seed is set.
@@ -420,7 +419,7 @@ public:
     // SQ4U store present (opt-in; buildSQ4U() / mt_sq4u.bin). Used by SearchParameters::sq4u.
     bool hasSQ4U() const { return has_sq4u_ && sq4u_stride_ > 0 && !sq4u_rec_.empty(); }
     const HnswUpper& hnswUpper() const { return hnsw_upper_; }
-    // System U (D7): native upper layers built from this index's own fp16 vectors (no hnswlib), levels drawn
+    // Native upper layers built from this index's own fp16 vectors (no hnswlib), levels drawn
     // with P(level>=1)=1/M, ef_construction beam + diversity selection, deterministic given the params. Replaces
     // any existing hierarchy (graft or native) and returns the number of upper nodes. Call after
     // buildMultiTier()/graph build, before or after reorderForLocality(). A native hierarchy is then maintained
@@ -448,24 +447,22 @@ public:
     }
 
 private:
-    // System U maintenance; all require the exclusive graph lock and are no-ops unless hnsw_upper_.native.
+    // Native HnswUpper maintenance; all require the exclusive graph lock and are no-ops unless hnsw_upper_.native.
     void maintainUpperInsert(uint32_t first_id, uint32_t count);
     void maintainUpperRemove(uint32_t id);
     void invalidateUpperCaches();
 
-    // WS-A / A3: partition-scan search mode. Defined in src/ScanTier.cpp.
+    // Partition-scan search mode. Defined in src/ScanTier.cpp.
     // Requires hasRoutingPQ() (dist-LUT + cluster_local_blocks_) and non-empty raw_flat_.
     // Dispatched from search() when params.scan_reorder > 0.
     // Implemented as the 3-phase composition of scanTierPrepare/scanTierScanPartition
-    // (looped over ctx.probe_clusters)/scanTierFinalize below (scantier-partition-major-
-    // batch-impl Step 1 refactor) -- kept as its own entry point (rather than inlining the
-    // composition at every call site) since it is still the only path used when scan_reorder
-    // is enabled but batching isn't (e.g. the single-query search() overloads, the CLI).
+    // (looped over ctx.probe_clusters)/scanTierFinalize below -- kept as its own entry point
+    // since it is still used when batching isn't (e.g. single-query search() overloads, CLI).
     std::vector<SearchResult> searchScanTier(const std::vector<float>& query,
                                              const SearchParameters& params,
                                              SearchContext& ctx) const;
 
-    // Step 1 refactor (scantier-partition-major-batch-impl): per-query scan_tier setup.
+    // Per-query scan_tier setup.
     // Normalizes/pads/SRHT-rotates the query, selects+adaptive-trims the top-n_probe
     // partitions into ctx.probe_clusters, builds the dist-mode LUT16 (ctx.batch_lut/batch_ip),
     // and resets ctx.scored (the survivor heap) for a fresh query. Caller must have called
@@ -477,12 +474,12 @@ private:
     void scanTierPrepareNormRot(const float* query, int qdim, SearchContext& ctx) const;
     void scanTierPreparePostRoute(const SearchParameters& params, SearchContext& ctx) const;
 
-    // Step 1 refactor: scans partition `cid`'s primary (cluster_local_blocks_[cid])
+    // Scans partition `cid`'s primary (cluster_local_blocks_[cid])
     // members, admitting survivors into ctx.scored via the dynamic-eps bounded max-heap
     // (capacity params.scan_reorder). Requires scanTierPrepare() to have already built
     // ctx.batch_lut/ctx.scored for this query. May be called for any subset/order of
-    // partitions across any number of calls for the same query -- the (score,id) full-order
-    // tie-break (F1/Step0) guarantees the final ctx.scored content is a pure function of the
+    // partitions across any number of calls for the same query -- the (score,id) total-order
+    // tie-break guarantees the final ctx.scored content is a pure function of the
     // SET of (query, partition) pairs scanned, independent of call order (required for
     // searchScanTierBatch's partition-major reordering below to stay bit-identical to the
     // per-query call order).
@@ -497,8 +494,8 @@ private:
                                  SearchContext& ctx0, SearchContext& ctx1,
                                  SearchContext& ctx2, SearchContext& ctx3) const;
 
-    // Step 1 refactor: finalizes a query after all its partitions have been scanned via
-    // scanTierScanPartition -- id-sorts survivors (F1/Step0), fp16-exact-reranks them
+    // Finalizes a query after all its partitions have been scanned via
+    // scanTierScanPartition -- id-sorts survivors, fp16-exact-reranks them
     // (SEED_PFAH-prefetched, 8x/4x/1x batched), partial_sort(k), and converts to
     // SearchResult (honoring id_to_external_). Consumes ctx.scored (left in an unspecified
     // but valid state; the next scanTierPrepare() call clears it before reuse).
@@ -511,7 +508,7 @@ private:
                               uint32_t* out_ids,
                               float* out_dists) const;
 
-    // Step 2 (scantier-partition-major-batch-impl): partition-major batch scan_tier over a
+    // Partition-major batch scan_tier over a
     // chunk of `nq_chunk` queries (qs[0..nq_chunk) must each point to a contiguous prop_.
     // dimension()-length float buffer; ctxs/out must each have size >= nq_chunk). AVX2 builds
     // reorder the (query, partition) work so each touched partition is scanned once per
@@ -858,7 +855,7 @@ private:
         freeVecMem(upper_sq4u_codes_);
         clearRpqRawCentroidCaches();
     }
-    // Part 7C-1: co-located SQ4U neighbor blocks [edge_total * sq4u_stride_] for L1/L2 sequential beam scan.
+    // Co-located SQ4U neighbor blocks [edge_total * sq4u_stride_] for L1/L2 sequential beam scan.
     void ensureSq4uNbrBlocks() const;
     mutable std::unique_ptr<std::once_flag>                  sq4u_nbr_once_{std::make_unique<std::once_flag>()};
     mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>  sq4u_nbr_blocks_;
@@ -977,7 +974,7 @@ private:
     // Enables 16-at-a-time vpshufb batch scoring in seeding (vs scalar random access).
     mutable std::vector<std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>> cluster_local_blocks_;
 
-    // Wave 3: 32-vector FastScan flat hugepage-aligned arena built lazily for ScanTier (AVX2+).
+    // 32-vector FastScan flat hugepage-aligned arena built lazily for ScanTier (AVX2+).
     mutable std::unique_ptr<std::once_flag> scan_blocks32_once_{std::make_unique<std::once_flag>()};
     mutable std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> scan_flat_blocks32_;
     mutable std::vector<size_t>                              scan_flat_off32_;

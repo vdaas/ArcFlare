@@ -28,12 +28,12 @@ typedef enum {
 } ArcFlare_Metric;
 
 typedef enum {
-    ARCFLARE_QUANT_AUTO       = 0,
-    ARCFLARE_QUANT_SQ4U       = 1,
-    ARCFLARE_QUANT_PERDIM_SQ8 = 2,
-    ARCFLARE_QUANT_FP16       = 3,
-    ARCFLARE_QUANT_RABITQ1    = 4,
-    ARCFLARE_QUANT_RABITQ4    = 5
+    ARCFLARE_QUANT_AUTO       = 0, /* SQ4U for dense (PerDimSQ8 for IP dim<=256), binary for Hamming */
+    ARCFLARE_QUANT_SQ4U       = 1, /* 4-bit symmetric scalar quantization + fast-scan (peak QPS default) */
+    ARCFLARE_QUANT_PERDIM_SQ8 = 2, /* Per-dimension 8-bit quantization (strong on OOD / high-dim IP) */
+    ARCFLARE_QUANT_FP16       = 3, /* Uncompressed FP16 beam (no extra quantization store) */
+    ARCFLARE_QUANT_RABITQ1    = 4, /* Opt-in 1-bit inline RaBitQ (~4x lower quantizer RAM) */
+    ARCFLARE_QUANT_RABITQ4    = 5  /* Opt-in ExRaBitQ (1+3 bit) full-dim quantization (high-D / max recall) */
 } ArcFlare_Quantization;
 
 typedef enum {

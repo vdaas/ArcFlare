@@ -1,4 +1,4 @@
-// src/ScanTier.cpp — WS-A / A3: anisotropic-ready LUT16 partition-scan search mode.
+// src/ScanTier.cpp — Anisotropic-ready LUT16 partition-scan search mode.
 //
 // searchScanTier() is a two-stage, graph-free search:
 //   1. centroid route  : nearest_n_fp16 selects the top-n_probe partitions
@@ -1266,9 +1266,9 @@ void ArcFlareIndex::scanTierScanPartition4Q(uint32_t cid, const SearchParameters
 }
 
 // ---------------------------------------------------------------------------
-// scanTierFinalize (Step 1 refactor)
+// scanTierFinalize
 //
-// id-sort (F1/Step0) -> fp16 exact rerank -> SOAR dedup -> partial_sort(k) -> SearchResult.
+// id-sort -> fp16 exact rerank -> dedup -> partial_sort(k) -> SearchResult.
 // Uses ctx.q_padded (built by scanTierPrepare) as the fp32 query for the exact rerank.
 // ---------------------------------------------------------------------------
 size_t ArcFlareIndex::scanTierFinalizeImpl(const SearchParameters& params,

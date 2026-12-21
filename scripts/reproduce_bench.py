@@ -2,7 +2,8 @@
 """Self-contained 5-minute reproduction benchmark for ArcFlare and installed baselines.
 
 Evaluates single-thread (1T core-pinned) and multi-thread batch QPS, official
-ANN-Benchmarks Recall@k (epsilon = 1e-3), build time, peak RSS, and CV% across runs.
+ANN-Benchmarks Recall@k (epsilon = 1e-3; currently supports `euclidean` and `angular` datasets),
+build time, peak RSS, and CV% across runs.
 """
 
 import argparse
@@ -205,7 +206,8 @@ RUNNERS = {
 
 def main():
     ap = argparse.ArgumentParser(description="ArcFlare 5-minute reproduction benchmark")
-    ap.add_argument("--dataset", default="fashion-mnist-784-euclidean")
+    ap.add_argument("--dataset", default="fashion-mnist-784-euclidean",
+                    help="ANN-Benchmarks dataset name (euclidean or angular)")
     ap.add_argument("--data-dir", default="data")
     ap.add_argument("--engines", default="auto", help="Comma-separated: arcflare,hnswlib,faiss (or auto)")
     ap.add_argument("--core", type=int, default=2, help="Physical core ID for 1T pinning")

@@ -1,7 +1,8 @@
 // include/arcflare/RaBitQ.hpp
-// Extended 1-bit & 2-bit RaBitQ FastScan quantizer, MutableSymBlock32
-// (32-neighbor transposed FastScan block with O(1) delete & O(D/8) insert),
-// High-D PDX vertical early-exit block, and 2-generation QuantizerRing.
+// RaBitQ quantizers: 1-bit & 2-bit FastScan (MutableSymBlock32, QuantizerRing),
+// BlockOrthogonalTransform (64-dim WHT blocks, d_pad = 64*k), inline 1-bit
+// (Inline1bStore with AVX-512 VPOPCNTDQ / AVX2), and ExRaBitQ 1+3 bit (Ex4bStore).
+// Error-bound pruning: c_err > 0 uses statistical bound; c_err <= 0 uses deterministic Cauchy-Schwarz.
 #pragma once
 
 #include "arcflare/AlignedAlloc.hpp"
@@ -1059,9 +1060,8 @@ struct QuantizerRing {
 };
 
 // ============================================================================
-// Priority 1 & 2: Zero-padding-waste BlockOrthogonalTransform, Inline 1-bit
-// RaBitQ (bit-serial AVX-512 VPOPCNTDQ / AVX2 kernels, 16B inline meta), and
-// ExRaBitQ (1+3 bit 2-stage coarse-to-fine quantizer).
+// BlockOrthogonalTransform, Inline 1-bit RaBitQ (bit-serial AVX-512 VPOPCNTDQ /
+// AVX2 kernels, 16B inline meta), and ExRaBitQ (1+3 bit 2-stage quantizer).
 // ============================================================================
 
 inline void wht64_block_scalar(float* x) noexcept {
@@ -1096,9 +1096,9 @@ inline void wht64_block_avx512(float* x) noexcept {
         const __m512 t2 = _mm512_add_ps(v2, v3), t3 = _mm512_sub_ps(v2, v3);
         v0 = t0; v1 = t1; v2 = t2; v3 = t3;
     }
-    // Stage len=8 (swap 256-bit halves within each 512-bit reg)
+    // Stage len=8 (swap 256-bit halves via _mm512_permutexvar_ps)
     auto stage8 = [](__m512 v) __attribute__((always_inline)) -> __m512 {
-        const __m512 p = _mm512_shuffle_f32x4(v, v, 0x4E); // swap 128-bit lanes? wait: swap 256-bit via idx
+        const __m512 p = _mm512_shuffle_f32x4(v, v, 0x4E);
         (void)p;
         const __m512i idx8 = _mm512_set_epi32(7,6,5,4,3,2,1,0, 15,14,13,12,11,10,9,8);
         const __m512 sw = _mm512_permutexvar_ps(idx8, v);
@@ -1832,7 +1832,7 @@ struct Inline1bStore {
 };
 
 // ============================================================================
-// Priority 2: ExRaBitQ (1+3 = 4-bit symmetric) cold Stage-2 quantizer.
+// ExRaBitQ (1+3 = 4-bit symmetric) Stage-2 quantizer.
 // Packed per-node record: [uint8_t nibbles[d_pad / 2] | Ex4bMeta (16B)],
 // with levels c in [0, 15] -> o = 2*c - 15 in {-15, -13, ..., +15}.
 // ============================================================================

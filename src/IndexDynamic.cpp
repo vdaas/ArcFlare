@@ -1193,7 +1193,7 @@ void ArcFlareIndex::applyNodeEncoding(uint32_t new_id, const NodeEncoding& enc, 
     }
 
     // -----------------------------------------------------------------------
-    // Step 11: Centralized per-node store invariant (task #4 / task #6 mechanization).
+    // Centralized per-node store invariant across insert/remove/rebuild.
     // -----------------------------------------------------------------------
     {
         const size_t n = idx + 1;

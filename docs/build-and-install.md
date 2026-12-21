@@ -32,8 +32,8 @@ Build outputs: `build/libarcflare.a`, `build/cmd/arcflare` (CLI), `build/tests/t
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `ARCFLARE_BUILD_TESTS` | `ON` | Build the CTest suite and benchmark/index CLI tools. |
-| `ARCFLARE_BUILD_CLI` | `ON` | Build the `arcflare` CLI (skipped with warning if HDF5 is absent). |
+| `ARCFLARE_BUILD_TESTS` | `ON` (top-level) | Build the CTest suite and benchmark/index CLI tools (`OFF` when consumed via `add_subdirectory()`). |
+| `ARCFLARE_BUILD_CLI` | `ON` (top-level) | Build the `arcflare` CLI (skipped with warning if HDF5 is absent; `OFF` via `add_subdirectory()`). |
 | `ARCFLARE_MARCH` | empty | Override `-march=` (empty = `native`). Use `-DARCFLARE_MARCH=x86-64-v3` for portable AVX2 builds without AVX-512. |
 | `ARCFLARE_ENABLE_LTO` | `OFF` | Enable ThinLTO (`-flto=thin` on Clang) / LTO (`-flto=auto -ffat-lto-objects` on GCC) for `Release`/`RelWithDebInfo`. |
 | `ARCFLARE_PREFER_512` | `OFF` | Pass `-mprefer-vector-width=512` on AVX-512 targets for `Release`/`RelWithDebInfo`. |
@@ -68,4 +68,4 @@ target_link_libraries(my_app PRIVATE arcflare)   # propagates include path, C++2
 | **Python** (`arcflare` + `arcflare_ext`) | [`sdks/python`](../sdks/python) | `pip install ./sdks/python` (Python >= 3.9, `numpy`, `nanobind >= 3.1.0`, `scikit-build-core >= 1.2.0`). |
 | **C** | [`sdks/c`](../sdks/c) | `cmake -S sdks/c -B build-c && cmake --build build-c` -> `libarcflare_c.a`, header [`sdks/c/include/arcflare_c.h`](../sdks/c/include/arcflare_c.h). |
 | **Go** (`cgo`) | [`sdks/go/arcflare`](../sdks/go/arcflare) | `make -C sdks/go/arcflare test` builds the C library and runs `go test` (`github.com/vdaas/arcflare-go`). |
-| **Rust** | [`sdks/rust`](../sdks/rust) | `cargo test` in `sdks/rust` (`arcflare-sys` builds the C library via CMake). |
+| **Rust** | [`sdks/rust`](../sdks/rust) | `cargo test` in `sdks/rust` (`arcflare-sys` builds the C library via CMake and links LLVM `libomp` `-lomp`). |

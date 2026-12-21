@@ -2,7 +2,7 @@
 
 ## Dedicated Zen 5 AVX-512 Low-Noise Evaluation
 
-Evaluated on a dedicated **AMD Ryzen AI MAX+ 395** host (Zen 5 AVX-512, 16 cores / 32 threads, 64 MiB L3, 121 GiB RAM, `performance` governor/EPP, Linux `7.3.8-zen1`) across **9 ANN-Benchmarks** (`Recall@10`, `epsilon = 1e-3`, 1T & Batch) and **14 VIBE** (`Recall@10`, 1T) datasets.
+Evaluated on a dedicated **AMD Ryzen AI MAX+ 395** host (Zen 5 AVX-512, 16 cores / 32 threads, 64 MiB L3, 121 GiB RAM, `performance` governor/EPP, Linux `7.3.8-zen1`) across **9 ANN-Benchmarks** (`Recall@10`, `epsilon = 1e-3`, 1T & Batch) and **14 VIBE** (`Recall@100`, 1T) datasets.
 
 ### Part A: ANN-Benchmarks (All 9 Datasets)
 
@@ -29,7 +29,19 @@ Compared against `Glass`, `ScaNN`, `FAISS-HNSW`, `Descartes`, and `HNSWlib`. `Gl
 | `glove-200-angular` | 1T | **9,265** (1.60x ScaNN) | **4,341** (1.48x ScaNN) | `-` (`maxR=0.9881` vs ScaNN 739) |
 | `glove-200-angular` | Batch | **127,722** (2.25x ScaNN) | **64,180** (2.12x ScaNN) | `-` (`maxR=0.9881` vs ScaNN 8,794) |
 
-See the earlier full `ann-benchmarks` `.hdf5` archive (`2,532` files) and Pareto SVG charts in [benchmarks/ann-benchmarks-zen5-avx512/README.md](benchmarks/ann-benchmarks-zen5-avx512/README.md).
+See the raw `.json` summary in [`benchmarks/ann-benchmarks-zen5-avx512/results.json`](benchmarks/ann-benchmarks-zen5-avx512/results.json) and the earlier 4-dataset `.hdf5` breakdown in [benchmarks/ann-benchmarks-zen5-avx512/README.md](benchmarks/ann-benchmarks-zen5-avx512/README.md).
+
+| `fashion-mnist-784-euclidean` | `mnist-784-euclidean` |
+| :---: | :---: |
+| ![fashion-mnist-784-euclidean Pareto](benchmarks/ann-benchmarks-zen5-avx512/fashion-mnist-784-euclidean.svg) | ![mnist-784-euclidean Pareto](benchmarks/ann-benchmarks-zen5-avx512/mnist-784-euclidean.svg) |
+| `gist-960-euclidean` | `sift-128-euclidean` |
+| ![gist-960-euclidean Pareto](benchmarks/ann-benchmarks-zen5-avx512/gist-960-euclidean.svg) | ![sift-128-euclidean Pareto](benchmarks/ann-benchmarks-zen5-avx512/sift-128-euclidean.svg) |
+| `lastfm-64-dot` | `nytimes-256-angular` |
+| ![lastfm-64-dot Pareto](benchmarks/ann-benchmarks-zen5-avx512/lastfm-64-dot.svg) | ![nytimes-256-angular Pareto](benchmarks/ann-benchmarks-zen5-avx512/nytimes-256-angular.svg) |
+| `glove-25-angular` | `glove-100-angular` |
+| ![glove-25-angular Pareto](benchmarks/ann-benchmarks-zen5-avx512/glove-25-angular.svg) | ![glove-100-angular Pareto](benchmarks/ann-benchmarks-zen5-avx512/glove-100-angular.svg) |
+| `glove-200-angular` | |
+| ![glove-200-angular Pareto](benchmarks/ann-benchmarks-zen5-avx512/glove-200-angular.svg) | |
 
 ### Part B: VIBE (All 14 Datasets, 1T)
 
@@ -51,6 +63,22 @@ Compared against `Glass`, `ScaNN`, `FAISS`, `Intel SVS`, and `RoarGraph`.
 | `yahoo-minilm-384-normalized` | ID | **16,467** (1.27x Glass) | **14,488** (1.38x Glass) | **9,696** (1.39x Glass) |
 | `yandex-200-cosine` | OOD | **14,012** (1.78x ScaNN) | **14,012** (2.47x ScaNN) | **7,609** (4.59x RoarGraph) |
 | `yi-128-ip` | OOD | **26,958** (2.95x RoarGraph) | **18,468** (6.69x RoarGraph) | **4,631** (only >= 0.99) |
+
+| `agnews-mxbai-1024-euclidean` | `agnews-mxbai-1024-euclidean-uint8` |
+| :---: | :---: |
+| ![agnews-mxbai-1024-euclidean Pareto](benchmarks/vibe-zen5-avx512/agnews-mxbai-1024-euclidean.svg) | ![agnews-mxbai-1024-euclidean-uint8 Pareto](benchmarks/vibe-zen5-avx512/agnews-mxbai-1024-euclidean-uint8.svg) |
+| `agnews-mxbai-1024-hamming-binary` | `glove-200-cosine` |
+| ![agnews-mxbai-1024-hamming-binary Pareto](benchmarks/vibe-zen5-avx512/agnews-mxbai-1024-hamming-binary.svg) | ![glove-200-cosine Pareto](benchmarks/vibe-zen5-avx512/glove-200-cosine.svg) |
+| `imagenet-align-640-normalized` | `imagenet-clip-512-normalized` |
+| ![imagenet-align-640-normalized Pareto](benchmarks/vibe-zen5-avx512/imagenet-align-640-normalized.svg) | ![imagenet-clip-512-normalized Pareto](benchmarks/vibe-zen5-avx512/imagenet-clip-512-normalized.svg) |
+| `laion-clip-512-normalized` | `landmark-dino-768-cosine` |
+| ![laion-clip-512-normalized Pareto](benchmarks/vibe-zen5-avx512/laion-clip-512-normalized.svg) | ![landmark-dino-768-cosine Pareto](benchmarks/vibe-zen5-avx512/landmark-dino-768-cosine.svg) |
+| `landmark-nomic-768-euclidean-uint8` | `landmark-nomic-768-normalized` |
+| ![landmark-nomic-768-euclidean-uint8 Pareto](benchmarks/vibe-zen5-avx512/landmark-nomic-768-euclidean-uint8.svg) | ![landmark-nomic-768-normalized Pareto](benchmarks/vibe-zen5-avx512/landmark-nomic-768-normalized.svg) |
+| `llama-128-ip` | `yahoo-minilm-384-normalized` |
+| ![llama-128-ip Pareto](benchmarks/vibe-zen5-avx512/llama-128-ip.svg) | ![yahoo-minilm-384-normalized Pareto](benchmarks/vibe-zen5-avx512/yahoo-minilm-384-normalized.svg) |
+| `yandex-200-cosine` | `yi-128-ip` |
+| ![yandex-200-cosine Pareto](benchmarks/vibe-zen5-avx512/yandex-200-cosine.svg) | ![yi-128-ip Pareto](benchmarks/vibe-zen5-avx512/yi-128-ip.svg) |
 
 ### Opt-In Low-Memory / High-Intrinsic-Dimension Tier (`Quantization::RaBitQ1` / `RaBitQ4`)
 

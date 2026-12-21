@@ -25,7 +25,7 @@ query ─▶ [HNSW Upper Descent / KMeans+RoutingPQ] ─▶ [SQ4U / PerDimSQ8 / 
 
 ## Benchmarks
 
-Evaluated on a dedicated low-noise Zen 5 AVX-512 host (AMD Ryzen AI MAX+ 395, 16 cores / 32 threads, 64 MiB L3, `performance` governor/EPP, Linux `7.3.8-zen1`) across **9 ANN-Benchmarks** (`Recall@10`, `epsilon = 1e-3`, 1T & Batch vs `Glass`, `ScaNN`, `FAISS-HNSW`, `Descartes`, `HNSWlib`) and **14 VIBE** (`Recall@10`, 1T vs `Glass`, `ScaNN`, `FAISS`, `Intel SVS`, `RoarGraph`) datasets. Note that `Glass` Batch is omitted in ANN-Benchmarks due to an upstream `ann-benchmarks` adapter bug.
+Evaluated on a dedicated low-noise Zen 5 AVX-512 host (AMD Ryzen AI MAX+ 395, 16 cores / 32 threads, 64 MiB L3, 121 GiB RAM, `performance` governor/EPP, Linux `7.3.8-zen1`) across **9 ANN-Benchmarks** (`Recall@10`, `epsilon = 1e-3`, 1T & Batch vs `Glass`, `ScaNN`, `FAISS-HNSW`, `Descartes`, `HNSWlib`) and **14 VIBE** (`Recall@100`, 1T vs `Glass`, `ScaNN`, `FAISS`, `Intel SVS`, `RoarGraph`) datasets. Note that `Glass` Batch is omitted in ANN-Benchmarks due to an upstream `ann-benchmarks` adapter bug.
 
 ### Top 10 Highlights
 
@@ -42,7 +42,7 @@ Evaluated on a dedicated low-noise Zen 5 AVX-512 host (AMD Ryzen AI MAX+ 395, 16
 | `landmark-nomic-768-euclidean-uint8` | VIBE 1T | **20,114** (**4.23x** SVS) | **19,371** (**4.08x** SVS) | **13,162** (**2.77x** SVS) |
 | `yandex-200-cosine` (OOD) | VIBE 1T | **14,012** (**1.78x** ScaNN) | **14,012** (**2.47x** ScaNN) | **7,609** (**4.59x** RoarGraph) |
 
-All 23 datasets (9 ANN-Benchmarks + 14 VIBE), opt-in `RaBitQ` (`Quantization::RaBitQ1` / `RaBitQ4`) low-memory / high-intrinsic-dimension benchmarks, CI sweeps, and local ISA benchmarks live in [docs/benchmarks.md](docs/benchmarks.md).
+All 23 per-dataset Pareto charts and tables (9 ANN-Benchmarks + 14 VIBE), opt-in `RaBitQ` (`Quantization::RaBitQ1` / `RaBitQ4`) low-memory / high-intrinsic-dimension benchmarks, CI sweeps, and local ISA benchmarks live in [docs/benchmarks.md](docs/benchmarks.md).
 
 | `fashion-mnist-784-euclidean` | `lastfm-64-dot` |
 | :---: | :---: |
@@ -58,12 +58,12 @@ All 23 datasets (9 ANN-Benchmarks + 14 VIBE), opt-in `RaBitQ` (`Quantization::Ra
 | [Examples](examples/README.md) | Standalone fastest-path sample programs across all 5 languages (dense, binary Hamming, OOD, dynamic updates) |
 | [Build & Install](docs/build-and-install.md) | System requirements, CMake options, installation, `find_package`, and language binding builds |
 | [Configuration Reference](docs/configuration.md) | Detailed option-by-option reference for `Config`, `AdvancedConfig`, `SearchConfig`, `AdvancedSearchConfig`, legacy APIs, and env vars |
-| [Tuning & Engines](docs/tuning.md) | Engine selection (`SQ4U`, `PerDimSQ8`, `ScanTier`), native HNSW graph building, OOD adaptation, and memory footprint |
+| [Tuning & Engines](docs/tuning.md) | Engine selection (`SQ4U`, `PerDimSQ8`, `RaBitQ1`/`RaBitQ4`, `ScanTier`), native HNSW graph building, OOD adaptation, and memory footprint |
 | [CLI & Tools Reference](docs/cli.md) | `arcflare` subcommands, `arcflare bench` flags, and standalone tools (`build_index`, `graft_hnsw_graph`, `bench_set_index`) |
 | [Persistence & Concurrency](docs/persistence-and-concurrency.md) | On-disk index layout (`afui`, `aqindex`, `mt_*.bin`, `binary.afidx`), `AFIXSUM1` checksums, and thread-safety model |
 | [Architecture](docs/architecture.md) | Internal data structures, SIMD kernels, graph construction, and search pipeline |
 | [Design Decisions](docs/design-decisions.md) | Retained architectural invariants and measured negative results |
-| [Benchmarks](docs/benchmarks.md) | Zen 5 AVX-512 ANN-Benchmarks report, CI multi-engine sweep, and local ISA benchmark (`make bench`) |
+| [Benchmarks](docs/benchmarks.md) | Zen 5 AVX-512 report (all 9 ANN-Benchmarks + 14 VIBE charts, opt-in `RaBitQ`), CI sweep, and local ISA benchmark (`make bench`) |
 | [Development & Testing](docs/development.md) | Repository layout, CTest, SDK tests, and documentation doctests (`make doctest`) |
 
 ## License

@@ -43,7 +43,7 @@ struct RouteStats {
 
 // Beam searcher with no per-instance state. route() keeps its working buffers (visited bitmap, heaps) in
 // thread_local storage that is reused across calls: the previous per-call hash set and heap allocations cost
-// ~45 % of an insert-time route() (D7/T3). The returned ids are identical to the allocating implementation.
+// ~45 % of an insert-time route(). The returned ids are identical to the allocating implementation.
 class BeamSearcher {
 public:
     // Fraction above d_k at which a neighbor is skipped without enqueue.

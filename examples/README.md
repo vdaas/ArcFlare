@@ -28,6 +28,8 @@ cmake -S sdks/c -B sdks/c/_build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER
 cmake --build sdks/c/_build --target arcflare_c -j
 clang -O3 -I sdks/c/include examples/c/quickstart.c sdks/c/_build/libarcflare_c.a -lstdc++ -lm -lomp -o /tmp/af_c_quickstart
 /tmp/af_c_quickstart
+clang -O3 -I sdks/c/include examples/c/hamming_binary.c sdks/c/_build/libarcflare_c.a -lstdc++ -lm -lomp -o /tmp/af_c_hamming
+/tmp/af_c_hamming
 ```
 
 ## Go

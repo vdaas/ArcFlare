@@ -6,8 +6,9 @@ All dense engines finish with an exact `FP16` re-rank over `raw_flat_` (except `
 
 | Engine | Selection | Prerequisites & Behavior |
 | --- | --- | --- |
-| **SQ4U beam** (default in unified `Config`) | `Quantization::Auto` or `SQ4U` | Uses `mt_sq4u.bin` + `mt_hnsw_upper.bin`. Single-cache-line 4-bit fast-scan beam (`d_eff <= 128`) with 2-hop prefetch (`pf2hop`). Fastest general-purpose dense engine. |
-| **Per-dimension SQ8 beam** | `Quantization::PerDimSQ8` (or `perdim_sq8 = true`) | Uses HNSW upper layers, `term_eps < 0`, no tombstones/overflow edges. Strongest on OOD queries and high-variance `InnerProduct` (`d_eff <= 256`, padded to 64). |
+| **SQ4U beam** (default for `L2`, `Cosine`, and `InnerProduct` `dim > 256`) | `Quantization::Auto` or `SQ4U` | Uses `mt_sq4u.bin` (v4/v5) + `mt_hnsw_upper.bin`. Single-cache-line 4-bit fast-scan beam (`d_eff <= 128`, or PCA-256 `stride = 128 B` when `dim > 256`) with 2-hop prefetch (`pf2hop`). Fastest general-purpose dense engine. |
+| **Per-dimension SQ8 beam** (default for `InnerProduct` `dim <= 256`) | `Quantization::Auto` (`InnerProduct`, `dim <= 256`) or `PerDimSQ8` | Uses HNSW upper layers; supports `term_eps >= 0` (`pdsq8_term_stop`) in 1T/Batch and tombstones/overflow in batch interleaved mode. Strongest on OOD queries and high-variance `InnerProduct` (`d_eff <= 256`, padded to 64). |
+| **RaBitQ1 / RaBitQ4** (opt-in low-memory / high-D) | `Quantization::RaBitQ1` or `RaBitQ4` (`BeamMode::RaBitQ`) | Opt-in `BlockOrthogonalTransform` (`d_pad = ceil(D/64)*64`) + `Inline1bStore` (~4x lower quantizer RAM) or ExRaBitQ 1+3 bit `Ex4bStore` (higher recall ceiling on `D >= 512`), with statistical error-bound pruning. Rebuilt in memory on `Index::load()`. |
 | **FP16 beam (HNSW)** | `Quantization::FP16` (or `beam_mode = FP16`, `hnsw_seed = true`) | Uncompressed `FP16` distance evaluations along the graph; no extra quantization store. |
 | **Hamming (`BinaryIndex`)** | `Metric::Hamming` | Packed `uint8_t` bit vectors (`dimension` = bit count divisible by 8). HNSW upper-layer seeding + AVX-512 `VPOPCNTDQ` / AVX2 `POPCNT` graph search. |
 | **ScanTier** | `scan_reorder > 0` (`scan_tier = True`) | Bypasses graph traversal; scans `RoutingPQ` partitions with dynamic LUT16 cutoff, then exact `FP16` rerank. Useful on very low-dimensional or high-recall `ScanTier` sweeps (`glove-100-angular` with `rebuildRoutingPQ` residual mode). |
@@ -42,8 +43,8 @@ When query vectors follow a different distribution from database vectors, supply
 ## Dataset-Specific Tuning Playbook
 
 1. **General dense (`L2`, `Cosine`)**: Start with `Config{dim, metric, m=24, ef_construction=200}` (`Quantization::Auto`) and sweep only `SearchConfig::ef` (`32..256`).
-2. **High-dimensional dense (`dim >= 384`)**: Leave `pca_dim = -1` (auto-projects to `256D` in `SQ4U`).
-3. **OOD / MIPS (`InnerProduct`)**: Use `Metric::InnerProduct`; if recall plateaus under `SQ4U`, switch `quantization` to `Quantization::PerDimSQ8` and `m = 32`.
+2. **High-dimensional dense (`dim >= 384`)**: Leave `pca_dim = -1` (auto-projects to `256D` in `SQ4U`) for peak QPS. Opt into `Quantization::RaBitQ1` when memory is tight, or `Quantization::RaBitQ4` for maximum recall ceiling on high-intrinsic-D (`D >= 512`) vectors.
+3. **OOD / MIPS (`InnerProduct`)**: Use `Metric::InnerProduct` (`Quantization::Auto` already selects `PerDimSQ8` when `dim <= 256`); for `dim > 256` or extreme recall, explicitly set `Quantization::PerDimSQ8` and `m = 32`.
 4. **Packed binary**: Use `Metric::Hamming` with `dimension = bits` (`bits % 8 == 0`), `m = 24`, `ef_construction = 200`.
 5. **Latency-critical 1T loops**: Reuse `SearchContext` (`searchInto` in C++) or `prepare_query()` + `run_prepared_query()` (in Python) to avoid per-query allocations.
 
@@ -56,5 +57,9 @@ CSR graph         4 bytes per edge + 4 * (N + 1)     level-0 adjacency
 RoutingPQ blocks  sum_i ceil(deg_i / 16) * ((M + 1) / 2 * 16 + 32) bytes   (when RoutingPQ is built)
 RoutingPQ codes   N * M bytes + N * 4 bytes
 SQ4U store        N * stride bytes                   stride = 16-byte multiple >= d_eff / 2
+SQ4U colocation   total_edges * stride bytes         lazy when stride <= 64 (capped: 1 GiB for stride<=32, min(5.5 GiB, max(2.5 GiB, RAM/4)) for stride==64)
+PerDimSQ8 store   N * d_main bytes                   d_main = ceil(d_active / 64) * 64 <= 256
+RaBitQ1 store     N * (d_pad / 8 + 16) bytes         d_pad = ceil(D / 64) * 64
+RaBitQ4 store     N * (5 * d_pad / 8 + 32) bytes     Inline1bStore + Ex4bStore (1+3 bit)
 BinaryIndex       N * (bits / 8) bytes + CSR graph   packed binary storage
 ```

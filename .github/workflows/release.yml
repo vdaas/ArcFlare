@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label when building manually (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux-lib:
+    name: Build Linux library & CLI (x86-64-v3)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg ninja-build
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake clang-23 lld-23 libomp-23-dev
+
+      - name: Configure, build, and test
+        env:
+          CC: clang-23
+          CXX: clang++-23
+        run: |
+          cmake -S . -B build-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DARCFLARE_MARCH=x86-64-v3 \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_BUILD_C_API=ON
+          cmake --build build-rel -j"$(nproc)"
+          ctest --test-dir build-rel --output-on-failure
+          cmake --install build-rel --prefix dist-pkg
+
+      - name: Package tarball
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          mkdir -p artifacts
+          tar -C dist-pkg -czf "artifacts/arcflare-${TAG_NAME}-linux-x86_64.tar.gz" .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-lib
+          path: artifacts/arcflare-*-linux-x86_64.tar.gz
+
+  build-python-wheel:
+    name: Build Python wheel (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 and Python tooling
+        env:
+          PY_VER: ${{ matrix.python }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg software-properties-common patchelf
+          sudo add-apt-repository -y ppa:deadsnakes/ppa
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build clang-23 lld-23 libomp-23-dev \
+            "python${PY_VER}" "python${PY_VER}-dev" "python${PY_VER}-venv"
+
+      - name: Build & verify wheel
+        env:
+          PY_VER: ${{ matrix.python }}
+          CC: clang-23
+          CXX: clang++-23
+          LDFLAGS: -fuse-ld=lld-23
+          CMAKE_ARGS: -DARCFLARE_MARCH=x86-64-v3
+        run: |
+          "python${PY_VER}" -m venv .venv-rel
+          .venv-rel/bin/pip install --upgrade pip build auditwheel pytest
+          .venv-rel/bin/pip install "scikit-build-core>=1.2.0" "nanobind>=3.1.0" numpy
+          .venv-rel/bin/python -m build --no-isolation --wheel --outdir wheelhouse-raw sdks/python
+          mkdir -p wheelhouse
+          .venv-rel/bin/auditwheel repair --plat linux_x86_64 -w wheelhouse wheelhouse-raw/*.whl || cp wheelhouse-raw/*.whl wheelhouse/
+          .venv-rel/bin/pip install --force-reinstall wheelhouse/*.whl
+          .venv-rel/bin/pytest -q sdks/python/tests
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-wheel-${{ matrix.python }}
+          path: wheelhouse/*.whl
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-lib, build-python-wheel]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum ./* > SHA256SUMS
+          gh release create "${TAG_NAME}" ./* \
+            --title "ArcFlare ${TAG_NAME}" \
+            --generate-notes

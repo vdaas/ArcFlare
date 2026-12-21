@@ -1,0 +1,17 @@
+[package]
+name = "arcflare"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Rust bindings for ArcFlare C++23 AVX-512/AVX2 quantized graph ANN index"
+license = "Apache-2.0"
+repository = "https://github.com/vdaas/ArcFlare"
+homepage = "https://github.com/vdaas/ArcFlare"
+keywords = ["ann", "vector-search", "hnsw", "simd", "nearest-neighbor"]
+categories = ["algorithms", "science"]
+
+[dependencies]
+arcflare-sys = { version = "0.1.0", path = "../arcflare-sys" }
+thiserror = "1"
+
+[dev-dependencies]
+rand = "0.8"

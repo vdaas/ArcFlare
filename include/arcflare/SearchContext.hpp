@@ -57,7 +57,7 @@ struct BeamPool {
         if (ids_.size() < need_i) ids_.resize(need_i);
         if (dists_.size() < need_f) dists_.resize(need_f, std::numeric_limits<float>::infinity());
         constexpr float inf = std::numeric_limits<float>::infinity();
-        const size_t fill_n = (capacity_ > 128) ? need_f : std::min<size_t>(need_f, 128u);
+        const size_t fill_n = std::min<size_t>(need_f, 128u);
 #if defined(__AVX512F__)
         {
             const __m512 vinf = _mm512_set1_ps(inf);
@@ -346,7 +346,7 @@ struct IntBeamPool {
         if (ids_.size() < need_i) ids_.resize(need_i);
         constexpr int32_t inf = std::numeric_limits<int32_t>::max();
         if (dists_.size() < need_d) dists_.resize(need_d, inf);
-        const size_t fill_n = (capacity_ > 128) ? need_d : std::min<size_t>(need_d, 128u);
+        const size_t fill_n = std::min<size_t>(need_d, 128u);
 #if defined(__AVX512F__)
         {
             const __m512i vinf = _mm512_set1_epi32(inf);
@@ -647,9 +647,10 @@ struct SeedScore { float score; uint32_t id; };
 // Runtime beam quantization mode for ANN search.
 // Auto picks SQ4U if sq4u is active/loaded and not forced to FP16, otherwise FP16.
 enum class BeamMode : uint8_t {
-    Auto = 0,  // pick best available (default)
-    FP16 = 1,  // fp16 L2² / perdim_sq8 exact beam
-    SQ4U = 2,  // meta-less global-scale 4-bit beam (SQ4U)
+    Auto   = 0,  // pick best available (default)
+    FP16   = 1,  // fp16 L2² / perdim_sq8 exact beam
+    SQ4U   = 2,  // meta-less global-scale 4-bit beam (SQ4U)
+    RaBitQ = 3,  // inline 1-bit / ExRaBitQ 4-bit beam
 };
 
 struct SearchParameters {

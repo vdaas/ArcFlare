@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#ifdef __linux__
+#  include <unistd.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1161,6 +1164,37 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
                         nonconst[b] = sq4u_quantize_u8_127(
                             q_src, C, c_pad, qu_dst, &q_mins[b], &q_steps[b]) ? 1 : 0;
                         dpad_eff[b] = nonconst[b] ? trim_zero_u8_blocks64(qu_dst, c_pad) : 0;
+                        if (is_angular_ && nonconst[b]) {
+                            float norm_sq = 0.0f;
+                            int j = 0;
+#if defined(__AVX512F__)
+                            __m512 vn = _mm512_setzero_ps();
+                            for (; j + 16 <= C; j += 16) {
+                                const __m512 v = _mm512_loadu_ps(qb + j);
+                                vn = _mm512_fmadd_ps(v, v, vn);
+                            }
+                            norm_sq = _mm512_reduce_add_ps(vn);
+#elif defined(__AVX2__)
+                            __m256 vn = _mm256_setzero_ps();
+                            for (; j + 8 <= C; j += 8) {
+                                const __m256 v = _mm256_loadu_ps(qb + j);
+#if defined(__FMA__)
+                                vn = _mm256_fmadd_ps(v, v, vn);
+#else
+                                vn = _mm256_add_ps(_mm256_mul_ps(v, v), vn);
+#endif
+                            }
+                            const __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(vn), _mm256_extractf128_ps(vn, 1));
+                            const __m128 s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+                            norm_sq = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+#endif
+                            for (; j < C; ++j) norm_sq += qb[j] * qb[j];
+                            if (norm_sq > kQueryNormSqMin) {
+                                const float inv = 1.0f / std::sqrt(norm_sq);
+                                q_mins[b]  *= inv;
+                                q_steps[b] *= inv;
+                            }
+                        }
                     }
                 }
                 int r = 0;
@@ -1259,8 +1293,16 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
         }
     }
     if (out_qu8_ok) std::memset(out_qu8_ok, 0, static_cast<size_t>(B));
-    for (int b = 0; b < B; ++b)
-        sq4uProjectQuery(q_batch + static_cast<size_t>(b) * qdim, out_batch + static_cast<size_t>(b) * R);
+    std::vector<float> q_norm_tmp;
+    if (is_angular_) q_norm_tmp.resize(static_cast<size_t>(C));
+    for (int b = 0; b < B; ++b) {
+        const float* qb = q_batch + static_cast<size_t>(b) * qdim;
+        if (is_angular_) {
+            normalize_and_pad_query(qb, std::min(qdim, C), C, static_cast<size_t>(C), true, q_norm_tmp.data());
+            qb = q_norm_tmp.data();
+        }
+        sq4uProjectQuery(qb, out_batch + static_cast<size_t>(b) * R);
+    }
 }
 
 void ArcFlareIndex::ensureUpperSq4uCodes() const {
@@ -1307,7 +1349,19 @@ void ArcFlareIndex::ensureSq4uNbrBlocks() const {
         if (n_edges == 0) return;
         if (sq4u_rec_.size() <= (8ULL << 20) &&
             n_edges * static_cast<size_t>(sq4u_stride_) > (8ULL << 20)) return;
-        const size_t max_bytes = (sq4u_stride_ <= 32) ? (1024ULL << 20) : (2560ULL << 20);
+        const size_t max_bytes = [&]() -> size_t {
+            if (sq4u_stride_ <= 32) return 1024ULL << 20;
+            size_t cap = 5632ULL << 20;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+            const long pages = sysconf(_SC_PHYS_PAGES);
+            const long psz   = sysconf(_SC_PAGE_SIZE);
+            if (pages > 0 && psz > 0) {
+                const size_t quarter_ram = (static_cast<size_t>(pages) * static_cast<size_t>(psz)) / 4;
+                cap = std::min(cap, std::max<size_t>(2560ULL << 20, quarter_ram));
+            }
+#endif
+            return cap;
+        }();
         if (n_edges > max_bytes / static_cast<size_t>(sq4u_stride_)) return;
 
         const size_t stride = static_cast<size_t>(sq4u_stride_);

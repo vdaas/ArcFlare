@@ -23,6 +23,8 @@ class Quantization(IntEnum):
     SQ4U = 1
     PERDIM_SQ8 = 2
     FP16 = 3
+    RABITQ1 = 4
+    RABITQ4 = 5
 
 
 class ReorderMode(IntEnum):
@@ -50,6 +52,8 @@ _QUANT_MAP = {
     "sq4u": Quantization.SQ4U,
     "perdim_sq8": Quantization.PERDIM_SQ8,
     "fp16": Quantization.FP16,
+    "rabitq1": Quantization.RABITQ1,
+    "rabitq4": Quantization.RABITQ4,
 }
 
 _REORDER_MAP = {
@@ -84,7 +88,9 @@ def _parse_quant(q: Union[Quantization, str]) -> Quantization:
         return q
     key = str(q).lower()
     if key not in _QUANT_MAP:
-        raise ValueError(f"Unsupported quantization {q!r}; expected auto, sq4u, perdim_sq8, or fp16")
+        raise ValueError(
+            f"Unsupported quantization {q!r}; expected auto, sq4u, perdim_sq8, fp16, rabitq1, or rabitq4"
+        )
     return _QUANT_MAP[key]
 
 

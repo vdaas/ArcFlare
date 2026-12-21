@@ -5,11 +5,18 @@
 
 # ArcFlare
 
-ArcFlare is a C++23 approximate nearest-neighbor (ANN) search library for high-dimensional dense vectors, packed binary vectors, and sparse sets. It combines a Vamana / HNSW-style proximity graph with cache-line-aligned low-bit quantization (`SQ4U`, `PerDimSQ8`, `RoutingPQ`), exact `FP16` re-ranking, partition-scanning (`ScanTier`), native `POPCNT` Hamming search (`BinaryIndex`), and `AVX2` / `AVX-512` (VNNI, `vpshufb`, `vpopcntq`) SIMD kernels.
+[![Benchmark](https://github.com/vdaas/ArcFlare/actions/workflows/benchmark.yml/badge.svg)](https://github.com/vdaas/ArcFlare/actions/workflows/benchmark.yml)
+[![AVX-512 SIMD](https://github.com/vdaas/ArcFlare/actions/workflows/avx512-simd-test.yml/badge.svg)](https://github.com/vdaas/ArcFlare/actions/workflows/avx512-simd-test.yml)
+[![Doc Tests](https://github.com/vdaas/ArcFlare/actions/workflows/doc-code-test.yml/badge.svg)](https://github.com/vdaas/ArcFlare/actions/workflows/doc-code-test.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+ArcFlare is a C++23 approximate nearest-neighbor (ANN) search library for high-dimensional dense vectors, packed binary vectors, and sparse sets. It combines a Vamana / HNSW-style proximity graph with cache-line-aligned low-bit quantization (`SQ4U`, `PerDimSQ8`, `RoutingPQ`, and opt-in `RaBitQ1` / `RaBitQ4` for low-memory / high-intrinsic-dimension workloads), exact `FP16` re-ranking, partition-scanning (`ScanTier`), native `POPCNT` Hamming search (`BinaryIndex`), and `AVX2` / `AVX-512` (VNNI, `vpshufb`, `vpopcntq`) SIMD kernels.
 
 - **Metrics**: `L2`, `Cosine` / `Angular`, `InnerProduct` (MIPS), `Hamming` (packed binary), and `Jaccard` (`SetIndex`).
 - **Unified API**: Clean `Config` / `AdvancedConfig` and `SearchConfig` / `AdvancedSearchConfig` across **C++**, **Python** (`nanobind`), **C**, **Go** (`cgo`), **Rust**, and the `arcflare` CLI.
 - **Zero-Regression Defaults**: Out-of-the-box defaults (`m=24`, `ef_construction=200`, `Quantization::Auto`) match our ANN-Benchmarks and VIBE Pareto optima.
+- **Dynamic Updates & Transparency**: Thread-safe `insert` / `remove`, `AFIXSUM1` persisted checksums, and documented negative engineering results in [docs/design-decisions.md](docs/design-decisions.md).
+- **Relationship to Vald**: Developed independently as a standalone C++23 ANN core by the creator of [Vald](https://github.com/vdaas/vald); ArcFlare can be embedded standalone via C/Go/Python/Rust or evaluated as a future Vald Agent backend without modifying Vald deployments.
 
 ```text
 query ─▶ [HNSW Upper Descent / KMeans+RoutingPQ] ─▶ [SQ4U / PerDimSQ8 / FP16 / Binary Beam] ─▶ [Exact FP16 Rerank] ─▶ top-k
@@ -18,18 +25,24 @@ query ─▶ [HNSW Upper Descent / KMeans+RoutingPQ] ─▶ [SQ4U / PerDimSQ8 / 
 
 ## Benchmarks
 
-Evaluated with official [ANN-Benchmarks](https://github.com/erikbern/ann-benchmarks) (`--parallelism 1 --count 10 --runs 3`, `Recall@10`, `epsilon = 1e-3`) on a dedicated Zen 5 AVX-512 host (AMD Ryzen AI MAX+ 395, 16 cores / 32 threads, 64 MiB L3, Linux `7.3.8-zen1`). Full methodology, multi-engine CI sweeps, and local ISA benchmarks live in [docs/benchmarks.md](docs/benchmarks.md) and [Zen 5 Report](docs/benchmarks/ann-benchmarks-zen5-avx512/README.md).
+Evaluated on a dedicated low-noise Zen 5 AVX-512 host (AMD Ryzen AI MAX+ 395, 16 cores / 32 threads, 64 MiB L3, `performance` governor/EPP, Linux `7.3.8-zen1`) across **9 ANN-Benchmarks** (`Recall@10`, `epsilon = 1e-3`, 1T & Batch vs `Glass`, `ScaNN`, `FAISS-HNSW`, `Descartes`, `HNSWlib`) and **14 VIBE** (`Recall@10`, 1T vs `Glass`, `ScaNN`, `FAISS`, `Intel SVS`, `RoarGraph`) datasets. Note that `Glass` Batch is omitted in ANN-Benchmarks due to an upstream `ann-benchmarks` adapter bug.
 
-| Dataset | Mode | >= 0.90 Recall (ArcFlare / Best) | >= 0.95 Recall (ArcFlare / Best) | >= 0.99 Recall (ArcFlare / Best) |
+### Top 10 Highlights
+
+| Dataset | Suite / Mode | >= 0.90 Recall | >= 0.95 Recall | >= 0.99 Recall |
 | --- | --- | --- | --- | --- |
-| `fashion-mnist-784-euclidean` | 1T | **98,568** vs 79,009 (**1.25x** Glass) | **98,568** vs 56,995 (**1.73x** Glass) | **65,237** vs 37,059 (**1.76x** Glass) |
-| `fashion-mnist-784-euclidean` | Batch | **1,658,877** vs 153,255 (**10.82x** ScaNN) | **1,508,363** vs 153,255 (**9.84x** ScaNN) | **1,315,736** vs 107,631 (**12.23x** ScaNN) |
-| `lastfm-64-dot` | 1T | **121,848** vs 100,838 (**1.21x** Glass) | **93,308** vs 67,683 (**1.38x** Glass) | **45,371** vs 29,321 (**1.55x** Glass) |
-| `lastfm-64-dot` | Batch | **2,392,643** vs 175,987 (**13.60x** ScaNN) | **1,635,372** vs 159,096 (**10.28x** ScaNN) | **753,347** vs 112,368 (**6.70x** ScaNN) |
-| `glove-25-angular` | 1T | **79,592** vs 65,196 (**1.22x** ScaNN) | **56,294** vs 44,916 (**1.25x** ScaNN) | **32,805** vs 18,079 (**1.81x** ScaNN) |
-| `glove-25-angular` | Batch | **1,638,080** vs 170,009 (**9.64x** ScaNN) | **1,214,930** vs 161,230 (**7.54x** ScaNN) | **701,318** vs 106,287 (**6.60x** ScaNN) |
-| `sift-128-euclidean` | 1T | **50,383** vs 38,072 (**1.32x** Glass) | **46,364** vs 28,567 (**1.62x** Glass) | **15,505** vs 11,526 (**1.35x** Glass) |
-| `sift-128-euclidean` | Batch | **976,805** vs 111,005 (**8.80x** ScaNN) | **763,837** vs 97,084 (**7.87x** ScaNN) | **259,247** vs 73,430 (**3.53x** ScaNN) |
+| `mnist-784-euclidean` | ANN-B Batch | **3,010,088** (**14.83x** ScaNN) | **2,800,371** (**20.85x** ScaNN) | **1,917,539** (**20.86x** ScaNN) |
+| `fashion-mnist-784-euclidean` | ANN-B Batch | **2,519,900** (**12.05x** FAISS) | **2,403,765** (**12.61x** ScaNN) | **1,666,278** (**13.87x** ScaNN) |
+| `gist-960-euclidean` | ANN-B Batch | **222,754** (**11.84x** ScaNN) | **155,361** (**13.13x** ScaNN) | **33,339** (**15.86x** FAISS) |
+| `lastfm-64-dot` | ANN-B 1T / Batch | **308,101** (**5.33x**) / **5,349,017** (**9.52x**) | **219,569** (**5.32x**) / **3,712,820** (**7.98x**) | **94,443** (**4.78x**) / **1,541,345** (**5.34x** FAISS) |
+| `nytimes-256-angular` | ANN-B 1T / Batch | **33,498** (**4.45x**) / **609,831** (**8.40x**) | **16,587** (**3.61x**) / **292,203** (**5.88x** ScaNN) | **4,374** / **70,246** (only >= 0.99) |
+| `agnews-mxbai-1024-hamming-binary` | VIBE 1T | **25,388** (**2.99x** FAISS) | **25,388** (**5.19x** FAISS) | **18,843** (**12.94x** FAISS) |
+| `yi-128-ip` (OOD) | VIBE 1T | **26,958** (**2.95x** RoarGraph) | **18,468** (**6.69x** RoarGraph) | **4,631** (only >= 0.99) |
+| `agnews-mxbai-1024-euclidean-uint8` | VIBE 1T | **15,882** (**5.99x** SVS) | **12,483** (**4.71x** SVS) | **6,764** (**3.19x** SVS) |
+| `landmark-nomic-768-euclidean-uint8` | VIBE 1T | **20,114** (**4.23x** SVS) | **19,371** (**4.08x** SVS) | **13,162** (**2.77x** SVS) |
+| `yandex-200-cosine` (OOD) | VIBE 1T | **14,012** (**1.78x** ScaNN) | **14,012** (**2.47x** ScaNN) | **7,609** (**4.59x** RoarGraph) |
+
+All 23 datasets (9 ANN-Benchmarks + 14 VIBE), opt-in `RaBitQ` (`Quantization::RaBitQ1` / `RaBitQ4`) low-memory / high-intrinsic-dimension benchmarks, CI sweeps, and local ISA benchmarks live in [docs/benchmarks.md](docs/benchmarks.md).
 
 | `fashion-mnist-784-euclidean` | `lastfm-64-dot` |
 | :---: | :---: |

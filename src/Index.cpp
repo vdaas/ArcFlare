@@ -123,7 +123,8 @@ int ArcFlareIndex::resolveSearchThreads(int n_threads) const noexcept {
 bool ArcFlareIndex::needsRpqLoad(const SearchParameters& params) const noexcept {
     return rpq_deferred_ && (!params.hnsw_seed || !hasHnswUpper() || params.scan_reorder > 0 || is_inner_product_ ||
            (!((params.beam_mode == BeamMode::SQ4U || (params.beam_mode == BeamMode::Auto && params.sq4u)) && hasSQ4U()) &&
-            params.beam_mode != BeamMode::FP16));
+            params.beam_mode != BeamMode::FP16 &&
+            !(params.beam_mode == BeamMode::RaBitQ && hasRaBitQ())));
 }
 
 
@@ -275,6 +276,10 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim,
     std::shared_lock<std::shared_mutex> lock;
     if (graph_ && graph_->hasPagedAdj()) {
         searchPagedImpl(query, qdim, params, ctx, flat_ids, flat_dists);
+        return;
+    }
+    if (params.beam_mode == BeamMode::RaBitQ && hasRaBitQ()) [[unlikely]] {
+        searchRaBitQImpl(query, qdim, params, ctx, acquire_graph_lock, flat_ids, flat_dists);
         return;
     }
     if (disk_raw_store_ && raw_flat_.empty()) {
@@ -615,8 +620,8 @@ void ArcFlareIndex::searchImplFlatSlow(const float* query, int qdim,
                       !ctx.sq4u_trace && !graph_->hasAnyOverflow() &&
                       (pdsq8_active || sq4u_active) &&
                       ((sq4u_coloc_est && vis_words >= 4096ULL && lp_ef <= 64) ||
-                       (vis_words >= 8192ULL && lp_ef <= 32));
-    const size_t vis_ht_cap = sq4u_coloc_est ? 1024 : ((lp_ef <= 24) ? 2048 : 4096);
+                       (!sq4u_coloc_est && vis_words >= 8192ULL && lp_ef <= 24));
+    const size_t vis_ht_cap = sq4u_coloc_est ? 1024 : 2048;
     reset_visited_for_query(ctx, use_vis_ht, vis_ht_cap, vis_words, N);
     auto ensure_vis_room = [&](size_t extra) __attribute__((always_inline)) {
         if (use_vis_ht && !ctx.vis_ht.can_fit(extra)) [[unlikely]] {

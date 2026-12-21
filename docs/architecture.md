@@ -68,6 +68,9 @@ Concurrency uses a `shared_mutex`. Search APIs (`search`, `searchBatch`, `search
 | raw uint8 (`raw_s8_`) | int8 | exact scoring for integer [0,255] L2 data | lazily built |
 | RoutingPQ codes | 4-bit x M | seeding and ScanTier coarse scoring | `routing_pq_codes_` + SoAGraph blocks |
 | sign/mag | 1-bit x 2 planes | neighbor search during construction | SoAGraph |
+| RaBitQ (`Inline1bStore` / `Ex4bStore`) | 1-bit inline / ExRaBitQ 1+3 bit | opt-in low-memory / high-intrinsic-D quantization tier (`Quantization::RaBitQ1` / `RaBitQ4`, `buildRaBitQ` / `searchRaBitQ`) | opt-in (`RaBitQ.hpp`, `IndexRaBitQ.cpp`) |
+
+Primary peak-performance search paths use `SQ4U`, `PerDimSQ8`, `RoutingPQ`, `ScanTier`, and `BinaryIndex`; `RaBitQ` (`Quantization::RaBitQ1` / `RaBitQ4`) is provided as an opt-in quantization tier for memory-constrained or high-intrinsic-dimension workloads (`D >= 512`) where PCA compression loses accuracy.
 
 Lazily built stores are guarded by `std::once_flag` and follow `rebuild`, `reorderForLocality`, and `insert` (`AF_INDEX_PER_NODE_STORES`).
 

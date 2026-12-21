@@ -16,6 +16,8 @@ pub enum Quantization {
     Sq4u = 1,
     PerDimSq8 = 2,
     Fp16 = 3,
+    RaBitQ1 = 4,
+    RaBitQ4 = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -145,6 +145,10 @@ void ArcFlareIndex::searchBatchFlat(
     uint32_t* out_ids, float* out_dists) const
 {
     if (nq <= 0 || params.k <= 0) return;
+    if (params.beam_mode == BeamMode::RaBitQ && hasRaBitQ()) [[unlikely]] {
+        searchBatchRaBitQ(queries, nq, dim, params, n_threads, out_ids, out_dists);
+        return;
+    }
     if (graph_ && graph_->hasPagedAdj()) {
         if (!has_multi_tier_)
             throw std::runtime_error("searchBatchFlat: call buildMultiTier() first");
@@ -224,8 +228,8 @@ void ArcFlareIndex::searchBatchFlat(
         ensureUpperSq4uCodes();
     }
     const bool can_preproj_sq4u = want_sq4u && params.hnsw_seed &&
-                                  has_sq4u_proj_ && sq4u_dim_ > 0 && !is_angular_ &&
-                                  (d_eff_ >= 128);
+                                  has_sq4u_proj_ && sq4u_dim_ > 0 &&
+                                  (dim >= prop_.dimension) && (d_eff_ >= 128);
     if (can_preproj_sq4u)
         ensureSq4uProjI8();
     if (!is_angular_ && !is_inner_product_ && hasRawStore()) {
@@ -250,6 +254,7 @@ void ArcFlareIndex::searchBatchFlat(
         (sq4u_stride_ == 16 || sq4u_stride_ == 32 || sq4u_stride_ == 64 || sq4u_stride_ == 128)) {
         const bool coloc_ok = !has_dyn && (sq4u_stride_ <= 64) &&
             !sq4u_nbr_blocks_.empty() &&
+            sq4u_nbr_blocks_.size() <= (2560ULL << 20) &&
             sq4u_nbr_blocks_.size() == graph_->edgeCount() * static_cast<size_t>(sq4u_stride_);
         if (coloc_ok || sq4u_rec_.size() >= N_graph * static_cast<size_t>(sq4u_stride_)) {
             const size_t vis_words_disp = (N_graph + 63) / 64;
@@ -639,19 +644,19 @@ void ArcFlareIndex::finalizeInterleavedSlot(
     if (direct_pool && k_out > 0 && !graph_->hasTombstones() &&
         hasRawStore() && (q_u8_ok || !raw_flat_.empty())) {
         const size_t n_take = std::min<size_t>(static_cast<size_t>(pool_size), refine_n);
-        if (n_take <= 512) {
+        if (n_take <= 1024) {
             const size_t raw_n = rawNodeCount();
             const uint8_t* const q_u8_ptr = q_u8_override ? q_u8_override : ctx.q_u8.data();
             const int Draw_rr = (!q_u8_ok && (is_angular_ || is_inner_product_))
                 ? trim_trailing_zeros_dim(q_ptr, Draw)
                 : Draw;
-            uint32_t ids_buf[512];
+            uint32_t ids_buf[1024];
             size_t valid_n = 0;
             for (size_t i = 0; i < n_take; ++i) {
                 const uint32_t id = BeamPool::rawid(pool_ids[i]);
                 if (static_cast<size_t>(id) < raw_n) ids_buf[valid_n++] = id;
             }
-            DirectCand cands[512];
+            DirectCand cands[1024];
             const size_t scored_n = q_u8_ok
                 ? rerankDirectPoolU8(ids_buf, valid_n, q_u8_ptr, q_u8_nsq, q_u8_sum128, u8_dpad_eff, cands, k_out)
                 : rerankDirectPoolFp16(ids_buf, valid_n, q_ptr, Draw, Draw_rr, cands, k_out);
@@ -782,6 +787,8 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
     const size_t ht_cap = COLOC ? 1024 : ((lp_ef <= 24) ? 2048 : 4096);
     const bool direct_pool = (params.rerank_n > 0 && params.rerank_n <= lp_ef);
     const bool sq4u_int_score = (params.rerank_factor >= 0 && hasRawStore());
+    const float term_coeff = USE_TERM_EPS ? (1.0f + term_eps) : 1.0f;
+    const int req_n = std::max(k_out, params.rerank_n);
 
     struct Slot {
         int qi = 0;
@@ -792,6 +799,10 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
         float d_k_prev = std::numeric_limits<float>::max();
         int32_t d_k_prev_i32 = std::numeric_limits<int32_t>::max();
         int32_t q_sq4u_qq2 = 0;
+        float term_qq2_bias = 0.0f;
+        int32_t term_cached_dk = std::numeric_limits<int32_t>::max();
+        int32_t term_cached_stop = std::numeric_limits<int32_t>::max();
+        int32_t ext_s_thr = std::numeric_limits<int32_t>::max();
         bool q_u8_ok = false;
         int32_t q_u8_nsq = 0;
         int32_t q_u8_sum128 = 0;
@@ -870,8 +881,21 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     if (!lp.has_next()) return false;
                     const int32_t dx = lp.dists_[lp.cur_];
                     if constexpr (USE_TERM_EPS) {
-                        if (sq4u_term_stop_i32(dx, lp, k_out, term_eps, sl[s].q_sq4u_qq2)) {
-                            return false;
+                        sl[s].ext_s_thr = std::numeric_limits<int32_t>::max();
+                        if (lp.size_ >= k_out) {
+                            const int32_t cur_dk = lp.dists_[k_out - 1];
+                            if (cur_dk != sl[s].term_cached_dk) [[unlikely]] {
+                                sl[s].term_cached_dk = cur_dk;
+                                const float rhs = sl[s].term_qq2_bias + term_coeff * static_cast<float>(cur_dk);
+                                sl[s].term_cached_stop = (rhs >= 2147483640.0f) ? std::numeric_limits<int32_t>::max()
+                                                       : (rhs <= -2147483640.0f) ? std::numeric_limits<int32_t>::min()
+                                                       : static_cast<int32_t>(std::floor(rhs));
+                            }
+                            if (dx > sl[s].term_cached_stop) return false;
+                            if (direct_pool && sl[s].term_cached_stop < std::numeric_limits<int32_t>::max() &&
+                                lp.size_ >= req_n && lp.dists_[req_n - 1] <= sl[s].term_cached_stop) {
+                                sl[s].ext_s_thr = sl[s].term_cached_stop + 1;
+                            }
                         }
                     }
                     x = lp.pop();
@@ -982,6 +1006,10 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     sq4u::prepare_query(q_u, udim, sq4u_lo_.data(), sq4u_step_, STRIDE,
                                         nullptr,
                                         ctx.q_sq4u.data(), &st.q_sq4u_qq2);
+                    st.term_qq2_bias = USE_TERM_EPS ? ((term_eps * 0.25f) * static_cast<float>(st.q_sq4u_qq2)) : 0.0f;
+                    st.term_cached_dk = std::numeric_limits<int32_t>::max();
+                    st.term_cached_stop = std::numeric_limits<int32_t>::max();
+                    st.ext_s_thr = std::numeric_limits<int32_t>::max();
                     st.ec = Sq4uEvalCtx<STRIDE>(ctx.q_sq4u.data(), st.q_sq4u_qq2, sq4u_step_, sq4u_h2, sq4u_inv_4h2);
 
                     reset_visited_for_query(ctx, st.use_ht, ht_cap, vis_words, N);
@@ -1143,8 +1171,8 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                                 if (++st.unvis_cnt == 128) [[unlikely]] {
                                     [&]() __attribute__((noinline, cold)) {
                                         if (sq4u_int_score) {
-                                            sq4u_score_unvis_lp<STRIDE, 0, true>(
-                                                st.ec, st.unvis_ids, st.unvis_ptrs, 128, ctx.ilp);
+                                            sq4u_score_unvis_lp<STRIDE, 0, true, IntBeamPool, USE_TERM_EPS>(
+                                                st.ec, st.unvis_ids, st.unvis_ptrs, 128, ctx.ilp, st.ext_s_thr);
                                         } else {
                                             sq4u_score_unvis_lp<STRIDE, 0, false>(
                                                 st.ec, st.unvis_ids, st.unvis_ptrs, 128, ctx.lp);
@@ -1182,9 +1210,9 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     if constexpr (COLOC) {
                         if (st.coloc_cnt > 0) {
                             if (sq4u_int_score) {
-                                sq4u_score_coloc_sbv_lp<STRIDE, false, true>(
+                                sq4u_score_coloc_sbv_lp<STRIDE, false, true, IntBeamPool, USE_TERM_EPS>(
                                     st.ec, st.coloc_ids, st.coloc_blk, st.coloc_cnt, N,
-                                    ctx.ilp, st.use_ht, ctx.vis_ht, ctx.vis, ctx.vis_dirty);
+                                    ctx.ilp, st.use_ht, ctx.vis_ht, ctx.vis, ctx.vis_dirty, st.ext_s_thr);
                             } else {
                                 sq4u_score_coloc_sbv_lp_float<STRIDE, false>(
                                     st.ec, st.coloc_ids, st.coloc_blk, st.coloc_cnt, N,
@@ -1195,8 +1223,8 @@ void ArcFlareIndex::runBatchSq4uInterleaved(
                     } else {
                         if (st.unvis_cnt == 0) continue;
                         if (sq4u_int_score) {
-                            sq4u_score_unvis_lp<STRIDE, 0, true>(
-                                st.ec, st.unvis_ids, st.unvis_ptrs, st.unvis_cnt, ctx.ilp);
+                            sq4u_score_unvis_lp<STRIDE, 0, true, IntBeamPool, USE_TERM_EPS>(
+                                st.ec, st.unvis_ids, st.unvis_ptrs, st.unvis_cnt, ctx.ilp, st.ext_s_thr);
                         } else {
                             sq4u_score_unvis_lp<STRIDE, 0, false>(
                                 st.ec, st.unvis_ids, st.unvis_ptrs, st.unvis_cnt, ctx.lp);
@@ -1871,8 +1899,8 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
 
     const size_t vis_words = (N + 63) / 64;
     bool use_vis_ht = (COLOC && vis_words >= 4096ULL && lp_ef <= 64) ||
-                      (vis_words >= 8192ULL && lp_ef <= 32);
-    const size_t vis_ht_cap = COLOC ? 1024 : ((lp_ef <= 24) ? 2048 : 4096);
+                      (!COLOC && vis_words >= 8192ULL && lp_ef <= 24);
+    const size_t vis_ht_cap = COLOC ? 1024 : 2048;
     reset_visited_for_query(ctx, use_vis_ht, vis_ht_cap, vis_words, N);
 
     const HnswUpper::DescendResultI32 ri = sq4u_descend_dense_i32<STRIDE>(
@@ -1901,6 +1929,7 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
     constexpr int rec_cl     = (STRIDE + 63) / 64;
     const int NO_IMPROVE_LIMIT = std::max(1, lp_ef * 2 / 3);
     const bool pf2hop_active = params.pf2hop;
+    const bool dram_noncoloc = (!COLOC) && (sq4u_rec_.size() > (32ULL << 20));
 
     auto pf_node = [&](uint32_t nid) __attribute__((always_inline)) {
         graph_->prefetchNeighborsFull(nid);
@@ -1910,17 +1939,51 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
             for (size_t off = 0; off < nbytes; off += 64) af_pf_l1(pb + off);
         }
     };
+    auto pf_noncoloc_recs = [&](uint32_t nid) __attribute__((always_inline)) {
+        if constexpr (!COLOC) {
+            if (nid >= N) return;
+            const SoAGraph::NeighborView v = graph_->getNeighbors(nid);
+            const size_t pf_lim = std::min<size_t>(v.size(), static_cast<size_t>(std::max(8, 32 / rec_cl)));
+            for (size_t i = 0; i < pf_lim; ++i) {
+                const uint32_t pid = v.data[i];
+                if (pid < N) {
+                    const uint8_t* vp = sq4u_base + static_cast<size_t>(pid) * static_cast<size_t>(STRIDE);
+                    for (int c = 0; c < rec_cl; ++c) af_pf_l1(vp + 64 * c);
+                }
+            }
+        }
+    };
 
     uint64_t n_visits = 0, n_pf2hop = 0, n_sq4u_beam = 0;
     int32_t d_k_prev = std::numeric_limits<int32_t>::max();
     int no_improve_cnt = 0;
     const float sq_term_eps = params.term_eps;
+    const float term_qq2_bias = USE_TERM_EPS ? ((sq_term_eps * 0.25f) * static_cast<float>(q_sq4u_qq2)) : 0.0f;
+    const float term_coeff    = USE_TERM_EPS ? (1.0f + sq_term_eps) : 1.0f;
+    int32_t term_cached_dk    = std::numeric_limits<int32_t>::max();
+    int32_t term_cached_stop  = std::numeric_limits<int32_t>::max();
 
     while (ctx.ilp.has_next()) {
         const int32_t dx = ctx.ilp.dists_[ctx.ilp.cur_];
+        int32_t ext_s_thr = std::numeric_limits<int32_t>::max();
         if constexpr (USE_TERM_EPS) {
-            if (sq4u_term_stop_i32(dx, ctx.ilp, k_out, sq_term_eps, q_sq4u_qq2))
-                break;
+            if (ctx.ilp.size_ >= k_out) {
+                const int32_t cur_dk = ctx.ilp.dists_[k_out - 1];
+                if (cur_dk != term_cached_dk) [[unlikely]] {
+                    term_cached_dk = cur_dk;
+                    const float rhs = term_qq2_bias + term_coeff * static_cast<float>(cur_dk);
+                    term_cached_stop = (rhs >= 2147483640.0f) ? std::numeric_limits<int32_t>::max()
+                                     : (rhs <= -2147483640.0f) ? std::numeric_limits<int32_t>::min()
+                                     : static_cast<int32_t>(std::floor(rhs));
+                }
+                if (dx > term_cached_stop) break;
+                if (direct_pool && term_cached_stop < std::numeric_limits<int32_t>::max()) {
+                    const int req_n = std::max(k_out, params.rerank_n);
+                    if (ctx.ilp.size_ >= req_n && ctx.ilp.dists_[req_n - 1] <= term_cached_stop) {
+                        ext_s_thr = term_cached_stop + 1;
+                    }
+                }
+            }
         }
         const uint32_t x = ctx.ilp.pop();
         uint32_t pf2_pred = UINT32_MAX;
@@ -1947,8 +2010,8 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
             }
             if constexpr (COLOC) {
                 const uint8_t* u_blk = coloc_base + graph_->edgeOffset(x) * static_cast<size_t>(STRIDE);
-                n_sq4u_beam += sq4u_score_coloc_sbv_lp<STRIDE, true, true>(
-                    ec, nbr_ids, u_blk, n_nbrs, N, ctx.ilp, use_vis_ht, ctx.vis_ht, ctx.vis, ctx.vis_dirty);
+                n_sq4u_beam += sq4u_score_coloc_sbv_lp<STRIDE, true, true, IntBeamPool, USE_TERM_EPS>(
+                    ec, nbr_ids, u_blk, n_nbrs, N, ctx.ilp, use_vis_ht, ctx.vis_ht, ctx.vis, ctx.vis_dirty, ext_s_thr);
             } else {
                 uint32_t unvis_ids[129];
                 const uint8_t* unvis_ptrs[129];
@@ -1960,25 +2023,55 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
                         uint64_t* __restrict vis_p = ctx.vis.data();
                         uint64_t* __restrict dirty_p = ctx.vis_dirty.data();
                         const bool pf_vis = (ctx.vis.size() > 16384);
-                        for (size_t ni = chunk_start; ni < chunk_end; ++ni) {
-                            if (pf_vis && ni + 8 < chunk_end) {
-                                const uint32_t pid = nbr_ids[ni + 8];
-                                if (pid < N) __builtin_prefetch(vis_p + (pid >> 6), 1, 1);
+                        if (dram_noncoloc) {
+                            for (size_t ni = chunk_start; ni < chunk_end; ++ni) {
+                                if (pf_vis && ni + 8 < chunk_end) {
+                                    const uint32_t pid = nbr_ids[ni + 8];
+                                    if (pid < N) __builtin_prefetch(vis_p + (pid >> 6), 1, 1);
+                                }
+                                const uint32_t u = nbr_ids[ni];
+                                if (u >= N) [[unlikely]] continue;
+                                const uint64_t w = u >> 6;
+                                const uint64_t bit = 1ULL << (u & 63);
+                                const uint64_t prev = vis_p[w];
+                                if ((prev & bit) == 0) {
+                                    vis_p[w] = prev | bit;
+                                    dirty_p[u >> 15] |= 1ULL << ((u >> 9) & 63);
+                                    const uint8_t* vp = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                                    if (unvis_cnt < kPfCap1T) {
+                                        for (int c = 0; c < rec_cl; ++c) af_pf_l1(vp + 64 * c);
+                                    }
+                                    unvis_ids[unvis_cnt]  = u;
+                                    unvis_ptrs[unvis_cnt] = vp;
+                                    ++unvis_cnt;
+                                }
                             }
-                            const uint32_t u = nbr_ids[ni];
-                            if (u >= N) [[unlikely]] continue;
-                            const uint64_t w = u >> 6;
-                            const uint64_t bit = 1ULL << (u & 63);
-                            const uint64_t prev = vis_p[w];
-                            vis_p[w] = prev | bit;
-                            const int is_new = ((prev & bit) == 0);
-                            unvis_ids[unvis_cnt]  = u;
-                            unvis_ptrs[unvis_cnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
-                            unvis_cnt += is_new;
-                        }
-                        for (int i = 0; i < unvis_cnt; ++i) {
-                            const uint32_t u = unvis_ids[i];
-                            dirty_p[u >> 15] |= 1ULL << ((u >> 9) & 63);
+                        } else {
+                            for (size_t ni = chunk_start; ni < chunk_end; ++ni) {
+                                if (pf_vis && ni + 8 < chunk_end) {
+                                    const uint32_t pid = nbr_ids[ni + 8];
+                                    if (pid < N) __builtin_prefetch(vis_p + (pid >> 6), 1, 1);
+                                }
+                                const uint32_t u = nbr_ids[ni];
+                                if (u >= N) [[unlikely]] continue;
+                                const uint64_t w = u >> 6;
+                                const uint64_t bit = 1ULL << (u & 63);
+                                const uint64_t prev = vis_p[w];
+                                vis_p[w] = prev | bit;
+                                const int is_new = ((prev & bit) == 0);
+                                unvis_ids[unvis_cnt]  = u;
+                                unvis_ptrs[unvis_cnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                                unvis_cnt += is_new;
+                            }
+                            for (int i = 0; i < unvis_cnt; ++i) {
+                                const uint32_t u = unvis_ids[i];
+                                dirty_p[u >> 15] |= 1ULL << ((u >> 9) & 63);
+                            }
+                            const int pf_n = std::min(unvis_cnt, kPfCap1T);
+                            for (int i = 0; i < pf_n; ++i) {
+                                const uint8_t* vp = unvis_ptrs[i];
+                                for (int c = 0; c < rec_cl; ++c) __builtin_prefetch(vp + 64 * c, 0, 1);
+                            }
                         }
                     } else {
                         const bool ht_epoch = ctx.vis_ht.epoch_mode_;
@@ -1986,8 +2079,12 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
                             const uint32_t u = nbr_ids[ni];
                             if (u >= N) [[unlikely]] continue;
                             if (ht_epoch ? ctx.vis_ht.check_and_mark_epoch(u) : ctx.vis_ht.check_and_mark_large(u)) continue;
+                            const uint8_t* vp = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                            if (unvis_cnt < kPfCap1T) {
+                                for (int c = 0; c < rec_cl; ++c) af_pf_l1(vp + 64 * c);
+                            }
                             unvis_ids[unvis_cnt]  = u;
-                            unvis_ptrs[unvis_cnt] = sq4u_base + static_cast<size_t>(u) * static_cast<size_t>(STRIDE);
+                            unvis_ptrs[unvis_cnt] = vp;
                             ++unvis_cnt;
                         }
                     }
@@ -1998,13 +2095,9 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
                     const int unvis_cnt = use_vis_ht
                         ? collect_unvis_chunk(std::true_type{}, chunk_start, chunk_end)
                         : collect_unvis_chunk(std::false_type{}, chunk_start, chunk_end);
-                    const int pf_n = std::min(unvis_cnt, kPfCap1T);
-                    for (int i = 0; i < pf_n; ++i) {
-                        const uint8_t* vp = unvis_ptrs[i];
-                        for (int c = 0; c < rec_cl; ++c) __builtin_prefetch(vp + 64 * c, 0, 1);
-                    }
                     n_sq4u_beam += static_cast<uint64_t>(unvis_cnt);
-                    sq4u_score_unvis_lp<STRIDE, kPfCap1T, true>(ec, unvis_ids, unvis_ptrs, unvis_cnt, ctx.ilp);
+                    sq4u_score_unvis_lp<STRIDE, kPfCap1T, true, IntBeamPool, USE_TERM_EPS>(
+                        ec, unvis_ids, unvis_ptrs, unvis_cnt, ctx.ilp, ext_s_thr);
                 }
             }
         }
@@ -2013,8 +2106,13 @@ bool ArcFlareIndex::runSq4uDirectOne1TImpl(
             ++n_pf2hop;
             const uint32_t nf = IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_]);
             if (nf != pf2_pred) pf_node(nf);
+            if constexpr (!COLOC) { if (dram_noncoloc) pf_noncoloc_recs(nf); }
             const int64_t nxt2 = ctx.ilp.next_unchecked_after(ctx.ilp.cur_ + 1);
-            if (nxt2 >= 0) pf_node(static_cast<uint32_t>(nxt2));
+            if (nxt2 >= 0) {
+                const uint32_t n2 = static_cast<uint32_t>(nxt2);
+                pf_node(n2);
+                if constexpr (!COLOC) { if (dram_noncoloc) pf_noncoloc_recs(n2); }
+            }
         }
     }
 

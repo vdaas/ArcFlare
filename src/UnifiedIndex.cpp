@@ -183,6 +183,12 @@ void Index::finalizeDenseBuild(const float* pca_learn_data, size_t n_learn) {
     resolved_pca_dim_ = resolvePcaDim(internal_dim_);
     if (resolved_quant_ == Quantization::SQ4U) {
         dense_->buildSQ4U(resolved_pca_dim_, pca_learn_data, n_learn);
+    } else if (resolved_quant_ == Quantization::RaBitQ1) {
+        dense_->buildRaBitQ(1);
+        dense_->enableErrorBoundPruning(true);
+    } else if (resolved_quant_ == Quantization::RaBitQ4) {
+        dense_->buildRaBitQ(4);
+        dense_->enableErrorBoundPruning(true);
     }
     SearchConfig warm_cfg;
     warm_cfg.k  = 10;
@@ -452,6 +458,13 @@ SearchParameters Index::resolveSearchParameters(const SearchConfig& cfg) const n
         sp.rerank_n   = (adv.rerank_n > 0)
                       ? adv.rerank_n
                       : std::min(sp.ef, (sp.k <= 32) ? std::max(sp.k * 2, 24) : std::max(sp.k, 128));
+    } else if ((resolved_quant_ == Quantization::RaBitQ1 || resolved_quant_ == Quantization::RaBitQ4) &&
+               dense_ && dense_->hasRaBitQ()) {
+        sp.beam_mode  = BeamMode::RaBitQ;
+        sp.sq4u       = false;
+        sp.perdim_sq8 = false;
+        sp.pf2hop     = false;
+        sp.rerank_n   = (adv.rerank_n > 0) ? adv.rerank_n : sp.ef;
     } else {
         sp.beam_mode  = BeamMode::FP16;
         sp.sq4u       = false;
@@ -715,6 +728,13 @@ Index Index::load(const std::string& dir) {
     } else {
         auto loaded = ArcFlareIndex::load((fs::path(dir) / "aqindex").string());
         loaded.loadMultiTier(dir);
+        if (idx.resolved_quant_ == Quantization::RaBitQ1) {
+            loaded.buildRaBitQ(1);
+            loaded.enableErrorBoundPruning(true);
+        } else if (idx.resolved_quant_ == Quantization::RaBitQ4) {
+            loaded.buildRaBitQ(4);
+            loaded.enableErrorBoundPruning(true);
+        }
         idx.dense_ = std::make_unique<ArcFlareIndex>(std::move(loaded));
         SearchConfig warm_cfg;
         warm_cfg.k  = 10;

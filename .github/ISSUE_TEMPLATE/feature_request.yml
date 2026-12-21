@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new metric, binding improvement, or optimization
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workload or API gap are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Suggested API or algorithmic change and expected trade-offs.
+    validations:
+      required: true

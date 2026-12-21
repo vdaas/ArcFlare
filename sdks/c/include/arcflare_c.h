@@ -31,7 +31,9 @@ typedef enum {
     ARCFLARE_QUANT_AUTO       = 0,
     ARCFLARE_QUANT_SQ4U       = 1,
     ARCFLARE_QUANT_PERDIM_SQ8 = 2,
-    ARCFLARE_QUANT_FP16       = 3
+    ARCFLARE_QUANT_FP16       = 3,
+    ARCFLARE_QUANT_RABITQ1    = 4,
+    ARCFLARE_QUANT_RABITQ4    = 5
 } ArcFlare_Quantization;
 
 typedef enum {

@@ -96,7 +96,7 @@ void ArcFlareIndex::rerankRawExactPool(
         eval_fp16_metric_8x(q_ptr, v0, v1, v2, v3, v4, v5, v6, v7, Draw_rr, is_angular_, is_inner_product_, out);
     };
 
-    const bool use_fp16_ee = !q_u8_ok && !is_angular_ && !raw_flat_.empty() &&
+    const bool use_fp16_ee = !q_u8_ok && !raw_flat_.empty() &&
                              !is_inner_product_ && Draw >= 512 &&
                              nr > k_out && k_out > 0 && k_out <= 32;
 
@@ -199,10 +199,12 @@ void ArcFlareIndex::rerankRawExactPool(
                 if (static_cast<size_t>(id) >= raw_n) continue;
                 if (has_tomb && graph_->isTombstone(id)) continue;
                 const uint16_t* vp = raw_flat_.data() + static_cast<size_t>(id) * Draw;
-                const float d_ee = l2_sq_f32_fp16_early_exit(q_ptr, vp, Draw, tau);
+                const float ee_thr = is_angular_ ? (tau + 0.008f) : tau;
+                const float d_ee = l2_sq_f32_fp16_early_exit(q_ptr, vp, Draw, ee_thr);
                 if (d_ee < std::numeric_limits<float>::max()) {
-                    final_results.push_back({id, d_ee, results[ri].first});
-                    update_topk(id, d_ee);
+                    const float d_ex = is_angular_ ? eval_raw_1x(id) : d_ee;
+                    final_results.push_back({id, d_ex, results[ri].first});
+                    update_topk(id, d_ex);
                 }
             }
             return;

@@ -940,11 +940,12 @@ inline __attribute__((always_inline)) void sq4u_score_n_ctx_i32(
     }
 }
 
-template <int STRIDE, int PF_AHEAD = 0, bool INT_SCORE = false, class PoolT = BeamPool>
+template <int STRIDE, int PF_AHEAD = 0, bool INT_SCORE = false, class PoolT = BeamPool, bool HAS_EXT_THR = false>
 inline __attribute__((always_inline)) void sq4u_score_unvis_lp(
     const Sq4uEvalCtx<STRIDE>& ec,
     const uint32_t* u_ids, const uint8_t* const* u_ptrs, int u_cnt,
-    PoolT& lp)
+    PoolT& lp,
+    int32_t ext_s_thr = std::numeric_limits<int32_t>::max())
 {
     constexpr bool kIsIntPool = std::is_same_v<PoolT, IntBeamPool>;
     if (u_cnt <= 0) return;
@@ -959,23 +960,31 @@ inline __attribute__((always_inline)) void sq4u_score_unvis_lp(
             }
         }
     };
+    const bool bypass_fill = HAS_EXT_THR && kIsIntPool && (ext_s_thr < std::numeric_limits<int32_t>::max());
     int ui = 0;
 #if defined(__AVX512BW__) || defined(__AVX2__)
-    while (ui + 8 <= u_cnt && lp.size_ < lp.capacity_) {
-        pf_ahead_8(ui);
-        const __m256i vs8 = ec.eval8_ptrs_i32(u_ptrs, ui);
-        if constexpr (kIsIntPool) {
-            insert8_filtered_ilp_vec(lp, u_ids + ui, vs8);
-        } else {
-            insert8_filtered_lp_vec(lp, u_ids + ui,
-                                    INT_SCORE ? _mm256_cvtepi32_ps(vs8) : ec.i32_to_dist8(vs8));
+    if (!bypass_fill) {
+        while (ui + 8 <= u_cnt && lp.size_ < lp.capacity_) {
+            pf_ahead_8(ui);
+            const __m256i vs8 = ec.eval8_ptrs_i32(u_ptrs, ui);
+            if constexpr (kIsIntPool) {
+                insert8_filtered_ilp_vec(lp, u_ids + ui, vs8);
+            } else {
+                insert8_filtered_lp_vec(lp, u_ids + ui,
+                                        INT_SCORE ? _mm256_cvtepi32_ps(vs8) : ec.i32_to_dist8(vs8));
+            }
+            ui += 8;
         }
-        ui += 8;
     }
-    if (lp.size_ == lp.capacity_) {
-        int32_t s_thr = kIsIntPool ? lp.dists_[lp.size_ - 1]
-                                   : (INT_SCORE ? static_cast<int32_t>(lp.dists_[lp.size_ - 1])
-                                                : sq4u_s_thresh(lp.dists_[lp.size_ - 1], ec.qq2, ec.inv_4h2));
+    if (lp.size_ == lp.capacity_ || bypass_fill) {
+        int32_t s_thr;
+        if constexpr (HAS_EXT_THR && kIsIntPool) {
+            s_thr = (lp.size_ == lp.capacity_) ? std::min(lp.dists_[lp.size_ - 1], ext_s_thr) : ext_s_thr;
+        } else {
+            s_thr = kIsIntPool ? lp.dists_[lp.size_ - 1]
+                               : (INT_SCORE ? static_cast<int32_t>(lp.dists_[lp.size_ - 1])
+                                            : sq4u_s_thresh(lp.dists_[lp.size_ - 1], ec.qq2, ec.inv_4h2));
+        }
         for (; ui + 8 <= u_cnt; ui += 8) {
             pf_ahead_8(ui);
             const __m256i vs8 = ec.eval8_ptrs_i32(u_ptrs, ui);
@@ -989,7 +998,11 @@ inline __attribute__((always_inline)) void sq4u_score_unvis_lp(
                 if constexpr (kIsIntPool) {
                     const int32_t sv = s8[idx];
                     if (sv < s_thr && lp.insert(u_ids[ui + idx], sv)) {
-                        s_thr = lp.dists_[lp.size_ - 1];
+                        if constexpr (HAS_EXT_THR) {
+                            s_thr = (lp.size_ == lp.capacity_) ? std::min(lp.dists_[lp.size_ - 1], ext_s_thr) : ext_s_thr;
+                        } else {
+                            s_thr = lp.dists_[lp.size_ - 1];
+                        }
                     }
                 } else if constexpr (INT_SCORE) {
                     const int32_t sv = s8[idx];
@@ -1003,6 +1016,32 @@ inline __attribute__((always_inline)) void sq4u_score_unvis_lp(
                     }
                 }
             }
+        }
+        if constexpr (HAS_EXT_THR && kIsIntPool) {
+            if (ui + 4 <= u_cnt) {
+                const __m128i vs4 = ec.eval4_ptrs_i32(u_ptrs, ui);
+                int m4 = af_cmpgt_i32_mask4(_mm_set1_epi32(s_thr), vs4);
+                if (m4) {
+                    alignas(16) int32_t s4[4];
+                    _mm_store_si128(reinterpret_cast<__m128i*>(s4), vs4);
+                    while (m4) {
+                        const int idx = std::countr_zero(static_cast<unsigned>(m4));
+                        m4 &= m4 - 1;
+                        const int32_t sv = s4[idx];
+                        if (sv < s_thr && lp.insert(u_ids[ui + idx], sv)) {
+                            s_thr = (lp.size_ == lp.capacity_) ? std::min(lp.dists_[lp.size_ - 1], ext_s_thr) : ext_s_thr;
+                        }
+                    }
+                }
+                ui += 4;
+            }
+            for (; ui < u_cnt; ++ui) {
+                const int32_t sv = sq4u::S_kernel(u_ptrs[ui], ec.uq, STRIDE);
+                if (sv < s_thr && lp.insert(u_ids[ui], sv)) {
+                    s_thr = (lp.size_ == lp.capacity_) ? std::min(lp.dists_[lp.size_ - 1], ext_s_thr) : ext_s_thr;
+                }
+            }
+            return;
         }
     }
 #endif
@@ -1021,7 +1060,11 @@ inline __attribute__((always_inline)) void sq4u_score_unvis_lp(
     for (; ui < u_cnt; ++ui) {
         const int32_t sv = sq4u::S_kernel(u_ptrs[ui], ec.uq, STRIDE);
         if constexpr (kIsIntPool) {
-            lp.insert(u_ids[ui], sv);
+            if constexpr (HAS_EXT_THR) {
+                if (sv < ext_s_thr) lp.insert(u_ids[ui], sv);
+            } else {
+                lp.insert(u_ids[ui], sv);
+            }
         } else {
             lp.insert(u_ids[ui], INT_SCORE ? static_cast<float>(sv)
                                            : sq4u::dist_from_S(sv, ec.qq2, ec.step));
@@ -1051,12 +1094,13 @@ static HnswUpper::DescendResultI32 sq4u_descend_dense_i32(
     return hnsw_upper.descendDenseBatchI32<false>(sq4u_s1, sq4u_sN, pf_sq4u);
 }
 
-template <int STRIDE, bool STREAM_PF = true, bool INT_SCORE = false, class PoolT = BeamPool>
+template <int STRIDE, bool STREAM_PF = true, bool INT_SCORE = false, class PoolT = BeamPool, bool HAS_EXT_THR = false>
 inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
     const Sq4uEvalCtx<STRIDE>& ec,
     const uint32_t* u_ids, const uint8_t* u_blk, size_t u_cnt, size_t N,
     PoolT& lp, bool use_ht, VisitedHashTable& vis_ht,
-    std::vector<uint64_t, AlignedAlloc<uint64_t, 64>>& vis, std::vector<uint64_t>& vis_dirty)
+    std::vector<uint64_t, AlignedAlloc<uint64_t, 64>>& vis, std::vector<uint64_t>& vis_dirty,
+    int32_t ext_s_thr = std::numeric_limits<int32_t>::max())
 {
     constexpr bool kIsIntPool = std::is_same_v<PoolT, IntBeamPool>;
     size_t ni = 0;
@@ -1080,50 +1124,76 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
         return lp.insert(u, dist);
     };
 
+    const bool bypass_fill = HAS_EXT_THR && kIsIntPool && (ext_s_thr < std::numeric_limits<int32_t>::max());
 #if defined(__AVX512BW__) || defined(__AVX2__)
-    while (ni + 8 <= u_cnt && lp.size_ < lp.capacity_) {
-        const __m256i vs8 = ec.eval8_contig_i32(u_blk + ni * static_cast<size_t>(STRIDE));
-        if constexpr (kIsIntPool) {
-            alignas(32) int32_t s8[8];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
-            for (int j = 0; j < 8; ++j) {
-                const uint32_t u = u_ids[ni + static_cast<size_t>(j)];
-                if (check_mark_only(u)) lp.insert(u, s8[j]);
+    if (!bypass_fill) {
+        while (ni + 8 <= u_cnt && lp.size_ < lp.capacity_) {
+            const uint8_t* p = u_blk + ni * static_cast<size_t>(STRIDE);
+            if constexpr (STREAM_PF) {
+                if (ni + 16 < u_cnt) {
+                    const uint8_t* pf_p = p + static_cast<size_t>(8) * STRIDE;
+                    constexpr size_t pf_bytes = (static_cast<size_t>(8) * STRIDE < 512) ? (static_cast<size_t>(8) * STRIDE) : 512;
+                    for (size_t off = 0; off < pf_bytes; off += 64)
+                        __builtin_prefetch(pf_p + off, 0, 1);
+                }
             }
-        } else {
-            const __m256 vd8 = INT_SCORE ? _mm256_cvtepi32_ps(vs8) : ec.i32_to_dist8(vs8);
-            alignas(32) float d8[8];
-            _mm256_store_ps(d8, vd8);
-            for (int j = 0; j < 8; ++j) {
-                const uint32_t u = u_ids[ni + static_cast<size_t>(j)];
-                if (check_mark_only(u)) lp.insert(u, d8[j]);
+            const __m256i vs8 = ec.eval8_contig_i32(p);
+            if constexpr (kIsIntPool) {
+                alignas(32) int32_t s8[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t u = u_ids[ni + static_cast<size_t>(j)];
+                    if (check_mark_only(u)) lp.insert(u, s8[j]);
+                }
+            } else {
+                const __m256 vd8 = INT_SCORE ? _mm256_cvtepi32_ps(vs8) : ec.i32_to_dist8(vs8);
+                alignas(32) float d8[8];
+                _mm256_store_ps(d8, vd8);
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t u = u_ids[ni + static_cast<size_t>(j)];
+                    if (check_mark_only(u)) lp.insert(u, d8[j]);
+                }
             }
+            scored += 8;
+            ni += 8;
         }
-        scored += 8;
-        ni += 8;
     }
 #endif
-    while (ni < u_cnt && lp.size_ < lp.capacity_) {
-        const uint32_t u = u_ids[ni];
-        if (check_mark_only(u)) {
-            const uint8_t* vp = u_blk + ni * static_cast<size_t>(STRIDE);
-            const int32_t sv = sq4u::S_kernel(vp, ec.uq, STRIDE);
-            if constexpr (kIsIntPool) {
-                lp.insert(u, sv);
-            } else {
-                lp.insert(u, INT_SCORE ? static_cast<float>(sv)
-                                       : sq4u::dist_from_S(sv, ec.qq2, ec.step));
+    if (!bypass_fill) {
+        while (ni < u_cnt && lp.size_ < lp.capacity_) {
+            const uint32_t u = u_ids[ni];
+            if (check_mark_only(u)) {
+                const uint8_t* vp = u_blk + ni * static_cast<size_t>(STRIDE);
+                const int32_t sv = sq4u::S_kernel(vp, ec.uq, STRIDE);
+                if constexpr (kIsIntPool) {
+                    lp.insert(u, sv);
+                } else {
+                    lp.insert(u, INT_SCORE ? static_cast<float>(sv)
+                                           : sq4u::dist_from_S(sv, ec.qq2, ec.step));
+                }
+                ++scored;
             }
-            ++scored;
+            ++ni;
         }
-        ++ni;
     }
     if (ni >= u_cnt) return scored;
 
+    int32_t s_thr;
+    if constexpr (HAS_EXT_THR && kIsIntPool) {
+        s_thr = (lp.size_ == lp.capacity_) ? std::min(lp.dists_[lp.size_ - 1], ext_s_thr) : ext_s_thr;
+    } else {
+        s_thr = kIsIntPool ? lp.dists_[lp.size_ - 1]
+                           : (INT_SCORE ? static_cast<int32_t>(lp.dists_[lp.size_ - 1])
+                                        : sq4u_s_thresh(lp.dists_[lp.size_ - 1], ec.qq2, ec.inv_4h2));
+    }
+    auto update_int_thr = [&]() __attribute__((always_inline)) {
+        if constexpr (HAS_EXT_THR) {
+            s_thr = (lp.size_ == lp.capacity_) ? std::min(lp.dists_[lp.size_ - 1], ext_s_thr) : ext_s_thr;
+        } else {
+            s_thr = lp.dists_[lp.size_ - 1];
+        }
+    };
 #if defined(__AVX512BW__)
-    int32_t s_thr = kIsIntPool ? lp.dists_[lp.size_ - 1]
-                               : (INT_SCORE ? static_cast<int32_t>(lp.dists_[lp.size_ - 1])
-                                            : sq4u_s_thresh(lp.dists_[lp.size_ - 1], ec.qq2, ec.inv_4h2));
     if constexpr (STRIDE <= 32 || (!STREAM_PF && STRIDE <= 64)) {
         for (; ni + 16 <= u_cnt; ni += 16) {
             const uint8_t* p = u_blk + ni * static_cast<size_t>(STRIDE);
@@ -1147,7 +1217,7 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
                 if constexpr (kIsIntPool) {
                     const int32_t sv = s16[idx];
                     if (sv < s_thr && check_mark_insert(u_ids[ni + static_cast<size_t>(idx)], sv)) {
-                        s_thr = lp.dists_[lp.size_ - 1];
+                        update_int_thr();
                     }
                 } else if constexpr (INT_SCORE) {
                     const int32_t sv = s16[idx];
@@ -1164,10 +1234,6 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
             }
         }
     }
-#elif defined(__AVX2__)
-    int32_t s_thr = kIsIntPool ? lp.dists_[lp.size_ - 1]
-                               : (INT_SCORE ? static_cast<int32_t>(lp.dists_[lp.size_ - 1])
-                                            : sq4u_s_thresh(lp.dists_[lp.size_ - 1], ec.qq2, ec.inv_4h2));
 #endif
 #if defined(__AVX512BW__) || defined(__AVX2__)
     for (; ni + 8 <= u_cnt; ni += 8) {
@@ -1192,7 +1258,7 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
             if constexpr (kIsIntPool) {
                 const int32_t sv = s8[idx];
                 if (sv < s_thr && check_mark_insert(u_ids[ni + static_cast<size_t>(idx)], sv)) {
-                    s_thr = lp.dists_[lp.size_ - 1];
+                    update_int_thr();
                 }
             } else if constexpr (INT_SCORE) {
                 const int32_t sv = s8[idx];
@@ -1214,7 +1280,7 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
         const __m128i s4 = ec.eval4_contig_i32(u_blk + ni * static_cast<size_t>(STRIDE));
         scored += 4;
         if constexpr (kIsIntPool) {
-            const __m128i vw4 = _mm_set1_epi32(lp.dists_[lp.size_ - 1]);
+            const __m128i vw4 = _mm_set1_epi32(s_thr);
             int m4 = af_cmpgt_i32_mask4(vw4, s4);
             if (m4) {
                 alignas(16) int32_t d4[4];
@@ -1223,8 +1289,9 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
                     const int idx = std::countr_zero(static_cast<unsigned>(m4));
                     m4 &= m4 - 1;
                     const int32_t sv = d4[idx];
-                    if (sv >= lp.dists_[lp.size_ - 1]) continue;
-                    check_mark_insert(u_ids[ni + static_cast<size_t>(idx)], sv);
+                    if (sv < s_thr && check_mark_insert(u_ids[ni + static_cast<size_t>(idx)], sv)) {
+                        update_int_thr();
+                    }
                 }
             }
         } else {
@@ -1251,7 +1318,9 @@ inline __attribute__((always_inline)) uint64_t sq4u_score_coloc_sbv_lp(
         const int32_t sv = sq4u::S_kernel(vp, ec.uq, STRIDE);
         ++scored;
         if constexpr (kIsIntPool) {
-            if (sv < lp.dists_[lp.size_ - 1]) check_mark_insert(u_ids[ni], sv);
+            if (sv < s_thr && check_mark_insert(u_ids[ni], sv)) {
+                update_int_thr();
+            }
         } else {
             const float d = INT_SCORE ? static_cast<float>(sv) : sq4u::dist_from_S(sv, ec.qq2, ec.step);
             if (d < lp.dists_[lp.size_ - 1]) check_mark_insert(u_ids[ni], d);

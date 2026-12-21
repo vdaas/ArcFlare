@@ -131,3 +131,24 @@ def test_unified_zero_alloc_batch_and_into():
     bidx.run_batch_query()
     assert all(int(hb_out[i, 0]) == i for i in range(10))
     bidx.clear_prepared()
+
+
+def test_unified_rabitq_options(tmp_path):
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((320, 128), dtype=np.float32)
+    X /= np.linalg.norm(X, axis=1, keepdims=True)
+    for qmode in ("rabitq1", "rabitq4"):
+        idx = arcflare.Index(
+            dimension=128, metric="cosine", m=16, ef_construction=100,
+            quantization=qmode,
+            advanced=arcflare.AdvancedConfig(n_threads=2),
+        ).build(X)
+        res = idx.search(X[5], k=5, ef=64)
+        assert int(res[0]) == 5
+        bres = idx.search_batch(X[:8], k=5, ef=64)
+        assert all(int(bres[i, 0]) == i for i in range(8))
+
+        p = tmp_path / f"rbq_{qmode}"
+        idx.save(str(p))
+        loaded = arcflare.Index.load(str(p))
+        assert int(loaded.search(X[5], k=5, ef=64)[0]) == 5

@@ -215,16 +215,21 @@ public:
     void     enableSlotReuse(bool on = true);
     void     update(uint32_t ext_id, const std::vector<float>& vec);
 
-    // Phase 3: Extended RaBitQ (1/2-bit FastScan), Mutable SymphonyQG, PDX, Error-Bound Pruning, QuantizerRing
+    // Phase 3: Extended RaBitQ (1-bit inline / 2-bit FastScan / 4-bit ExRaBitQ 1+3), Mutable SymphonyQG, PDX, Error-Bound Pruning, QuantizerRing
     void     buildRaBitQ(int bits = 2);
     bool     hasRaBitQ() const noexcept;
     void     enableSymphonyDynamic(bool on = true);
     void     enableErrorBoundPruning(bool on = true);
+    void     setRaBitQErrorScale(float c_err) noexcept;
+    void     enableRaBitQColoc(bool on = true);
     void     migrateQuantizerPage(uint32_t page_id, const std::vector<float>& new_centroid);
     uint32_t quantizerPageGen(uint32_t page_id) const noexcept;
     std::vector<SearchResult> searchRaBitQ(const std::vector<float>& query,
                                            const SearchParameters& params,
                                            SearchContext& ctx) const;
+    void     searchBatchRaBitQ(const float* queries, int nq, int dim,
+                               const SearchParameters& params, int n_threads,
+                               uint32_t* out_ids, float* out_dists) const;
 
     // Phase 4: Hybrid NVMe disk-backed exact rerank (mmap/MADV_WILLNEED)
     void     enableMmapRawStore(const std::string& path);
@@ -599,6 +604,12 @@ private:
                            const SearchParameters& params,
                            SearchContext& ctx,
                            uint32_t* flat_ids, float* flat_dists) const;
+    void searchRaBitQImpl(const float* query, int qdim,
+                          const SearchParameters& params,
+                          SearchContext& ctx,
+                          bool acquire_lock,
+                          uint32_t* flat_ids,
+                          float* flat_dists) const;
     template <int STRIDE, bool COLOC, bool USE_TERM_EPS = false>
     bool runSq4uDirectOne1TImpl(const float* query, int dim,
                                  const SearchParameters& params,

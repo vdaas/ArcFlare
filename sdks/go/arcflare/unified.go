@@ -31,6 +31,8 @@ const (
 	QuantSQ4U      Quantization = C.ARCFLARE_QUANT_SQ4U
 	QuantPerDimSQ8 Quantization = C.ARCFLARE_QUANT_PERDIM_SQ8
 	QuantFP16      Quantization = C.ARCFLARE_QUANT_FP16
+	QuantRaBitQ1   Quantization = C.ARCFLARE_QUANT_RABITQ1
+	QuantRaBitQ4   Quantization = C.ARCFLARE_QUANT_RABITQ4
 )
 
 // ReorderMode selects the locality reordering algorithm applied after graph construction.

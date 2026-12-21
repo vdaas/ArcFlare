@@ -1,10 +1,66 @@
 # Benchmarks
 
-## Official ANN-Benchmarks (Dedicated Zen 5 AVX-512)
+## Dedicated Zen 5 AVX-512 Low-Noise Evaluation
 
-Full [ANN-Benchmarks](https://github.com/erikbern/ann-benchmarks) evaluation (`run.py --parallelism 1 --count 10 --runs 3 --timeout 3600`, `Recall@10` with `epsilon = 1e-3`) on a dedicated **AMD Ryzen AI MAX+ 395** host (Zen 5 AVX-512, 16 cores / 32 threads, 64 MiB L3, 121 GiB RAM, Linux `7.3.8-zen1`; `2,532` `.hdf5` result files in [`results.json`](benchmarks/ann-benchmarks-zen5-avx512/results.json)).
+Evaluated on a dedicated **AMD Ryzen AI MAX+ 395** host (Zen 5 AVX-512, 16 cores / 32 threads, 64 MiB L3, 121 GiB RAM, `performance` governor/EPP, Linux `7.3.8-zen1`) across **9 ANN-Benchmarks** (`Recall@10`, `epsilon = 1e-3`, 1T & Batch) and **14 VIBE** (`Recall@10`, 1T) datasets.
 
-See the full per-dataset breakdown and Pareto SVG charts in [benchmarks/ann-benchmarks-zen5-avx512/README.md](benchmarks/ann-benchmarks-zen5-avx512/README.md).
+### Part A: ANN-Benchmarks (All 9 Datasets)
+
+Compared against `Glass`, `ScaNN`, `FAISS-HNSW`, `Descartes`, and `HNSWlib`. `Glass` Batch is excluded due to an upstream `ann-benchmarks` adapter bug (`glass_batch_broken`).
+
+| Dataset | Mode | >= 0.90 Recall (QPS) | >= 0.95 Recall (QPS) | >= 0.99 Recall (QPS) |
+| --- | --- | --- | --- | --- |
+| `fashion-mnist-784-euclidean` | 1T | **136,601** (2.16x Glass) | **136,601** (2.44x Glass) | **104,616** (3.62x Descartes) |
+| `fashion-mnist-784-euclidean` | Batch | **2,519,900** (12.05x FAISS) | **2,403,765** (12.61x ScaNN) | **1,666,278** (13.87x ScaNN) |
+| `mnist-784-euclidean` | 1T | **215,564** (2.49x Glass) | **215,564** (3.90x Glass) | **143,231** (4.50x Descartes) |
+| `mnist-784-euclidean` | Batch | **3,010,088** (14.83x ScaNN) | **2,800,371** (20.85x ScaNN) | **1,917,539** (20.86x ScaNN) |
+| `gist-960-euclidean` | 1T | **15,885** (4.56x Glass) | **10,521** (5.39x Glass) | **2,499** (5.44x FAISS) |
+| `gist-960-euclidean` | Batch | **222,754** (11.84x ScaNN) | **155,361** (13.13x ScaNN) | **33,339** (15.86x FAISS) |
+| `sift-128-euclidean` | 1T | **85,685** (2.58x Descartes) | **64,861** (1.95x Descartes) | **31,753** (1.74x Descartes) |
+| `sift-128-euclidean` | Batch | **1,125,026** (7.05x FAISS) | **796,318** (6.94x FAISS) | **322,826** (4.07x ScaNN) |
+| `lastfm-64-dot` | 1T | **308,101** (5.33x FAISS) | **219,569** (5.32x FAISS) | **94,443** (4.78x FAISS) |
+| `lastfm-64-dot` | Batch | **5,349,017** (9.52x FAISS) | **3,712,820** (7.98x FAISS) | **1,541,345** (5.34x FAISS) |
+| `nytimes-256-angular` | 1T | **33,498** (4.45x ScaNN) | **16,587** (3.61x ScaNN) | **4,374** (only >= 0.99) |
+| `nytimes-256-angular` | Batch | **609,831** (8.40x ScaNN) | **292,203** (5.88x ScaNN) | **70,246** (only >= 0.99) |
+| `glove-25-angular` | 1T | **120,253** (1.81x ScaNN) | **87,168** (1.91x ScaNN) | **47,720** (1.55x Descartes) |
+| `glove-25-angular` | Batch | **2,642,801** (5.54x FAISS) | **1,809,253** (6.63x FAISS) | **736,072** (4.85x FAISS) |
+| `glove-100-angular` | 1T | **20,997** (1.07x Descartes) | **16,457** (1.59x Descartes) | **3,408** (1.26x ScaNN) |
+| `glove-100-angular` | Batch | **291,599** (2.73x ScaNN) | **220,848** (2.83x ScaNN) | **44,148** (1.40x ScaNN) |
+| `glove-200-angular` | 1T | **9,265** (1.60x ScaNN) | **4,341** (1.48x ScaNN) | `-` (`maxR=0.9881` vs ScaNN 739) |
+| `glove-200-angular` | Batch | **127,722** (2.25x ScaNN) | **64,180** (2.12x ScaNN) | `-` (`maxR=0.9881` vs ScaNN 8,794) |
+
+See the earlier full `ann-benchmarks` `.hdf5` archive (`2,532` files) and Pareto SVG charts in [benchmarks/ann-benchmarks-zen5-avx512/README.md](benchmarks/ann-benchmarks-zen5-avx512/README.md).
+
+### Part B: VIBE (All 14 Datasets, 1T)
+
+Compared against `Glass`, `ScaNN`, `FAISS`, `Intel SVS`, and `RoarGraph`.
+
+| Dataset | Split | >= 0.90 Recall (QPS) | >= 0.95 Recall (QPS) | >= 0.99 Recall (QPS) |
+| --- | --- | --- | --- | --- |
+| `agnews-mxbai-1024-euclidean` | ID | **13,899** (1.55x Glass) | **11,062** (1.62x Glass) | **5,995** (1.35x Glass) |
+| `agnews-mxbai-1024-euclidean-uint8` | ID | **15,882** (5.99x SVS) | **12,483** (4.71x SVS) | **6,764** (3.19x SVS) |
+| `agnews-mxbai-1024-hamming-binary` | ID | **25,388** (2.99x FAISS) | **25,388** (5.19x FAISS) | **18,843** (12.94x FAISS) |
+| `glove-200-cosine` | ID | **3,137** (1.01x ScaNN) | **1,095** (3.06x SVS) | **514** (only >= 0.99) |
+| `imagenet-align-640-normalized` | OOD | **5,829** (0.99x ScaNN) | **5,829** (1.41x ScaNN) | **3,954** (2.17x ScaNN) |
+| `imagenet-clip-512-normalized` | ID | **19,230** (1.52x Glass) | **17,208** (1.36x Glass) | **11,366** (2.07x Glass) |
+| `laion-clip-512-normalized` | OOD | **4,404** (1.41x ScaNN) | **4,404** (2.50x ScaNN) | **1,797** (2.36x SVS) |
+| `landmark-dino-768-cosine` | ID | **13,065** (1.26x Glass) | **11,205** (1.38x Glass) | **7,791** (1.65x Glass) |
+| `landmark-nomic-768-euclidean-uint8` | ID | **20,114** (4.23x SVS) | **19,371** (4.08x SVS) | **13,162** (2.77x SVS) |
+| `landmark-nomic-768-normalized` | ID | **22,876** (2.06x Glass) | **18,441** (1.66x Glass) | **16,622** (1.49x Glass) |
+| `llama-128-ip` | OOD | **28,672** (1.71x RoarGraph) | **16,855** (1.48x RoarGraph) | **5,256** (only >= 0.99) |
+| `yahoo-minilm-384-normalized` | ID | **16,467** (1.27x Glass) | **14,488** (1.38x Glass) | **9,696** (1.39x Glass) |
+| `yandex-200-cosine` | OOD | **14,012** (1.78x ScaNN) | **14,012** (2.47x ScaNN) | **7,609** (4.59x RoarGraph) |
+| `yi-128-ip` | OOD | **26,958** (2.95x RoarGraph) | **18,468** (6.69x RoarGraph) | **4,631** (only >= 0.99) |
+
+### Opt-In Low-Memory / High-Intrinsic-Dimension Tier (`Quantization::RaBitQ1` / `RaBitQ4`)
+
+`SQ4U` (`Quantization::Auto`) is the peak-performance default (1.5–2x higher QPS on standard workloads). When memory footprint or high-intrinsic-dimension recall ceiling (`D >= 768`) is the primary constraint, `Quantization::RaBitQ1` (~4x lower quant-code memory via `d_pad/8 + 16 B` inline layout) and `Quantization::RaBitQ4` (ExRaBitQ 1+3 bit) can be selected via `Config::quantization` (Zen 5 AVX-512 `VPOPCNTDQ`/`VNNI`, `M=32, ef_construction=200, ef=200`):
+
+| Dataset (`N`, `D`) | `SQ4U` (Default) | `RaBitQ1` (Low Memory) | `RaBitQ4` (High-D Ceiling) |
+| --- | --- | --- | --- |
+| `yahoo-minilm-384-normalized` (677K, 384) | `rec=0.9958`, 1T `9,589`, Batch `97,407` | `41.3 MB`, `rec=0.9924`, 1T `6,785`, Batch `76,391` | `175.7 MB`, `rec=0.9966`, 1T `4,029`, Batch `44,039` |
+| `landmark-dino-768-cosine` (761K, 768) | `rec=0.9915`, 1T `10,660`, Batch `100,582` | `81.3 MB`, `rec=0.9931`, 1T `5,015`, Batch `52,361` | `371.5 MB`, `rec=0.9963`, 1T `3,458`, Batch `32,633` |
+| `agnews-mxbai-1024-euclidean` (769K, 1024) | `rec=0.9959`, 1T `10,908`, Batch `101,344` | `105.7 MB`, `rec=0.9957`, 1T `5,058`, Batch `50,651` | `493.1 MB`, `rec=0.9974`, 1T `3,367`, Batch `31,870` |
 
 ## CI Multi-Engine Quick Sweep
 

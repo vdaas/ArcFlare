@@ -32,9 +32,11 @@ enum class Metric : int {
 
 enum class Quantization : int {
     Auto      = 0, // SQ4U for dense metrics, native packed binary for Hamming
-    SQ4U      = 1, // 4-bit symmetric scalar quantization + fast-scan + FP16 rerank
+    SQ4U      = 1, // 4-bit symmetric scalar quantization + fast-scan + FP16 rerank (peak QPS default)
     PerDimSQ8 = 2, // Per-dimension 8-bit quantization (strong on OOD / high-dim IP)
     FP16      = 3, // Uncompressed FP16 beam (no extra quantization store)
+    RaBitQ1   = 4, // Opt-in 1-bit inline RaBitQ + statistical error-bound pruning (~4x lower quantizer RAM)
+    RaBitQ4   = 5, // Opt-in ExRaBitQ (1+3 bit) 2-stage full-dim quantization (high-intrinsic-D / max recall)
 };
 
 enum class ReorderMode : int {

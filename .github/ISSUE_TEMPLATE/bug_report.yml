@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a bug, build failure, crash, or recall/QPS regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of what happened vs what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal code, CLI command, or `scripts/reproduce_bench.py` invocation.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Commit SHA, OS/kernel, CPU ISA (`lscpu | grep -E "Model name|avx"`), compiler (`clang++ --version` / `g++ --version`), SDK (C++/Python/Go/Rust/C).
+    validations:
+      required: true

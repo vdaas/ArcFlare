@@ -1,0 +1,34 @@
+# Maintainer: Yusuke Kato <kpango@vdaas.org>
+pkgname=arcflare
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="High-performance C++23 SIMD quantized graph ANN search library, C API, and CLI"
+arch=('x86_64')
+url="https://github.com/vdaas/ArcFlare"
+license=('Apache-2.0')
+depends=('gcc-libs' 'hdf5')
+makedepends=('cmake' 'ninja' 'pkgconf')
+provides=('libarcflare' 'libarcflare_c')
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/vdaas/ArcFlare/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S "ArcFlare-${pkgver}" -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DARCFLARE_MARCH=x86-64-v3 \
+    -DARCFLARE_BUILD_C_API=ON \
+    -DARCFLARE_BUILD_CLI=ON \
+    -DARCFLARE_BUILD_TESTS=ON
+  cmake --build build
+}
+
+check() {
+  ctest --test-dir build --output-on-failure
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install build
+  install -Dm644 "ArcFlare-${pkgver}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

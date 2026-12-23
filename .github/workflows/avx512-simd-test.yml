@@ -1,0 +1,600 @@
+name: AVX-512 SIMD Kernel Tests
+
+# Validates every ISA path the code compiles in:
+#   - vnni job:     -march=icelake-server build (AVX-512 + VNNI/VBMI/VPOPCNTDQ), all CTest cases.
+#   - avx512 job:   -march=skylake-avx512 build (AVX-512F/DQ/CD/BW/VL, no VNNI), all CTest cases.
+#   - avx2 job:     -march=haswell build (no AVX-512 codegen), all CTest cases.
+#   - sse2 job:     -march=x86-64 -mno-avx build (packed SSE2, no AVX/AVX-512), all CTest cases.
+#   - neon job:     -march=armv8-a+simd on ubuntu-24.04-arm, all CTest cases.
+#   - non-simd job: -march=x86-64 -DARCFLARE_DISABLE_SIMD=ON (scalar only), all CTest cases.
+
+on:
+  push:
+    paths:
+      - "include/**"
+      - "src/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - "tests/CMakeLists.txt"
+      - ".github/workflows/avx512-simd-test.yml"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "include/**"
+      - "src/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - "tests/CMakeLists.txt"
+      - ".github/workflows/avx512-simd-test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SDE_VERSION: ""
+  SDE_URL: ""
+  SDE_SHA256: ""
+
+jobs:
+  vnni:
+    name: AVX-512 VNNI icelake-server (${{ matrix.config }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: default
+            cmake_args: ""
+    env:
+      BUILD_DIR: build-vnni
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Detect native AVX-512 VNNI support
+        id: cpu
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          REQUIRED="avx512f avx512dq avx512cd avx512bw avx512vl avx512ifma avx512vbmi avx512_vbmi2 avx512_vnni avx512_bitalg avx512_vpopcntdq gfni vaes vpclmulqdq"
+          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          MISSING=""
+          for f in $REQUIRED; do
+            case "$FLAGS" in *" $f "*) ;; *) MISSING="$MISSING $f" ;; esac
+          done
+          if [ -z "$MISSING" ]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            echo "Native AVX-512 VNNI: all required features present"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+            echo "Native AVX-512 VNNI unavailable, missing:$MISSING -> will run under Intel SDE if configured"
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build jq libhdf5-dev clang-23 lld-23 libomp-23-dev
+
+      - name: Configure (icelake-server, ${{ matrix.config }})
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-23 \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=icelake-server \
+            ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_recall_annb' | grep -qx 1
+
+      - name: Evidence - zmm & VNNI instructions in built binaries
+        id: evidence
+        run: |
+          set -euo pipefail
+          {
+            echo "### AVX-512 VNNI codegen evidence (${{ matrix.config }})"
+            echo '| binary | zmm lines | vnni lines |'
+            echo '|---|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for bin in "$BUILD_DIR/libarcflare.a" "$BUILD_DIR/tests/test_sq4u_kernel" "$BUILD_DIR/tests/test_l2_fp16" "$BUILD_DIR/tests/test_routing_pq_kernel" "$BUILD_DIR/tests/test_uint7_kernel" "$BUILD_DIR/tests/test_sparse_index" "$BUILD_DIR/tests/test_index"; do
+            n=$(objdump -d --no-show-raw-insn "$bin" | grep -c zmm || true)
+            v=$(objdump -d --no-show-raw-insn "$bin" | grep -cE '\bvpdp(busd|busds|wssd|wssds)\b' || true)
+            echo "$bin: zmm=$n vnni=$v"
+            echo "| \`$(basename "$bin")\` | $n | $v |" >> "$GITHUB_STEP_SUMMARY"
+            case "$bin" in
+              *test_sq4u_kernel|*test_l2_fp16|*test_routing_pq_kernel|*test_uint7_kernel|*test_sparse_index)
+                if [ "$n" -eq 0 ]; then echo "::error::no zmm instructions in $bin; AVX-512 not generated"; exit 1; fi ;;
+            esac
+          done
+          lib_vnni=$(objdump -d --no-show-raw-insn "$BUILD_DIR/libarcflare.a" | grep -cE '\bvpdp(busd|busds|wssd|wssds)\b' || true)
+          if [ "$lib_vnni" -eq 0 ]; then echo "::error::no VNNI instructions in libarcflare.a"; exit 1; fi
+
+      - name: Run all tests natively (ctest)
+        if: steps.cpu.outputs.native == 'true'
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800
+
+      - name: Restore SDE tarball cache
+        if: steps.cpu.outputs.native != 'true' && env.SDE_URL != '' && env.SDE_SHA256 != ''
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: sde-cache
+          key: sde-${{ env.SDE_VERSION }}-${{ env.SDE_SHA256 }}
+
+      - name: Install Intel SDE (pinned, checksum-verified)
+        id: sde
+        if: steps.cpu.outputs.native != 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$SDE_URL" ] && [ -z "$SDE_SHA256" ]; then
+            echo "::notice::Runner lacks native AVX-512 VNNI and SDE_URL / SDE_SHA256 are empty; skipping Intel SDE execution."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$SDE_URL" ] || ! printf '%s' "$SDE_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::SDE_URL / SDE_SHA256 are not pinned. Refusing to run unverified SDE."
+            exit 1
+          fi
+          mkdir -p sde-cache
+          TARBALL=sde-cache/sde.tar.xz
+          verify() { echo "$SDE_SHA256  $TARBALL" | sha256sum -c -; }
+          if [ ! -f "$TARBALL" ] || ! verify; then
+            rm -f "$TARBALL"
+            curl -fsSL --retry 3 -o "$TARBALL" "$SDE_URL"
+            verify
+          fi
+          mkdir sde
+          tar -xJf "$TARBALL" -C sde --strip-components=1
+          echo "SDE=$PWD/sde/sde64" >> "$GITHUB_ENV"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Run scalar tests natively (SDE unavailable)
+        if: steps.cpu.outputs.native != 'true' && steps.sde.outputs.available != 'true'
+        run: ctest --test-dir "$BUILD_DIR" -R '_scalar$' -j"$(nproc)" --output-on-failure --timeout 1800
+
+      - name: Run all tests under Intel SDE (-icx)
+        if: steps.cpu.outputs.native != 'true' && steps.sde.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          "$SDE" -icx -- /bin/true
+          mkdir -p sde-logs
+          SDE_LOGS="$PWD/sde-logs"
+          export SDE SDE_LOGS
+          run_one() {
+            name=$1; exe=$2
+            timeout 5400 "$SDE" -icx -- "$exe" > "$SDE_LOGS/$name.log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "PASS $name"
+            elif [ "$rc" -eq 77 ]; then
+              echo "SKIP $name (rc=77)"
+            else
+              echo "FAIL $name (rc=$rc)"
+              return 1
+            fi
+          }
+          export -f run_one
+          ctest --test-dir "$BUILD_DIR" --show-only=json-v1 \
+            | jq -r '.tests[] | .name, .command[0]' \
+            | (cd "$BUILD_DIR/tests" && xargs -P "$(nproc)" -n 2 bash -c 'run_one "$@"' _)
+
+      - name: Show SDE logs of failed tests
+        if: failure() && steps.cpu.outputs.native != 'true' && steps.sde.outputs.available == 'true'
+        run: |
+          for f in sde-logs/*.log; do
+            echo "=== $f (tail) ==="; tail -n 40 "$f"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ "${{ steps.cpu.outputs.native }}" = "true" ]; then
+            mode="native AVX-512 VNNI"
+          elif [ "${{ steps.sde.outputs.available }}" = "true" ]; then
+            mode="Intel SDE -icx"
+          else
+            mode="compile + zmm/vnni check + scalar tests only (SDE skipped)"
+          fi
+          echo "**vnni / ${{ matrix.config }}**: executed via ${mode}" >> "$GITHUB_STEP_SUMMARY"
+
+  avx512:
+    name: AVX-512 skylake-avx512 (${{ matrix.config }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: default
+            cmake_args: ""
+    env:
+      BUILD_DIR: build-avx512
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Detect native AVX-512 (non-VNNI) support
+        id: cpu
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          REQUIRED="avx512f avx512dq avx512cd avx512bw avx512vl"
+          FLAGS=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          MISSING=""
+          for f in $REQUIRED; do
+            case "$FLAGS" in *" $f "*) ;; *) MISSING="$MISSING $f" ;; esac
+          done
+          if [ -z "$MISSING" ]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            echo "Native AVX-512: all required features present"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+            echo "Native AVX-512 unavailable, missing:$MISSING -> will run under Intel SDE if configured"
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build jq libhdf5-dev clang-23 lld-23 libomp-23-dev
+
+      - name: Configure (skylake-avx512, ${{ matrix.config }})
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-23 \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=skylake-avx512 \
+            ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_recall_annb' | grep -qx 1
+
+      - name: Evidence - zmm present and no VNNI in skylake-avx512 binaries
+        run: |
+          set -euo pipefail
+          {
+            echo "### AVX-512 (non-VNNI) codegen evidence (${{ matrix.config }})"
+            echo '| binary | zmm lines | vnni lines |'
+            echo '|---|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for bin in "$BUILD_DIR/libarcflare.a" "$BUILD_DIR/tests/test_sq4u_kernel" "$BUILD_DIR/tests/test_l2_fp16" "$BUILD_DIR/tests/test_routing_pq_kernel" "$BUILD_DIR/tests/test_uint7_kernel" "$BUILD_DIR/tests/test_sparse_index" "$BUILD_DIR/tests/test_index"; do
+            n=$(objdump -d --no-show-raw-insn "$bin" | grep -c zmm || true)
+            v=$(objdump -d --no-show-raw-insn "$bin" | grep -cE '\bvpdp(busd|busds|wssd|wssds)\b' || true)
+            echo "$bin: zmm=$n vnni=$v"
+            echo "| \`$(basename "$bin")\` | $n | $v |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$v" -ne 0 ]; then echo "::error::unexpected VNNI instruction in skylake-avx512 build: $bin"; exit 1; fi
+            case "$bin" in
+              *test_sq4u_kernel|*test_l2_fp16|*test_routing_pq_kernel|*test_uint7_kernel|*test_sparse_index)
+                if [ "$n" -eq 0 ]; then echo "::error::no zmm instructions in $bin; AVX-512 not generated"; exit 1; fi ;;
+            esac
+          done
+
+      - name: Run all tests natively (ctest)
+        if: steps.cpu.outputs.native == 'true'
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800
+
+      - name: Restore SDE tarball cache
+        if: steps.cpu.outputs.native != 'true' && env.SDE_URL != '' && env.SDE_SHA256 != ''
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: sde-cache
+          key: sde-${{ env.SDE_VERSION }}-${{ env.SDE_SHA256 }}
+
+      - name: Install Intel SDE (pinned, checksum-verified)
+        id: sde
+        if: steps.cpu.outputs.native != 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$SDE_URL" ] && [ -z "$SDE_SHA256" ]; then
+            echo "::notice::Runner lacks native AVX-512 and SDE_URL / SDE_SHA256 are empty; skipping Intel SDE execution."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$SDE_URL" ] || ! printf '%s' "$SDE_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::SDE_URL / SDE_SHA256 are not pinned. Refusing to run unverified SDE."
+            exit 1
+          fi
+          mkdir -p sde-cache
+          TARBALL=sde-cache/sde.tar.xz
+          verify() { echo "$SDE_SHA256  $TARBALL" | sha256sum -c -; }
+          if [ ! -f "$TARBALL" ] || ! verify; then
+            rm -f "$TARBALL"
+            curl -fsSL --retry 3 -o "$TARBALL" "$SDE_URL"
+            verify
+          fi
+          mkdir sde
+          tar -xJf "$TARBALL" -C sde --strip-components=1
+          echo "SDE=$PWD/sde/sde64" >> "$GITHUB_ENV"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Run scalar tests natively (SDE unavailable)
+        if: steps.cpu.outputs.native != 'true' && steps.sde.outputs.available != 'true'
+        run: ctest --test-dir "$BUILD_DIR" -R '_scalar$' -j"$(nproc)" --output-on-failure --timeout 1800
+
+      - name: Run all tests under Intel SDE (-skx)
+        if: steps.cpu.outputs.native != 'true' && steps.sde.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          "$SDE" -skx -- /bin/true
+          mkdir -p sde-logs
+          SDE_LOGS="$PWD/sde-logs"
+          export SDE SDE_LOGS
+          run_one() {
+            name=$1; exe=$2
+            timeout 5400 "$SDE" -skx -- "$exe" > "$SDE_LOGS/$name.log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "PASS $name"
+            elif [ "$rc" -eq 77 ]; then
+              echo "SKIP $name (rc=77)"
+            else
+              echo "FAIL $name (rc=$rc)"
+              return 1
+            fi
+          }
+          export -f run_one
+          ctest --test-dir "$BUILD_DIR" --show-only=json-v1 \
+            | jq -r '.tests[] | .name, .command[0]' \
+            | (cd "$BUILD_DIR/tests" && xargs -P "$(nproc)" -n 2 bash -c 'run_one "$@"' _)
+
+      - name: Show SDE logs of failed tests
+        if: failure() && steps.cpu.outputs.native != 'true' && steps.sde.outputs.available == 'true'
+        run: |
+          for f in sde-logs/*.log; do
+            echo "=== $f (tail) ==="; tail -n 40 "$f"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ "${{ steps.cpu.outputs.native }}" = "true" ]; then
+            mode="native AVX-512 (skylake-avx512)"
+          elif [ "${{ steps.sde.outputs.available }}" = "true" ]; then
+            mode="Intel SDE -skx"
+          else
+            mode="compile + zmm check + scalar tests only (SDE skipped)"
+          fi
+          echo "**avx512 / ${{ matrix.config }}**: executed via ${mode}" >> "$GITHUB_STEP_SUMMARY"
+
+  avx2:
+    name: AVX2 haswell (${{ matrix.config }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: default
+            cmake_args: ""
+    env:
+      BUILD_DIR: build-avx2
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libhdf5-dev clang-23 lld-23 libomp-23-dev
+
+      - name: Configure (haswell, ${{ matrix.config }})
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-23 \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=haswell \
+            ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_recall_annb' | grep -qx 1
+
+      - name: Evidence - AVX2 build has no zmm instructions
+        run: |
+          set -euo pipefail
+          for bin in "$BUILD_DIR/libarcflare.a" "$BUILD_DIR/tests/test_sq4u_kernel" "$BUILD_DIR/tests/test_l2_fp16" "$BUILD_DIR/tests/test_routing_pq_kernel" "$BUILD_DIR/tests/test_uint7_kernel" "$BUILD_DIR/tests/test_sparse_index"; do
+            z=$(objdump -d --no-show-raw-insn "$bin" | grep -c zmm || true)
+            y=$(objdump -d --no-show-raw-insn "$bin" | grep -c ymm || true)
+            echo "$bin: zmm=$z ymm=$y"
+            if [ "$z" -ne 0 ]; then echo "::error::unexpected zmm in AVX2 build: $bin"; exit 1; fi
+          done
+
+      - name: Run all tests (ctest)
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800
+
+  sse2:
+    name: SSE2 x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_DIR: build-sse2
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libhdf5-dev clang-23 lld-23 libomp-23-dev
+
+      - name: Configure (x86-64 -mno-avx)
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-23 \
+            -DCMAKE_CXX_FLAGS="-mno-avx" \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=x86-64
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_recall_annb' | grep -qx 1
+
+      - name: Evidence - SSE2 build has packed SSE and no AVX
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "scripts")
+          import bench_isa
+          out = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", "build-sse2/libarcflare.a"], text=True)
+          print(bench_isa.verify_disassembly(out, "sse2", "x86_64"))
+          PY
+
+      - name: Run all tests (ctest)
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800
+
+  neon:
+    name: NEON armv8-a+simd
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      BUILD_DIR: build-neon
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libhdf5-dev clang-23 lld-23 libomp-23-dev
+
+      - name: Configure (armv8-a+simd)
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-23 \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=armv8-a+simd
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_recall_annb' | grep -qx 1
+
+      - name: Evidence - NEON codegen
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "scripts")
+          import bench_isa
+          out = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", "build-neon/libarcflare.a"], text=True)
+          print(bench_isa.verify_disassembly(out, "neon", "aarch64"))
+          PY
+
+      - name: Run all tests (ctest)
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800
+
+  non-simd:
+    name: Non-SIMD scalar (x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_DIR: build-non-simd
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libhdf5-dev clang-23 lld-23 libomp-23-dev
+
+      - name: Configure (non-simd scalar)
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-23 \
+            -DCMAKE_CXX_FLAGS="-fno-tree-vectorize -fno-tree-slp-vectorize -DARCFLARE_DISABLE_SIMD -mno-avx -ftrapping-math" \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_MARCH=x86-64 \
+            -DARCFLARE_DISABLE_SIMD=ON
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+      - name: Check HDF5-dependent tests are registered
+        run: ctest --test-dir "$BUILD_DIR" -N | grep -cE 'test_recall_annb' | grep -qx 1
+
+      - name: Evidence - zero SIMD instructions
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "scripts")
+          import bench_isa
+          out = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", "build-non-simd/libarcflare.a"], text=True)
+          print(bench_isa.verify_disassembly(out, "non-simd", "x86_64"))
+          PY
+
+      - name: Run all tests (ctest)
+        run: ctest --test-dir "$BUILD_DIR" -j"$(nproc)" --output-on-failure --timeout 1800

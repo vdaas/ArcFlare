@@ -1,0 +1,481 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label when building manually (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-versions:
+    name: Verify SDK & OS package versions match release tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check package versions against tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          tag_ver="${TAG_NAME#v}"
+          py_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/python/pyproject.toml", "rb"))["project"]["version"])')"
+          rs_sys_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/rust/arcflare-sys/Cargo.toml", "rb"))["package"]["version"])')"
+          rs_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/rust/arcflare/Cargo.toml", "rb"))["package"]["version"])')"
+          arch_ver="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n1)"
+          nix_ver="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' nix/package.nix | head -n1)"
+          echo "Tag: ${tag_ver}, Python: ${py_ver}, Rust sys: ${rs_sys_ver}, Rust: ${rs_ver}, Arch: ${arch_ver}, Nix: ${nix_ver}"
+          test "${py_ver}" = "${tag_ver}"
+          test "${rs_sys_ver}" = "${tag_ver}"
+          test "${rs_ver}" = "${tag_ver}"
+          test "${arch_ver}" = "${tag_ver}"
+          test "${nix_ver}" = "${tag_ver}"
+
+  build-linux-lib:
+    name: Build Linux library & CLI (x86-64-v3)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg ninja-build
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake clang-23 lld-23 libomp-23-dev libhdf5-dev
+
+      - name: Configure, build, and test
+        env:
+          CC: clang-23
+          CXX: clang++-23
+        run: |
+          cmake -S . -B build-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DARCFLARE_MARCH=x86-64-v3 \
+            -DARCFLARE_BUILD_TESTS=ON \
+            -DARCFLARE_BUILD_C_API=ON
+          cmake --build build-rel -j"$(nproc)"
+          ctest --test-dir build-rel --output-on-failure
+          cmake --install build-rel --prefix dist-pkg
+
+      - name: Package tarball
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          mkdir -p artifacts
+          tar -C dist-pkg -czf "artifacts/arcflare-${TAG_NAME}-linux-x86_64.tar.gz" .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-lib
+          path: artifacts/arcflare-*-linux-x86_64.tar.gz
+
+  build-ubuntu-deb:
+    name: Build Ubuntu package (.deb)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 and packaging dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg ninja-build pkg-config
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake clang-23 lld-23 libomp-23-dev libhdf5-dev
+
+      - name: Build, test, and package .deb
+        env:
+          CC: clang-23
+          CXX: clang++-23
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          cmake -S . -B build-deb -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DARCFLARE_MARCH=x86-64-v3 \
+            -DARCFLARE_BUILD_C_API=ON \
+            -DARCFLARE_BUILD_CLI=ON \
+            -DARCFLARE_BUILD_TESTS=ON
+          cmake --build build-deb -j"$(nproc)"
+          ctest --test-dir build-deb --output-on-failure
+          DESTDIR="${PWD}/dist-deb" cmake --install build-deb
+          ./packaging/deb/build-deb.sh "${TAG_NAME#v}" "${PWD}/dist-deb/usr" "${PWD}/artifacts" amd64
+
+      - name: Verify .deb installation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ./artifacts/arcflare_*.deb
+          pkg-config --cflags --libs arcflare_c
+          test -x /usr/bin/arcflare
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ubuntu-deb
+          path: artifacts/arcflare_*.deb
+
+  build-arch-pkg:
+    name: Build ArchLinux package (.pkg.tar.zst & PKGBUILD)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    permissions:
+      contents: read
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel cmake ninja pkgconf hdf5 git
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build Arch package with makepkg
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          ver="${TAG_NAME#v}"
+          useradd -m builder
+          work="/tmp/pkgwork"
+          mkdir -p "${work}" artifacts
+          git config --global --add safe.directory "${PWD}"
+          git archive --format=tar.gz --prefix="ArcFlare-${ver}/" -o "${work}/arcflare-${ver}.tar.gz" HEAD
+          tar_sha="$(sha256sum "${work}/arcflare-${ver}.tar.gz" | awk '{print $1}')"
+          sed -e "s/^pkgver=.*/pkgver=${ver}/" \
+              -e "s|^source=.*|source=(\"arcflare-${ver}.tar.gz\")|" \
+              packaging/arch/PKGBUILD > "${work}/PKGBUILD"
+          chown -R builder:builder "${work}"
+          su - builder -c "cd '${work}' && makepkg --noconfirm"
+          cp "${work}"/arcflare-*.pkg.tar.zst artifacts/
+          sed -e "s/^pkgver=.*/pkgver=${ver}/" \
+              -e "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" \
+              packaging/arch/PKGBUILD > artifacts/PKGBUILD
+          su - builder -c "cd '${work}' && makepkg --printsrcinfo" > artifacts/.SRCINFO
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arch-pkg
+          path: artifacts/*
+
+  verify-nix:
+    name: Verify Nix flake & package build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: DeterminateSystems/nix-installer-action@cd46bde16ab981b0a7b2dce0574509104543276e # v9
+
+      - name: Check flake & build package
+        run: |
+          nix flake check --option allow-import-from-derivation false
+          nix build .#arcflare --no-link
+
+  build-python-wheel:
+    name: Build Python wheel (cp${{ matrix.python_tag }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python_tag: ["310", "311", "312", "313"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build & verify manylinux wheel
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        env:
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_BUILD: cp${{ matrix.python_tag }}-manylinux_x86_64
+          CIBW_ENVIRONMENT: 'CMAKE_ARGS="-DARCFLARE_MARCH=x86-64-v3"'
+          CIBW_TEST_REQUIRES: pytest
+          CIBW_TEST_COMMAND: "pytest -q {package}/tests"
+        with:
+          package-dir: sdks/python
+          output-dir: wheelhouse
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-wheel-${{ matrix.python_tag }}
+          path: wheelhouse/*.whl
+
+  verify-rust-crate:
+    name: Verify Rust crate packaging & tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 and Rust build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg cmake ninja-build
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 libomp-23-dev libclang-23-dev
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+
+      - name: Package arcflare-sys & run workspace tests
+        env:
+          CC: clang-23
+          CXX: clang++-23
+          ARCFLARE_MARCH: x86-64-v3
+        run: |
+          ./scripts/prepare-rust-crate.sh
+          cargo package --manifest-path sdks/rust/arcflare-sys/Cargo.toml --allow-dirty
+          cargo test --manifest-path sdks/rust/Cargo.toml
+
+  verify-go-sdk:
+    name: Verify Go SDK tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 and CMake
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg cmake ninja-build
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 libomp-23-dev
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.24"
+
+      - name: Build C library and run Go tests
+        env:
+          CC: clang-23
+          CXX: clang++-23
+          OMP_LIB: "-L/usr/lib/llvm-23/lib -lomp"
+        run: make -C sdks/go/arcflare test
+
+  publish-go-module:
+    name: Tag Go SDK submodule & warm proxy
+    needs: [check-versions, verify-go-sdk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Create Go submodule tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          go_ref="refs/tags/sdks/go/arcflare/${TAG_NAME}"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/${go_ref}" >/dev/null 2>&1; then
+            echo "Tag sdks/go/arcflare/${TAG_NAME} already exists"
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="${go_ref}" \
+              -f sha="${TARGET_SHA}"
+          fi
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.24"
+
+      - name: Warm Go module proxy
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          i=1
+          while [ "${i}" -le 6 ]; do
+            if GOPROXY=https://proxy.golang.org go list -m "github.com/vdaas/ArcFlare/sdks/go/arcflare@${TAG_NAME}"; then
+              exit 0
+            fi
+            echo "Waiting for proxy.golang.org (attempt ${i}/6)..."
+            sleep 5
+            i=$((i + 1))
+          done
+          echo "Warning: Go module proxy did not cache yet; tag is published."
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - check-versions
+      - build-linux-lib
+      - build-python-wheel
+      - build-ubuntu-deb
+      - build-arch-pkg
+      - verify-rust-crate
+      - verify-go-sdk
+      - verify-nix
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum ./* > SHA256SUMS
+          gh release create "${TAG_NAME}" ./* \
+            --title "ArcFlare ${TAG_NAME}" \
+            --generate-notes
+
+  publish-pypi:
+    name: Publish Python wheels to PyPI
+    needs: [check-versions, build-python-wheel]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: python-wheel-*
+          path: wheelhouse
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@ec4db0b4ddc65acdf4bff5fa45ac92d78b56bdf0 # v1.9.0
+        with:
+          packages-dir: wheelhouse/
+
+  publish-crates:
+    name: Publish Rust crates to crates.io
+    needs: [check-versions, verify-rust-crate]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang-23 and Rust build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg cmake ninja-build
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 libomp-23-dev libclang-23-dev
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+
+      - name: Prepare vendored C/C++ sources
+        run: ./scripts/prepare-rust-crate.sh
+
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish arcflare-sys
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CC: clang-23
+          CXX: clang++-23
+          ARCFLARE_MARCH: x86-64-v3
+        run: cargo publish --manifest-path sdks/rust/arcflare-sys/Cargo.toml --allow-dirty
+
+      - name: Wait for arcflare-sys on crates.io index
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          tag_ver="${TAG_NAME#v}"
+          url="https://crates.io/api/v1/crates/arcflare-sys/${tag_ver}"
+          i=1
+          while [ "${i}" -le 12 ]; do
+            code="$(curl -s -A "arcflare-release-ci" -o /dev/null -w "%{http_code}" "${url}")"
+            if [ "${code}" = "200" ]; then
+              echo "arcflare-sys ${tag_ver} is available"
+              exit 0
+            fi
+            echo "Waiting for arcflare-sys ${tag_ver} (attempt ${i}/12, HTTP ${code})..."
+            sleep 5
+            i=$((i + 1))
+          done
+          echo "Timed out waiting for arcflare-sys ${tag_ver} on crates.io" >&2
+          exit 1
+
+      - name: Publish arcflare
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CC: clang-23
+          CXX: clang++-23
+          ARCFLARE_MARCH: x86-64-v3
+        run: cargo publish --manifest-path sdks/rust/arcflare/Cargo.toml

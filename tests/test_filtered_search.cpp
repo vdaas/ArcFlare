@@ -1,0 +1,284 @@
+#include "arcflare/ArcFlare.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <unordered_set>
+#include <vector>
+
+using namespace ArcFlare;
+
+static std::vector<float> make_vecs(size_t n, int d, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> v(n * static_cast<size_t>(d));
+    for (auto& x : v) x = dist(rng);
+    return v;
+}
+
+static std::vector<uint8_t> make_bin(size_t n, int d_bits, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::vector<uint8_t> v(n * static_cast<size_t>(d_bits / 8));
+    for (auto& b : v) b = static_cast<uint8_t>(rng() & 0xFFu);
+    return v;
+}
+
+static std::vector<uint32_t> exact_filtered_topk(const float* data, size_t n, int d, Metric m, const float* q,
+                                                 const std::vector<uint8_t>& allowed, int k) {
+    std::vector<std::pair<float, uint32_t>> sc;
+    for (size_t i = 0; i < n; ++i) {
+        if (!allowed[i]) continue;
+        const float* bp = data + i * static_cast<size_t>(d);
+        float s = 0.0f;
+        if (m == Metric::L2) {
+            for (int j = 0; j < d; ++j) {
+                float df = q[j] - bp[j];
+                s += df * df;
+            }
+        } else if (m == Metric::InnerProduct) {
+            float ip = 0.0f;
+            for (int j = 0; j < d; ++j) ip += q[j] * bp[j];
+            s = -ip;
+        } else {
+            float ip = 0.0f, nq2 = 0.0f, nb2 = 0.0f;
+            for (int j = 0; j < d; ++j) {
+                ip += q[j] * bp[j];
+                nq2 += q[j] * q[j];
+                nb2 += bp[j] * bp[j];
+            }
+            s = 1.0f - ip / std::sqrt(nq2 * nb2 + 1e-12f);
+        }
+        sc.emplace_back(s, static_cast<uint32_t>(i));
+    }
+    const size_t got = std::min<size_t>(static_cast<size_t>(k), sc.size());
+    std::partial_sort(sc.begin(), sc.begin() + static_cast<std::ptrdiff_t>(got), sc.end());
+    std::vector<uint32_t> out(got);
+    for (size_t i = 0; i < got; ++i) out[i] = sc[i].second;
+    return out;
+}
+
+static void test_selectivity_sweep(Metric m, Quantization qm) {
+    const size_t N = 5000;
+    const size_t nq = 25;
+    const int D = 64;
+    const int K = 10;
+    auto data = make_vecs(N, D, 42);
+    auto queries = make_vecs(nq, D, 99);
+
+    Config cfg;
+    cfg.dimension = D;
+    cfg.metric = m;
+    cfg.m = 24;
+    cfg.ef_construction = 200;
+    cfg.quantization = qm;
+    Index idx(cfg);
+    idx.build(data.data(), N);
+
+    SearchConfig sc;
+    sc.k = K;
+    sc.ef = 128;
+
+    const double sels[] = {0.0, 0.001, 0.01, 0.05, 0.10, 0.25, 0.50, 0.90, 1.0};
+    for (double sel : sels) {
+        std::vector<uint8_t> allowed(N, 0);
+        std::vector<uint64_t> mask((N + 63u) >> 6, 0ULL);
+        std::mt19937_64 rng(static_cast<uint64_t>(sel * 100000.0) + 7);
+        size_t s_cnt = 0;
+        for (size_t i = 0; i < N; ++i) {
+            if (sel == 1.0 || (sel > 0.0 && (rng() % 10000) < static_cast<uint64_t>(sel * 10000.0))) {
+                allowed[i] = 1;
+                mask[i >> 6] |= (1ULL << (i & 63u));
+                ++s_cnt;
+            }
+        }
+        const FilterView fv = FilterView::fromBitset(mask.data(), N, FilterScope::External);
+        double recall_sum = 0.0;
+        for (size_t qi = 0; qi < nq; ++qi) {
+            const float* qp = queries.data() + qi * D;
+            auto res = idx.searchFiltered(qp, fv, sc);
+            if (s_cnt == 0) {
+                assert(res.empty());
+                continue;
+            }
+            const size_t expected_len = std::min<size_t>(K, s_cnt);
+            assert(res.size() == expected_len);
+            for (const auto& r : res) {
+                assert(r.id < N);
+                assert(allowed[r.id] == 1);
+            }
+            auto gt = exact_filtered_topk(data.data(), N, D, m, qp, allowed, K);
+            std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+            int hit = 0;
+            for (const auto& r : res)
+                if (gt_set.count(r.id)) ++hit;
+            recall_sum += static_cast<double>(hit) / static_cast<double>(expected_len);
+        }
+        if (s_cnt > 0) {
+            const double avg_recall = recall_sum / static_cast<double>(nq);
+            const double min_req = (m == Metric::InnerProduct) ? 0.65 : 0.90;
+            if (avg_recall < min_req) {
+                std::fprintf(stderr, "FAIL metric=%d quant=%d sel=%.4f avg_recall=%.4f < %.4f\n", static_cast<int>(m),
+                             static_cast<int>(qm), sel, avg_recall, min_req);
+            }
+            assert(avg_recall >= min_req);
+        }
+    }
+
+    // Shared batch filtered search
+    std::vector<uint64_t> mask10((N + 63u) >> 6, 0ULL);
+    for (size_t i = 0; i < N; i += 10) mask10[i >> 6] |= (1ULL << (i & 63u));
+    std::vector<uint32_t> batch_ids(nq * K, UINT32_MAX);
+    std::vector<float> batch_dists(nq * K, 0.0f);
+    idx.searchBatchFiltered(queries.data(), nq, FilterView::fromBitset(mask10.data(), N, FilterScope::External), sc,
+                            batch_ids.data(), batch_dists.data());
+    for (size_t i = 0; i < nq * K; ++i) {
+        assert(batch_ids[i] < N);
+        assert((batch_ids[i] % 10) == 0);
+    }
+}
+
+static void test_declarative_ast_and_errors() {
+    const size_t N = 2000;
+    const int D = 32;
+    auto data = make_vecs(N, D, 77);
+    auto queries = make_vecs(10, D, 88);
+
+    Config cfg;
+    cfg.dimension = D;
+    cfg.metric = Metric::L2;
+    Index idx(cfg);
+    idx.build(data.data(), N);
+
+    for (uint32_t i = 0; i < N; ++i) {
+        idx.setAttrInt(i, "cat", static_cast<int64_t>(i % 5));
+        idx.setAttrDouble(i, "score", static_cast<double>(i) * 0.5);
+        idx.setAttrString(i, "env", (i % 2 == 0) ? "prod" : "dev");
+    }
+
+    const Filter f = (Filter::eq("cat", int64_t{2}) && Filter::between("score", 100.0, 400.0)) &&
+                     !Filter::eq("env", std::string("dev"));
+    SearchConfig sc;
+    sc.k = 10;
+    sc.ef = 64;
+    auto res = idx.searchFiltered(queries.data(), f, sc);
+    assert(res.size() == 10);
+    for (const auto& r : res) {
+        assert((r.id % 5) == 2);
+        assert((r.id % 2) == 0);
+        assert(r.id * 0.5 >= 100.0 && r.id * 0.5 <= 400.0);
+    }
+
+    // Error handling: unknown field, NaN, lo > hi
+    bool threw = false;
+    try {
+        (void)idx.searchFiltered(queries.data(), Filter::eq("missing", int64_t{1}), sc);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        (void)idx.searchFiltered(queries.data(), Filter::between("score", 50.0, 10.0), sc);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        (void)idx.searchFiltered(queries.data(), Filter::gt("score", std::numeric_limits<double>::quiet_NaN()), sc);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+}
+
+static void test_binary_filtered() {
+    const size_t N = 2000;
+    const int D_BITS = 256;
+    auto data = make_bin(N, D_BITS, 11);
+    auto queries = make_bin(10, D_BITS, 22);
+
+    Config cfg;
+    cfg.dimension = D_BITS;
+    cfg.metric = Metric::Hamming;
+    Index idx(cfg);
+    idx.buildBinary(data.data(), N);
+
+    for (uint32_t i = 0; i < N; ++i) idx.setAttrInt(i, "grp", static_cast<int64_t>(i % 20));
+    SearchConfig sc;
+    sc.k = 10;
+    sc.ef = 64;
+    auto res = idx.searchBinaryFiltered(queries.data(), Filter::eq("grp", int64_t{7}), sc);
+    assert(res.size() == 10);
+    for (const auto& r : res) assert((r.id % 20) == 7);
+}
+
+static void test_csr_tag_index() {
+    const size_t N = 4000;
+    const int D = 64;
+    auto data = make_vecs(N, D, 1337);
+
+    Config cfg;
+    cfg.dimension = D;
+    cfg.metric = Metric::L2;
+    cfg.m = 16;
+    cfg.ef_construction = 100;
+    cfg.quantization = Quantization::SQ4U;
+    Index idx(cfg);
+    idx.build(data.data(), N);
+
+    // Assign tags: tag 0 = even IDs, tag 1 = IDs % 5 == 0, tag 2 = IDs < 200
+    std::vector<uint64_t> doc_indptr(N + 1u, 0ULL);
+    std::vector<uint32_t> doc_tags;
+    for (size_t i = 0; i < N; ++i) {
+        if (i % 2 == 0) doc_tags.push_back(0);
+        if (i % 5 == 0) doc_tags.push_back(1);
+        if (i < 200) doc_tags.push_back(2);
+        doc_indptr[i + 1] = doc_tags.size();
+    }
+    idx.buildTags(doc_indptr.data(), doc_tags.data(), N, 3);
+
+    // 4 queries:
+    // q0: 1 tag (tag 0 -> even, 2000 docs)
+    // q1: 2 tags (tag 0 & tag 1 -> %10==0, 400 docs)
+    // q2: 2 tags (tag 1 & tag 2 -> %5==0 && <200, 40 docs)
+    // q3: 0 tags (unfiltered)
+    std::vector<float> q(4 * D);
+    std::memcpy(q.data(), data.data(), 4 * D * sizeof(float));
+    std::vector<uint64_t> q_indptr = {0, 1, 3, 5, 5};
+    std::vector<uint32_t> q_tags = {0, 0, 1, 1, 2};
+    const int k = 10;
+    std::vector<uint32_t> out_ids(4 * k);
+    SearchConfig sc;
+    sc.k = k;
+    sc.ef = 64;
+    idx.searchBatchTags(q.data(), 4, q_indptr.data(), q_tags.data(), sc, out_ids.data());
+
+    for (int j = 0; j < k; ++j) {
+        assert(out_ids[0 * k + j] != UINT32_MAX && (out_ids[0 * k + j] % 2) == 0);
+        assert(out_ids[1 * k + j] != UINT32_MAX && (out_ids[1 * k + j] % 10) == 0);
+        assert(out_ids[2 * k + j] != UINT32_MAX && (out_ids[2 * k + j] % 5) == 0 && out_ids[2 * k + j] < 200);
+    }
+    assert(out_ids[0] == 0);
+    assert(out_ids[3 * k + 0] == 3);
+}
+
+int main() {
+    test_selectivity_sweep(Metric::L2, Quantization::SQ4U);
+    test_selectivity_sweep(Metric::Cosine, Quantization::SQ4U);
+    test_selectivity_sweep(Metric::InnerProduct, Quantization::PerDimSQ8);
+    test_selectivity_sweep(Metric::L2, Quantization::FP16);
+    test_selectivity_sweep(Metric::L2, Quantization::RaBitQ1);
+    test_selectivity_sweep(Metric::L2, Quantization::RaBitQ4);
+    test_declarative_ast_and_errors();
+    test_binary_filtered();
+    test_csr_tag_index();
+    std::printf("test_filtered_search: ALL PASSED\n");
+    return 0;
+}

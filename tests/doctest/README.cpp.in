@@ -1,0 +1,35 @@
+// Fixture for the README.md C++ blocks (see scripts/run_doc_code.py).
+// Supplies what the documentation fragments omit: includes, main(), and the
+// `dataset`, `flat`, `query`, `queries` variables the text refers to.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <random>
+#include <vector>
+
+int main() {
+  std::filesystem::create_directories("my_index");   // "directory must exist"
+  constexpr int dim = 128;
+  constexpr int n = 2000;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> gauss(0.0f, 1.0f);
+  std::vector<std::vector<float>> dataset(n, std::vector<float>(dim));
+  std::vector<float> flat;
+  for (auto& v : dataset) {
+    for (auto& x : v) x = gauss(rng);
+    flat.insert(flat.end(), v.begin(), v.end());
+  }
+  const std::vector<float> query = dataset[0];
+  constexpr size_t n_queries = 64;
+  const std::vector<float> queries(flat.begin(), flat.begin() + n_queries * dim);
+  (void)flat;
+{{BLOCKS}}
+  // The blocks must have produced real results (a silent empty result is a failure).
+  if (results.size() != 10 || r.size() != 10 || batch.size() != n_queries) {
+    std::fputs("doctest: unexpected result sizes\n", stderr);
+    return 1;
+  }
+  return 0;
+}

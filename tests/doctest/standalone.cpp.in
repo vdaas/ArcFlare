@@ -1,0 +1,6 @@
+#include <cstdio>
+
+int main() {
+{{BLOCKS}}
+  return 0;
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@vdaas/arcflare",
+  "version": "0.1.0",
+  "description": "Zero-dependency Bun/TypeScript FFI bindings for ArcFlare C++23 ANN library",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build:native": "cmake -S ../c -B ../c/build -DCMAKE_BUILD_TYPE=Release && cmake --build ../c/build --target arcflare_c_shared -j",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "license": "Apache-2.0"
+}

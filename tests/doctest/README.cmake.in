@@ -1,0 +1,9 @@
+# Fixture for the README.md "Use from CMake" block (see scripts/run_doc_code.py).
+# The runner passes -DARCFLARE_DOC_REPO=<checkout>; `arcflare` below is a link to it,
+# standing in for the git submodule the README mentions.
+cmake_minimum_required(VERSION 3.16)
+project(doc_use_from_cmake LANGUAGES CXX)
+file(CREATE_LINK "${ARCFLARE_DOC_REPO}" "${CMAKE_CURRENT_SOURCE_DIR}/arcflare" SYMBOLIC)
+file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp"
+  "#include <arcflare/Index.hpp>\nint main() { ArcFlare::ArcFlareIndex::Property p; return p.dimension == 128 ? 0 : 1; }\n")
+{{BLOCKS}}

@@ -1,0 +1,6 @@
+# Python packages used by the documentation tests (scripts/run_doc_code.py).
+# numpy + nanobind: build and import the arcflare_ext module for the README Python blocks.
+# h5py: write the ANN-Benchmarks-layout fixture for the README CLI quick start.
+numpy==2.5.5
+nanobind==3.1.0
+h5py==3.16.0

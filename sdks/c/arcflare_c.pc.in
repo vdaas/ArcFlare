@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: arcflare_c
+Description: ArcFlare C FFI static library for quantized graph ANN search
+Version: @ARCFLARE_C_VERSION@
+Libs: -L${libdir} -larcflare_c
+Libs.private: -lstdc++ -lm @ARCFLARE_OMP_LINK_FLAG@
+Cflags: -I${includedir}

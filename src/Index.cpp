@@ -1631,17 +1631,35 @@ seeds_done:
                         eval_fp16_8x(q_ptr, unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
                                      unvis_ptrs[ui + 4], unvis_ptrs[ui + 5], unvis_ptrs[ui + 6], unvis_ptrs[ui + 7],
                                      d_ip_eff, d8);
-                        lp.insert8(unvis_ids + ui, d8);
+                        if (d_ip_eff >= 256) {
+                            for (int j = 0; j < 8; ++j) {
+                                if (lp.insert(unvis_ids[ui + j], d8[j]))
+                                    graph_->prefetchNeighborsFull(unvis_ids[ui + j]);
+                            }
+                        } else {
+                            lp.insert8(unvis_ids + ui, d8);
+                        }
                     }
                     if (ui + 4 <= unvis_cnt) {
                         float d4[4];
                         eval_fp16_4x(q_ptr, unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
                                      d_ip_eff, d4);
-                        insert4_filtered_lp(lp, unvis_ids + ui, d4);
+                        if (d_ip_eff >= 256) {
+                            for (int j = 0; j < 4; ++j) {
+                                if (lp.insert(unvis_ids[ui + j], d4[j]))
+                                    graph_->prefetchNeighborsFull(unvis_ids[ui + j]);
+                            }
+                        } else {
+                            insert4_filtered_lp(lp, unvis_ids + ui, d4);
+                        }
                         ui += 4;
                     }
-                    for (; ui < unvis_cnt; ++ui)
-                        lp.insert(unvis_ids[ui], eval_fp16_1x(q_ptr, unvis_ptrs[ui], d_ip_eff));
+                    for (; ui < unvis_cnt; ++ui) {
+                        if (lp.insert(unvis_ids[ui], eval_fp16_1x(q_ptr, unvis_ptrs[ui], d_ip_eff)) &&
+                            d_ip_eff >= 256) {
+                            graph_->prefetchNeighborsFull(unvis_ids[ui]);
+                        }
+                    }
                 }
 
                 if (lp.cur_ < lp.size_) {
@@ -1729,15 +1747,28 @@ seeds_done:
                         int ui = 0;
                         for (; ui + 8 <= unvis_cnt; ui += 8) {
                             eval_raw_8x(unvis_ids + ui, d8);
-                            lp.insert8(unvis_ids + ui, d8);
+                            if (prop_.dimension >= 256) {
+                                for (int j = 0; j < 8; ++j) {
+                                    if (lp.insert(unvis_ids[ui + j], d8[j]))
+                                        graph_->prefetchNeighborsFull(unvis_ids[ui + j]);
+                                }
+                            } else {
+                                lp.insert8(unvis_ids + ui, d8);
+                            }
                         }
                         if (ui + 4 <= unvis_cnt) {
                             float d4[4];
                             eval_raw_4x(unvis_ids + ui, d4);
-                            for (int j = 0; j < 4; ++j) lp.insert(unvis_ids[ui + j], d4[j]);
+                            for (int j = 0; j < 4; ++j) {
+                                if (lp.insert(unvis_ids[ui + j], d4[j]) && prop_.dimension >= 256)
+                                    graph_->prefetchNeighborsFull(unvis_ids[ui + j]);
+                            }
                             ui += 4;
                         }
-                        for (; ui < unvis_cnt; ++ui) lp.insert(unvis_ids[ui], eval_raw_1x(unvis_ids[ui]));
+                        for (; ui < unvis_cnt; ++ui) {
+                            if (lp.insert(unvis_ids[ui], eval_raw_1x(unvis_ids[ui])) && prop_.dimension >= 256)
+                                graph_->prefetchNeighborsFull(unvis_ids[ui]);
+                        }
                     }
                     if (lp.cur_ < lp.size_) {
                         uint32_t new_front = BeamPool::rawid(lp.ids_[lp.cur_]);

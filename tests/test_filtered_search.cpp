@@ -269,6 +269,91 @@ static void test_csr_tag_index() {
     assert(out_ids[3 * k + 0] == 3);
 }
 
+static void test_filtered_batch_mixed_tags_sorted_order() {
+    const size_t N = 6000;
+    const int D = 64;
+    auto data = make_vecs(N, D, 2026);
+
+    Config cfg;
+    cfg.dimension = D;
+    cfg.metric = Metric::L2;
+    cfg.m = 16;
+    cfg.ef_construction = 100;
+    cfg.quantization = Quantization::SQ4U;
+    Index idx(cfg);
+    idx.build(data.data(), N);
+
+    // 4 tags with different cardinalities (>= kTagExactThresh=1024 for subgraphs on tags 0, 1, 2):
+    // tag 0: i % 2 == 0 (~3000)
+    // tag 1: i % 3 == 0 (~2000)
+    // tag 2: i % 5 == 0 (~1200)
+    // tag 3: i % 20 == 0 (~300)
+    std::vector<uint64_t> doc_indptr(N + 1u, 0ULL);
+    std::vector<uint32_t> doc_tags;
+    for (size_t i = 0; i < N; ++i) {
+        if (i % 2 == 0) doc_tags.push_back(0);
+        if (i % 3 == 0) doc_tags.push_back(1);
+        if (i % 5 == 0) doc_tags.push_back(2);
+        if (i % 20 == 0) doc_tags.push_back(3);
+        doc_indptr[i + 1] = doc_tags.size();
+    }
+    idx.buildTags(doc_indptr.data(), doc_tags.data(), N, 4);
+
+    const int nq = 48;
+    const int k = 10;
+    auto queries = make_vecs(static_cast<size_t>(nq), D, 9001);
+    std::vector<uint64_t> q_indptr(static_cast<size_t>(nq) + 1u, 0ULL);
+    std::vector<uint32_t> q_tags;
+    for (int q = 0; q < nq; ++q) {
+        switch (q % 5) {
+        case 0:
+            q_tags.push_back(0);
+            break;
+        case 1:
+            q_tags.push_back(2);
+            q_tags.push_back(0);
+            break;
+        case 2:
+            q_tags.push_back(0);
+            q_tags.push_back(1);
+            q_tags.push_back(2);
+            break;
+        case 3:
+            break; // 0-tag
+        case 4:
+            q_tags.push_back(1);
+            q_tags.push_back(3);
+            break;
+        }
+        q_indptr[static_cast<size_t>(q) + 1u] = q_tags.size();
+    }
+
+    SearchConfig sc;
+    sc.k = k;
+    sc.ef = 64;
+
+    std::vector<uint32_t> batch_ids(static_cast<size_t>(nq) * k, UINT32_MAX);
+    std::vector<float> batch_dists(static_cast<size_t>(nq) * k, -1.0f);
+    idx.searchBatchTags(queries.data(), static_cast<size_t>(nq), q_indptr.data(), q_tags.data(), sc, batch_ids.data(),
+                        batch_dists.data());
+
+    std::vector<uint32_t> single_ids(static_cast<size_t>(k), UINT32_MAX);
+    std::vector<float> single_dists(static_cast<size_t>(k), -1.0f);
+    for (int q = 0; q < nq; ++q) {
+        const uint64_t s = q_indptr[static_cast<size_t>(q)];
+        const uint64_t e = q_indptr[static_cast<size_t>(q) + 1u];
+        const uint64_t s_indptr[2] = {0ULL, e - s};
+        idx.searchBatchTags(queries.data() + static_cast<size_t>(q) * D, 1, s_indptr,
+                            (e > s) ? (q_tags.data() + s) : nullptr, sc, single_ids.data(), single_dists.data());
+        for (int j = 0; j < k; ++j) {
+            const uint32_t bid = batch_ids[static_cast<size_t>(q) * k + j];
+            const float bdist = batch_dists[static_cast<size_t>(q) * k + j];
+            assert(bid == single_ids[static_cast<size_t>(j)]);
+            assert(std::fabs(bdist - single_dists[static_cast<size_t>(j)]) <= 1e-6f);
+        }
+    }
+}
+
 int main() {
     test_selectivity_sweep(Metric::L2, Quantization::SQ4U);
     test_selectivity_sweep(Metric::Cosine, Quantization::SQ4U);
@@ -279,6 +364,7 @@ int main() {
     test_declarative_ast_and_errors();
     test_binary_filtered();
     test_csr_tag_index();
+    test_filtered_batch_mixed_tags_sorted_order();
     std::printf("test_filtered_search: ALL PASSED\n");
     return 0;
 }

@@ -3125,9 +3125,50 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         }
     };
 
-    auto process_group = [&](int q_base, int q_end, SearchContext* ctxs, IntBeamPool* match_ilps) {
-        if (!can_interleave || (q_end - q_base) < 2) {
-            for (int q = q_base; q < q_end; ++q) {
+    std::vector<int> q_ord;
+    if (can_interleave && nq >= 16 && q_indptr != nullptr && q_tags != nullptr) {
+        struct BatchSortKey {
+            uint32_t primary_tag;
+            uint32_t primary_cnt;
+            uint32_t n_tags;
+            int q;
+        };
+        const auto& ti = *tag_index_;
+        std::vector<BatchSortKey> keys(static_cast<size_t>(nq));
+        for (int q = 0; q < nq; ++q) {
+            const uint64_t s = q_indptr[q];
+            const uint64_t e = q_indptr[q + 1];
+            const size_t n_qtags = static_cast<size_t>(e - s);
+            uint32_t p_tag = UINT32_MAX;
+            uint32_t p_cnt = UINT32_MAX;
+            for (size_t i = 0; i < n_qtags; ++i) {
+                const uint32_t t = q_tags[s + i];
+                if (t < ti.n_tags) {
+                    const uint64_t cnt64 = ti.tag_off_[t + 1u] - ti.tag_off_[t];
+                    const uint32_t cnt = (cnt64 >= UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(cnt64);
+                    if (cnt < p_cnt || (cnt == p_cnt && t < p_tag)) {
+                        p_cnt = cnt;
+                        p_tag = t;
+                    }
+                }
+            }
+            keys[static_cast<size_t>(q)] =
+                BatchSortKey{p_tag, p_cnt, static_cast<uint32_t>(std::min<size_t>(n_qtags, UINT32_MAX)), q};
+        }
+        std::sort(keys.begin(), keys.end(), [](const BatchSortKey& a, const BatchSortKey& b) {
+            if (a.primary_tag != b.primary_tag) return a.primary_tag < b.primary_tag;
+            if (a.primary_cnt != b.primary_cnt) return a.primary_cnt < b.primary_cnt;
+            if (a.n_tags != b.n_tags) return a.n_tags < b.n_tags;
+            return a.q < b.q;
+        });
+        q_ord.resize(static_cast<size_t>(nq));
+        for (int i = 0; i < nq; ++i) q_ord[static_cast<size_t>(i)] = keys[static_cast<size_t>(i)].q;
+    }
+
+    auto process_group = [&](int g_begin, int g_end, SearchContext* ctxs, IntBeamPool* match_ilps) {
+        if (!can_interleave || (g_end - g_begin) < 2) {
+            for (int idx = g_begin; idx < g_end; ++idx) {
+                const int q = q_ord.empty() ? idx : q_ord[static_cast<size_t>(idx)];
                 const uint64_t s = q_indptr ? q_indptr[q] : 0ULL;
                 const uint64_t e = q_indptr ? q_indptr[q + 1] : 0ULL;
                 searchFilteredTagsLocked(queries + static_cast<size_t>(q) * static_cast<size_t>(dim), dim,
@@ -3144,7 +3185,8 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         InterleaveSlot slots[4];
         int g_cnt = 0;
 
-        for (int q = q_base; q < q_end; ++q) {
+        for (int idx = g_begin; idx < g_end; ++idx) {
+            const int q = q_ord.empty() ? idx : q_ord[static_cast<size_t>(idx)];
             const uint64_t s = q_indptr ? q_indptr[q] : 0ULL;
             const uint64_t e = q_indptr ? q_indptr[q + 1] : 0ULL;
             const size_t n_qtags = static_cast<size_t>(e - s);

@@ -13,6 +13,8 @@ namespace ArcFlare {
 struct SparseIndexParams {
     uint32_t block_size = 4096; // documents per segment/block for L1-resident accumulation & upper-bound pruning
     float min_weight = 0.0f;    // drop postings with |value| <= min_weight during build (0.0 = keep all non-zero)
+    float inv_keep_mass =
+        1.0f; // fraction of each document's L1 weight mass to index in inverted postings (0 < mass <= 1.0)
 };
 
 struct SparseSearchParams {

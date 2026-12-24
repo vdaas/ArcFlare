@@ -311,6 +311,9 @@ void validateParams(const SparseIndexParams& p) {
     if (!std::isfinite(p.min_weight) || p.min_weight < 0.0f) {
         throw std::invalid_argument("SparseIndex: min_weight must be finite and >= 0");
     }
+    if (!std::isfinite(p.inv_keep_mass) || p.inv_keep_mass <= 0.0f || p.inv_keep_mass > 1.0f) {
+        throw std::invalid_argument("SparseIndex: inv_keep_mass must be in (0, 1]");
+    }
 }
 
 void validateSearchParams(const SparseSearchParams& sp) {
@@ -462,6 +465,51 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
     }
     std::vector<std::vector<std::pair<uint32_t, float>>>().swap(rows);
 
+    // 1c. Optional inverted-posting L1-mass pruning (forward D.doc_idx/D.doc_val remain 100% intact for rerank).
+    std::vector<uint8_t> inv_keep;
+    if (D.p.inv_keep_mass < 1.0f) {
+        inv_keep.assign(nnz, 0u);
+#ifdef _OPENMP
+#pragma omp parallel if (nt > 1 && n >= 1024) num_threads(nt)
+#endif
+        {
+            struct KeepEntry {
+                float abs_w;
+                uint32_t tid;
+                uint64_t pos;
+            };
+            std::vector<KeepEntry> entries;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 64)
+#endif
+            for (int64_t doc = 0; doc < static_cast<int64_t>(n); ++doc) {
+                const uint64_t beg = D.doc_off[doc];
+                const uint64_t end = D.doc_off[doc + 1];
+                if (beg == end) continue;
+                entries.clear();
+                entries.reserve(static_cast<size_t>(end - beg));
+                double tot_mass = 0.0;
+                for (uint64_t p = beg; p < end; ++p) {
+                    const float aw = std::fabs(D.doc_val[p]);
+                    tot_mass += static_cast<double>(aw);
+                    entries.push_back({aw, D.doc_idx[p], p});
+                }
+                if (tot_mass <= 0.0) continue;
+                std::sort(entries.begin(), entries.end(), [](const KeepEntry& a, const KeepEntry& b) {
+                    if (a.abs_w != b.abs_w) return a.abs_w > b.abs_w;
+                    return a.tid < b.tid;
+                });
+                const double target = tot_mass * static_cast<double>(D.p.inv_keep_mass);
+                double acc_mass = 0.0;
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    inv_keep[entries[i].pos] = 1u;
+                    acc_mass += static_cast<double>(entries[i].abs_w);
+                    if (acc_mass >= target) break;
+                }
+            }
+        }
+    }
+
     // 2. Build vocabulary mapping & per-term stats (df, max_w).
     std::vector<uint32_t> list_to_term;
     std::vector<uint32_t> term_df;
@@ -471,6 +519,7 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         D.use_flat_vocab = true;
         D.term_to_list.assign(D.dim, kNone);
         for (uint64_t p = 0; p < nnz; ++p) {
+            if (!inv_keep.empty() && !inv_keep[p]) continue;
             const uint32_t tid = D.doc_idx[p];
             const float w = std::fabs(D.doc_val[p]);
             uint32_t lid = D.term_to_list[tid];
@@ -489,6 +538,7 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         D.use_flat_vocab = false;
         D.term_map.reserve(std::min<size_t>(nnz, 1u << 20));
         for (uint64_t p = 0; p < nnz; ++p) {
+            if (!inv_keep.empty() && !inv_keep[p]) continue;
             const uint32_t tid = D.doc_idx[p];
             const float w = std::fabs(D.doc_val[p]);
             auto [it, inserted] = D.term_map.try_emplace(tid, static_cast<uint32_t>(list_to_term.size()));
@@ -514,15 +564,17 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
     // 3. Build flat postings per term (doc_id ascending because we iterate doc 0..n-1).
     std::vector<uint64_t> raw_off(static_cast<size_t>(T) + 1u, 0);
     for (uint32_t t = 0; t < T; ++t) raw_off[t + 1] = raw_off[t] + term_df[t];
+    const uint64_t inv_nnz = raw_off[T];
 
-    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> raw_doc(nnz);
-    std::vector<float, AlignedAlloc<float, 64>> raw_val(nnz);
+    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> raw_doc(inv_nnz);
+    std::vector<float, AlignedAlloc<float, 64>> raw_val(inv_nnz);
     std::vector<uint64_t> cur_off(raw_off.begin(), raw_off.begin() + T);
 
     for (uint32_t doc = 0; doc < n; ++doc) {
         const uint64_t beg = D.doc_off[doc];
         const uint64_t end = D.doc_off[doc + 1];
         for (uint64_t p = beg; p < end; ++p) {
+            if (!inv_keep.empty() && !inv_keep[p]) continue;
             const uint32_t lid = D.lookupTerm(D.doc_idx[p]);
             const uint64_t dst = cur_off[lid]++;
             raw_doc[dst] = doc;
@@ -533,8 +585,8 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
     // 4. Partition each term's postings into segment blocks & quantize weights to uint8_t [1..255].
     const uint32_t B = D.p.block_size;
     D.term_block_off.assign(static_cast<size_t>(T) + 1u, 0u);
-    D.post_doc.resize(nnz);
-    D.post_w.resize(nnz);
+    D.post_doc.resize(inv_nnz);
+    D.post_w.resize(inv_nnz);
 
     std::vector<uint32_t> term_nblocks(T, 0);
 #ifdef _OPENMP
@@ -1226,8 +1278,6 @@ void SparseIndex::load(const std::string& dir) {
     L.term_scale.resize(h.num_terms);
     L.term_block_off.resize(static_cast<size_t>(h.num_terms) + 1u);
     L.blocks.resize(h.num_blocks);
-    L.post_doc.resize(h.nnz);
-    L.post_w.resize(h.nnz);
     L.internal_to_external.resize(h.n);
 
     if (!io::read_span(in.stream, L.term_scale.data(), L.term_scale.size()))
@@ -1236,6 +1286,12 @@ void SparseIndex::load(const std::string& dir) {
         throw std::runtime_error("SparseIndex::load: truncated term_block_off");
     if (!io::read_span(in.stream, L.blocks.data(), L.blocks.size()))
         throw std::runtime_error("SparseIndex::load: truncated blocks");
+
+    uint64_t inv_nnz = 0;
+    for (const auto& blk : L.blocks) inv_nnz += blk.post_len;
+    L.post_doc.resize(inv_nnz);
+    L.post_w.resize(inv_nnz);
+
     if (!io::read_span(in.stream, L.post_doc.data(), L.post_doc.size()))
         throw std::runtime_error("SparseIndex::load: truncated post_doc");
     if (!io::read_span(in.stream, L.post_w.data(), L.post_w.size()))

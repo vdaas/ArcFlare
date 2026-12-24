@@ -441,6 +441,112 @@ static void run_benchmark() {
     }
 }
 
+static void test_inv_keep_mass_pruning() {
+    // Invalid inv_keep_mass throws std::invalid_argument
+    for (float bad : {0.0f, -0.5f, 1.5f, std::numeric_limits<float>::quiet_NaN()}) {
+        bool threw = false;
+        try {
+            SparseIndexParams p;
+            p.inv_keep_mass = bad;
+            SparseIndex bad_idx(p);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw, "invalid inv_keep_mass=%.3f must throw", bad);
+    }
+
+    // Heavy-tailed sparse docs: 4 dominant terms + 18 tiny tail terms
+    const uint32_t n = 1000;
+    const uint32_t vocab = 80;
+    const uint32_t nq = 40;
+    const uint32_t k = 10;
+    std::mt19937_64 rng(4242);
+    std::uniform_int_distribution<uint32_t> term_dist(0, vocab - 1);
+    std::uniform_real_distribution<float> big_w(4.0f, 10.0f);
+    std::uniform_real_distribution<float> tiny_w(0.01f, 0.05f);
+
+    SparseCsr db;
+    db.off.reserve(n + 1);
+    std::vector<uint32_t> row_t;
+    for (uint32_t i = 0; i < n; ++i) {
+        row_t.clear();
+        while (row_t.size() < 22) {
+            uint32_t t = term_dist(rng);
+            if (std::find(row_t.begin(), row_t.end(), t) == row_t.end()) row_t.push_back(t);
+        }
+        std::sort(row_t.begin(), row_t.end());
+        for (size_t j = 0; j < row_t.size(); ++j) {
+            db.idx.push_back(row_t[j]);
+            db.val.push_back((j < 4) ? big_w(rng) : tiny_w(rng));
+        }
+        db.off.push_back(db.idx.size());
+    }
+
+    SparseCsr qs = genZipfSparse(nq, vocab, 4, 8, 777);
+
+    SparseIndexParams p_full;
+    p_full.block_size = 256;
+    p_full.inv_keep_mass = 1.0f;
+    SparseIndex idx_full(p_full);
+    idx_full.build(db.off.data(), db.idx.data(), db.val.data(), n, 2);
+
+    SparseIndexParams p_pruned;
+    p_pruned.block_size = 256;
+    p_pruned.inv_keep_mass = 0.85f;
+    SparseIndex idx_pruned(p_pruned);
+    idx_pruned.build(db.off.data(), db.idx.data(), db.val.data(), n, 2);
+
+    // Save/load round-trip on pruned index
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "af_sparse_inv_prune_test";
+    std::filesystem::remove_all(tmp_dir);
+    idx_pruned.save(tmp_dir.string());
+    SparseIndex idx_loaded;
+    idx_loaded.load(tmp_dir.string());
+    std::filesystem::remove_all(tmp_dir);
+
+    SparseSearchParams sp;
+    sp.rerank = 64;
+    uint64_t hits = 0;
+    std::vector<uint32_t> ids_p(k), ids_l(k);
+    std::vector<float> sc_p(k), sc_l(k);
+
+    for (uint32_t q = 0; q < nq; ++q) {
+        const uint64_t qb = qs.off[q];
+        const uint32_t ql = static_cast<uint32_t>(qs.off[q + 1] - qb);
+        const uint32_t got_p =
+            idx_pruned.search(qs.idx.data() + qb, qs.val.data() + qb, ql, k, sp, ids_p.data(), sc_p.data());
+        const uint32_t got_l =
+            idx_loaded.search(qs.idx.data() + qb, qs.val.data() + qb, ql, k, sp, ids_l.data(), sc_l.data());
+        CHECK(got_p == k && got_l == k, "got_p=%u got_l=%u", got_p, got_l);
+        for (uint32_t i = 0; i < k; ++i) {
+            CHECK(ids_p[i] == ids_l[i] && std::fabs(sc_p[i] - sc_l[i]) < 1e-5f, "save/load mismatch");
+            // Exact rerank score for non-topped-up results must match brute-force dot product
+            if (sc_p[i] > 0.0f) {
+                const float bf = exactDot(db, ids_p[i], qs.idx.data() + qb, qs.val.data() + qb, ql);
+                CHECK(std::fabs(sc_p[i] - bf) < 1e-3f, "rerank score mismatch sc=%.5f bf=%.5f", sc_p[i], bf);
+            }
+        }
+
+        std::vector<std::pair<float, uint32_t>> gt;
+        gt.reserve(n);
+        for (uint32_t d = 0; d < n; ++d)
+            gt.emplace_back(exactDot(db, d, qs.idx.data() + qb, qs.val.data() + qb, ql), d);
+        std::partial_sort(gt.begin(), gt.begin() + k, gt.end(), [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        for (uint32_t i = 0; i < k; ++i) {
+            for (uint32_t j = 0; j < k; ++j) {
+                if (ids_p[i] == gt[j].second) {
+                    ++hits;
+                    break;
+                }
+            }
+        }
+    }
+    const double recall = static_cast<double>(hits) / static_cast<double>(nq * k);
+    CHECK(recall >= 0.95, "pruned recall=%.4f < 0.95", recall);
+}
+
 int main(int argc, char** argv) {
     bool bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -449,6 +555,7 @@ int main(int argc, char** argv) {
     test_empty_and_edges();
     test_recall_and_batch_and_io();
     test_reordering_and_u16_bounds();
+    test_inv_keep_mass_pruning();
     if (bench) run_benchmark();
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d checks\n", g_fail);

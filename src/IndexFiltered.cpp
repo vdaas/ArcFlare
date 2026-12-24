@@ -1275,7 +1275,7 @@ void ArcFlareIndex::searchFilteredLocked(const float* query, int dim, const Filt
 #pragma omp parallel num_threads(nt)
     {
         thread_local SearchContext tl_ctx;
-#pragma omp for schedule(dynamic, 4)
+#pragma omp for schedule(dynamic, 1)
         for (int q = 0; q < nq; ++q) {
             const FilterView fv = (n_filters == 0)   ? FilterView::none()
                                   : (n_filters == 1) ? shared_fv
@@ -3156,8 +3156,8 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
                 BatchSortKey{p_tag, p_cnt, static_cast<uint32_t>(std::min<size_t>(n_qtags, UINT32_MAX)), q};
         }
         std::sort(keys.begin(), keys.end(), [](const BatchSortKey& a, const BatchSortKey& b) {
+            if (a.primary_cnt != b.primary_cnt) return a.primary_cnt > b.primary_cnt;
             if (a.primary_tag != b.primary_tag) return a.primary_tag < b.primary_tag;
-            if (a.primary_cnt != b.primary_cnt) return a.primary_cnt < b.primary_cnt;
             if (a.n_tags != b.n_tags) return a.n_tags < b.n_tags;
             return a.q < b.q;
         });
@@ -3298,7 +3298,7 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
     {
         thread_local std::array<SearchContext, 4> tl_ctxs;
         thread_local std::array<IntBeamPool, 4> tl_match_ilps;
-#pragma omp for schedule(dynamic, 4)
+#pragma omp for schedule(dynamic, 1)
         for (int gb = 0; gb < n_groups; ++gb) {
             const int q_base = gb * 4;
             const int q_end = std::min(q_base + 4, nq);
@@ -3515,7 +3515,7 @@ int BinaryIndex::searchFilteredLocked(const uint8_t* query, const FilterView& fi
 #pragma omp parallel num_threads(nt)
     {
         thread_local FilteredSearchScratch tl_scratch;
-#pragma omp for schedule(dynamic, 4)
+#pragma omp for schedule(dynamic, 1)
         for (size_t q = 0; q < nq; ++q) {
             const FilterView fv = (n_filters == 0) ? FilterView::none() : (n_filters == 1) ? filters[0] : filters[q];
             searchFilteredLocked(queries + q * num_bytes_, fv, k, ef, tl_scratch, out_ids + q * k_out,

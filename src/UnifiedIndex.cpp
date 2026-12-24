@@ -296,6 +296,11 @@ void Index::buildGraphAndFinalize(const float* learn_data, size_t n_learn, const
         }
         pca_ptr = learn_sph.data();
     }
+    if (learn_data && n_learn > 0 && learn_nbrs && k_nbrs > 0) {
+        const int max_total =
+            (cfg_.advanced.ood_max_total_deg > 0) ? cfg_.advanced.ood_max_total_deg : std::max(64, 3 * cfg_.m);
+        dense_->injectOodBridgeEdges(pca_ptr, learn_nbrs, n_learn, k_nbrs, 24, std::max(1, cfg_.m / 2), max_total);
+    }
     finalizeDenseBuild(pca_ptr, (learn_data && n_learn > 0) ? n_learn : 0);
 }
 

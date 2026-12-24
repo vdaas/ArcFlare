@@ -423,6 +423,8 @@ public:
     // Preserves HnswUpper while enriching level-0 edges for OOD query hubs.
     void injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, int k_nbrs, int k_use = 24, int max_extra_deg = 24,
                         int max_total_deg = 96);
+    void injectOodBridgeEdges(const float* learn_data, const int32_t* learn_nbrs, size_t n_learn, int k_nbrs,
+                              int ef_bridge = 24, int max_extra_deg = 0, int max_total_deg = 0);
 
     // Optional HNSW upper layers in ArcFlare internal ids (see HnswUpper.hpp). Attach AFTER the
     // final graph/id layout (graft_hnsw sets it right after replaceGraphEdges). Persisted by

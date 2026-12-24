@@ -424,11 +424,74 @@ static void test_code_review_regressions() {
     }
 }
 
+static void test_ood_bridge_edges() {
+    constexpr int N = 600;
+    constexpr int N_LEARN = 60;
+    constexpr int K_NBRS = 10;
+    constexpr int D = 64;
+    std::mt19937 rng(2027);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<float> base(static_cast<size_t>(N) * D);
+    for (auto& v : base) v = nd(rng);
+
+    std::vector<float> learn(static_cast<size_t>(N_LEARN) * D);
+    for (size_t j = 0; j < N_LEARN; ++j) {
+        for (int d = 0; d < D; ++d) learn[j * D + d] = nd(rng) + 1.5f; // OOD shift
+    }
+
+    std::vector<int32_t> learn_nbrs(static_cast<size_t>(N_LEARN) * K_NBRS);
+    for (size_t j = 0; j < N_LEARN; ++j) {
+        std::vector<std::pair<float, int32_t>> dists;
+        dists.reserve(N);
+        for (int i = 0; i < N; ++i) {
+            float s = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                const float df = learn[j * D + d] - base[static_cast<size_t>(i) * D + d];
+                s += df * df;
+            }
+            dists.emplace_back(s, i);
+        }
+        std::partial_sort(dists.begin(), dists.begin() + K_NBRS, dists.end());
+        for (int r = 0; r < K_NBRS; ++r) learn_nbrs[j * K_NBRS + r] = dists[static_cast<size_t>(r)].second;
+    }
+
+    ArcFlare::Config cfg;
+    cfg.dimension = D;
+    cfg.metric = ArcFlare::Metric::L2;
+    cfg.m = 16;
+    cfg.ef_construction = 80;
+    cfg.advanced.n_threads = 2;
+    ArcFlare::Index idx(cfg);
+    idx.buildOod(base.data(), N, learn.data(), N_LEARN, learn_nbrs.data(), K_NBRS);
+    assert(idx.size() == N);
+
+    ArcFlare::SearchConfig sc;
+    sc.k = 10;
+    sc.ef = 64;
+    size_t hits = 0;
+    for (size_t j = 0; j < 20; ++j) {
+        auto res = idx.search(learn.data() + j * D, sc);
+        assert(res.size() == 10);
+        for (const auto& r : res) {
+            for (int g = 0; g < 10; ++g) {
+                if (static_cast<int32_t>(r.id) == learn_nbrs[j * K_NBRS + g]) {
+                    ++hits;
+                    break;
+                }
+            }
+        }
+    }
+    const double recall = static_cast<double>(hits) / 200.0;
+    assert(recall >= 0.85);
+}
+
 int main() {
     test_dense_l2_and_save_load();
     test_cosine_ip_uint8_ood();
     test_unified_hamming();
     test_code_review_regressions();
+    test_ood_bridge_edges();
     std::cout << "test_unified_index: ALL PASSED\n";
     return 0;
 }

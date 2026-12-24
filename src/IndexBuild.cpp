@@ -758,6 +758,180 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
     invalidateUpperCaches();
 }
 
+void ArcFlareIndex::injectOodBridgeEdges(const float* learn_data, const int32_t* learn_nbrs, size_t n_learn, int k_nbrs,
+                                         int ef_bridge, int max_extra_deg, int max_total_deg) {
+    if (!graph_ || !learn_data || !learn_nbrs || n_learn == 0 || k_nbrs <= 0) return;
+    const size_t N = graph_->size();
+    const int D = prop_.dimension;
+    if (N == 0 || D <= 0 || raw_flat_.size() < N * static_cast<size_t>(D)) return;
+
+    const int per_node = (max_extra_deg > 0) ? max_extra_deg : std::max(1, prop_.max_edges / 4);
+    const int total_cap = (max_total_deg > 0) ? max_total_deg : std::max(64, prop_.max_edges * 2);
+    const int k_check = std::min(k_nbrs, 10);
+    const size_t max_samples = std::min<size_t>(n_learn, 50000);
+
+    auto valid_id = [&](int32_t id) -> bool {
+        return id >= 0 && static_cast<size_t>(id) < N && !graph_->isTombstone(static_cast<uint32_t>(id));
+    };
+
+    int n_threads = 1;
+#ifdef _OPENMP
+    if (N >= 512 && max_samples >= 64) {
+        n_threads = std::min(omp_get_max_threads(), 64);
+    }
+#endif
+    const size_t B = (n_threads > 1) ? std::min<size_t>(N, 64) : 1;
+    const size_t bucket_sz = (N + B - 1) / B;
+    auto bucket_of = [bucket_sz, B](uint32_t u) -> size_t {
+        const size_t b = static_cast<size_t>(u) / bucket_sz;
+        return (b < B) ? b : (B - 1);
+    };
+
+    using EdgePair = std::pair<uint32_t, uint32_t>;
+    std::vector<std::vector<std::vector<EdgePair>>> t_buckets(static_cast<size_t>(n_threads),
+                                                              std::vector<std::vector<EdgePair>>(B));
+
+    SearchParameters sp;
+    sp.k = k_check;
+    sp.ef = std::max(ef_bridge, k_check);
+    sp.beam_mode = BeamMode::FP16;
+    sp.rerank_n = 0;
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+    {
+#ifdef _OPENMP
+        const int tid = (n_threads > 1) ? omp_get_thread_num() : 0;
+#else
+        const int tid = 0;
+#endif
+        auto& local = t_buckets[static_cast<size_t>(tid)];
+        SearchContext ctx;
+        std::vector<float> q_buf(static_cast<size_t>(D));
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (size_t s_idx = 0; s_idx < max_samples; ++s_idx) {
+            const size_t j = (max_samples == n_learn) ? s_idx : (s_idx * n_learn) / max_samples;
+            const float* q_src = learn_data + j * static_cast<size_t>(D);
+            std::memcpy(q_buf.data(), q_src, static_cast<size_t>(D) * sizeof(float));
+            auto met = search(q_buf, sp, ctx);
+            if (met.empty()) continue;
+
+            const int32_t* row = learn_nbrs + j * static_cast<size_t>(k_nbrs);
+            for (int r = 0; r < k_check; ++r) {
+                const int32_t gt = row[r];
+                if (!valid_id(gt)) continue;
+                const uint32_t a = static_cast<uint32_t>(gt);
+                bool found = false;
+                for (const auto& m : met) {
+                    if (m.id == a) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) continue;
+
+                uint32_t best_u = met[0].id;
+                float best_d = std::numeric_limits<float>::infinity();
+                for (const auto& m : met) {
+                    if (m.id >= N || m.id == a) continue;
+                    const float d = rawDistNodes(m.id, a);
+                    if (d < best_d) {
+                        best_d = d;
+                        best_u = m.id;
+                    }
+                }
+                if (best_u != a && best_u < N) {
+                    local[bucket_of(best_u)].emplace_back(best_u, a);
+                }
+            }
+        }
+    }
+
+    std::unique_lock<std::shared_mutex> lock(graph_->mutex());
+    ++struct_epoch_;
+    std::vector<std::vector<uint32_t>> adj(N);
+    size_t max_deg = 0;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) reduction(max : max_deg) if (n_threads > 1)
+#endif
+    for (size_t b = 0; b < B; ++b) {
+        size_t total_pairs = 0;
+        for (int t = 0; t < n_threads; ++t) total_pairs += t_buckets[static_cast<size_t>(t)][b].size();
+        std::vector<EdgePair> pairs;
+        pairs.reserve(total_pairs);
+        for (int t = 0; t < n_threads; ++t) {
+            auto& src = t_buckets[static_cast<size_t>(t)][b];
+            pairs.insert(pairs.end(), src.begin(), src.end());
+            std::vector<EdgePair>().swap(src);
+        }
+        std::sort(pairs.begin(), pairs.end());
+
+        const size_t u_lo = b * bucket_sz;
+        const size_t u_hi = std::min(N, (b + 1 == B) ? N : (b + 1) * bucket_sz);
+        struct CandScore {
+            uint32_t freq;
+            float dist;
+            uint32_t id;
+        };
+        std::vector<CandScore> ranked;
+
+        size_t p_idx = 0;
+        for (size_t u = u_lo; u < u_hi; ++u) {
+            auto cur = graph_->getNeighbors(static_cast<uint32_t>(u));
+            adj[u].assign(cur.begin(), cur.end());
+            while (p_idx < pairs.size() && pairs[p_idx].first < static_cast<uint32_t>(u)) ++p_idx;
+            const size_t p_start = p_idx;
+            while (p_idx < pairs.size() && pairs[p_idx].first == static_cast<uint32_t>(u)) ++p_idx;
+
+            const int room = total_cap - static_cast<int>(adj[u].size());
+            const int budget = std::min(per_node, room);
+            if (p_start >= p_idx || budget <= 0) continue;
+
+            ranked.clear();
+            for (size_t i = p_start; i < p_idx;) {
+                const uint32_t cand = pairs[i].second;
+                size_t j = i + 1;
+                while (j < p_idx && pairs[j].second == cand) ++j;
+                bool dup = false;
+                for (uint32_t x : adj[u]) {
+                    if (x == cand) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    ranked.push_back(
+                        CandScore{static_cast<uint32_t>(j - i), rawDistNodes(static_cast<uint32_t>(u), cand), cand});
+                }
+                i = j;
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const CandScore& a, const CandScore& b) {
+                if (a.freq != b.freq) return a.freq > b.freq;
+                if (a.dist != b.dist) return a.dist < b.dist;
+                return a.id < b.id;
+            });
+            const int add_n = std::min(budget, static_cast<int>(ranked.size()));
+            for (int i = 0; i < add_n; ++i) adj[u].push_back(ranked[static_cast<size_t>(i)].id);
+            if (adj[u].size() > max_deg) max_deg = adj[u].size();
+        }
+    }
+
+    if (static_cast<int>(max_deg) > prop_.max_edges) {
+        prop_.max_edges = static_cast<int>(max_deg);
+    }
+    graph_->resetEdges(adj);
+    graph_->finalizeCSR();
+    if (has_routing_pq_ && !routing_pq_codes_.empty()) {
+        graph_->buildRoutingPQ(routingPQM(), routing_pq_codes_.data(), routing_pq_norm_sq_.data());
+    }
+    invalidateClusterTables();
+    invalidateUpperCaches();
+}
+
 // ---------------------------------------------------------------------------
 // replaceGraphEdges / rebuildGraphSelf
 //

@@ -39,7 +39,7 @@ namespace ArcFlare {
 class SRHT {
 public:
     // Construct from a pre-generated ±1 diagonal vector (e.g. loaded from a saved index).
-    // diag.size() must be a power of 2 and ≥ 2.
+    // diag.size() must be a power of 2 (>= 1) or a Paley12 dimension (D >= 384).
     // Paley12 Kronecker FWHT for D = 12 * 2^k with D >= 384 (384, 768, 1536, 3072, ...).
     // Keeps D=96/192 on power-of-2 padding so SQ4U stride stays in {16, 32, 64, 128} fast templates.
     static constexpr bool isPaley12Dim(int D) noexcept {
@@ -47,7 +47,7 @@ public:
         const int b = D / 12;
         return b >= 32 && (b & (b - 1)) == 0;
     }
-    static constexpr bool isValidDim(int D) noexcept { return D >= 2 && ((D & (D - 1)) == 0 || isPaley12Dim(D)); }
+    static constexpr bool isValidDim(int D) noexcept { return D >= 1 && ((D & (D - 1)) == 0 || isPaley12Dim(D)); }
     static constexpr int effectiveDim(int D) noexcept {
         if (D <= 0) return 0;
         if (isPaley12Dim(D)) return D;

@@ -1,4 +1,5 @@
 #include "arcflare/ArcFlare.hpp"
+#include "arcflare/SRHT.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -486,12 +487,39 @@ static void test_ood_bridge_edges() {
     assert(recall >= 0.85);
 }
 
+static void test_paley12_srht_orthogonality() {
+    assert(!ArcFlare::SRHT::isPaley12Dim(96) && ArcFlare::SRHT::effectiveDim(96) == 128);
+    assert(!ArcFlare::SRHT::isPaley12Dim(192) && ArcFlare::SRHT::effectiveDim(192) == 256);
+    for (int D : {384, 768, 1536}) {
+        assert(ArcFlare::SRHT::isPaley12Dim(D));
+        assert(ArcFlare::SRHT::effectiveDim(D) == D);
+        ArcFlare::SRHT rot(D, 12345ULL);
+        std::mt19937 rng(42);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> x(D), y(D), z(D), yz(D);
+        for (float& v : x) v = nd(rng);
+        for (float& v : z) v = nd(rng);
+        rot.apply(x.data(), y.data());
+        rot.apply(z.data(), yz.data());
+        double nx = 0.0, ny = 0.0, ip_in = 0.0, ip_out = 0.0;
+        for (int i = 0; i < D; ++i) {
+            nx += static_cast<double>(x[i]) * x[i];
+            ny += static_cast<double>(y[i]) * y[i];
+            ip_in += static_cast<double>(x[i]) * z[i];
+            ip_out += static_cast<double>(y[i]) * yz[i];
+        }
+        assert(std::fabs(nx - ny) <= 1e-3 * nx);
+        assert(std::fabs(ip_in - ip_out) <= 1e-3 * nx + 1e-3);
+    }
+}
+
 int main() {
     test_dense_l2_and_save_load();
     test_cosine_ip_uint8_ood();
     test_unified_hamming();
     test_code_review_regressions();
     test_ood_bridge_edges();
+    test_paley12_srht_orthogonality();
     std::cout << "test_unified_index: ALL PASSED\n";
     return 0;
 }

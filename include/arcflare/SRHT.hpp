@@ -26,6 +26,8 @@
 #include <vector>
 #include <random>
 #include <cassert>
+#include <array>
+#include <bit>
 #include <cstring>
 
 #if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__)
@@ -38,8 +40,23 @@ class SRHT {
 public:
     // Construct from a pre-generated ±1 diagonal vector (e.g. loaded from a saved index).
     // diag.size() must be a power of 2 and ≥ 2.
-    explicit SRHT(std::vector<float> diag) : D_((int)diag.size()), diag_(std::move(diag)) {
-        assert((D_ & (D_ - 1)) == 0 && D_ >= 2);
+    // Paley12 Kronecker FWHT for D = 12 * 2^k with D >= 384 (384, 768, 1536, 3072, ...).
+    // Keeps D=96/192 on power-of-2 padding so SQ4U stride stays in {16, 32, 64, 128} fast templates.
+    static constexpr bool isPaley12Dim(int D) noexcept {
+        if (D < 384 || (D % 12) != 0) return false;
+        const int b = D / 12;
+        return b >= 32 && (b & (b - 1)) == 0;
+    }
+    static constexpr bool isValidDim(int D) noexcept { return D >= 2 && ((D & (D - 1)) == 0 || isPaley12Dim(D)); }
+    static constexpr int effectiveDim(int D) noexcept {
+        if (D <= 0) return 0;
+        if (isPaley12Dim(D)) return D;
+        return static_cast<int>(std::bit_ceil(static_cast<unsigned>(D)));
+    }
+
+    explicit SRHT(std::vector<float> diag)
+        : D_((int)diag.size()), is_paley12_(isPaley12Dim(D_)), diag_(std::move(diag)) {
+        assert(isValidDim(D_));
         inv_sqrt_D_ = 1.f / std::sqrt((float)D_);
         diag_scaled_.resize(D_);
         for (int i = 0; i < D_; ++i) diag_scaled_[i] = diag_[i] * inv_sqrt_D_;
@@ -48,8 +65,8 @@ public:
     // Construct with a randomly generated ±1 diagonal seeded by `seed`.
     // Each entry is independently ±1 (Rademacher distribution).
     // The same seed must be used at both index-build time and query time.
-    SRHT(int D, uint64_t seed) : D_(D) {
-        assert((D & (D - 1)) == 0 && D >= 2);
+    SRHT(int D, uint64_t seed) : D_(D), is_paley12_(isPaley12Dim(D)) {
+        assert(isValidDim(D));
         diag_.resize(D);
         diag_scaled_.resize(D);
         inv_sqrt_D_ = 1.f / std::sqrt((float)D);
@@ -63,6 +80,10 @@ public:
     // Apply the full SRHT: y = (1/√D) · H · D_rand · x.
     // Dispatches to D=32/64/128 SIMD path (AVX-512 or AVX2) when available, else generic.
     void apply(const float* __restrict__ x, float* __restrict__ y) const {
+        if (is_paley12_) {
+            apply_paley12(x, y, true);
+            return;
+        }
 #if defined(__AVX512F__)
         if (D_ == 32) {
             apply_avx2_d32(x, y);
@@ -158,6 +179,10 @@ public:
     // Apply WHT + scale without the D_rand diagonal: y = (1/√D) · H · x.
     // Used when the diagonal has already been applied (e.g. query preprocessing variants).
     void apply_hadamard_only(const float* __restrict__ x, float* __restrict__ y) const {
+        if (is_paley12_) {
+            apply_paley12(x, y, false);
+            return;
+        }
         if (x != y) std::memcpy(y, x, static_cast<size_t>(D_) * sizeof(float));
         wht_scaled(y, D_, inv_sqrt_D_);
     }
@@ -175,7 +200,112 @@ public:
     }
 
 private:
+    void apply_paley12(const float* __restrict__ x, float* __restrict__ y, bool with_diag) const {
+        static constexpr std::array<std::array<float, 12>, 12> kH12 = []() constexpr {
+            std::array<std::array<float, 12>, 12> h{};
+            for (int i = 0; i < 12; ++i) {
+                h[0][i] = 1.0f;
+                h[i][0] = 1.0f;
+            }
+            const auto is_qr = [](int d) constexpr -> bool { return d == 1 || d == 3 || d == 4 || d == 5 || d == 9; };
+            for (int r = 1; r < 12; ++r) {
+                for (int c = 1; c < 12; ++c) {
+                    if (r == c) {
+                        h[r][c] = -1.0f;
+                    } else {
+                        const int diff = ((r - c) % 11 + 11) % 11;
+                        h[r][c] = is_qr(diff) ? 1.0f : -1.0f;
+                    }
+                }
+            }
+            return h;
+        }();
+        const int B = D_ / 12;
+        alignas(64) float stack_buf[4096];
+        std::vector<float> heap_buf;
+        float* buf = stack_buf;
+        if (D_ > 4096) {
+            heap_buf.resize(static_cast<size_t>(D_));
+            buf = heap_buf.data();
+        }
+        const float* __restrict__ ds = diag_scaled_.data();
+        int i = 0;
+        if (with_diag) {
+#if defined(__AVX512F__)
+            for (; i + 16 <= D_; i += 16)
+                _mm512_storeu_ps(buf + i, _mm512_mul_ps(_mm512_loadu_ps(ds + i), _mm512_loadu_ps(x + i)));
+#elif defined(__AVX2__)
+            for (; i + 8 <= D_; i += 8)
+                _mm256_storeu_ps(buf + i, _mm256_mul_ps(_mm256_loadu_ps(ds + i), _mm256_loadu_ps(x + i)));
+#endif
+            for (; i < D_; ++i) buf[i] = ds[i] * x[i];
+        } else {
+#if defined(__AVX512F__)
+            const __m512 vs = _mm512_set1_ps(inv_sqrt_D_);
+            for (; i + 16 <= D_; i += 16) _mm512_storeu_ps(buf + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), vs));
+#elif defined(__AVX2__)
+            const __m256 vs = _mm256_set1_ps(inv_sqrt_D_);
+            for (; i + 8 <= D_; i += 8) _mm256_storeu_ps(buf + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vs));
+#endif
+            for (; i < D_; ++i) buf[i] = x[i] * inv_sqrt_D_;
+        }
+        for (int blk = 0; blk < 12; ++blk) {
+            float* p = buf + static_cast<size_t>(blk) * static_cast<size_t>(B);
+#if defined(__AVX512F__)
+            if (B == 256) {
+                __m512 r[16];
+                for (int t = 0; t < 16; ++t) r[t] = _mm512_loadu_ps(p + t * 16);
+                wht256_avx512(r);
+                for (int t = 0; t < 16; ++t) _mm512_storeu_ps(p + t * 16, r[t]);
+                continue;
+            }
+            if (B == 512) {
+                __m512 r[32];
+                for (int t = 0; t < 32; ++t) r[t] = _mm512_loadu_ps(p + t * 16);
+                wht512_avx512(r);
+                for (int t = 0; t < 32; ++t) _mm512_storeu_ps(p + t * 16, r[t]);
+                continue;
+            }
+#endif
+            wht_stages_from(p, B, B >> 1, 1.0f);
+        }
+        int j = 0;
+#if defined(__AVX512F__)
+        for (; j + 16 <= B; j += 16) {
+            __m512 col[12];
+            for (int r = 0; r < 12; ++r) col[r] = _mm512_loadu_ps(buf + static_cast<size_t>(r) * B + j);
+            for (int r = 0; r < 12; ++r) {
+                __m512 acc = _mm512_mul_ps(_mm512_set1_ps(kH12[r][0]), col[0]);
+                for (int c = 1; c < 12; ++c)
+                    acc = (kH12[r][c] > 0.f) ? _mm512_add_ps(acc, col[c]) : _mm512_sub_ps(acc, col[c]);
+                _mm512_storeu_ps(y + static_cast<size_t>(r) * B + j, acc);
+            }
+        }
+#elif defined(__AVX2__)
+        for (; j + 8 <= B; j += 8) {
+            __m256 col[12];
+            for (int r = 0; r < 12; ++r) col[r] = _mm256_loadu_ps(buf + static_cast<size_t>(r) * B + j);
+            for (int r = 0; r < 12; ++r) {
+                __m256 acc = _mm256_mul_ps(_mm256_set1_ps(kH12[r][0]), col[0]);
+                for (int c = 1; c < 12; ++c)
+                    acc = (kH12[r][c] > 0.f) ? _mm256_add_ps(acc, col[c]) : _mm256_sub_ps(acc, col[c]);
+                _mm256_storeu_ps(y + static_cast<size_t>(r) * B + j, acc);
+            }
+        }
+#endif
+        for (; j < B; ++j) {
+            float col[12];
+            for (int r = 0; r < 12; ++r) col[r] = buf[static_cast<size_t>(r) * B + j];
+            for (int r = 0; r < 12; ++r) {
+                float acc = 0.0f;
+                for (int c = 0; c < 12; ++c) acc += kH12[r][c] * col[c];
+                y[static_cast<size_t>(r) * B + j] = acc;
+            }
+        }
+    }
+
     int D_;
+    bool is_paley12_ = false;
     float inv_sqrt_D_;
     std::vector<float> diag_;
     std::vector<float> diag_scaled_;

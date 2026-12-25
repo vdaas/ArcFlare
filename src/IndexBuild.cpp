@@ -1660,7 +1660,7 @@ void ArcFlareIndex::buildMultiTier() {
 
     is_angular_ = (prop_.metric == MetricType::Angular || prop_.metric == MetricType::Cosine);
     is_inner_product_ = (prop_.metric == MetricType::InnerProduct);
-    d_eff_ = static_cast<int>(std::bit_ceil(static_cast<unsigned>(D)));
+    d_eff_ = SRHT::effectiveDim(D);
     if (routing_pq_m_ <= 0) {
         routing_pq_m_ = std::max(1, std::min(d_eff_ / 8, 64));
     }
@@ -1799,7 +1799,7 @@ void ArcFlareIndex::buildMultiTierLight() {
 
     is_angular_ = (prop_.metric == MetricType::Angular || prop_.metric == MetricType::Cosine);
     is_inner_product_ = (prop_.metric == MetricType::InnerProduct);
-    d_eff_ = static_cast<int>(std::bit_ceil(static_cast<unsigned>(D)));
+    d_eff_ = SRHT::effectiveDim(D);
 
     kmeans_.reset();
     has_routing_pq_ = false;

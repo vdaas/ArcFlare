@@ -670,7 +670,7 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir, bool lazy_rpq_store) {
     {
         std::ifstream f(dir + "/mt_srht.bin", std::ios::binary);
         uint32_t Dsz = 0;
-        if (!f.read(reinterpret_cast<char*>(&Dsz), sizeof(Dsz)) || Dsz < 1 || (Dsz & (Dsz - 1)) != 0 ||
+        if (!f.read(reinterpret_cast<char*>(&Dsz), sizeof(Dsz)) || !SRHT::isValidDim(static_cast<int>(Dsz)) ||
             Dsz != static_cast<uint32_t>(dEff()))
             throw std::runtime_error("ArcFlareIndex::loadMultiTier: invalid mt_srht.bin header");
         std::vector<float> diag(Dsz);

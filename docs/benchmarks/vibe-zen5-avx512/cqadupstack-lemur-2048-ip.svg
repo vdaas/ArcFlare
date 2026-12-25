@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="450" viewBox="0 0 680 450" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<rect x="1" y="1" width="678" height="448" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="28" y="34" font-size="16" font-weight="700" fill="#0f172a">cqadupstack-lemur-2048-ip</text>
+<text x="28" y="53" font-size="11" fill="#475569">AMD Ryzen AI MAX+ 395 (Zen 5 AVX-512) | 457,149 x 2048D (float/ip, ID) | Low-Noise 1T</text>
+<line x1="28.0" y1="72.0" x2="46.0" y2="72.0" stroke="#e11d48" stroke-width="2.8"/>
+<circle cx="37.00" cy="72.00" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<text x="52.0" y="76.0" font-size="11.5" font-weight="600" fill="#1e293b">ArcFlare</text>
+<line x1="123.6" y1="72.0" x2="141.6" y2="72.0" stroke="#d97706" stroke-width="2.0"/>
+<polygon points="132.60,67.80 136.80,72.00 132.60,76.20 128.40,72.00" fill="#d97706" stroke="#ffffff" stroke-width="0.8"/>
+<text x="147.6" y="76.0" font-size="11.5" font-weight="600" fill="#1e293b">LoRANN</text>
+<line x1="204.8" y1="72.0" x2="222.8" y2="72.0" stroke="#2563eb" stroke-width="2.0"/>
+<rect x="211.00" y="69.20" width="5.60" height="5.60" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="228.8" y="76.0" font-size="11.5" font-weight="600" fill="#1e293b">Glass</text>
+<line x1="278.8" y1="72.0" x2="296.8" y2="72.0" stroke="#4f46e5" stroke-width="2.0"/>
+<polygon points="291.60,72.00 289.70,75.29 285.90,75.29 284.00,72.00 285.90,68.71 289.70,68.71" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
+<text x="302.8" y="76.0" font-size="11.5" font-weight="600" fill="#1e293b">PAG</text>
+<text x="20" y="252.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155" transform="rotate(-90 20 252.0)">Queries / Second (QPS, log scale)</text>
+<rect x="74.0" y="112.0" width="570.0" height="280.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<text x="359.0" y="102.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1e293b">Single-Query (1T, core 2)</text>
+<line x1="74.0" y1="192.77" x2="644.0" y2="192.77" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="196.27" text-anchor="end" font-size="10.5" fill="#475569">100</text>
+<line x1="74.00" y1="112.0" x2="74.00" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="74.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.80</text>
+<line x1="216.50" y1="112.0" x2="216.50" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="216.50" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.85</text>
+<line x1="359.00" y1="112.0" x2="359.00" y2="392.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="359.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.90</text>
+<line x1="501.50" y1="112.0" x2="501.50" y2="392.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="501.50" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.95</text>
+<line x1="615.50" y1="112.0" x2="615.50" y2="392.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="615.50" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.99</text>
+<line x1="644.00" y1="112.0" x2="644.00" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="644.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">1.0</text>
+<text x="359.0" y="426.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Recall@100 (epsilon = 1e-3)</text>
+<defs><clipPath id="clip-cqadupstack-lemur-2048-ip-0"><rect x="74.0" y="112.0" width="570.0" height="280.0"/></clipPath></defs>
+<g clip-path="url(#clip-cqadupstack-lemur-2048-ip-0)">
+<path d="M74.00,-27.50 L74.00,81.32 L74.00,88.05 L74.00,122.02 L74.00,184.62 L102.78,238.79 L158.87,267.56" fill="none" stroke="#4f46e5" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="106.58,238.79 104.68,242.08 100.89,242.08 98.99,238.79 100.89,235.50 104.68,235.50" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
+<polygon points="162.67,267.56 160.77,270.84 156.98,270.84 155.08,267.56 156.98,264.27 160.77,264.27" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
+<path d="M74.00,-126.06" fill="none" stroke="#d97706" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M74.00,-322.64 L74.00,-270.01 L74.00,-213.41 L74.00,-150.74 L74.00,-81.03 L74.00,-12.73 L74.00,48.36 L74.00,103.50 L74.00,156.09 L74.00,159.32" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+</g>
+</svg>

@@ -1,0 +1,170 @@
+{
+  "dataset": "msturing-10M-clustered",
+  "count": 10,
+  "algorithms": {
+    "arcflare": [
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_ef32",
+        "nq": 10000,
+        "recall": 0.6585253125,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.00035190582275390625,
+        "index_size": 88.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_ef64",
+        "nq": 10000,
+        "recall": 0.29639125,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.00035190582275390625,
+        "index_size": 88.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_ef128",
+        "nq": 10000,
+        "recall": 0.2190328125,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.00035190582275390625,
+        "index_size": 88.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_ef256",
+        "nq": 10000,
+        "recall": 0.16969,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.00035190582275390625,
+        "index_size": 88.0
+      }
+    ],
+    "diskann": [
+      {
+        "file": "",
+        "algo": "diskann",
+        "name": "diskann(('R64_L50', {'Ls': 50, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.7650600000000001,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7523941993713379,
+        "index_size": 4748032.0
+      },
+      {
+        "file": "",
+        "algo": "diskann",
+        "name": "diskann(('R64_L50', {'Ls': 100, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.4996403125,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7523941993713379,
+        "index_size": 4748032.0
+      },
+      {
+        "file": "",
+        "algo": "diskann",
+        "name": "diskann(('R64_L50', {'Ls': 200, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.5193515625,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7523941993713379,
+        "index_size": 4748032.0
+      }
+    ],
+    "pyanns": [
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "pyanns(('R32_L100', {'Ls': 100, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.82041875,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.2048661708831787,
+        "index_size": 1936956.0
+      },
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "pyanns(('R32_L100', {'Ls': 200, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.50942,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.2048661708831787,
+        "index_size": 1936956.0
+      },
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "pyanns(('R32_L100', {'Ls': 300, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.51910625,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.2048661708831787,
+        "index_size": 1936956.0
+      }
+    ],
+    "cufe": [
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "diskann(('R64_L50', {'Ls': 50, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.6883775,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7429623603820801,
+        "index_size": 4748192.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "diskann(('R64_L50', {'Ls': 100, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.473114375,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7429623603820801,
+        "index_size": 4748192.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "diskann(('R64_L50', {'Ls': 200, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.501315,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7429623603820801,
+        "index_size": 4748192.0
+      }
+    ],
+    "scann": [
+      {
+        "file": "",
+        "algo": "scann",
+        "name": "ScaNN,tree=700/5000,AH2,reorder=317",
+        "nq": 10000,
+        "recall": 0.996686875,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.009086132049560547,
+        "index_size": 18988.0
+      }
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="386" viewBox="0 0 680 386" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<rect x="1" y="1" width="678" height="384" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="28" y="34" font-size="16" font-weight="700" fill="#0f172a">msturing-10M-clustered (Big-ANN Streaming Track)</text>
+<text x="28" y="53" font-size="11" fill="#475569">Dynamic Insert / Delete + Search (clustered_runbook.yaml, k=10) | Zen 5 AVX-512</text>
+<rect x="130.0" y="96.0" width="500.0" height="236.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<text x="380.0" y="86.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1e293b">Max Mean Step-wise Recall@10 (QPS not reported by runbook)</text>
+<line x1="130.00" y1="96.0" x2="130.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="130.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">0.0</text>
+<line x1="230.00" y1="96.0" x2="230.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="230.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">0.2</text>
+<line x1="330.00" y1="96.0" x2="330.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="330.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">0.4</text>
+<line x1="430.00" y1="96.0" x2="430.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="430.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">0.6</text>
+<line x1="530.00" y1="96.0" x2="530.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="530.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">0.8</text>
+<line x1="630.00" y1="96.0" x2="630.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="630.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">1.0</text>
+<text x="380.0" y="366.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Mean Step-wise 10-NN Recall</text>
+<text x="120.0" y="127.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">ScaNN</text>
+<rect x="130.0" y="108.0" width="498.34" height="30" rx="4" fill="#059669" opacity="0.9"/>
+<text x="578.34" y="127.8" font-size="11.5" font-weight="600" fill="#ffffff">0.9967</text>
+<text x="120.0" y="171.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">PyANNS</text>
+<rect x="130.0" y="152.0" width="410.21" height="30" rx="4" fill="#7c3aed" opacity="0.9"/>
+<text x="546.21" y="171.8" font-size="11.5" font-weight="600" fill="#0f172a">0.8204</text>
+<text x="120.0" y="215.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">DiskANN</text>
+<rect x="130.0" y="196.0" width="382.53" height="30" rx="4" fill="#2563eb" opacity="0.9"/>
+<text x="518.53" y="215.8" font-size="11.5" font-weight="600" fill="#0f172a">0.7651</text>
+<text x="120.0" y="259.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">CUFE</text>
+<rect x="130.0" y="240.0" width="344.19" height="30" rx="4" fill="#059669" opacity="0.9"/>
+<text x="480.19" y="259.8" font-size="11.5" font-weight="600" fill="#0f172a">0.6884</text>
+<text x="120.0" y="303.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">ArcFlare</text>
+<rect x="130.0" y="284.0" width="329.26" height="30" rx="4" fill="#e11d48" opacity="0.9"/>
+<text x="465.26" y="303.8" font-size="11.5" font-weight="600" fill="#0f172a">0.6585</text>
+</svg>

@@ -216,12 +216,72 @@ def compute_pareto(pts: list) -> list:
     return frontier
 
 
+def render_recall_bar_svg(track: str, data: dict, out_path: str) -> None:
+    meta = TRACK_DEFAULTS[track]
+    ds_name = data.get("dataset", track)
+    title = meta["title"].format(dataset=ds_name)
+    subtitle = data.get("subtitle", "Dynamic Insert / Delete + Search (clustered_runbook.yaml, k=10) | Zen 5 AVX-512")
+    algos_dict = data.get("algorithms", {})
+
+    rows = []
+    fallback_idx = 0
+    for a in sorted(algos_dict.keys()):
+        pts = algos_dict[a]
+        max_r = max((p.get("recall", 0.0) for p in pts), default=0.0)
+        st = get_style(a, fallback_idx)
+        if a not in STYLE:
+            fallback_idx += 1
+        rows.append((a, st, max_r))
+    rows.sort(key=lambda x: (-x[2], 0 if x[0] == "arcflare" else 1))
+
+    W = 680
+    bar_h = 30
+    gap = 14
+    px, py = 130.0, 96.0
+    pw = 500.0
+    ph = max(120.0, len(rows) * (bar_h + gap) + 16.0)
+    H = int(py + ph + 54.0)
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif">',
+        f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>',
+        f'<text x="28" y="34" font-size="16" font-weight="700" fill="#0f172a">{escape(title)}</text>',
+        f'<text x="28" y="53" font-size="11" fill="#475569">{escape(subtitle)}</text>',
+        f'<rect x="{px:.1f}" y="{py:.1f}" width="{pw:.1f}" height="{ph:.1f}" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>',
+        f'<text x="{px + pw / 2:.1f}" y="{py - 10:.1f}" text-anchor="middle" font-size="13" font-weight="600" fill="#1e293b">Max Mean Step-wise Recall@10 (QPS not reported by runbook)</text>',
+    ]
+    for xv in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]:
+        xx = px + xv * pw
+        out.append(f'<line x1="{xx:.2f}" y1="{py:.1f}" x2="{xx:.2f}" y2="{py + ph:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
+        out.append(f'<text x="{xx:.2f}" y="{py + ph + 16:.1f}" text-anchor="middle" font-size="10.5" fill="#475569">{xv:.1f}</text>')
+    out.append(f'<text x="{px + pw / 2:.1f}" y="{py + ph + 34:.1f}" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Mean Step-wise 10-NN Recall</text>')
+
+    for idx, (a, st, max_r) in enumerate(rows):
+        by = py + 12.0 + idx * (bar_h + gap)
+        bw = max(2.0, min(1.0, max_r) * pw)
+        out.append(f'<text x="{px - 10:.1f}" y="{by + bar_h * 0.66:.1f}" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">{escape(st["label"])}</text>')
+        out.append(f'<rect x="{px:.1f}" y="{by:.1f}" width="{bw:.2f}" height="{bar_h}" rx="4" fill="{st["color"]}" opacity="0.9"/>')
+        tx = px + bw + 6.0 if bw < pw - 56.0 else px + bw - 50.0
+        tfill = "#0f172a" if bw < pw - 56.0 else "#ffffff"
+        out.append(f'<text x="{tx:.2f}" y="{by + bar_h * 0.66:.1f}" font-size="11.5" font-weight="600" fill="{tfill}">{max_r:.4f}</text>')
+
+    out.append("</svg>")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write("\n".join(out) + "\n")
+    ET.parse(out_path)
+
+
 def render_track_svg(track: str, data: dict, out_path: str) -> None:
+    algos_dict = data.get("algorithms", {})
+    has_qps = any(p.get("qps", 0.0) > 0.0 for pts in algos_dict.values() for p in pts)
+    if not has_qps:
+        render_recall_bar_svg(track, data, out_path)
+        return
     meta = TRACK_DEFAULTS[track]
     ds_name = data.get("dataset", track)
     title = meta["title"].format(dataset=ds_name)
     subtitle = data.get("subtitle", meta["subtitle"])
-    algos_dict = data.get("algorithms", {})
 
     ordered_algos = ["arcflare"] if "arcflare" in algos_dict else []
     for a in sorted(algos_dict.keys()):

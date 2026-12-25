@@ -149,9 +149,10 @@ let hits = idx.query_with_filter(&query, &expr, &SearchConfig::new(10, 64))?;
 
 ### `yfcc-10M` Big-ANN Filtered Track (10M x 192D `uint8`, 32T Zen 5 AVX-512)
 
-With `TagSubGraph` 64B-aligned `COLOC` adjacency+SQ4U packing, L1 `VisitedHashTable`, and `G=2/4` batch query interleaving (`m=24, ef_construction=200, quantization=sq4u`, `392.5s` build):
+With `TagSubGraph` 64B-aligned `COLOC` adjacency+SQ4U packing, L1 `VisitedHashTable`, and `G=2/4` batch query interleaving (`m=24, ef_construction=200, quantization=sq4u`, `400.4s` build):
 
-- `ef=16`: **362,000 QPS**
-- `ef=32`: **315,900 QPS** @ `0.9129` Recall@10
-- `ef=64`: **254,365 QPS** @ `0.9500` Recall@10
-- `ef=384`: **106,586 QPS** @ `0.9858` Recall@10
+- `ef=16`: **363,894 QPS** @ `0.8566` Recall@10
+- `ef=32`: **317,485 QPS** @ `0.9139` Recall@10
+- `ef=64`: **254,470 QPS** @ `0.9505` Recall@10
+- `ef=128`: **194,508 QPS** @ `0.9713` Recall@10
+- `ef=256`: **133,664 QPS** @ `0.9825` Recall@10

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="450" viewBox="0 0 680 450" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<rect x="1" y="1" width="678" height="448" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="28" y="34" font-size="16" font-weight="700" fill="#0f172a">dpr-jina-768-normalized</text>
+<text x="28" y="53" font-size="11" fill="#475569">AMD Ryzen AI MAX+ 395 (Zen 5 AVX-512) | ? x NoneD (float/None, ID) | Low-Noise 1T</text>
+<text x="20" y="252.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155" transform="rotate(-90 20 252.0)">Queries / Second (QPS, log scale)</text>
+<rect x="74.0" y="112.0" width="570.0" height="280.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<text x="359.0" y="102.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1e293b">Single-Query (1T, core 2)</text>
+<line x1="74.0" y1="377.20" x2="644.0" y2="377.20" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="380.70" text-anchor="end" font-size="10.5" fill="#475569">1k</text>
+<line x1="74.0" y1="340.07" x2="644.0" y2="340.07" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="343.57" text-anchor="end" font-size="10.5" fill="#475569">2k</text>
+<line x1="74.0" y1="290.98" x2="644.0" y2="290.98" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="294.48" text-anchor="end" font-size="10.5" fill="#475569">5k</text>
+<line x1="74.0" y1="253.85" x2="644.0" y2="253.85" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="257.35" text-anchor="end" font-size="10.5" fill="#475569">10k</text>
+<line x1="74.0" y1="216.72" x2="644.0" y2="216.72" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="220.22" text-anchor="end" font-size="10.5" fill="#475569">20k</text>
+<line x1="74.0" y1="167.63" x2="644.0" y2="167.63" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="171.13" text-anchor="end" font-size="10.5" fill="#475569">50k</text>
+<line x1="74.0" y1="130.50" x2="644.0" y2="130.50" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="134.00" text-anchor="end" font-size="10.5" fill="#475569">100k</text>
+<line x1="74.00" y1="112.0" x2="74.00" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="74.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.80</text>
+<line x1="216.50" y1="112.0" x2="216.50" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="216.50" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.85</text>
+<line x1="359.00" y1="112.0" x2="359.00" y2="392.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="359.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.90</text>
+<line x1="501.50" y1="112.0" x2="501.50" y2="392.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="501.50" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.95</text>
+<line x1="615.50" y1="112.0" x2="615.50" y2="392.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="615.50" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.99</text>
+<line x1="644.00" y1="112.0" x2="644.00" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="644.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">1.0</text>
+<text x="359.0" y="426.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Recall@100 (epsilon = 1e-3)</text>
+<defs><clipPath id="clip-dpr-jina-768-normalized-0"><rect x="74.0" y="112.0" width="570.0" height="280.0"/></clipPath></defs>
+<g clip-path="url(#clip-dpr-jina-768-normalized-0)">
+</g>
+</svg>

@@ -314,17 +314,19 @@ void ArcFlareIndex::searchImplFlat(const float* query, int qdim, const SearchPar
         ensureRawPerDimU8();
         ensureUpperPdsq8Codes();
         const size_t N_cur = graph_->size();
-        if (raw_pdsq8_dmain_ > 0 && (raw_pdsq8_dmain_ % 64 == 0) && raw_pdsq8_dmain_ <= 256 &&
+        if (raw_pdsq8_dmain_ > 0 && (raw_pdsq8_dmain_ % 64 == 0) &&
             raw_pdsq8_codes_.size() >= N_cur * static_cast<size_t>(raw_pdsq8_dmain_) &&
             runPdsq8DirectOne(query, qdim, params, ctx, flat_ids, flat_dists)) {
             return;
         }
     }
 
+    const bool sq4u_stride_ok =
+        (sq4u_stride_ == 16 || sq4u_stride_ == 32 || sq4u_stride_ == 64 || sq4u_stride_ == 128 ||
+         (sq4u_stride_ > 128 && sq4u_stride_ <= 1024 && (sq4u_stride_ % 64 == 0)));
     if (want_sq4u && params.hnsw_seed && hasHnswUpper() && !is_inner_product_ && !ctx.sq4u_trace &&
         !graph_->hasTombstones() && !graph_->hasAnyOverflow() && !upper_has_tombstones_ && rerank_factor >= 0 &&
-        params.max_visits <= 0 && params.scan_reorder <= 0 && hasRawStore() &&
-        (sq4u_stride_ == 16 || sq4u_stride_ == 32 || sq4u_stride_ == 64 || sq4u_stride_ == 128)) {
+        params.max_visits <= 0 && params.scan_reorder <= 0 && hasRawStore() && sq4u_stride_ok) {
         if (runSq4uDirectOne1T(query, qdim, params, ctx, flat_ids, flat_dists, preproj_sq4u, pre_qu8)) {
             return;
         }
@@ -585,19 +587,22 @@ __attribute__((noinline)) void ArcFlareIndex::searchImplFlatSlow(const float* qu
     size_t n_visits = 0;
 
     const int ef_env = params.ef;
-    int lp_ef = (ef_env > 0) ? ef_env
-                             : (max_visits > 0 ? std::max(safe_cap_mul(k_beam, 4), max_visits)
-                                               : std::max(safe_cap_mul(k_beam, 16), 128));
-    if (lp_ef < k_out) lp_ef = k_out;
+    const int ef_req = (ef_env > 0) ? ef_env
+                                    : (max_visits > 0 ? std::max(safe_cap_mul(k_beam, 4), max_visits)
+                                                      : std::max(safe_cap_mul(k_beam, 16), 128));
+    int lp_ef = std::max(k_out, ef_req);
+    const bool ef_lt_k = (ef_env > 0 && ef_env < k_out);
+    const int max_expansions = ef_lt_k ? ef_env : std::numeric_limits<int>::max();
 
     // --- Phase 4: Visited set initialisation ---
     const size_t vis_words = (static_cast<size_t>(N) + 63) / 64;
     const bool sq4u_coloc_est = sq4u_active && !graph_->hasTombstones() && !graph_->hasAnyOverflow() &&
-                                (sq4u_stride_ <= 64) && !sq4u_nbr_blocks_.empty();
+                                (sq4u_stride_ <= 128) && !sq4u_nbr_blocks_.empty();
+    const bool ef_ht_ok = (ef_env > 0 && ef_env <= 64);
     bool use_vis_ht = hnsw_seed_active && !ctx.sq4u_trace && !graph_->hasAnyOverflow() &&
                       (pdsq8_active || sq4u_active) &&
-                      ((sq4u_coloc_est && vis_words >= 4096ULL && lp_ef <= 64) ||
-                       (!sq4u_coloc_est && vis_words >= 8192ULL && lp_ef <= 24));
+                      ((sq4u_coloc_est && vis_words >= 4096ULL && (lp_ef <= 64 || ef_ht_ok)) ||
+                       (!sq4u_coloc_est && vis_words >= 8192ULL && (lp_ef <= 24 || ef_ht_ok)));
     const size_t vis_ht_cap = sq4u_coloc_est ? 1024 : 2048;
     reset_visited_for_query(ctx, use_vis_ht, vis_ht_cap, vis_words, N);
     auto ensure_vis_room = [&](size_t extra) __attribute__((always_inline)) {
@@ -1288,7 +1293,8 @@ seeds_done:
         const float term_coeff = 1.0f + term_eps;
         float d_k_prev = std::numeric_limits<float>::max();
         int no_improve_cnt = 0;
-        const int NO_IMPROVE_LIMIT = std::max(1, lp.ef_ * 2 / 3);
+        const int NO_IMPROVE_LIMIT = std::max(1, std::min(lp.ef_, ef_req) * 2 / 3);
+        const bool skip_rerank = (params.rerank_n < 0);
 #if defined(__AVX512BW__) || defined(__AVX2__)
         const bool sq4u_fast_eligible =
             sq4u_active && !ctx.sq4u_trace &&
@@ -1297,8 +1303,9 @@ seeds_done:
 #else
         const bool sq4u_fast_eligible = false;
 #endif
-        const bool direct_pool_sq4u = sq4u_fast_eligible && params.rerank_n > 0 && params.rerank_n <= lp.ef_ &&
-                                      rerank_factor >= 0 && hasRawStore();
+        const bool direct_pool_sq4u =
+            sq4u_fast_eligible &&
+            (skip_rerank || (params.rerank_n > 0 && params.rerank_n <= lp.ef_ && rerank_factor >= 0 && hasRawStore()));
         const bool fp16_fast_eligible = use_fp16_beam && !pdsq8_active && term_eps < 0.0f && !has_tomb &&
                                         !graph_->hasAnyOverflow() && !raw_flat_.empty() && !q_u8_ok &&
                                         static_cast<size_t>(N) * static_cast<size_t>(Draw) <= raw_flat_.size();
@@ -1323,7 +1330,7 @@ seeds_done:
                 const Sq4uEvalCtx<STRIDE> ec(uq, q_sq4u_qq2, sq4u_step_, sq4u_h2, sq4u_inv_4h2);
 #endif
 
-                while (lp.has_next()) {
+                while (lp.has_next() && n_visits < static_cast<uint64_t>(max_expansions)) {
                     const float dx = lp.dists_[lp.cur_];
                     if (term_eps >= 0.0f) [[unlikely]] {
                         if (sq4u_term_stop(dx, lp, k_out, term_eps, INT_SCORE, q_sq4u_qq2)) {
@@ -1511,14 +1518,15 @@ seeds_done:
             }
             if (direct_pool_sq4u) {
                 const size_t n_take =
-                    std::min<size_t>(static_cast<size_t>(lp.size_), static_cast<size_t>(params.rerank_n));
+                    std::min<size_t>(static_cast<size_t>(lp.size_),
+                                     skip_rerank ? static_cast<size_t>(k_out) : static_cast<size_t>(params.rerank_n));
                 ctx.stats.visits = n_visits;
                 ctx.stats.pf2hop_hops = n_pf2hop;
                 ctx.stats.sq4u_evals = n_sq4u;
                 ctx.stats.sq4u_beam_evals = n_sq4u_beam;
                 ctx.stats.sq4u_beam_tomb_evals = n_sq4u_tomb;
                 ctx.stats.pool = n_take;
-                if (flat_ids != nullptr && !is_inner_product_) {
+                if (skip_rerank || (flat_ids != nullptr && !is_inner_product_)) {
                     finalizeInterleavedSlot(q_ptr, Draw, params, ctx, false, q_u8_ok, q_u8_nsq, q_u8_sum128, flat_ids,
                                             flat_dists, q_u8_dpad_eff, q_u8_ptr);
                     return;
@@ -1541,7 +1549,7 @@ seeds_done:
             uint32_t unvis_ids[129];
             const uint8_t* unvis_ptrs[129];
 
-            while (lp.has_next()) {
+            while (lp.has_next() && n_visits < static_cast<uint64_t>(max_expansions)) {
                 const float dx = lp.dists_[lp.cur_];
                 const uint32_t x = lp.pop();
                 uint32_t pf2_pred = UINT32_MAX;
@@ -1592,7 +1600,7 @@ seeds_done:
             const uint16_t* unvis_ptrs[128];
             alignas(32) float d8[8];
 
-            while (lp.has_next()) {
+            while (lp.has_next() && n_visits < static_cast<uint64_t>(max_expansions)) {
                 const float dx = lp.dists_[lp.cur_];
                 const uint32_t x = lp.pop();
                 uint32_t pf2_pred = UINT32_MAX;
@@ -1670,7 +1678,7 @@ seeds_done:
                 }
             }
         } else
-            while (lp.has_next()) {
+            while (lp.has_next() && n_visits < static_cast<uint64_t>(max_expansions)) {
                 float dx = lp.dists_[lp.cur_];
                 if (term_eps >= 0.0f && lp.size_ >= k_out &&
                     pool_eps_stop(dx, term_coeff, lp.dists_[k_out - 1], is_inner_product_))
@@ -2096,7 +2104,7 @@ seeds_done:
     ctx.stats.sq4u_beam_evals = n_sq4u_beam;
     ctx.stats.sq4u_beam_tomb_evals = n_sq4u_tomb;
 
-    if (rerank_factor < 0) {
+    if (rerank_factor < 0 || params.rerank_n < 0) {
         const size_t out_n = std::min(static_cast<size_t>(k_out), results.size());
         std::partial_sort(results.begin(), results.begin() + out_n, results.end());
         auto& approx_results = ctx.final_results;

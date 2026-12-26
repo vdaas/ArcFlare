@@ -39,7 +39,11 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
     const int D = view.prop_dim;
     const size_t N = graph.size();
     const int k_out = (params.k > 0) ? params.k : 1;
-    const int ef = std::max(k_out, (params.ef > 0) ? params.ef : std::max(64, k_out));
+    const int ef_req = (params.ef > 0) ? params.ef : std::max(64, k_out);
+    const int ef = std::max(k_out, ef_req);
+    const bool ef_lt_k = (params.ef > 0 && params.ef < k_out);
+    const int max_expansions = ef_lt_k ? params.ef : std::numeric_limits<int>::max();
+    const bool skip_rerank = (params.rerank_n < 0);
     const int rerank_req =
         (params.rerank_n > 0) ? params.rerank_n : ((params.rerank_factor > 0) ? params.rerank_factor * k_out : ef);
     const int rerank_n = std::max(k_out, rerank_req);
@@ -47,6 +51,10 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
     const int stride = (STRIDE > 0) ? STRIDE : view.uint7_stride;
     const size_t st = static_cast<size_t>(stride);
     const int rec_cl = (stride + 63) >> 6;
+    const int pf_cl = std::min(rec_cl, 8);
+    const int pf2_cl = std::min(rec_cl, 4);
+    const int kMultiPop = (stride <= 128) ? 4 : ((stride <= 512) ? 3 : 2);
+    const bool pf2hop_active = params.pf2hop;
     const uint8_t* const __restrict__ base = view.uint7_codes;
     const bool has_tomb = graph.hasTombstones();
     const bool has_ov = graph.hasAnyOverflow();
@@ -56,7 +64,7 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
     // L1D-resident VisitedHashTable with dirty-bitset spill on capacity overflow.
     const size_t vis_words = (N + 63u) >> 6;
     const size_t ht_cap =
-        std::min<size_t>(32768u, std::bit_ceil(std::max<size_t>(256u, static_cast<size_t>(ef) * 16u)));
+        std::min<size_t>(32768u, std::bit_ceil(std::max<size_t>(256u, static_cast<size_t>(ef_req) * 16u)));
     ctx.vis_ht.reset(ht_cap, N);
     bool use_vis_ht = true;
 
@@ -118,7 +126,7 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
                 const int pf_end = std::min(cnt, i + kPfAhead + 4);
                 for (int pi = i + kPfAhead; pi < pf_end; ++pi) {
                     const uint8_t* vp = unvis_ptrs[pi];
-                    for (int c = 0; c < rec_cl; ++c) af_pf_l1(vp + 64 * c);
+                    for (int c = 0; c < pf_cl; ++c) af_pf_l1(vp + 64 * c);
                 }
             }
             uint32_t out4[4];
@@ -138,13 +146,13 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
         }
     };
 
-    auto process_neighbor_list = [&](const uint32_t* nbr_ids, size_t n_nbrs) __attribute__((always_inline)) {
+    auto collect_neighbor_list = [&](const uint32_t* nbr_ids, size_t n_nbrs,
+                                     int& unvis_cnt) __attribute__((always_inline)) {
         if (n_nbrs == 0) return;
         if (use_vis_ht && !ctx.vis_ht.can_fit(n_nbrs)) [[unlikely]] {
             ctx.vis_ht.spill_to_bitset_dirty(vis_words, ctx.vis, ctx.vis_dirty);
             use_vis_ht = false;
         }
-        int unvis_cnt = 0;
         if (use_vis_ht) {
             const bool ht_epoch = ctx.vis_ht.epoch_mode_;
             for (size_t ni = 0; ni < n_nbrs; ++ni) {
@@ -153,7 +161,7 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
                 if (ht_epoch ? ctx.vis_ht.check_and_mark_epoch(nb) : ctx.vis_ht.check_and_mark_large(nb)) continue;
                 const uint8_t* vp = base + static_cast<size_t>(nb) * st;
                 if (unvis_cnt < kPfAhead) {
-                    for (int c = 0; c < rec_cl; ++c) af_pf_l1(vp + 64 * c);
+                    for (int c = 0; c < pf_cl; ++c) af_pf_l1(vp + 64 * c);
                 }
                 unvis_ids[unvis_cnt] = nb;
                 unvis_ptrs[unvis_cnt] = vp;
@@ -182,7 +190,7 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
                 dirty_p[nb >> 15] |= 1ULL << ((nb >> 9) & 63u);
                 const uint8_t* vp = base + static_cast<size_t>(nb) * st;
                 if (unvis_cnt < kPfAhead) {
-                    for (int c = 0; c < rec_cl; ++c) af_pf_l1(vp + 64 * c);
+                    for (int c = 0; c < pf_cl; ++c) af_pf_l1(vp + 64 * c);
                 }
                 unvis_ids[unvis_cnt] = nb;
                 unvis_ptrs[unvis_cnt] = vp;
@@ -193,27 +201,84 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
                 }
             }
         }
-        score_unvis_batch(unvis_cnt);
     };
 
-    while (ctx.ilp.has_next()) {
-        if constexpr (USE_TERM_EPS) {
-            if (k_out > 0 && ctx.ilp.size_ >= k_out) {
-                const int32_t d_k = ctx.ilp.dists_[k_out - 1];
-                const int32_t dx = ctx.ilp.dists_[ctx.ilp.cur_];
-                if (static_cast<float>(dx) > term_coeff * static_cast<float>(d_k)) break;
+    auto pf_u7_2hop = [&](uint32_t nid) __attribute__((always_inline)) {
+        if (nid >= N) return;
+        graph.prefetchNeighborsFull(nid);
+        const auto v = graph.getNeighbors(nid);
+        const size_t pf_lim = std::min<size_t>(v.size(), static_cast<size_t>(std::max(4, 16 / std::max(1, pf2_cl))));
+        for (size_t i = 0; i < pf_lim; ++i) {
+            const uint32_t pid = v.data[i];
+            if (pid < N) {
+                const uint8_t* vp = base + static_cast<size_t>(pid) * st;
+                for (int c = 0; c < pf2_cl; ++c) af_pf_l1(vp + 64 * c);
             }
         }
-        const uint32_t u = ctx.ilp.pop();
+    };
+
+    int visits = 0;
+    uint64_t n_pf2hop = 0;
+    while (ctx.ilp.has_next() && visits < max_expansions) {
+        uint32_t popped[4];
+        int m = 0;
+        const int m_lim = std::min(kMultiPop, max_expansions - visits);
+        while (m < m_lim && ctx.ilp.has_next()) {
+            if constexpr (USE_TERM_EPS) {
+                if (k_out > 0 && ctx.ilp.size_ >= k_out) {
+                    const int32_t d_k = ctx.ilp.dists_[k_out - 1];
+                    const int32_t dx = ctx.ilp.dists_[ctx.ilp.cur_];
+                    if (static_cast<float>(dx) > term_coeff * static_cast<float>(d_k)) break;
+                }
+            }
+            popped[m++] = ctx.ilp.pop();
+        }
+        if (m == 0) break;
+        visits += m;
+
+        if (m > 1) {
+            for (int b = 0; b < m; ++b) graph.prefetchNeighborsFull(popped[b]);
+        }
         if (ctx.ilp.cur_ < ctx.ilp.size_) {
             graph.prefetchNeighborsFull(IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_]));
         }
-        const auto nbrs = graph.getNeighbors(u);
-        process_neighbor_list(nbrs.data, nbrs.size());
-        if (has_ov) {
-            const auto ov = graph.getOverflow(u);
-            process_neighbor_list(ov.data, ov.size());
+
+        int unvis_cnt = 0;
+        for (int b = 0; b < m; ++b) {
+            const uint32_t u = popped[b];
+            const auto nbrs = graph.getNeighbors(u);
+            collect_neighbor_list(nbrs.data, nbrs.size(), unvis_cnt);
+            if (has_ov) {
+                const auto ov = graph.getOverflow(u);
+                collect_neighbor_list(ov.data, ov.size(), unvis_cnt);
+            }
         }
+        score_unvis_batch(unvis_cnt);
+
+        if (pf2hop_active && ctx.ilp.cur_ < ctx.ilp.size_) {
+            ++n_pf2hop;
+            const uint32_t nf = IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_]);
+            pf_u7_2hop(nf);
+            const int64_t nxt2 = ctx.ilp.next_unchecked_after(ctx.ilp.cur_ + 1);
+            if (nxt2 >= 0) pf_u7_2hop(static_cast<uint32_t>(nxt2));
+        }
+    }
+
+    ctx.stats.visits = static_cast<uint64_t>(visits);
+    ctx.stats.pf2hop_hops = n_pf2hop;
+    ctx.stats.pool = static_cast<uint64_t>(ctx.ilp.size_);
+
+    if (skip_rerank) {
+        const int n_emit = std::min(ctx.ilp.size_, k_out);
+        ctx.final_results.clear();
+        ctx.final_results.reserve(static_cast<size_t>(n_emit));
+        for (int i = 0; i < n_emit; ++i) {
+            const uint32_t iid = IntBeamPool::rawid(ctx.ilp.ids_[i]);
+            const uint32_t eid = (view.id_to_external && iid < view.n_id_to_external) ? view.id_to_external[iid] : iid;
+            ctx.final_results.push_back({eid, static_cast<float>(ctx.ilp.dists_[i]), 0.0f});
+        }
+        write_flat_topk(ctx.final_results, k_out, out_ids, out_dists);
+        return;
     }
 
     // Exact FP16 top-rerank_n polish.
@@ -336,6 +401,9 @@ void dispatchStride(const Uint7IndexView& view, const uint8_t* q_u7, const float
         break;
     case 1024:
         searchUint7BeamImpl<1024, USE_TERM_EPS>(view, q_u7, q_ptr, params, ctx, out_ids, out_dists);
+        break;
+    case 2048:
+        searchUint7BeamImpl<2048, USE_TERM_EPS>(view, q_u7, q_ptr, params, ctx, out_ids, out_dists);
         break;
     default:
         searchUint7BeamImpl<0, USE_TERM_EPS>(view, q_u7, q_ptr, params, ctx, out_ids, out_dists);

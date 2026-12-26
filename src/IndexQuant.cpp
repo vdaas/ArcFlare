@@ -480,7 +480,7 @@ void ArcFlareIndex::ensureRawPerDimU8() const {
         if (N == 0 || raw_flat_.size() < N * static_cast<size_t>(Draw)) return;
         const int d_active = (Draw > 64 && (Draw % 64) == 1) ? (Draw - 1) : Draw;
         const int d_main = ((d_active + 63) / 64) * 64;
-        if (d_main <= 0 || d_main > 256) return;
+        if (d_main <= 0) return;
 
         std::vector<float> lo(static_cast<size_t>(d_main), std::numeric_limits<float>::max());
         std::vector<float> hi(static_cast<size_t>(d_main), std::numeric_limits<float>::lowest());
@@ -820,6 +820,41 @@ inline void downshift_u8_by1_pad(const uint8_t* src, uint8_t* dst, int eff, int 
 }
 #endif
 
+inline bool sq4u_has_extreme_outlier(const float* q, int C) noexcept {
+    if (C <= 0) return false;
+    float q_max = 0.f;
+    float q_l1 = 0.f;
+    int c = 0;
+#if defined(__AVX512F__)
+    __m512 vmax = _mm512_setzero_ps();
+    __m512 vsum = _mm512_setzero_ps();
+    for (; c + 16 <= C; c += 16) {
+        const __m512 a = _mm512_abs_ps(_mm512_loadu_ps(q + c));
+        vmax = _mm512_max_ps(vmax, a);
+        vsum = _mm512_add_ps(vsum, a);
+    }
+    q_max = _mm512_reduce_max_ps(vmax);
+    q_l1 = _mm512_reduce_add_ps(vsum);
+#elif defined(__AVX2__)
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 vmax = _mm256_setzero_ps();
+    __m256 vsum = _mm256_setzero_ps();
+    for (; c + 8 <= C; c += 8) {
+        const __m256 a = _mm256_and_ps(_mm256_loadu_ps(q + c), vabs);
+        vmax = _mm256_max_ps(vmax, a);
+        vsum = _mm256_add_ps(vsum, a);
+    }
+    q_max = hmax_ps_avx2(vmax);
+    q_l1 = hsum_ps_avx2(vsum);
+#endif
+    for (; c < C; ++c) {
+        const float a = std::fabs(q[c]);
+        if (a > q_max) q_max = a;
+        q_l1 += a;
+    }
+    return q_l1 > 0.f && (q_max * static_cast<float>(C) > 32.0f * q_l1);
+}
+
 void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out, [[maybe_unused]] const uint8_t* q_u8_exact,
                                      [[maybe_unused]] int q_u8_dpad_eff) const {
     const int R = sq4u_dim_;
@@ -863,6 +898,10 @@ void ArcFlareIndex::sq4uProjectQuery(const float* q_in, float* out, [[maybe_unus
                     float* qp = buf_qperm.data();
                     for (int c = 0; c < C; ++c) qp[c] = q_in[raw_u8_perm_[static_cast<size_t>(c)]];
                     q_src = qp;
+                }
+                if (sq4u_has_extreme_outlier(q_src, C)) {
+                    sq4u_project_fp32_row4(sq4u_proj_mat_.data(), R, C, q_in, out);
+                    return;
                 }
                 nonconst = sq4u_quantize_u8_127(q_src, C, c_pad, buf_qu.data(), &q_min, &q_step);
                 qu = buf_qu.data();
@@ -1093,6 +1132,7 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
                 float q_mins[kMaxChunk];
                 float q_steps[kMaxChunk];
                 uint8_t nonconst[kMaxChunk];
+                uint8_t outlier_fp32[kMaxChunk] = {};
                 int dpad_eff[kMaxChunk];
                 for (int b = 0; b < nb; ++b) {
                     const float* qb = q_batch + static_cast<size_t>(b0 + b) * qdim;
@@ -1158,6 +1198,15 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
                             }
                             for (int c = 0; c < C; ++c) qp[c] = qb[raw_u8_perm_[static_cast<size_t>(c)]];
                             q_src = qp;
+                        }
+                        if (sq4u_has_extreme_outlier(q_src, C)) {
+                            outlier_fp32[b] = 1;
+                            nonconst[b] = 0;
+                            q_mins[b] = 0.f;
+                            q_steps[b] = 0.f;
+                            dpad_eff[b] = 0;
+                            std::memset(qu_dst, 0, static_cast<size_t>(c_pad));
+                            continue;
                         }
                         nonconst[b] = sq4u_quantize_u8_127(q_src, C, c_pad, qu_dst, &q_mins[b], &q_steps[b]) ? 1 : 0;
                         dpad_eff[b] = nonconst[b] ? trim_zero_u8_blocks64(qu_dst, c_pad) : 0;
@@ -1277,6 +1326,19 @@ void ArcFlareIndex::sq4uProjectQueryBatch(const float* q_batch, int B, int qdim,
                         }
                     }
                 }
+                for (int b = 0; b < nb; ++b) {
+                    if (!outlier_fp32[b]) continue;
+                    const float* qb = q_batch + static_cast<size_t>(b0 + b) * qdim;
+                    float* dst_q = out_batch + static_cast<size_t>(b0 + b) * R;
+                    if (is_angular_) {
+                        StackOrHeapBuf<float, 4096, 64> q_norm_tmp(static_cast<size_t>(C));
+                        normalize_and_pad_query(qb, std::min(qdim, C), C, static_cast<size_t>(C), true,
+                                                q_norm_tmp.data());
+                        sq4u_project_fp32_row4(sq4u_proj_mat_.data(), R, C, q_norm_tmp.data(), dst_q);
+                    } else {
+                        sq4u_project_fp32_row4(sq4u_proj_mat_.data(), R, C, qb, dst_q);
+                    }
+                }
             }
             return;
         }
@@ -1330,14 +1392,27 @@ void ArcFlareIndex::ensureUpperPdsq8Codes() const {
 
 void ArcFlareIndex::ensureSq4uNbrBlocks() const {
     std::call_once(*sq4u_nbr_once_, [this]() {
-        const int max_stride = 64;
+        const int max_stride = 128;
         if (!hasSQ4U() || sq4u_stride_ <= 0 || sq4u_stride_ > max_stride || !graph_) return;
         if (graph_->hasAnyOverflow() || graph_->hasTombstones()) return;
         const size_t n_edges = graph_->edgeCount();
         if (n_edges == 0) return;
+        if (sq4u_stride_ == 128 && n_edges > (6ULL << 30) / 128ULL) return;
         if (sq4u_rec_.size() <= (8ULL << 20) && n_edges * static_cast<size_t>(sq4u_stride_) > (8ULL << 20)) return;
         const size_t max_bytes = [&]() -> size_t {
             if (sq4u_stride_ <= 32) return 1024ULL << 20;
+            if (sq4u_stride_ == 128) {
+                size_t cap = 6ULL << 30;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+                const long pages = sysconf(_SC_PHYS_PAGES);
+                const long psz = sysconf(_SC_PAGE_SIZE);
+                if (pages > 0 && psz > 0) {
+                    const size_t quarter_ram = (static_cast<size_t>(pages) * static_cast<size_t>(psz)) / 4;
+                    cap = std::min(cap, quarter_ram);
+                }
+#endif
+                return cap;
+            }
             size_t cap = 5632ULL << 20;
 #if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
             const long pages = sysconf(_SC_PHYS_PAGES);
@@ -1520,6 +1595,9 @@ float ArcFlareIndex::evalUint7(const uint8_t* q_u7, uint32_t id) const noexcept 
         break;
     case 1024:
         d = u7::l2_sq_u7_u7_t<1024, u7::ResidualMode::Aligned64>(q_u7, p, 1024);
+        break;
+    case 2048:
+        d = u7::l2_sq_u7_u7_t<2048, u7::ResidualMode::Aligned64>(q_u7, p, 2048);
         break;
     default:
         d = u7::l2_sq_u7_u7_t<0, u7::ResidualMode::Aligned64>(q_u7, p, uint7_stride_);

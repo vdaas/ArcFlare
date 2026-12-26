@@ -1,5 +1,6 @@
 // tests/test_uint7_kernel.cpp
 #include "arcflare/ArcFlare.hpp"
+#include "arcflare/HnswBuild.hpp"
 #include "arcflare/SIMDUtils.hpp"
 #include "arcflare/SearchContext.hpp"
 #include "arcflare/SoAGraph.hpp"
@@ -22,7 +23,7 @@ using namespace ArcFlare;
 
 void test_kernel_exactness() {
     std::mt19937 rng(1337);
-    const int dims[] = {16, 48, 64, 100, 128, 192, 256, 784, 960};
+    const int dims[] = {16, 48, 64, 100, 128, 192, 256, 784, 960, 2048};
     for (int D : dims) {
         const int stride = u7::stride_for(D);
         std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> a(static_cast<size_t>(stride), uint8_t(0));
@@ -74,7 +75,7 @@ void test_kernel_exactness() {
 
 void test_kernel_4x_parity() {
     std::mt19937 rng(4242);
-    const int dims[] = {16, 48, 64, 100, 128, 192, 256, 784, 960};
+    const int dims[] = {16, 48, 64, 100, 128, 192, 256, 784, 960, 2048};
     for (int D : dims) {
         const int stride = u7::stride_for(D);
         std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> q(static_cast<size_t>(stride), uint8_t(0));
@@ -428,6 +429,90 @@ void test_uint7_fast_beam_direct() {
     }
 }
 
+void test_uint7_d2048_vibe_opts() {
+    constexpr int N = 256;
+    constexpr int D = 2048;
+    constexpr int K = 100;
+    std::mt19937 rng(2048);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<float> data(static_cast<size_t>(N) * D);
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < D; ++j) data[static_cast<size_t>(i) * D + j] = nd(rng);
+    }
+
+    ArcFlareIndex::Property prop;
+    prop.dimension = D;
+    prop.alpha = 1.2f;
+    prop.max_edges = 32;
+    prop.k_clusters = 8;
+    prop.n_entry_points = 4;
+    prop.metric = MetricType::L2;
+
+    SignQuantizer bq;
+    bq.init(D);
+    bq.setRandomRotation(7);
+    std::vector<const float*> ptrs(N);
+    for (int i = 0; i < N; ++i) ptrs[i] = data.data() + static_cast<size_t>(i) * D;
+    bq.calibrateTau(ptrs, N, MetricType::L2);
+
+    auto graph = std::make_unique<SoAGraph>((D + 63) / 64);
+    ArcFlareIndex idx(prop, std::move(bq), std::move(graph), {}, {});
+    idx.insertBatch(data.data(), N, 2);
+    idx.buildMultiTierLight();
+    HnswBuildParams hp;
+    hp.M = 24;
+    hp.ef_construction = 96;
+    hp.n_threads = 2;
+    hp.alpha = 1.0f;
+    buildHnswGraph(idx, hp);
+    idx.buildUint7();
+    assert(idx.hasUint7());
+
+    // Exact kernel check at STRIDE=2048 (both template and dynamic stride=0).
+    std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> a(D, 0), b(D, 0);
+    for (int j = 0; j < D; ++j) {
+        a[j] = static_cast<uint8_t>(rng() % 128);
+        b[j] = static_cast<uint8_t>(rng() % 128);
+    }
+    const uint32_t ref = u7::l2_sq_u7_ref(a.data(), b.data(), D);
+    assert(u7::l2_sq_u7_u7_t<2048>(a.data(), b.data(), D) == ref);
+    assert((u7::l2_sq_u7_u7_t<0, u7::ResidualMode::Aligned64>(a.data(), b.data(), D) == ref));
+
+    // Zero-rerank fast path (rerank_n = -1) + decoupled ef < k (k=100, ef=32) + pf2hop=true.
+    SearchParameters sp;
+    sp.k = K;
+    sp.ef = 32;
+    sp.rerank_n = -1;
+    sp.hnsw_seed = true;
+    sp.pf2hop = true;
+    SearchContext ctx;
+    std::vector<uint32_t> out_ids(K, UINT32_MAX);
+    std::vector<float> out_dists(K, 0.0f);
+    idx.searchUint7(data.data(), D, sp, ctx, out_ids.data(), out_dists.data());
+    assert(ctx.stats.visits <= 32);
+    assert(out_ids[0] == 0);
+    for (int i = 0; i < K; ++i) {
+        assert(out_ids[i] < N);
+        if (i > 0) assert(out_dists[i - 1] <= out_dists[i]);
+        for (int j = i + 1; j < K; ++j) assert(out_ids[i] != out_ids[j]);
+    }
+    // Batch path parity check on self-queries.
+    constexpr int NQ = 8;
+    std::vector<uint32_t> b_ids(NQ * K, UINT32_MAX);
+    std::vector<float> b_dists(NQ * K, 0.0f);
+    idx.searchBatchUint7(data.data(), NQ, D, sp, 2, b_ids.data(), b_dists.data());
+    for (int q = 0; q < NQ; ++q) {
+        assert(b_ids[static_cast<size_t>(q) * K] == static_cast<uint32_t>(q));
+        for (int i = 0; i < K; ++i) {
+            assert(b_ids[static_cast<size_t>(q) * K + i] < N);
+        }
+    }
+    std::printf("test_uint7_d2048_vibe_opts: OK (visits=%llu, pf2hop=%llu)\n",
+                static_cast<unsigned long long>(ctx.stats.visits),
+                static_cast<unsigned long long>(ctx.stats.pf2hop_hops));
+}
+
 void run_bench() {
     constexpr int D = 256;
     constexpr int N = 4096;
@@ -493,6 +578,7 @@ int main(int argc, char** argv) {
     test_unified_index_uint7_recall();
     test_unified_index_uint7_cosine_recall_qps();
     test_uint7_fast_beam_direct();
+    test_uint7_d2048_vibe_opts();
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
             run_bench();

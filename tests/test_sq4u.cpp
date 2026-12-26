@@ -1467,6 +1467,38 @@ static void testColoc64Equivalence(const std::vector<std::vector<float>>& ds, co
     CHECK(b_ids_on == b_ids_off, "stride=64 coloc vs non-coloc searchBatchFlat() mismatch");
 }
 
+static void testSq4uProjectOutlierGuard() {
+    constexpr int D = 128;
+    constexpr int N = 256;
+    auto ds = clusteredVecs(N, D, 321);
+    ArcFlareIndex idx = build(ds, D);
+    idx.setHnswUpper(makeHierarchy(ds, 8, 64, 0));
+    idx.buildSQ4U(64);
+    CHECK(idx.hasSQ4U() && idx.has_sq4u_proj_, "PCA SQ4U expected for outlier guard test");
+
+    // Query with an extreme single-dimension outlier (q_max / (q_l1 / D) >> 32).
+    std::vector<float> q(D, 0.01f);
+    q[0] = 100.0f;
+    std::vector<float> got(idx.sq4u_dim_), ref(idx.sq4u_dim_);
+    idx.sq4uProjectQuery(q.data(), got.data());
+    for (int r = 0; r < idx.sq4u_dim_; ++r) {
+        float acc = 0.0f;
+        for (int c = 0; c < D; ++c) acc += idx.sq4u_proj_mat_[static_cast<size_t>(r) * D + c] * q[c];
+        ref[r] = acc;
+        CHECK(std::fabs(got[r] - ref[r]) <= 1e-3f * (1.0f + std::fabs(ref[r])),
+              "outlier guard mismatch r=%d got=%g ref=%g", r, got[r], ref[r]);
+    }
+    // Also verify batch projection path matches FP32 GEMV on the outlier query.
+    std::vector<float> q2(2 * D, 0.01f);
+    q2[0] = 100.0f;
+    std::vector<float> got_b(2 * idx.sq4u_dim_);
+    idx.sq4uProjectQueryBatch(q2.data(), 2, D, got_b.data());
+    for (int r = 0; r < idx.sq4u_dim_; ++r) {
+        CHECK(std::fabs(got_b[r] - ref[r]) <= 1e-3f * (1.0f + std::fabs(ref[r])),
+              "batch outlier guard mismatch r=%d got=%g ref=%g", r, got_b[r], ref[r]);
+    }
+}
+
 int main() {
     constexpr int D = 128, N = 600;
     auto ds = clusteredVecs(N, D, 42);
@@ -1487,6 +1519,7 @@ int main() {
     testPcaSq4u(ds, qs, D);
     testPcaSq4uI8Projection();
     testColoc64Equivalence(ds, qs, D);
+    testSq4uProjectOutlierGuard();
     if (g_fail) {
         std::printf("test_sq4u: %d failure(s)\n", g_fail);
         return 1;

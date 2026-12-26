@@ -547,6 +547,115 @@ static void test_inv_keep_mass_pruning() {
     CHECK(recall >= 0.95, "pruned recall=%.4f < 0.95", recall);
 }
 
+static void test_parallel_build_and_tight_blocks_parity() {
+    const uint32_t n = 16000;
+    const uint32_t nq = 128;
+    const uint32_t vocab = 20000;
+    const uint32_t k = 10;
+    SparseCsr db = genZipfSparse(n, vocab, 12, 48, 31415);
+    SparseCsr qs = genZipfSparse(nq, vocab, 6, 20, 27182);
+
+    // Exact ground truth
+    std::vector<std::vector<uint32_t>> gt_ids(nq, std::vector<uint32_t>(k));
+    for (uint32_t q = 0; q < nq; ++q) {
+        const uint64_t qb = qs.off[q];
+        const uint32_t ql = static_cast<uint32_t>(qs.off[q + 1] - qb);
+        std::vector<std::pair<float, uint32_t>> all(n);
+        for (uint32_t d = 0; d < n; ++d) {
+            all[d] = {exactDot(db, d, qs.idx.data() + qb, qs.val.data() + qb, ql), d};
+        }
+        std::partial_sort(all.begin(), all.begin() + k, all.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        for (uint32_t i = 0; i < k; ++i) gt_ids[q][i] = all[i].second;
+    }
+
+    // 1. Clean input: 1-thread vs 8-thread parallel build must produce identical results and maxR=1.0000
+    for (uint32_t bs : {256u, 512u}) {
+        SparseIndexParams p;
+        p.block_size = bs;
+        SparseIndex idx1(p), idx8(p);
+        idx1.build(db.off.data(), db.idx.data(), db.val.data(), n, 1);
+        idx8.build(db.off.data(), db.idx.data(), db.val.data(), n, 8);
+        CHECK(idx1.size() == n && idx8.size() == n && idx1.dim() == idx8.dim(), "bs=%u meta mismatch", bs);
+
+        SparseSearchParams sp{1.0f, 1.0f, 64};
+        std::vector<uint32_t> ids1(static_cast<size_t>(nq) * k), ids8(static_cast<size_t>(nq) * k);
+        std::vector<float> sc1(static_cast<size_t>(nq) * k), sc8(static_cast<size_t>(nq) * k);
+        idx1.searchBatch(qs.off.data(), qs.idx.data(), qs.val.data(), nq, k, sp, 1, ids1.data(), sc1.data());
+        idx8.searchBatch(qs.off.data(), qs.idx.data(), qs.val.data(), nq, k, sp, 4, ids8.data(), sc8.data());
+        CHECK(ids1 == ids8, "bs=%u parallel build ids mismatch serial", bs);
+        CHECK(sc1 == sc8, "bs=%u parallel build scores mismatch serial", bs);
+
+        uint64_t hits = 0;
+        for (uint32_t q = 0; q < nq; ++q) {
+            for (uint32_t i = 0; i < k; ++i) {
+                const uint32_t pid = ids8[static_cast<size_t>(q) * k + i];
+                for (uint32_t j = 0; j < k; ++j) {
+                    if (pid == gt_ids[q][j]) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+        }
+        const double recall = static_cast<double>(hits) / static_cast<double>(nq * k);
+        std::printf("[test_sparse_index] parallel bs=%u recall@%u = %.4f\n", bs, k, recall);
+        CHECK(recall == 1.0, "bs=%u recall=%.4f != 1.0000", bs, recall);
+    }
+
+    // 2. Mixed clean + dirty rows (unsorted, duplicates, zero-weight) under parallel build
+    {
+        SparseCsr dirty;
+        dirty.off.reserve(n + 1);
+        for (uint32_t d = 0; d < n; ++d) {
+            const uint64_t beg = db.off[d];
+            const uint64_t end = db.off[d + 1];
+            if ((d % 7) == 0 && end > beg + 1) {
+                // Reverse row (unsorted) and split first entry into two duplicate halves
+                dirty.idx.push_back(db.idx[beg]);
+                dirty.val.push_back(db.val[beg] * 0.4f);
+                for (uint64_t p = end; p-- > beg + 1;) {
+                    dirty.idx.push_back(db.idx[p]);
+                    dirty.val.push_back(db.val[p]);
+                }
+                dirty.idx.push_back(db.idx[beg]);
+                dirty.val.push_back(db.val[beg] * 0.6f);
+                dirty.idx.push_back(0u);
+                dirty.val.push_back(0.0f);
+            } else {
+                for (uint64_t p = beg; p < end; ++p) {
+                    dirty.idx.push_back(db.idx[p]);
+                    dirty.val.push_back(db.val[p]);
+                }
+            }
+            dirty.off.push_back(dirty.idx.size());
+        }
+        SparseIndexParams p;
+        p.block_size = 512;
+        SparseIndex idx_d(p);
+        idx_d.build(dirty.off.data(), dirty.idx.data(), dirty.val.data(), n, 8);
+        SparseSearchParams sp{1.0f, 1.0f, 64};
+        std::vector<uint32_t> ids(static_cast<size_t>(nq) * k);
+        std::vector<float> sc(static_cast<size_t>(nq) * k);
+        idx_d.searchBatch(qs.off.data(), qs.idx.data(), qs.val.data(), nq, k, sp, 4, ids.data(), sc.data());
+        uint64_t hits = 0;
+        for (uint32_t q = 0; q < nq; ++q) {
+            for (uint32_t i = 0; i < k; ++i) {
+                const uint32_t pid = ids[static_cast<size_t>(q) * k + i];
+                for (uint32_t j = 0; j < k; ++j) {
+                    if (pid == gt_ids[q][j]) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+        }
+        const double recall = static_cast<double>(hits) / static_cast<double>(nq * k);
+        CHECK(recall == 1.0, "dirty parallel build recall=%.4f != 1.0000", recall);
+    }
+}
+
 int main(int argc, char** argv) {
     bool bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -556,6 +665,7 @@ int main(int argc, char** argv) {
     test_recall_and_batch_and_io();
     test_reordering_and_u16_bounds();
     test_inv_keep_mass_pruning();
+    test_parallel_build_and_tight_blocks_parity();
     if (bench) run_benchmark();
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d checks\n", g_fail);

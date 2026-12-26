@@ -7,6 +7,7 @@
 #include "arcflare/unordered_dense.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -105,6 +106,86 @@ inline float sparseDotExact(const uint32_t* __restrict ai, const float* __restri
         }
     }
     return sum;
+}
+
+// Accumulate q16 * uint8_t weights into L1-resident uint16_t acc16[0..seg_len-1],
+// recording first-touched local doc indices in dirty[0..ndirty-1] (leaves no stale state after reset).
+inline void accumBlock16Dirty(uint16_t* __restrict acc, uint16_t* __restrict dirty, uint32_t& ndirty,
+                              const uint16_t* __restrict docs, const uint8_t* __restrict weights, uint32_t len,
+                              uint16_t q16) {
+    uint32_t i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i vq = _mm512_set1_epi16(static_cast<int16_t>(q16));
+    alignas(64) uint16_t tmp32[32];
+    for (; i + 32 <= len; i += 32) {
+        const __m256i w8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i));
+        const __m512i w16 = _mm512_cvtepu8_epi16(w8);
+        const __m512i prod = _mm512_mullo_epi16(w16, vq);
+        _mm512_store_si512(reinterpret_cast<__m512i*>(tmp32), prod);
+        for (int k = 0; k < 32; ++k) {
+            const uint16_t d = docs[i + k];
+            const uint16_t p = tmp32[k];
+            const uint16_t prev = acc[d];
+            if (prev == 0 && p != 0) dirty[ndirty++] = d;
+            acc[d] = static_cast<uint16_t>(prev + p);
+        }
+    }
+#elif defined(__AVX2__)
+    const __m256i vq = _mm256_set1_epi16(static_cast<int16_t>(q16));
+    alignas(32) uint16_t tmp16[16];
+    for (; i + 16 <= len; i += 16) {
+        const __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + i));
+        const __m256i w16 = _mm256_cvtepu8_epi16(w8);
+        const __m256i prod = _mm256_mullo_epi16(w16, vq);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp16), prod);
+        for (int k = 0; k < 16; ++k) {
+            const uint16_t d = docs[i + k];
+            const uint16_t p = tmp16[k];
+            const uint16_t prev = acc[d];
+            if (prev == 0 && p != 0) dirty[ndirty++] = d;
+            acc[d] = static_cast<uint16_t>(prev + p);
+        }
+    }
+#elif defined(__SSE2__) && !defined(ARCFLARE_DISABLE_SIMD)
+    const __m128i vq = _mm_set1_epi16(static_cast<int16_t>(q16));
+    const __m128i zero = _mm_setzero_si128();
+    alignas(16) uint16_t tmp8[8];
+    for (; i + 8 <= len; i += 8) {
+        const __m128i w8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(weights + i));
+        const __m128i w16 = _mm_unpacklo_epi8(w8, zero);
+        const __m128i prod = _mm_mullo_epi16(w16, vq);
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp8), prod);
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t d = docs[i + k];
+            const uint16_t p = tmp8[k];
+            const uint16_t prev = acc[d];
+            if (prev == 0 && p != 0) dirty[ndirty++] = d;
+            acc[d] = static_cast<uint16_t>(prev + p);
+        }
+    }
+#elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
+    const uint16x8_t vq = vdupq_n_u16(q16);
+    alignas(16) uint16_t tmp8[8];
+    for (; i + 8 <= len; i += 8) {
+        const uint8x8_t w8 = vld1_u8(weights + i);
+        const uint16x8_t prod = vmulq_u16(vmovl_u8(w8), vq);
+        vst1q_u16(tmp8, prod);
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t d = docs[i + k];
+            const uint16_t p = tmp8[k];
+            const uint16_t prev = acc[d];
+            if (prev == 0 && p != 0) dirty[ndirty++] = d;
+            acc[d] = static_cast<uint16_t>(prev + p);
+        }
+    }
+#endif
+    for (; i < len; ++i) {
+        const uint16_t d = docs[i];
+        const uint16_t p = static_cast<uint16_t>(weights[i]) * q16;
+        const uint16_t prev = acc[d];
+        if (prev == 0 && p != 0) dirty[ndirty++] = d;
+        acc[d] = static_cast<uint16_t>(prev + p);
+    }
 }
 
 // Accumulate q16 * uint8_t weights into L1-resident uint16_t acc16[0..seg_len-1].
@@ -286,9 +367,19 @@ struct SparseData {
 struct SparseScratch {
     std::vector<float, AlignedAlloc<float, 64>> acc;
     std::vector<uint16_t, AlignedAlloc<uint16_t, 64>> acc16;
+    std::vector<uint16_t, AlignedAlloc<uint16_t, 64>> dirty16;
     std::vector<float, AlignedAlloc<float, 64>> seg_ub;
     std::vector<float, AlignedAlloc<float, 64>> seg_w8_ub;
+    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> seg_head;
+    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> seg_post_len;
     std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> active_segs;
+    struct QBlkNode {
+        uint32_t post_off;
+        uint32_t next;
+        uint16_t post_len;
+        uint16_t qt_idx;
+    };
+    std::vector<QBlkNode> qblk_nodes;
     struct QTerm {
         uint32_t list_id;
         float q_val;
@@ -327,7 +418,6 @@ void validateSearchParams(const SparseSearchParams& sp) {
 
 void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices, const float* values, uint32_t n,
                 int nt) {
-    (void)nt;
     D.n = n;
     D.num_segs = (n == 0) ? 0u : (n + D.p.block_size - 1u) / D.p.block_size;
     if (n == 0) {
@@ -338,56 +428,158 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         return;
     }
 
-    // 1. Ingest, sort, deduplicate (sum duplicate term indices), validate finite values.
+    const int nthreads = (nt > 0) ? nt : 1;
+
+    // 1. Zero-per-row-alloc parallel ingest directly from CSR input.
+    //    Fast path avoids copying/sorting rows whose indices are strictly ascending and pass min_weight.
     std::vector<uint32_t> row_lens(n, 0);
-    std::vector<std::vector<std::pair<uint32_t, float>>> rows(n);
+    std::vector<uint32_t> doc_top1(n, kNone);
+    std::vector<uint32_t> doc_top2(n, kNone);
+    std::vector<uint8_t> row_dirty(n, 0u);
+    std::vector<uint32_t> row_dirty_tid;
+    std::vector<uint64_t> row_dirty_off;
+    std::vector<std::vector<uint32_t>> dirty_idx_chunks(static_cast<size_t>(nthreads));
+    std::vector<std::vector<float>> dirty_val_chunks(static_cast<size_t>(nthreads));
     std::atomic<bool> bad_val{false};
+    std::atomic<bool> any_dirty{false};
     bool any_neg = false;
     uint32_t max_tid = 0;
 
 #ifdef _OPENMP
-#pragma omp parallel num_threads(nt) reduction(max : max_tid) reduction(| : any_neg)
+#pragma omp parallel if (nthreads > 1 && n >= 512) num_threads(nthreads) reduction(max : max_tid) reduction(| : any_neg)
 #endif
     {
-        std::vector<std::pair<uint32_t, float>> tmp;
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 64)
+        const int tid_me = omp_get_thread_num();
+#else
+        const int tid_me = 0;
+#endif
+        std::vector<std::pair<uint32_t, float>> tmp;
+        auto& d_idx_out = dirty_idx_chunks[static_cast<size_t>(tid_me)];
+        auto& d_val_out = dirty_val_chunks[static_cast<size_t>(tid_me)];
+#ifdef _OPENMP
+#pragma omp for schedule(static, 256)
 #endif
         for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
             const uint64_t beg = offsets[i];
             const uint64_t end = offsets[i + 1];
-            const uint64_t len = end - beg;
-            if (len == 0) continue;
-            tmp.clear();
-            tmp.reserve(len);
+            if (beg == end) continue;
+
+            // Single-pass check: finite values, strictly ascending indices, all pass min_weight & non-zero.
+            bool clean = true;
+            uint32_t prev_tid = 0;
+            uint32_t t1 = kNone, t2 = kNone;
+            float w1 = -1.0f, w2 = -1.0f;
+            uint32_t local_max_tid = 0;
+            bool local_neg = false;
+            bool local_bad = false;
             for (uint64_t p = beg; p < end; ++p) {
                 const float v = values[p];
                 if (!std::isfinite(v)) {
-                    bad_val.store(true, std::memory_order_relaxed);
+                    local_bad = true;
+                    break;
+                }
+                const uint32_t t = indices[p];
+                const float aw = std::fabs(v);
+                if ((p > beg && t <= prev_tid) || aw <= D.p.min_weight || v == 0.0f) {
+                    clean = false;
+                    break;
+                }
+                prev_tid = t;
+                if (t > local_max_tid) local_max_tid = t;
+                if (v < 0.0f) local_neg = true;
+                if (aw > w1 || (aw == w1 && t < t1)) {
+                    w2 = w1;
+                    t2 = t1;
+                    w1 = aw;
+                    t1 = t;
+                } else if (aw > w2 || (aw == w2 && t < t2)) {
+                    w2 = aw;
+                    t2 = t;
+                }
+            }
+            if (local_bad) {
+                bad_val.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            if (clean) {
+                row_lens[static_cast<size_t>(i)] = static_cast<uint32_t>(end - beg);
+                doc_top1[static_cast<size_t>(i)] = t1;
+                doc_top2[static_cast<size_t>(i)] = t2;
+                if (local_max_tid > max_tid) max_tid = local_max_tid;
+                if (local_neg) any_neg = true;
+                continue;
+            }
+
+            // Slow path for unsorted / duplicate / filtered rows.
+            if (!any_dirty.load(std::memory_order_relaxed)) {
+                any_dirty.store(true, std::memory_order_release);
+            }
+            tmp.clear();
+            tmp.reserve(static_cast<size_t>(end - beg));
+            for (uint64_t p = beg; p < end; ++p) {
+                const float v = values[p];
+                if (!std::isfinite(v)) {
+                    local_bad = true;
                     break;
                 }
                 tmp.emplace_back(indices[p], v);
             }
-            if (bad_val.load(std::memory_order_relaxed)) continue;
+            if (local_bad) {
+                bad_val.store(true, std::memory_order_relaxed);
+                continue;
+            }
             std::sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            auto& out = rows[i];
-            out.reserve(tmp.size());
+            const uint64_t d_off = d_idx_out.size();
+            t1 = kNone;
+            t2 = kNone;
+            w1 = -1.0f;
+            w2 = -1.0f;
             for (size_t k = 0; k < tmp.size();) {
-                const uint32_t tid = tmp[k].first;
+                const uint32_t t = tmp[k].first;
                 float sum = tmp[k].second;
                 size_t k2 = k + 1;
-                while (k2 < tmp.size() && tmp[k2].first == tid) {
+                while (k2 < tmp.size() && tmp[k2].first == t) {
                     sum += tmp[k2].second;
                     ++k2;
                 }
-                if (std::fabs(sum) > D.p.min_weight && sum != 0.0f) {
-                    out.emplace_back(tid, sum);
-                    if (tid > max_tid) max_tid = tid;
+                const float aw = std::fabs(sum);
+                if (aw > D.p.min_weight && sum != 0.0f) {
+                    d_idx_out.push_back(t);
+                    d_val_out.push_back(sum);
+                    if (t > max_tid) max_tid = t;
                     if (sum < 0.0f) any_neg = true;
+                    if (aw > w1 || (aw == w1 && t < t1)) {
+                        w2 = w1;
+                        t2 = t1;
+                        w1 = aw;
+                        t1 = t;
+                    } else if (aw > w2 || (aw == w2 && t < t2)) {
+                        w2 = aw;
+                        t2 = t;
+                    }
                 }
                 k = k2;
             }
-            row_lens[i] = static_cast<uint32_t>(out.size());
+            const uint32_t clean_len = static_cast<uint32_t>(d_idx_out.size() - d_off);
+            row_lens[static_cast<size_t>(i)] = clean_len;
+            doc_top1[static_cast<size_t>(i)] = t1;
+            doc_top2[static_cast<size_t>(i)] = t2;
+            if (clean_len > 0) {
+                row_dirty[static_cast<size_t>(i)] = 1u;
+                // Store chunk id & offset lazily via a second pass? No, reserve once under critical or encode now!
+#ifdef _OPENMP
+#pragma omp critical(af_sparse_dirty_meta)
+#endif
+                {
+                    if (row_dirty_tid.empty()) {
+                        row_dirty_tid.resize(n, 0u);
+                        row_dirty_off.resize(n, 0u);
+                    }
+                    row_dirty_tid[static_cast<size_t>(i)] = static_cast<uint32_t>(tid_me);
+                    row_dirty_off[static_cast<size_t>(i)] = d_off;
+                }
+            }
         }
     }
     if (bad_val.load()) {
@@ -396,50 +588,199 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
 
     D.has_negative = any_neg;
 
-    // 1b. Document-Cluster Reordering (BP / Dominant-Term Grouping):
-    // Compute each document's (top1_term_id, top2_term_id) by max |weight| and sort by (top1, top2, orig_id).
-    struct DocOrderKey {
-        uint32_t top1;
-        uint32_t top2;
-        uint32_t orig_id;
-    };
-    std::vector<DocOrderKey> order(n);
+    // 1b. Parallel O(n) bucket / radix sort by (top1, top2, orig_id).
+    std::vector<uint32_t> order(n);
+    const uint32_t top1_dim = max_tid + 1u;
+    if (nthreads > 1 && n >= 4096u && top1_dim <= 65536u) {
+        const uint32_t nb = top1_dim + 1u; // bucket top1_dim holds empty docs (top1 == kNone)
+        const int nt_r = std::max(
+            1, std::min(nthreads, static_cast<int>((16ULL << 20) / (static_cast<size_t>(nb) * sizeof(uint32_t)))));
+        std::vector<uint32_t> hist(static_cast<size_t>(nt_r) * nb, 0u);
 #ifdef _OPENMP
-#pragma omp parallel for if (nt > 1 && n >= 1024) num_threads(nt) schedule(static)
+#pragma omp parallel num_threads(nt_r)
 #endif
-    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-        const auto& r = rows[i];
-        uint32_t t1 = kNone, t2 = kNone;
-        float w1 = -1.0f, w2 = -1.0f;
-        for (const auto& [tid, val] : r) {
-            const float aw = std::fabs(val);
-            if (aw > w1 || (aw == w1 && tid < t1)) {
-                w2 = w1;
-                t2 = t1;
-                w1 = aw;
-                t1 = tid;
-            } else if (aw > w2 || (aw == w2 && tid < t2)) {
-                w2 = aw;
-                t2 = tid;
+        {
+#ifdef _OPENMP
+            const int tid_me = omp_get_thread_num();
+#else
+            const int tid_me = 0;
+#endif
+            const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(tid_me) * n) / nt_r);
+            const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(tid_me + 1) * n) / nt_r);
+            uint32_t* h = hist.data() + static_cast<size_t>(tid_me) * nb;
+            for (uint32_t i = beg; i < end; ++i) {
+                const uint32_t t1 = doc_top1[i];
+                ++h[(t1 == kNone) ? top1_dim : t1];
             }
         }
-        order[i] = DocOrderKey{t1, t2, static_cast<uint32_t>(i)};
+        std::vector<uint32_t> bucket_off(static_cast<size_t>(nb) + 1u, 0u);
+        for (uint32_t b = 0; b < nb; ++b) {
+            uint32_t sum = 0;
+            for (int t = 0; t < nt_r; ++t) {
+                const uint32_t c = hist[static_cast<size_t>(t) * nb + b];
+                hist[static_cast<size_t>(t) * nb + b] = sum;
+                sum += c;
+            }
+            bucket_off[b + 1u] = bucket_off[b] + sum;
+        }
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt_r)
+#endif
+        {
+#ifdef _OPENMP
+            const int tid_me = omp_get_thread_num();
+#else
+            const int tid_me = 0;
+#endif
+            const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(tid_me) * n) / nt_r);
+            const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(tid_me + 1) * n) / nt_r);
+            uint32_t* h = hist.data() + static_cast<size_t>(tid_me) * nb;
+            for (uint32_t i = beg; i < end; ++i) {
+                const uint32_t t1 = doc_top1[i];
+                const uint32_t b = (t1 == kNone) ? top1_dim : t1;
+                order[bucket_off[b] + h[b]++] = i;
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
+#endif
+        for (int64_t b = 0; b < static_cast<int64_t>(nb); ++b) {
+            const uint32_t lo = bucket_off[static_cast<size_t>(b)];
+            const uint32_t hi = bucket_off[static_cast<size_t>(b) + 1u];
+            if (hi - lo > 1u) {
+                std::sort(order.begin() + lo, order.begin() + hi, [&](uint32_t a, uint32_t c) {
+                    const uint32_t t2a = doc_top2[a];
+                    const uint32_t t2c = doc_top2[c];
+                    if (t2a != t2c) return t2a < t2c;
+                    return a < c;
+                });
+            }
+        }
+    } else if (nthreads > 1 && n >= 4096u) {
+        // 4-pass 8-bit parallel LSD radix sort by top1 (256 buckets fit in L1 cache), then parallel top2 sort per run.
+        const int nt_r = std::min(nthreads, 32);
+        std::vector<uint32_t> cur(n);
+        std::vector<uint32_t> nxt(n);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nt_r) schedule(static)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) cur[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+        std::vector<uint32_t> hist(static_cast<size_t>(nt_r) * 256u, 0u);
+        uint32_t base_off[256];
+        for (int shift = 0; shift < 32; shift += 8) {
+            std::fill(hist.begin(), hist.end(), 0u);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt_r)
+#endif
+            {
+#ifdef _OPENMP
+                const int tid_me = omp_get_thread_num();
+#else
+                const int tid_me = 0;
+#endif
+                const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(tid_me) * n) / nt_r);
+                const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(tid_me + 1) * n) / nt_r);
+                uint32_t* h = hist.data() + static_cast<size_t>(tid_me) * 256u;
+                for (uint32_t i = beg; i < end; ++i) ++h[(doc_top1[cur[i]] >> shift) & 0xFFu];
+            }
+            uint32_t running = 0;
+            for (uint32_t b = 0; b < 256u; ++b) {
+                base_off[b] = running;
+                uint32_t local = 0;
+                for (int t = 0; t < nt_r; ++t) {
+                    const uint32_t c = hist[static_cast<size_t>(t) * 256u + b];
+                    hist[static_cast<size_t>(t) * 256u + b] = local;
+                    local += c;
+                }
+                running += local;
+            }
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt_r)
+#endif
+            {
+#ifdef _OPENMP
+                const int tid_me = omp_get_thread_num();
+#else
+                const int tid_me = 0;
+#endif
+                const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(tid_me) * n) / nt_r);
+                const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(tid_me + 1) * n) / nt_r);
+                uint32_t* h = hist.data() + static_cast<size_t>(tid_me) * 256u;
+                for (uint32_t i = beg; i < end; ++i) {
+                    const uint32_t id = cur[i];
+                    const uint32_t b = (doc_top1[id] >> shift) & 0xFFu;
+                    nxt[base_off[b] + h[b]++] = id;
+                }
+            }
+            cur.swap(nxt);
+        }
+        order.swap(cur);
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        for (uint32_t i = 0; i < n;) {
+            const uint32_t t1 = doc_top1[order[i]];
+            uint32_t j = i + 1u;
+            while (j < n && doc_top1[order[j]] == t1) ++j;
+            if (j - i > 1u) runs.emplace_back(i, j);
+            i = j;
+        }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
+#endif
+        for (int64_t r = 0; r < static_cast<int64_t>(runs.size()); ++r) {
+            const auto [lo, hi] = runs[static_cast<size_t>(r)];
+            std::sort(order.begin() + lo, order.begin() + hi, [&](uint32_t a, uint32_t c) {
+                const uint32_t t2a = doc_top2[a];
+                const uint32_t t2c = doc_top2[c];
+                if (t2a != t2c) return t2a < t2c;
+                return a < c;
+            });
+        }
+    } else {
+        for (uint32_t i = 0; i < n; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t c) {
+            if (doc_top1[a] != doc_top1[c]) return doc_top1[a] < doc_top1[c];
+            if (doc_top2[a] != doc_top2[c]) return doc_top2[a] < doc_top2[c];
+            return a < c;
+        });
     }
-    std::sort(order.begin(), order.end(), [](const DocOrderKey& a, const DocOrderKey& b) {
-        if (a.top1 != b.top1) return a.top1 < b.top1;
-        if (a.top2 != b.top2) return a.top2 < b.top2;
-        return a.orig_id < b.orig_id;
-    });
+    std::vector<uint32_t>().swap(doc_top1);
+    std::vector<uint32_t>().swap(doc_top2);
 
+    // Parallel prefix sum for D.doc_off and internal_to_external.
     D.internal_to_external.resize(n);
     D.doc_off.resize(static_cast<size_t>(n) + 1u);
     D.doc_off[0] = 0;
-    for (uint32_t int_id = 0; int_id < n; ++int_id) {
-        const uint32_t ext_id = order[int_id].orig_id;
-        D.internal_to_external[int_id] = ext_id;
-        D.doc_off[int_id + 1] = D.doc_off[int_id] + row_lens[ext_id];
+    const int nchunks = (nthreads > 1 && n >= 4096u) ? std::min(nthreads * 4, static_cast<int>(n / 1024u)) : 1;
+    std::vector<uint64_t> chunk_off(static_cast<size_t>(nchunks) + 1u, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for if (nchunks > 1) num_threads(nthreads) schedule(static)
+#endif
+    for (int c = 0; c < nchunks; ++c) {
+        const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(c) * n) / nchunks);
+        const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(c + 1) * n) / nchunks);
+        uint64_t s = 0;
+        for (uint32_t i = beg; i < end; ++i) s += row_lens[order[i]];
+        chunk_off[static_cast<size_t>(c) + 1u] = s;
     }
-    const uint64_t nnz = D.doc_off[n];
+    for (int c = 0; c < nchunks; ++c) chunk_off[static_cast<size_t>(c) + 1u] += chunk_off[static_cast<size_t>(c)];
+    const uint64_t nnz = chunk_off[static_cast<size_t>(nchunks)];
+#ifdef _OPENMP
+#pragma omp parallel for if (nchunks > 1) num_threads(nthreads) schedule(static)
+#endif
+    for (int c = 0; c < nchunks; ++c) {
+        const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(c) * n) / nchunks);
+        const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(c + 1) * n) / nchunks);
+        uint64_t cur = chunk_off[static_cast<size_t>(c)];
+        for (uint32_t i = beg; i < end; ++i) {
+            const uint32_t ext_id = order[i];
+            D.internal_to_external[i] = ext_id;
+            cur += row_lens[ext_id];
+            D.doc_off[static_cast<size_t>(i) + 1u] = cur;
+        }
+    }
+    std::vector<uint32_t>().swap(order);
+    std::vector<uint32_t>().swap(row_lens);
+
     D.doc_idx.resize(nnz);
     D.doc_val.resize(nnz);
     if (nnz == 0) {
@@ -450,27 +791,38 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
     }
     D.dim = max_tid + 1u;
 
+    const bool has_dirty = !row_dirty_tid.empty();
 #ifdef _OPENMP
-#pragma omp parallel for if (nt > 1 && n >= 1024) num_threads(nt) schedule(static)
+#pragma omp parallel for if (nthreads > 1 && n >= 1024u) num_threads(nthreads) schedule(static, 256)
 #endif
     for (int64_t int_id = 0; int_id < static_cast<int64_t>(n); ++int_id) {
-        const uint32_t ext_id = D.internal_to_external[int_id];
-        const auto& r = rows[ext_id];
-        const uint64_t off = D.doc_off[int_id];
-        for (size_t k = 0; k < r.size(); ++k) {
-            D.doc_idx[off + k] = r[k].first;
-            D.doc_val[off + k] = r[k].second;
+        const uint64_t dst = D.doc_off[static_cast<size_t>(int_id)];
+        const uint64_t len = D.doc_off[static_cast<size_t>(int_id) + 1u] - dst;
+        if (len == 0) continue;
+        const uint32_t ext_id = D.internal_to_external[static_cast<size_t>(int_id)];
+        if (has_dirty && row_dirty[ext_id]) {
+            const uint32_t dt = row_dirty_tid[ext_id];
+            const uint64_t doff = row_dirty_off[ext_id];
+            std::memcpy(D.doc_idx.data() + dst, dirty_idx_chunks[dt].data() + doff, len * sizeof(uint32_t));
+            std::memcpy(D.doc_val.data() + dst, dirty_val_chunks[dt].data() + doff, len * sizeof(float));
+        } else {
+            const uint64_t src = offsets[ext_id];
+            std::memcpy(D.doc_idx.data() + dst, indices + src, len * sizeof(uint32_t));
+            std::memcpy(D.doc_val.data() + dst, values + src, len * sizeof(float));
         }
-        std::vector<std::pair<uint32_t, float>>().swap(rows[ext_id]);
     }
-    std::vector<std::vector<std::pair<uint32_t, float>>>().swap(rows);
+    dirty_idx_chunks.clear();
+    dirty_val_chunks.clear();
+    row_dirty.clear();
+    row_dirty_tid.clear();
+    row_dirty_off.clear();
 
     // 1c. Optional inverted-posting L1-mass pruning (forward D.doc_idx/D.doc_val remain 100% intact for rerank).
     std::vector<uint8_t> inv_keep;
     if (D.p.inv_keep_mass < 1.0f) {
         inv_keep.assign(nnz, 0u);
 #ifdef _OPENMP
-#pragma omp parallel if (nt > 1 && n >= 1024) num_threads(nt)
+#pragma omp parallel if (nthreads > 1 && n >= 1024) num_threads(nthreads)
 #endif
         {
             struct KeepEntry {
@@ -510,28 +862,147 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         }
     }
 
-    // 2. Build vocabulary mapping & per-term stats (df, max_w).
+    // 2 & 3. Build vocabulary mapping, per-term stats (df, max_w), and flat postings (doc_id ascending).
     std::vector<uint32_t> list_to_term;
     std::vector<uint32_t> term_df;
     std::vector<float> term_max_w;
+    std::vector<uint64_t> raw_off;
+    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> raw_doc;
+    std::vector<float, AlignedAlloc<float, 64>> raw_val;
+    uint32_t T = 0;
+    uint64_t inv_nnz = 0;
 
     if (D.dim <= kFlatVocabLimit) {
         D.use_flat_vocab = true;
         D.term_to_list.assign(D.dim, kNone);
-        for (uint64_t p = 0; p < nnz; ++p) {
-            if (!inv_keep.empty() && !inv_keep[p]) continue;
-            const uint32_t tid = D.doc_idx[p];
-            const float w = std::fabs(D.doc_val[p]);
-            uint32_t lid = D.term_to_list[tid];
-            if (lid == kNone) {
-                lid = static_cast<uint32_t>(list_to_term.size());
-                D.term_to_list[tid] = lid;
-                list_to_term.push_back(tid);
-                term_df.push_back(1u);
-                term_max_w.push_back(w);
+
+        const int max_p = std::max(1, static_cast<int>((128ULL << 20) / (static_cast<size_t>(D.dim) * 8u)));
+        const int P = (nthreads > 1 && n >= 2048u) ? std::min({nthreads, max_p, 64}) : 1;
+
+        std::vector<uint32_t> doc_splits(static_cast<size_t>(P) + 1u, 0u);
+        for (int c = 1; c < P; ++c) {
+            const uint64_t target = (nnz * static_cast<uint64_t>(c)) / static_cast<uint64_t>(P);
+            const auto it = std::lower_bound(D.doc_off.begin(), D.doc_off.end(), target);
+            doc_splits[static_cast<size_t>(c)] =
+                static_cast<uint32_t>(std::min<ptrdiff_t>(it - D.doc_off.begin(), static_cast<ptrdiff_t>(n)));
+        }
+        doc_splits[static_cast<size_t>(P)] = n;
+
+        const size_t stride_t = static_cast<size_t>(D.dim);
+        std::vector<uint32_t> local_df(static_cast<size_t>(P) * stride_t, 0u);
+        std::vector<float> local_max(static_cast<size_t>(P) * stride_t, 0.0f);
+
+#ifdef _OPENMP
+#pragma omp parallel for if (P > 1) num_threads(P) schedule(static)
+#endif
+        for (int c = 0; c < P; ++c) {
+            uint32_t* ldf = local_df.data() + static_cast<size_t>(c) * stride_t;
+            float* lmx = local_max.data() + static_cast<size_t>(c) * stride_t;
+            const uint64_t pbeg = D.doc_off[doc_splits[static_cast<size_t>(c)]];
+            const uint64_t pend = D.doc_off[doc_splits[static_cast<size_t>(c) + 1u]];
+            if (inv_keep.empty()) {
+                for (uint64_t p = pbeg; p < pend; ++p) {
+                    const uint32_t tid = D.doc_idx[p];
+                    const float w = std::fabs(D.doc_val[p]);
+                    ++ldf[tid];
+                    if (w > lmx[tid]) lmx[tid] = w;
+                }
             } else {
-                ++term_df[lid];
-                if (w > term_max_w[lid]) term_max_w[lid] = w;
+                for (uint64_t p = pbeg; p < pend; ++p) {
+                    if (!inv_keep[p]) continue;
+                    const uint32_t tid = D.doc_idx[p];
+                    const float w = std::fabs(D.doc_val[p]);
+                    ++ldf[tid];
+                    if (w > lmx[tid]) lmx[tid] = w;
+                }
+            }
+        }
+
+        // Parallel per-term reduction: convert local_df[c][tid] into exclusive relative offsets within term tid.
+        std::vector<uint32_t> global_df(stride_t, 0u);
+        std::vector<float> global_max(stride_t, 0.0f);
+#ifdef _OPENMP
+#pragma omp parallel for if (nthreads > 1 && D.dim >= 4096u) num_threads(nthreads) schedule(static)
+#endif
+        for (int64_t ti = 0; ti < static_cast<int64_t>(D.dim); ++ti) {
+            const size_t tid = static_cast<size_t>(ti);
+            uint32_t sum = 0;
+            float mx = 0.0f;
+            for (int c = 0; c < P; ++c) {
+                const size_t off = static_cast<size_t>(c) * stride_t + tid;
+                const uint32_t cnt = local_df[off];
+                local_df[off] = sum;
+                sum += cnt;
+                const float cmx = local_max[off];
+                if (cmx > mx) mx = cmx;
+            }
+            global_df[tid] = sum;
+            global_max[tid] = mx;
+        }
+        std::vector<float>().swap(local_max);
+
+        list_to_term.reserve(std::min<size_t>(stride_t, 65536u));
+        term_df.reserve(std::min<size_t>(stride_t, 65536u));
+        term_max_w.reserve(std::min<size_t>(stride_t, 65536u));
+        for (uint32_t tid = 0; tid < D.dim; ++tid) {
+            const uint32_t df = global_df[tid];
+            if (df == 0u) continue;
+            const uint32_t lid = static_cast<uint32_t>(list_to_term.size());
+            D.term_to_list[tid] = lid;
+            list_to_term.push_back(tid);
+            term_df.push_back(df);
+            term_max_w.push_back(global_max[tid]);
+        }
+        std::vector<uint32_t>().swap(global_df);
+        std::vector<float>().swap(global_max);
+
+        T = static_cast<uint32_t>(list_to_term.size());
+        D.num_terms = T;
+        D.term_scale.resize(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            D.term_scale[t] = (term_max_w[t] > 0.0f) ? (term_max_w[t] / 255.0f) : 1.0f;
+        }
+
+        raw_off.assign(static_cast<size_t>(T) + 1u, 0);
+        for (uint32_t t = 0; t < T; ++t) raw_off[t + 1] = raw_off[t] + term_df[t];
+        inv_nnz = raw_off[T];
+
+        raw_doc.resize(inv_nnz);
+        raw_val.resize(inv_nnz);
+
+        // Parallel disjoint posting scatter: chunk c owns [raw_off[lid] + local_df[c][tid] ..).
+#ifdef _OPENMP
+#pragma omp parallel for if (P > 1) num_threads(P) schedule(static)
+#endif
+        for (int c = 0; c < P; ++c) {
+            uint32_t* lcur = local_df.data() + static_cast<size_t>(c) * stride_t;
+            const uint32_t dbeg = doc_splits[static_cast<size_t>(c)];
+            const uint32_t dend = doc_splits[static_cast<size_t>(c) + 1u];
+            if (inv_keep.empty()) {
+                for (uint32_t doc = dbeg; doc < dend; ++doc) {
+                    const uint64_t beg = D.doc_off[doc];
+                    const uint64_t end = D.doc_off[doc + 1];
+                    for (uint64_t p = beg; p < end; ++p) {
+                        const uint32_t tid = D.doc_idx[p];
+                        const uint32_t lid = D.term_to_list[tid];
+                        const uint64_t dst = raw_off[lid] + lcur[tid]++;
+                        raw_doc[dst] = doc;
+                        raw_val[dst] = D.doc_val[p];
+                    }
+                }
+            } else {
+                for (uint32_t doc = dbeg; doc < dend; ++doc) {
+                    const uint64_t beg = D.doc_off[doc];
+                    const uint64_t end = D.doc_off[doc + 1];
+                    for (uint64_t p = beg; p < end; ++p) {
+                        if (!inv_keep[p]) continue;
+                        const uint32_t tid = D.doc_idx[p];
+                        const uint32_t lid = D.term_to_list[tid];
+                        const uint64_t dst = raw_off[lid] + lcur[tid]++;
+                        raw_doc[dst] = doc;
+                        raw_val[dst] = D.doc_val[p];
+                    }
+                }
             }
         }
     } else {
@@ -552,33 +1023,30 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
                 if (w > term_max_w[lid]) term_max_w[lid] = w;
             }
         }
-    }
+        T = static_cast<uint32_t>(list_to_term.size());
+        D.num_terms = T;
+        D.term_scale.resize(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            D.term_scale[t] = (term_max_w[t] > 0.0f) ? (term_max_w[t] / 255.0f) : 1.0f;
+        }
+        raw_off.assign(static_cast<size_t>(T) + 1u, 0);
+        for (uint32_t t = 0; t < T; ++t) raw_off[t + 1] = raw_off[t] + term_df[t];
+        inv_nnz = raw_off[T];
 
-    const uint32_t T = static_cast<uint32_t>(list_to_term.size());
-    D.num_terms = T;
-    D.term_scale.resize(T);
-    for (uint32_t t = 0; t < T; ++t) {
-        D.term_scale[t] = (term_max_w[t] > 0.0f) ? (term_max_w[t] / 255.0f) : 1.0f;
-    }
+        raw_doc.resize(inv_nnz);
+        raw_val.resize(inv_nnz);
+        std::vector<uint64_t> cur_off(raw_off.begin(), raw_off.begin() + T);
 
-    // 3. Build flat postings per term (doc_id ascending because we iterate doc 0..n-1).
-    std::vector<uint64_t> raw_off(static_cast<size_t>(T) + 1u, 0);
-    for (uint32_t t = 0; t < T; ++t) raw_off[t + 1] = raw_off[t] + term_df[t];
-    const uint64_t inv_nnz = raw_off[T];
-
-    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> raw_doc(inv_nnz);
-    std::vector<float, AlignedAlloc<float, 64>> raw_val(inv_nnz);
-    std::vector<uint64_t> cur_off(raw_off.begin(), raw_off.begin() + T);
-
-    for (uint32_t doc = 0; doc < n; ++doc) {
-        const uint64_t beg = D.doc_off[doc];
-        const uint64_t end = D.doc_off[doc + 1];
-        for (uint64_t p = beg; p < end; ++p) {
-            if (!inv_keep.empty() && !inv_keep[p]) continue;
-            const uint32_t lid = D.lookupTerm(D.doc_idx[p]);
-            const uint64_t dst = cur_off[lid]++;
-            raw_doc[dst] = doc;
-            raw_val[dst] = D.doc_val[p];
+        for (uint32_t doc = 0; doc < n; ++doc) {
+            const uint64_t beg = D.doc_off[doc];
+            const uint64_t end = D.doc_off[doc + 1];
+            for (uint64_t p = beg; p < end; ++p) {
+                if (!inv_keep.empty() && !inv_keep[p]) continue;
+                const uint32_t lid = D.lookupTerm(D.doc_idx[p]);
+                const uint64_t dst = cur_off[lid]++;
+                raw_doc[dst] = doc;
+                raw_val[dst] = D.doc_val[p];
+            }
         }
     }
 
@@ -799,21 +1267,56 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
         S.qterms.resize(keep);
     }
 
-    // Compute segment upper bounds (exact float seg_ub and quantized-w8 upper bound seg_w8_ub).
+    // Compute segment upper bounds (exact float seg_ub and quantized-w8 upper bound seg_w8_ub),
+    // and build a compact per-segment block linked list to eliminate per-(seg, qt) binary searches.
     const uint32_t num_segs = D.num_segs;
     if (S.seg_ub.size() < num_segs) S.seg_ub.assign(num_segs, 0.0f);
     if (S.seg_w8_ub.size() < num_segs) S.seg_w8_ub.assign(num_segs, 0.0f);
+    if (S.seg_head.size() < num_segs) S.seg_head.assign(num_segs, kNone);
+    if (S.seg_post_len.size() < num_segs) S.seg_post_len.assign(num_segs, 0u);
     S.active_segs.clear();
+    S.qblk_nodes.clear();
+    const bool use_seg_list = (S.qterms.size() <= 65535u);
 
     const BlockEntry* blocks = D.blocks.data();
-    for (const auto& qt : S.qterms) {
-        const uint32_t b_beg = D.term_block_off[qt.list_id];
-        const uint32_t b_end = D.term_block_off[qt.list_id + 1];
-        for (uint32_t b = b_beg; b < b_end; ++b) {
-            const uint32_t seg = blocks[b].seg_id;
-            if (S.seg_ub[seg] == 0.0f) S.active_segs.push_back(seg);
-            S.seg_ub[seg] += qt.q_val * blocks[b].block_max;
-            S.seg_w8_ub[seg] += qt.q_scaled * static_cast<float>(blocks[b].block_max_w8);
+    const size_t n_qt = S.qterms.size();
+    if (use_seg_list) {
+        size_t total_blk = 0;
+        for (size_t qi = 0; qi < n_qt; ++qi) {
+            const uint32_t lid = S.qterms[qi].list_id;
+            total_blk += D.term_block_off[lid + 1] - D.term_block_off[lid];
+        }
+        S.qblk_nodes.resize(total_blk);
+        SparseScratch::QBlkNode* __restrict qn_out = S.qblk_nodes.data();
+        uint32_t node_id = 0;
+        for (size_t qi = 0; qi < n_qt; ++qi) {
+            const auto& qt = S.qterms[qi];
+            const uint32_t b_beg = D.term_block_off[qt.list_id];
+            const uint32_t b_end = D.term_block_off[qt.list_id + 1];
+            const uint16_t qi16 = static_cast<uint16_t>(qi);
+            for (uint32_t b = b_beg; b < b_end; ++b) {
+                const BlockEntry& be = blocks[b];
+                const uint32_t seg = be.seg_id;
+                if (S.seg_ub[seg] == 0.0f) S.active_segs.push_back(seg);
+                S.seg_ub[seg] += qt.q_val * be.block_max;
+                S.seg_w8_ub[seg] += qt.q_scaled * static_cast<float>(be.block_max_w8);
+                qn_out[node_id] = SparseScratch::QBlkNode{be.post_off, S.seg_head[seg], be.post_len, qi16};
+                S.seg_head[seg] = node_id++;
+                S.seg_post_len[seg] += be.post_len;
+            }
+        }
+    } else {
+        for (size_t qi = 0; qi < n_qt; ++qi) {
+            const auto& qt = S.qterms[qi];
+            const uint32_t b_beg = D.term_block_off[qt.list_id];
+            const uint32_t b_end = D.term_block_off[qt.list_id + 1];
+            for (uint32_t b = b_beg; b < b_end; ++b) {
+                const BlockEntry& be = blocks[b];
+                const uint32_t seg = be.seg_id;
+                if (S.seg_ub[seg] == 0.0f) S.active_segs.push_back(seg);
+                S.seg_ub[seg] += qt.q_val * be.block_max;
+                S.seg_w8_ub[seg] += qt.q_scaled * static_cast<float>(be.block_max_w8);
+            }
         }
     }
 
@@ -836,6 +1339,7 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
 
     const uint16_t* post_doc = D.post_doc.data();
     const uint8_t* post_w = D.post_w.data();
+    const auto* qnodes = S.qblk_nodes.data();
 
     // Use uint16_t fixed-point accumulator when |qterms| <= 200 and max_w8_ub > 0 (guaranteed <= 65535).
     const bool use_u16 = (S.qterms.size() <= 200u) && (max_w8_ub > 0.0f);
@@ -849,8 +1353,10 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
         }
 
         const size_t acc_pad16 = static_cast<size_t>(B) + 32u;
-        if (S.acc16.size() < acc_pad16) S.acc16.resize(acc_pad16);
+        if (S.acc16.size() < acc_pad16) S.acc16.resize(acc_pad16, 0u);
+        if (S.dirty16.size() < acc_pad16) S.dirty16.resize(acc_pad16, 0u);
         uint16_t* __restrict acc16 = S.acc16.data();
+        uint16_t* __restrict dirty16 = S.dirty16.data();
 
         uint16_t threshold16 = 0;
         float threshold_f = 0.0f;
@@ -859,37 +1365,24 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
         for (size_t si = 0; si < S.active_segs.size(); ++si) {
             const uint32_t seg = S.active_segs[si];
             const float ub = S.seg_ub[seg];
+            const uint32_t head = S.seg_head[seg];
+            const uint32_t seg_posts = S.seg_post_len[seg];
             S.seg_ub[seg] = 0.0f;
+            S.seg_head[seg] = kNone;
+            S.seg_post_len[seg] = 0u;
 
             if (S.heap.size() >= rerank_k && ub * sp.heap_relax <= threshold_f) {
-                for (size_t r = si + 1; r < S.active_segs.size(); ++r) S.seg_ub[S.active_segs[r]] = 0.0f;
+                for (size_t r = si + 1; r < S.active_segs.size(); ++r) {
+                    const uint32_t rs = S.active_segs[r];
+                    S.seg_ub[rs] = 0.0f;
+                    S.seg_head[rs] = kNone;
+                    S.seg_post_len[rs] = 0u;
+                }
                 break;
             }
 
             const uint32_t seg_base = seg * B;
             const uint32_t seg_len = std::min(B, D.n - seg_base);
-            std::memset(acc16, 0, static_cast<size_t>(seg_len) * sizeof(uint16_t));
-
-            for (const auto& qt : S.qterms) {
-                const uint32_t b_beg = D.term_block_off[qt.list_id];
-                const uint32_t b_end = D.term_block_off[qt.list_id + 1];
-                uint32_t lo = b_beg, hi = b_end;
-                while (lo < hi) {
-                    const uint32_t mid = lo + ((hi - lo) >> 1);
-                    if (blocks[mid].seg_id < seg)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                if (lo < b_end && blocks[lo].seg_id == seg) {
-                    const auto& blk = blocks[lo];
-                    if (lo + 1 < b_end) {
-                        __builtin_prefetch(post_doc + blocks[lo + 1].post_off, 0, 3);
-                        __builtin_prefetch(post_w + blocks[lo + 1].post_off, 0, 3);
-                    }
-                    accumBlock16(acc16, post_doc + blk.post_off, post_w + blk.post_off, blk.post_len, qt.q16);
-                }
-            }
 
             auto push_cand16 = [&](uint32_t local_d, uint16_t sc16) __attribute__((always_inline)) {
                 if (sc16 <= threshold16 && S.heap.size() >= rerank_k) return;
@@ -911,9 +1404,45 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                 }
             };
 
+            const bool use_dirty = (seg_posts < (seg_len >> 2));
+            if (use_dirty) {
+                uint32_t ndirty = 0;
+                for (uint32_t nid = head; nid != kNone;) {
+                    const auto& qn = qnodes[nid];
+                    const uint32_t nxt = qn.next;
+                    if (nxt != kNone) {
+                        __builtin_prefetch(post_doc + qnodes[nxt].post_off, 0, 3);
+                        __builtin_prefetch(post_w + qnodes[nxt].post_off, 0, 3);
+                    }
+                    accumBlock16Dirty(acc16, dirty16, ndirty, post_doc + qn.post_off, post_w + qn.post_off, qn.post_len,
+                                      S.qterms[qn.qt_idx].q16);
+                    nid = nxt;
+                }
+                for (uint32_t k = 0; k < ndirty; ++k) {
+                    const uint16_t ld = dirty16[k];
+                    const uint16_t sc16 = acc16[ld];
+                    acc16[ld] = 0u;
+                    if (sc16 > threshold16) push_cand16(ld, sc16);
+                }
+                continue;
+            }
+
+            // Dense segment: accumulate into already-zeroed acc16, then threshold-scan and zero in place.
+            for (uint32_t nid = head; nid != kNone;) {
+                const auto& qn = qnodes[nid];
+                const uint32_t nxt = qn.next;
+                if (nxt != kNone) {
+                    __builtin_prefetch(post_doc + qnodes[nxt].post_off, 0, 3);
+                    __builtin_prefetch(post_w + qnodes[nxt].post_off, 0, 3);
+                }
+                accumBlock16(acc16, post_doc + qn.post_off, post_w + qn.post_off, qn.post_len, S.qterms[qn.qt_idx].q16);
+                nid = nxt;
+            }
+
             uint32_t d = 0;
 #if defined(__AVX512F__) && defined(__AVX512BW__)
             const __m512i vth = _mm512_set1_epi16(static_cast<int16_t>(threshold16));
+            const __m512i vzero = _mm512_setzero_si512();
             for (; d + 32 <= seg_len; d += 32) {
                 const __m512i va = _mm512_load_si512(reinterpret_cast<const __m512i*>(acc16 + d));
                 uint32_t m = static_cast<uint32_t>(_mm512_cmpgt_epu16_mask(va, vth));
@@ -922,13 +1451,15 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                     m &= m - 1;
                     push_cand16(d + bit, acc16[d + bit]);
                 }
+                _mm512_store_si512(reinterpret_cast<__m512i*>(acc16 + d), vzero);
             }
 #elif defined(__AVX2__)
             const __m256i bias = _mm256_set1_epi16(static_cast<int16_t>(0x8000));
             const __m256i vth = _mm256_xor_si256(_mm256_set1_epi16(static_cast<int16_t>(threshold16)), bias);
+            const __m256i vzero = _mm256_setzero_si256();
             for (; d + 16 <= seg_len; d += 16) {
-                const __m256i va =
-                    _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc16 + d)), bias);
+                const __m256i raw = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc16 + d));
+                const __m256i va = _mm256_xor_si256(raw, bias);
                 const __m256i cmp16 = _mm256_cmpgt_epi16(va, vth);
                 uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(cmp16)) & 0x55555555u;
                 while (m) {
@@ -936,12 +1467,15 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                     m &= m - 1;
                     push_cand16(d + bit, acc16[d + bit]);
                 }
+                _mm256_store_si256(reinterpret_cast<__m256i*>(acc16 + d), vzero);
             }
 #elif defined(__SSE2__) && !defined(ARCFLARE_DISABLE_SIMD)
             const __m128i bias = _mm_set1_epi16(static_cast<int16_t>(0x8000));
             const __m128i vth = _mm_xor_si128(_mm_set1_epi16(static_cast<int16_t>(threshold16)), bias);
+            const __m128i vzero = _mm_setzero_si128();
             for (; d + 8 <= seg_len; d += 8) {
-                const __m128i va = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(acc16 + d)), bias);
+                const __m128i raw = _mm_load_si128(reinterpret_cast<const __m128i*>(acc16 + d));
+                const __m128i va = _mm_xor_si128(raw, bias);
                 const __m128i cmp16 = _mm_cmpgt_epi16(va, vth);
                 uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(cmp16)) & 0x5555u;
                 while (m) {
@@ -949,59 +1483,83 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                     m &= m - 1;
                     push_cand16(d + bit, acc16[d + bit]);
                 }
+                _mm_store_si128(reinterpret_cast<__m128i*>(acc16 + d), vzero);
             }
 #elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
             const uint16x8_t vth = vdupq_n_u16(threshold16);
+            const uint16x8_t vzero = vdupq_n_u16(0);
             for (; d + 8 <= seg_len; d += 8) {
-                const uint16x8_t cmp16 = vcgtq_u16(vld1q_u16(acc16 + d), vth);
-                if (vmaxvq_u16(cmp16) == 0) continue;
-                for (uint32_t k = 0; k < 8; ++k) {
-                    if (acc16[d + k] > threshold16) push_cand16(d + k, acc16[d + k]);
+                const uint16x8_t va = vld1q_u16(acc16 + d);
+                const uint16x8_t cmp16 = vcgtq_u16(va, vth);
+                if (vmaxvq_u16(cmp16) != 0) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        if (acc16[d + k] > threshold16) push_cand16(d + k, acc16[d + k]);
+                    }
                 }
+                vst1q_u16(acc16 + d, vzero);
             }
 #endif
             for (; d < seg_len; ++d) {
-                if (acc16[d] > threshold16) push_cand16(d, acc16[d]);
+                const uint16_t sc16 = acc16[d];
+                acc16[d] = 0u;
+                if (sc16 > threshold16) push_cand16(d, sc16);
             }
         }
     } else {
         const size_t acc_pad = static_cast<size_t>(B) + 16u;
-        if (S.acc.size() < acc_pad) S.acc.resize(acc_pad);
+        if (S.acc.size() < acc_pad) S.acc.resize(acc_pad, 0.0f);
         float* __restrict acc = S.acc.data();
         float threshold = 0.0f;
 
         for (size_t si = 0; si < S.active_segs.size(); ++si) {
             const uint32_t seg = S.active_segs[si];
             const float ub = S.seg_ub[seg];
+            const uint32_t head = S.seg_head[seg];
             S.seg_ub[seg] = 0.0f;
+            S.seg_head[seg] = kNone;
+            S.seg_post_len[seg] = 0u;
 
             if (S.heap.size() >= rerank_k && ub * sp.heap_relax <= threshold) {
-                for (size_t r = si + 1; r < S.active_segs.size(); ++r) S.seg_ub[S.active_segs[r]] = 0.0f;
+                for (size_t r = si + 1; r < S.active_segs.size(); ++r) {
+                    const uint32_t rs = S.active_segs[r];
+                    S.seg_ub[rs] = 0.0f;
+                    S.seg_head[rs] = kNone;
+                    S.seg_post_len[rs] = 0u;
+                }
                 break;
             }
 
             const uint32_t seg_base = seg * B;
             const uint32_t seg_len = std::min(B, D.n - seg_base);
-            std::memset(acc, 0, static_cast<size_t>(seg_len) * sizeof(float));
 
-            for (const auto& qt : S.qterms) {
-                const uint32_t b_beg = D.term_block_off[qt.list_id];
-                const uint32_t b_end = D.term_block_off[qt.list_id + 1];
-                uint32_t lo = b_beg, hi = b_end;
-                while (lo < hi) {
-                    const uint32_t mid = lo + ((hi - lo) >> 1);
-                    if (blocks[mid].seg_id < seg)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                if (lo < b_end && blocks[lo].seg_id == seg) {
-                    const auto& blk = blocks[lo];
-                    if (lo + 1 < b_end) {
-                        __builtin_prefetch(post_doc + blocks[lo + 1].post_off, 0, 3);
-                        __builtin_prefetch(post_w + blocks[lo + 1].post_off, 0, 3);
+            if (use_seg_list) {
+                for (uint32_t nid = head; nid != kNone;) {
+                    const auto& qn = qnodes[nid];
+                    const uint32_t nxt = qn.next;
+                    if (nxt != kNone) {
+                        __builtin_prefetch(post_doc + qnodes[nxt].post_off, 0, 3);
+                        __builtin_prefetch(post_w + qnodes[nxt].post_off, 0, 3);
                     }
-                    accumBlock(acc, post_doc + blk.post_off, post_w + blk.post_off, blk.post_len, qt.q_scaled);
+                    accumBlock(acc, post_doc + qn.post_off, post_w + qn.post_off, qn.post_len,
+                               S.qterms[qn.qt_idx].q_scaled);
+                    nid = nxt;
+                }
+            } else {
+                for (const auto& qt : S.qterms) {
+                    const uint32_t b_beg = D.term_block_off[qt.list_id];
+                    const uint32_t b_end = D.term_block_off[qt.list_id + 1];
+                    uint32_t lo = b_beg, hi = b_end;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + ((hi - lo) >> 1);
+                        if (blocks[mid].seg_id < seg)
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+                    if (lo < b_end && blocks[lo].seg_id == seg) {
+                        const auto& blk = blocks[lo];
+                        accumBlock(acc, post_doc + blk.post_off, post_w + blk.post_off, blk.post_len, qt.q_scaled);
+                    }
                 }
             }
 
@@ -1023,6 +1581,7 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
             uint32_t d = 0;
 #if defined(__AVX512F__)
             const __m512 vth = _mm512_set1_ps(threshold);
+            const __m512 vzero = _mm512_setzero_ps();
             for (; d + 16 <= seg_len; d += 16) {
                 const __m512 va = _mm512_loadu_ps(acc + d);
                 uint32_t m = static_cast<uint32_t>(_mm512_cmp_ps_mask(va, vth, _CMP_GT_OQ));
@@ -1031,9 +1590,11 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                     m &= m - 1;
                     push_cand(d + bit, acc[d + bit]);
                 }
+                _mm512_storeu_ps(acc + d, vzero);
             }
 #elif defined(__AVX2__)
             const __m256 vth = _mm256_set1_ps(threshold);
+            const __m256 vzero = _mm256_setzero_ps();
             for (; d + 8 <= seg_len; d += 8) {
                 const __m256 va = _mm256_loadu_ps(acc + d);
                 uint32_t m = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(va, vth, _CMP_GT_OQ)));
@@ -1042,9 +1603,11 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                     m &= m - 1;
                     push_cand(d + bit, acc[d + bit]);
                 }
+                _mm256_storeu_ps(acc + d, vzero);
             }
 #elif defined(__SSE2__) && !defined(ARCFLARE_DISABLE_SIMD)
             const __m128 vth = _mm_set1_ps(threshold);
+            const __m128 vzero = _mm_setzero_ps();
             for (; d + 4 <= seg_len; d += 4) {
                 const __m128 va = _mm_load_ps(acc + d);
                 uint32_t m = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpgt_ps(va, vth)));
@@ -1053,26 +1616,42 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                     m &= m - 1;
                     push_cand(d + bit, acc[d + bit]);
                 }
+                _mm_store_ps(acc + d, vzero);
             }
 #elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
             const float32x4_t vth = vdupq_n_f32(threshold);
+            const float32x4_t vzero = vdupq_n_f32(0.0f);
             for (; d + 4 <= seg_len; d += 4) {
                 const uint32x4_t cmp = vcgtq_f32(vld1q_f32(acc + d), vth);
-                if (vmaxvq_u32(cmp) == 0) continue;
-                for (uint32_t k = 0; k < 4; ++k) {
-                    if (acc[d + k] > threshold) push_cand(d + k, acc[d + k]);
+                if (vmaxvq_u32(cmp) != 0) {
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        if (acc[d + k] > threshold) push_cand(d + k, acc[d + k]);
+                    }
                 }
+                vst1q_f32(acc + d, vzero);
             }
 #endif
             for (; d < seg_len; ++d) {
-                if (acc[d] > threshold) push_cand(d, acc[d]);
+                const float sc = acc[d];
+                acc[d] = 0.0f;
+                if (sc > threshold) push_cand(d, sc);
             }
         }
     }
 
-    // Exact float32 rerank on candidates in S.heap.
+    // Exact float32 rerank on candidates in S.heap with 2-stage software prefetch.
     const uint32_t q_exact_len = static_cast<uint32_t>(S.q_idx.size());
-    for (auto& c : S.heap) {
+    const size_t n_rr = S.heap.size();
+    for (size_t i = 0; i < n_rr; ++i) {
+        if (i + 4u < n_rr) {
+            __builtin_prefetch(&D.doc_off[S.heap[i + 4u].id], 0, 1);
+        }
+        if (i + 2u < n_rr) {
+            const uint64_t pf_beg = D.doc_off[S.heap[i + 2u].id];
+            __builtin_prefetch(D.doc_idx.data() + pf_beg, 0, 1);
+            __builtin_prefetch(D.doc_val.data() + pf_beg, 0, 1);
+        }
+        auto& c = S.heap[i];
         const uint64_t beg = D.doc_off[c.id];
         const uint32_t len = static_cast<uint32_t>(D.doc_off[c.id + 1] - beg);
         c.score = sparseDotExact(S.q_idx.data(), S.q_val.data(), q_exact_len, D.doc_idx.data() + beg,

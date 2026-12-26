@@ -354,6 +354,128 @@ static void test_filtered_batch_mixed_tags_sorted_order() {
     }
 }
 
+static void test_tag_subgraph_free_adj_and_nonheavy_packed() {
+    const size_t N = 8000;
+    const int D = 64;
+    // Use integer values in [0, 255] to also exercise the raw_s8 exact rerank path.
+    std::mt19937_64 rng(2027);
+    std::uniform_int_distribution<int> u8_dist(0, 255);
+    std::vector<float> data(N * static_cast<size_t>(D));
+    for (auto& x : data) x = static_cast<float>(u8_dist(rng));
+
+    Config cfg;
+    cfg.dimension = D;
+    cfg.metric = Metric::L2;
+    cfg.m = 24;
+    cfg.ef_construction = 100;
+    cfg.quantization = Quantization::SQ4U;
+    Index idx(cfg);
+    idx.build(data.data(), N);
+
+    // tag 0: ~6000 docs (>= 5000 -> TagSubGraph packed into sg_coloc, sg.adj freed)
+    // tag 1: ~2000 docs (64 < cnt < 5000 -> small_packed_arena)
+    // tag 2: ~5500 docs (5000 <= cnt < 32000 -> TagSubGraph, NON-heavy)
+    std::vector<uint64_t> doc_indptr(N + 1u, 0ULL);
+    std::vector<uint32_t> doc_tags;
+    for (size_t i = 0; i < N; ++i) {
+        if ((i % 4) != 0) doc_tags.push_back(0); // 6000 docs
+        if ((i % 4) == 0) doc_tags.push_back(1); // 2000 docs
+        if (i < 5500) doc_tags.push_back(2);     // 5500 docs
+        doc_indptr[i + 1] = doc_tags.size();
+    }
+    idx.buildTags(doc_indptr.data(), doc_tags.data(), N, 3);
+
+    const int nq = 24;
+    const int k = 10;
+    std::vector<float> queries(static_cast<size_t>(nq) * D);
+    for (auto& x : queries) x = static_cast<float>(u8_dist(rng));
+
+    // 1. TagSubGraph 1-tag (tag 0): batch vs single parity + high recall against brute force
+    {
+        std::vector<uint64_t> q_indptr(static_cast<size_t>(nq) + 1u);
+        std::vector<uint32_t> q_tags(static_cast<size_t>(nq), 0u);
+        for (int q = 0; q <= nq; ++q) q_indptr[static_cast<size_t>(q)] = static_cast<uint64_t>(q);
+
+        SearchConfig sc;
+        sc.k = k;
+        sc.ef = 64;
+        std::vector<uint32_t> b_ids(static_cast<size_t>(nq) * k, UINT32_MAX);
+        std::vector<float> b_dists(static_cast<size_t>(nq) * k, -1.0f);
+        idx.searchBatchTags(queries.data(), static_cast<size_t>(nq), q_indptr.data(), q_tags.data(), sc, b_ids.data(),
+                            b_dists.data());
+
+        std::vector<uint8_t> allow0(N, 0);
+        for (size_t i = 0; i < N; ++i) allow0[i] = ((i % 4) != 0) ? 1 : 0;
+
+        double recall_sum = 0.0;
+        for (int q = 0; q < nq; ++q) {
+            const float* qp = queries.data() + static_cast<size_t>(q) * D;
+            const uint64_t sp[2] = {0ULL, 1ULL};
+            const uint32_t st[1] = {0u};
+            std::vector<uint32_t> s_ids(k, UINT32_MAX);
+            std::vector<float> s_dists(k, -1.0f);
+            idx.searchBatchTags(qp, 1, sp, st, sc, s_ids.data(), s_dists.data());
+
+            auto gt = exact_filtered_topk(data.data(), N, D, Metric::L2, qp, allow0, k);
+            std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+            int hit = 0;
+            for (int j = 0; j < k; ++j) {
+                assert(b_ids[static_cast<size_t>(q) * k + j] == s_ids[static_cast<size_t>(j)]);
+                assert(std::fabs(b_dists[static_cast<size_t>(q) * k + j] - s_dists[static_cast<size_t>(j)]) <= 1e-4f);
+                assert(allow0[s_ids[static_cast<size_t>(j)]] == 1);
+                if (gt_set.count(s_ids[static_cast<size_t>(j)])) ++hit;
+            }
+            recall_sum += static_cast<double>(hit) / static_cast<double>(k);
+        }
+        const double avg_r = recall_sum / static_cast<double>(nq);
+        std::printf("[test_tag_subgraph_free_adj] ef=64 avg_r=%.4f\n", avg_r);
+        assert(avg_r >= 0.75);
+    }
+
+    // 2. 2-tag non-heavy packed scan (tag 1: 2000 docs in small_packed_arena, tag 2: 5500 docs non-heavy)
+    {
+        std::vector<uint8_t> allow12(N, 0);
+        for (size_t i = 0; i < N; ++i) allow12[i] = ((i % 4) == 0 && i < 5500) ? 1 : 0;
+
+        for (int ef : {16, 64}) {
+            SearchConfig sc;
+            sc.k = k;
+            sc.ef = ef;
+            double recall_sum = 0.0;
+            for (int q = 0; q < nq; ++q) {
+                const float* qp = queries.data() + static_cast<size_t>(q) * D;
+                const uint64_t sp[2] = {0ULL, 2ULL};
+                const uint32_t st[2] = {1u, 2u};
+                std::vector<uint32_t> out_ids(k, UINT32_MAX);
+                std::vector<float> out_dists(k, -1.0f);
+                idx.searchBatchTags(qp, 1, sp, st, sc, out_ids.data(), out_dists.data());
+
+                auto gt = exact_filtered_topk(data.data(), N, D, Metric::L2, qp, allow12, k);
+                std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+                int hit = 0;
+                for (int j = 0; j < k; ++j) {
+                    const uint32_t id = out_ids[static_cast<size_t>(j)];
+                    assert(id < N && allow12[id] == 1);
+                    // Verify exact L2 distance matches brute force (validates raw_s8 exact rerank).
+                    float d2 = 0.0f;
+                    const float* bp = data.data() + static_cast<size_t>(id) * D;
+                    for (int d = 0; d < D; ++d) {
+                        const float diff = qp[d] - bp[d];
+                        d2 += diff * diff;
+                    }
+                    assert(std::fabs(out_dists[static_cast<size_t>(j)] - d2) <= 1e-3f);
+                    if (gt_set.count(id)) ++hit;
+                }
+                recall_sum += static_cast<double>(hit) / static_cast<double>(k);
+            }
+            const double avg_r = recall_sum / static_cast<double>(nq);
+            std::printf("[test_nonheavy_packed_2tag] ef=%d avg_r=%.4f\n", ef, avg_r);
+            const double min_req = (ef <= 32) ? 0.95 : 0.99;
+            assert(avg_r >= min_req);
+        }
+    }
+}
+
 int main() {
     test_selectivity_sweep(Metric::L2, Quantization::SQ4U);
     test_selectivity_sweep(Metric::Cosine, Quantization::SQ4U);
@@ -365,6 +487,7 @@ int main() {
     test_binary_filtered();
     test_csr_tag_index();
     test_filtered_batch_mixed_tags_sorted_order();
+    test_tag_subgraph_free_adj_and_nonheavy_packed();
     std::printf("test_filtered_search: ALL PASSED\n");
     return 0;
 }

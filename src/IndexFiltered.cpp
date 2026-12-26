@@ -28,7 +28,49 @@
 
 namespace ArcFlare {
 
+namespace detail {
+extern thread_local int tl_filtered_scan_ef;
+struct ScopedFilteredScanEf {
+    int prev;
+    explicit ScopedFilteredScanEf(int ef) noexcept : prev(tl_filtered_scan_ef) { tl_filtered_scan_ef = ef; }
+    ~ScopedFilteredScanEf() noexcept { tl_filtered_scan_ef = prev; }
+};
+} // namespace detail
+
 namespace {
+
+template <class RRVec, class IdAtFn, class EvalS8Fn>
+inline void rerankRawS8AndWriteOut(RRVec& rr, size_t rr_n, int k_out, const int8_t* __restrict__ s8_base,
+                                   size_t s8_stride, const std::vector<uint32_t>& id_to_external,
+                                   uint32_t* __restrict__ out_ids, float* __restrict__ out_dists, IdAtFn&& id_at,
+                                   EvalS8Fn&& eval_s8) {
+    rr.resize(rr_n);
+    for (size_t i = 0; i < rr_n; ++i) {
+        if (i + 4u < rr_n) {
+            const int8_t* pf = s8_base + static_cast<size_t>(id_at(i + 4u)) * s8_stride;
+            af_pf_l1(pf);
+            if (s8_stride > 64u) af_pf_l1(pf + 64);
+        }
+        const uint32_t id = id_at(i);
+        rr[i] = {eval_s8(id), id};
+    }
+    const int got = std::min<int>(k_out, static_cast<int>(rr_n));
+    if (got > 0) {
+        std::partial_sort(rr.begin(), rr.begin() + got, rr.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    const bool has_ext = !id_to_external.empty();
+    const size_t ext_n = id_to_external.size();
+    for (int i = 0; i < got; ++i) {
+        const uint32_t iid = rr[static_cast<size_t>(i)].second;
+        out_ids[i] = (has_ext && iid < ext_n) ? id_to_external[iid] : iid;
+        if (out_dists) out_dists[i] = rr[static_cast<size_t>(i)].first;
+    }
+    for (int i = got; i < k_out; ++i) {
+        out_ids[i] = UINT32_MAX;
+        if (out_dists) out_dists[i] = std::numeric_limits<float>::max();
+    }
+}
 
 inline void writeEmptyDense(int k_out, uint32_t* out_ids, float* out_dists) noexcept {
     if (!out_ids || k_out <= 0) return;
@@ -221,6 +263,15 @@ void ArcFlareIndex::searchFilteredSq4uImpl(const float* query, int dim, int regi
         const int pool_sz = pool.size_;
         const size_t rr_n = static_cast<size_t>(std::min(pool_sz, std::max(params.rerank_n, k_out * 4)));
         auto& rr = scratch.match_res;
+        const bool use_raw_s8 = !use_ip && !is_angular_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
+                                rawNodeCount() >= graph_->size();
+        if (use_raw_s8) {
+            rerankRawS8AndWriteOut(
+                rr, rr_n, k_out, raw_s8_.data(), static_cast<size_t>(raw_u8_dpad_), id_to_external_, out_ids, out_dists,
+                [&](size_t i) noexcept { return IntBeamPool::rawid(pool.ids_[i]); },
+                [&](uint32_t id) { return evalRawS8Float(id, query); });
+            return;
+        }
         rerankExactFp16AndWriteOut(
             rr, rr_n, k_out, query, use_dim, D, raw_base, has_raw, use_ip, id_to_external_, out_ids, out_dists,
             [&](size_t i) noexcept { return IntBeamPool::rawid(pool.ids_[i]); },
@@ -778,6 +829,8 @@ void ArcFlareIndex::searchFilteredLocked(const float* query, int dim, const Filt
     }
 
     auto& scratch = ctx.ensureFilterScratch();
+    const int ef_eff_scan = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
+    detail::ScopedFilteredScanEf ef_guard(ef_eff_scan);
     const int fast_thresh = std::max(4096, 4 * k_out);
     const bool map_ext = (filter.scope == FilterScope::External) && !id_to_external_.empty();
 
@@ -1323,14 +1376,16 @@ struct ArcFlareIndex::TagIndexExt {
 namespace {
 
 constexpr size_t kTagExactThresh = 5000u;
-constexpr size_t kHeavyTagThresh = 100000u;
+constexpr size_t kHeavyTagThresh = 32000u;
 
-template <int STRIDE, class PrepFn, class FallbackFn>
+template <int STRIDE, class PrepFn, class FallbackFn, class PassFn>
 void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uint32_t* __restrict__ plist, size_t cnt,
                               const float* __restrict__ query, int use_dim, int D,
-                              const uint16_t* __restrict__ raw_base, bool has_raw, float sq4u_step, int k_out,
+                              const uint16_t* __restrict__ raw_base, bool has_raw, const int8_t* __restrict__ s8_base,
+                              size_t s8_stride, bool use_raw_s8, float sq4u_step, int k_out, int ef,
                               const std::vector<uint32_t>& id_to_external, uint32_t* __restrict__ out_ids,
-                              float* __restrict__ out_dists, const uint64_t* __restrict__ heavy_bits, PrepFn&& prep_fn,
+                              float* __restrict__ out_dists, const uint64_t* __restrict__ heavy_bits,
+                              const PassFn* pass_fn, const uint64_t* __restrict__ pf_sig_base, PrepFn&& prep_fn,
                               FallbackFn&& fallback_dist) {
     thread_local std::vector<int8_t, AlignedAlloc<int8_t, 64>> tl_q_sq4u;
     int32_t qq2 = 0;
@@ -1338,7 +1393,8 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
     const float h2 = (sq4u_step * 0.5f) * (sq4u_step * 0.5f);
     const Sq4uEvalCtx<STRIDE> ec(tl_q_sq4u.data(), qq2, sq4u_step, h2, 0.0);
 
-    const size_t rr_n = std::min<size_t>(cnt, static_cast<size_t>(std::max(k_out * 2, 24)));
+    const size_t rr_cap = static_cast<size_t>((ef > 0 && ef <= 32) ? std::max(k_out * 2, 24) : std::max(k_out * 4, 48));
+    const size_t rr_n = std::min<size_t>(cnt, rr_cap);
     using SqEntry = std::pair<int32_t, uint32_t>;
     thread_local std::vector<SqEntry> heap;
     heap.clear();
@@ -1363,6 +1419,11 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
             if constexpr (STRIDE >= 64) {
                 af_pf_l1(packed_base + (i + 16u) * static_cast<size_t>(STRIDE) + 64);
             }
+            if (pf_sig_base) {
+                for (size_t pi = i + 16u; pi < std::min<size_t>(cnt, i + 24u); ++pi) {
+                    af_pf_l1(pf_sig_base + plist[pi]);
+                }
+            }
         }
         int pass_mask = 0xFF;
         if (heavy_bits) {
@@ -1370,6 +1431,13 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
             for (int b = 0; b < 8; ++b) {
                 const uint32_t id = plist[i + static_cast<size_t>(b)];
                 pass_mask |= static_cast<int>((heavy_bits[id >> 6] >> (id & 63u)) & 1ULL) << b;
+            }
+            if (pass_mask == 0) continue;
+        } else if (pass_fn) {
+            pass_mask = 0;
+            for (int b = 0; b < 8; ++b) {
+                const uint32_t id = plist[i + static_cast<size_t>(b)];
+                if ((*pass_fn)(id)) pass_mask |= (1 << b);
             }
             if (pass_mask == 0) continue;
         }
@@ -1390,10 +1458,17 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
     for (; i < cnt; ++i) {
         if (i + 4u < cnt) {
             __builtin_prefetch(packed_base + (i + 4u) * static_cast<size_t>(STRIDE), 0, 1);
-            if (heavy_bits) __builtin_prefetch(heavy_bits + (plist[i + 4u] >> 6), 0, 1);
+            if (heavy_bits)
+                __builtin_prefetch(heavy_bits + (plist[i + 4u] >> 6), 0, 1);
+            else if (pf_sig_base)
+                af_pf_l1(pf_sig_base + plist[i + 4u]);
         }
         const uint32_t id = plist[i];
-        if (heavy_bits && ((heavy_bits[id >> 6] >> (id & 63u)) & 1ULL) == 0ULL) continue;
+        if (heavy_bits) {
+            if (((heavy_bits[id >> 6] >> (id & 63u)) & 1ULL) == 0ULL) continue;
+        } else if (pass_fn && !(*pass_fn)(id)) {
+            continue;
+        }
         const int32_t s = sq4u::S_kernel(packed_base + i * static_cast<size_t>(STRIDE), ec.uq, STRIDE);
         push_sq(s, id);
     }
@@ -1408,6 +1483,12 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
     }
 
     thread_local std::vector<std::pair<float, uint32_t>, AlignedAlloc<std::pair<float, uint32_t>, 64>> rr;
+    if (use_raw_s8) {
+        rerankRawS8AndWriteOut(
+            rr, n_rr, k_out, s8_base, s8_stride, id_to_external, out_ids, out_dists,
+            [&](size_t j) noexcept { return heap[j].second; }, fallback_dist);
+        return;
+    }
     rerankExactFp16AndWriteOut(
         rr, n_rr, k_out, query, use_dim, D, raw_base, has_raw, false, id_to_external, out_ids, out_dists,
         [&](size_t j) noexcept { return heap[j].second; },
@@ -1574,7 +1655,7 @@ void ArcFlareIndex::buildTagIndex(const uint64_t* doc_indptr, const uint32_t* do
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
         for (size_t sid = 0; sid < n_subs; ++sid) {
-            const auto& sg = tag_index_->subgraphs_[sid];
+            auto& sg = tag_index_->subgraphs_[sid];
             const size_t adj_raw_bytes = static_cast<size_t>(sg.stride) * sizeof(uint32_t);
             const size_t adj_bytes = (adj_raw_bytes + 63u) & ~size_t(63u);
             const size_t coloc_stride = adj_bytes + stride;
@@ -1587,6 +1668,8 @@ void ArcFlareIndex::buildTagIndex(const uint64_t* doc_indptr, const uint32_t* do
                 std::memcpy(dst, sg.adj.data() + static_cast<size_t>(lid) * sg.stride, adj_raw_bytes);
                 std::memcpy(dst + adj_bytes, sq4u_base + static_cast<size_t>(sg.gids[lid]) * stride, stride);
             }
+            // Free duplicate un-colocated adjacency buffer once packed into sg_coloc.
+            std::vector<uint32_t, AlignedAlloc<uint32_t, 64>>().swap(sg.adj);
         }
     }
 
@@ -1635,7 +1718,7 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
         ti.tag_to_sub_[t] = sid;
         TagIndex::TagSubGraph sg;
         sg.n = static_cast<uint32_t>(cnt);
-        sg.M = (cnt >= 200000u) ? 23u : 15u;
+        sg.M = (cnt >= 200000u) ? 31u : 23u;
         sg.stride = sg.M + 1u;
         sg.entry = 0u;
         sg.gids = ti.tag_ids_.data() + ti.tag_off_[t];
@@ -1966,8 +2049,8 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
             std::vector<std::pair<float, uint32_t>> exact_cands;
             std::vector<uint32_t> pruned;
             for (int pass = 0; pass < 2; ++pass) {
-                const int ef_c = (pass == 0) ? 36 : 48;
-                const size_t keep_cap = (pass == 0) ? 32u : 40u;
+                const int ef_c = (pass == 0) ? 64 : 96;
+                const size_t keep_cap = (pass == 0) ? 48u : 64u;
                 const float alpha = (pass == 0) ? 1.0f : 1.2f;
                 for (uint32_t u = 0; u < sg.n; ++u) {
                     build_one_node.template operator()<STRIDE>(sg, u, ef_c, keep_cap, alpha, nullptr, vis_ht, vis,
@@ -1981,8 +2064,8 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
             for (uint32_t sid : large_subs) {
                 auto& sg = ti.subgraphs_[sid];
                 for (int pass = 0; pass < 2; ++pass) {
-                    const int ef_c = (pass == 0) ? 48 : 64;
-                    const size_t keep_cap = (pass == 0) ? 32u : 48u;
+                    const int ef_c = (pass == 0) ? 64 : 96;
+                    const size_t keep_cap = (pass == 0) ? 48u : 64u;
                     const float alpha = (pass == 0) ? 1.0f : 1.2f;
 #ifdef _OPENMP
 #pragma omp parallel
@@ -2099,16 +2182,25 @@ void ArcFlareIndex::searchTagSubGraph1Tag(const TagIndex::TagSubGraph& sg, const
     }
 
     constexpr int kRecCl = (STRIDE + 63) / 64;
-    uint32_t unvis_ids[64];
-    const uint8_t* unvis_ptrs[64];
+    constexpr int kPopCap = (STRIDE <= 32) ? 4 : ((STRIDE <= 64) ? 3 : 2);
+    uint32_t unvis_ids[128];
+    const uint8_t* unvis_ptrs[128];
 
     while (ctx.ilp.has_next()) {
-        uint32_t pop_ids[2];
+        uint32_t pop_ids[4];
         int m = 0;
-        while (m < 2 && ctx.ilp.has_next()) pop_ids[m++] = ctx.ilp.pop();
+        while (m < kPopCap && ctx.ilp.has_next()) pop_ids[m++] = ctx.ilp.pop();
         if (ctx.ilp.cur_ < ctx.ilp.size_) {
             const uint32_t nxt = IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_]);
-            af_pf_l1(node_row(nxt));
+            const uint32_t* nrow = node_row(nxt);
+            af_pf_l1(nrow);
+            if (coloc_adj_bytes > 64u) af_pf_l1(reinterpret_cast<const uint8_t*>(nrow) + 64);
+            if constexpr (STRIDE <= 64) {
+                if (ctx.ilp.cur_ + 1 < ctx.ilp.size_) {
+                    const uint32_t nxt2 = IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_ + 1]);
+                    af_pf_l1(node_row(nxt2));
+                }
+            }
         }
         int ucnt = 0;
         for (int b = 0; b < m; ++b) {
@@ -2117,7 +2209,12 @@ void ArcFlareIndex::searchTagSubGraph1Tag(const TagIndex::TagSubGraph& sg, const
             for (uint32_t j = 1; j <= deg; ++j) {
                 if (j + 4 <= deg) {
                     const uint32_t pf_nb = row[j + 4];
-                    if (pf_nb < n) __builtin_prefetch(node_sq4u(pf_nb), 0, 1);
+                    if (pf_nb < n) {
+                        __builtin_prefetch(node_sq4u(pf_nb), 0, 1);
+                        if constexpr (STRIDE <= 64) {
+                            __builtin_prefetch(node_row(pf_nb), 0, 1);
+                        }
+                    }
                 }
                 const uint32_t nb = row[j];
                 if (nb < n && !check_vis(nb)) {
@@ -2125,9 +2222,11 @@ void ArcFlareIndex::searchTagSubGraph1Tag(const TagIndex::TagSubGraph& sg, const
                     if (ucnt < 16) {
                         for (int c = 0; c < kRecCl; ++c) af_pf_l1(vp + 64 * c);
                     }
-                    unvis_ids[ucnt] = nb;
-                    unvis_ptrs[ucnt] = vp;
-                    ++ucnt;
+                    if (ucnt < 128) {
+                        unvis_ids[ucnt] = nb;
+                        unvis_ptrs[ucnt] = vp;
+                        ++ucnt;
+                    }
                 }
             }
         }
@@ -2137,7 +2236,15 @@ void ArcFlareIndex::searchTagSubGraph1Tag(const TagIndex::TagSubGraph& sg, const
 
     const int rr_n = std::min(ctx.ilp.size_, std::max(params.rerank_n, std::max(k_out * 2, std::clamp(ef, 24, 96))));
     auto& rr = ctx.ensureFilterScratch().match_res;
-    (void)use_ip;
+    const bool use_raw_s8 = !use_ip && !is_angular_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
+                            rawNodeCount() >= graph_->size();
+    if (use_raw_s8) {
+        rerankRawS8AndWriteOut(
+            rr, static_cast<size_t>(rr_n), k_out, raw_s8_.data(), static_cast<size_t>(raw_u8_dpad_), id_to_external_,
+            out_ids, out_dists, [&](size_t i) noexcept { return gids[IntBeamPool::rawid(ctx.ilp.ids_[i])]; },
+            [&](uint32_t id) { return evalRawS8Float(id, query); });
+        return;
+    }
     rerankExactFp16AndWriteOut(
         rr, static_cast<size_t>(rr_n), k_out, query, use_dim, D, raw_base, has_raw, false, id_to_external_, out_ids,
         out_dists, [&](size_t i) noexcept { return gids[IntBeamPool::rawid(ctx.ilp.ids_[i])]; },
@@ -2156,7 +2263,7 @@ void ArcFlareIndex::searchTagSubGraphFiltered(const TagIndex::TagSubGraph& sg, c
     const uint32_t n = sg.n;
     const int k_out = (params.k > 0) ? params.k : 1;
     const int ef_match = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
-    const int ef_nav = std::clamp(ef_match * 4, ef_match, 512);
+    const int ef_nav = std::clamp(ef_match * 4, ef_match, 2048);
     const int D = prop_.dimension;
     const int use_dim = (dim > 0 && dim < D) ? dim : D;
     const bool has_raw = !raw_flat_.empty();
@@ -2357,6 +2464,15 @@ void ArcFlareIndex::searchTagSubGraphFiltered(const TagIndex::TagSubGraph& sg, c
     const int rr_n =
         std::min(tl_match_ilp.size_, std::max(params.rerank_n, std::max(k_out * 2, std::clamp(ef_match, 24, 96))));
     auto& rr = ctx.ensureFilterScratch().match_res;
+    const bool use_raw_s8 = !is_angular_ && !is_inner_product_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
+                            rawNodeCount() >= graph_->size();
+    if (use_raw_s8) {
+        rerankRawS8AndWriteOut(
+            rr, static_cast<size_t>(rr_n), k_out, raw_s8_.data(), static_cast<size_t>(raw_u8_dpad_), id_to_external_,
+            out_ids, out_dists, [&](size_t i) noexcept { return gids[IntBeamPool::rawid(tl_match_ilp.ids_[i])]; },
+            [&](uint32_t id) { return evalRawS8Float(id, query); });
+        return;
+    }
     rerankExactFp16AndWriteOut(
         rr, static_cast<size_t>(rr_n), k_out, query, use_dim, D, raw_base, has_raw, false, id_to_external_, out_ids,
         out_dists, [&](size_t i) noexcept { return gids[IntBeamPool::rawid(tl_match_ilp.ids_[i])]; },
@@ -2399,9 +2515,16 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
     const auto* ext = ti.ext_.get();
     auto& scratch = ctx.ensureFilterScratch();
     const bool map_ext = !id_to_external_.empty();
+    const int ef_eff = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
+    detail::ScopedFilteredScanEf ef_guard(ef_eff);
+    const bool use_raw_s8 = !is_angular_ && !is_inner_product_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
+                            rawNodeCount() >= graph_->size();
+    const int8_t* __restrict__ s8_base = use_raw_s8 ? raw_s8_.data() : nullptr;
+    const size_t s8_stride = use_raw_s8 ? static_cast<size_t>(raw_u8_dpad_) : 0u;
 
-    auto dispatch_packed_small = [&](const uint8_t* packed_ptr, const uint32_t* plist, size_t cnt,
-                                     const uint64_t* heavy_bs) {
+    auto dispatch_packed_small = [&]<class PassFn>(const uint8_t* packed_ptr, const uint32_t* plist, size_t cnt,
+                                                   const uint64_t* heavy_bs, const PassFn* pass_fn,
+                                                   const uint64_t* pf_sig_base) {
         const int D = prop_.dimension;
         const int use_dim = (dim > 0 && dim < D) ? dim : D;
         const bool has_raw = !raw_flat_.empty();
@@ -2409,19 +2532,25 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         auto prep_fn = [&](const float* q, std::vector<int8_t, AlignedAlloc<int8_t, 64>>& qbuf, int32_t& qq2) {
             prepareSq4uQueryFloat(q, qbuf, qq2);
         };
-        auto fb_fn = [&](uint32_t id) { return evalExactStoreDist(query, id, nullptr); };
+        auto fb_fn = [&](uint32_t id) {
+            return use_raw_s8 ? evalRawS8Float(id, query) : evalExactStoreDist(query, id, nullptr);
+        };
         if (sq4u_stride_ == 16)
-            searchPackedSmallTagSq4u<16>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, sq4u_step_,
-                                         k_out, id_to_external_, out_ids, out_dists, heavy_bs, prep_fn, fb_fn);
+            searchPackedSmallTagSq4u<16>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
+                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
+                                         out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
         else if (sq4u_stride_ == 32)
-            searchPackedSmallTagSq4u<32>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, sq4u_step_,
-                                         k_out, id_to_external_, out_ids, out_dists, heavy_bs, prep_fn, fb_fn);
+            searchPackedSmallTagSq4u<32>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
+                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
+                                         out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
         else if (sq4u_stride_ == 64)
-            searchPackedSmallTagSq4u<64>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, sq4u_step_,
-                                         k_out, id_to_external_, out_ids, out_dists, heavy_bs, prep_fn, fb_fn);
+            searchPackedSmallTagSq4u<64>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
+                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
+                                         out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
         else
-            searchPackedSmallTagSq4u<128>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, sq4u_step_,
-                                          k_out, id_to_external_, out_ids, out_dists, heavy_bs, prep_fn, fb_fn);
+            searchPackedSmallTagSq4u<128>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
+                                          s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
+                                          out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
     };
 
     auto dispatch_sq4u = [&](FilterRoutingMode regime, size_t s_live, double sel, const auto& test_pass,
@@ -2466,7 +2595,9 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         if (cnt < kTagExactThresh || !use_sq4u_beam) {
             if (cnt > 64u && use_sq4u_beam && ext && ext->sq4u_stride == sq4u_stride_ &&
                 t0 < ext->tag_to_packed_off.size() && ext->tag_to_packed_off[t0] >= 0) {
-                dispatch_packed_small(ext->small_packed_arena.data() + ext->tag_to_packed_off[t0], plist, cnt, nullptr);
+                auto always_true = [](uint32_t) noexcept -> bool { return true; };
+                dispatch_packed_small(ext->small_packed_arena.data() + ext->tag_to_packed_off[t0], plist, cnt, nullptr,
+                                      static_cast<decltype(&always_true)>(nullptr), nullptr);
                 return;
             }
             filteredExactScanImpl(query, dim, plist, cnt, k_out, out_ids, out_dists);
@@ -2563,11 +2694,19 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
     (void)qsig0;
 
     if (small_cnt < kTagExactThresh || !use_sq4u_beam) {
-        if (nt == 2 && heavy_ptrs[1] != nullptr && small_cnt > 64u && use_sq4u_beam && ext &&
-            ext->sq4u_stride == sq4u_stride_ && t_small < ext->tag_to_packed_off.size() &&
-            ext->tag_to_packed_off[t_small] >= 0) {
-            dispatch_packed_small(ext->small_packed_arena.data() + ext->tag_to_packed_off[t_small], plist, small_cnt,
-                                  heavy_ptrs[1]);
+        if (nt == 2 && small_cnt > 64u && use_sq4u_beam && ext && ext->sq4u_stride == sq4u_stride_ &&
+            t_small < ext->tag_to_packed_off.size() && ext->tag_to_packed_off[t_small] >= 0) {
+            const uint8_t* packed_ptr = ext->small_packed_arena.data() + ext->tag_to_packed_off[t_small];
+            if (heavy_ptrs[1] != nullptr) {
+                auto unused_pred = [](uint32_t) noexcept -> bool { return true; };
+                dispatch_packed_small(packed_ptr, plist, small_cnt, heavy_ptrs[1],
+                                      static_cast<decltype(&unused_pred)>(nullptr), nullptr);
+                return;
+            }
+            const uint32_t t1 = sorted_tags[1];
+            const uint64_t sig1 = TagIndex::tagSig(t1);
+            auto pass_fn = [&](uint32_t id) noexcept -> bool { return ti.nodeHasTag(id, t1, sig1); };
+            dispatch_packed_small(packed_ptr, plist, small_cnt, nullptr, &pass_fn, ti.node_tag_sig_.data());
             return;
         }
         if (nt == 2 && heavy_ptrs[1] == nullptr) {
@@ -2788,8 +2927,8 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         int ef_match = 0;
         int ucnt = 0;
         int bcnt = 0;
-        uint32_t unvis_ids[96]{};
-        const uint8_t* unvis_ptrs[96]{};
+        uint32_t unvis_ids[128]{};
+        const uint8_t* unvis_ptrs[128]{};
         uint32_t bridges[8]{};
         const uint8_t* bridge_ptrs[8]{};
     };
@@ -2866,7 +3005,7 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
             ecs[s].emplace(ctx.q_sq4u.data(), sq4u_qq2, sq4u_step_, sq4u_h2, 0.0);
 
             sl.ef_match = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
-            const int ef_nav = sl.is_2tag ? std::clamp(sl.ef_match * 4, sl.ef_match, 512) : sl.ef_match;
+            const int ef_nav = sl.is_2tag ? std::clamp(sl.ef_match * 4, sl.ef_match, 2048) : sl.ef_match;
             sl.max_exp = static_cast<size_t>(ef_nav) * 6u;
             sl.exp = 0;
 
@@ -2968,11 +3107,20 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
 
                 if (!sl.is_2tag) {
                     any_active = true;
-                    uint32_t pop_ids[2];
+                    constexpr int kPopCap = (STRIDE <= 32) ? 4 : ((STRIDE <= 64) ? 3 : 2);
+                    uint32_t pop_ids[4];
                     int m = 0;
-                    while (m < 2 && ctx.ilp.has_next()) pop_ids[m++] = ctx.ilp.pop();
+                    while (m < kPopCap && ctx.ilp.has_next()) pop_ids[m++] = ctx.ilp.pop();
                     if (ctx.ilp.cur_ < ctx.ilp.size_) {
-                        af_pf_l1(node_row(s, IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_])));
+                        const uint32_t nxt = IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_]);
+                        const uint32_t* nrow = node_row(s, nxt);
+                        af_pf_l1(nrow);
+                        if (coloc_adj_bytes[s] > 64u) af_pf_l1(reinterpret_cast<const uint8_t*>(nrow) + 64);
+                        if constexpr (STRIDE <= 64) {
+                            if (ctx.ilp.cur_ + 1 < ctx.ilp.size_) {
+                                af_pf_l1(node_row(s, IntBeamPool::rawid(ctx.ilp.ids_[ctx.ilp.cur_ + 1])));
+                            }
+                        }
                     }
                     int ucnt = 0;
                     for (int b = 0; b < m; ++b) {
@@ -2981,7 +3129,12 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
                         for (uint32_t j = 1; j <= deg; ++j) {
                             if (j + 4 <= deg) {
                                 const uint32_t pf_nb = row[j + 4];
-                                if (pf_nb < n) __builtin_prefetch(node_sq4u(s, pf_nb), 0, 1);
+                                if (pf_nb < n) {
+                                    __builtin_prefetch(node_sq4u(s, pf_nb), 0, 1);
+                                    if constexpr (STRIDE <= 64) {
+                                        __builtin_prefetch(node_row(s, pf_nb), 0, 1);
+                                    }
+                                }
                             }
                             const uint32_t nb = row[j];
                             if (nb < n && !check_vis(s, nb)) {
@@ -2989,9 +3142,11 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
                                 if (ucnt < 16) {
                                     for (int c = 0; c < kRecCl; ++c) af_pf_l1(vp + 64 * c);
                                 }
-                                sl.unvis_ids[ucnt] = nb;
-                                sl.unvis_ptrs[ucnt] = vp;
-                                ++ucnt;
+                                if (ucnt < 128) {
+                                    sl.unvis_ids[ucnt] = nb;
+                                    sl.unvis_ptrs[ucnt] = vp;
+                                    ++ucnt;
+                                }
                             }
                         }
                     }
@@ -3115,6 +3270,16 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
             const int rr_n =
                 std::min(pool.size_, std::max(params.rerank_n, std::max(k_out * 2, std::clamp(sl.ef_match, 24, 96))));
             auto& rr = ctx.ensureFilterScratch().match_res;
+            const bool use_raw_s8 = !is_angular_ && !is_inner_product_ && has_raw_u8_ && !raw_s8_.empty() &&
+                                    raw_u8_dpad_ > 0 && rawNodeCount() >= graph_->size();
+            if (use_raw_s8) {
+                rerankRawS8AndWriteOut(
+                    rr, static_cast<size_t>(rr_n), k_out, raw_s8_.data(), static_cast<size_t>(raw_u8_dpad_),
+                    id_to_external_, q_out_ids, q_out_dists,
+                    [&](size_t i) noexcept { return gids[IntBeamPool::rawid(pool.ids_[i])]; },
+                    [&](uint32_t id) { return evalRawS8Float(id, query); });
+                continue;
+            }
             rerankExactFp16AndWriteOut(
                 rr, static_cast<size_t>(rr_n), k_out, query, use_dim, D, raw_base, has_raw, false, id_to_external_,
                 q_out_ids, q_out_dists, [&](size_t i) noexcept { return gids[IntBeamPool::rawid(pool.ids_[i])]; },

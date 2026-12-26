@@ -560,11 +560,6 @@ void ArcFlareIndex::reserveRaw(size_t n_vectors) {
 
 void ArcFlareIndex::addBatchBacklinks(uint32_t base_id, const std::vector<std::vector<uint32_t>>& adj, int n_threads) {
     const int n = static_cast<int>(adj.size());
-    // Cap overflow backlinks per node to prevent runaway hub fan-out on clustered batches.
-    // SQ4U fast-dynamic paths use a tighter bound; non-SQ4U keeps extra headroom for full backlink coverage.
-    const size_t max_ov = (prop_.max_edges > 0) ? (hasSQ4U() ? static_cast<size_t>(std::max(prop_.max_edges * 4, 128))
-                                                             : static_cast<size_t>(std::max(prop_.max_edges * 16, 512)))
-                                                : 512u;
     size_t total = 0;
     for (const auto& a : adj) total += a.size();
     int P = n_threads;
@@ -573,10 +568,8 @@ void ArcFlareIndex::addBatchBacklinks(uint32_t base_id, const std::vector<std::v
 #endif
     if (P <= 1 || total < 4096) {
         for (int i = 0; i < n; ++i)
-            for (uint32_t nbr : adj[static_cast<size_t>(i)]) {
-                if (graph_->getOverflow(nbr).size() < max_ov)
-                    graph_->addOverflowEdge(nbr, base_id + static_cast<uint32_t>(i));
-            }
+            for (uint32_t nbr : adj[static_cast<size_t>(i)])
+                graph_->addOverflowEdge(nbr, base_id + static_cast<uint32_t>(i));
         return;
     }
     graph_->reserveOverflowRows();
@@ -602,7 +595,6 @@ void ArcFlareIndex::addBatchBacklinks(uint32_t base_id, const std::vector<std::v
         for (int t = 0; t < P; ++t)
             for (const Pair& pr : bins[static_cast<size_t>(t)][static_cast<size_t>(o)]) {
                 auto& row = graph_->overflowRowRaw(pr.first);
-                if (row.size() >= max_ov) continue;
                 if (row.empty()) ++newly_nonempty;
                 row.push_back(pr.second);
             }

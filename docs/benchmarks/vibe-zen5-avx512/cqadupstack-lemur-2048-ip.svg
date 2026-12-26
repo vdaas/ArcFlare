@@ -17,8 +17,14 @@
 <text x="20" y="252.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155" transform="rotate(-90 20 252.0)">Queries / Second (QPS, log scale)</text>
 <rect x="74.0" y="112.0" width="570.0" height="280.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
 <text x="359.0" y="102.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1e293b">Single-Query (1T, core 2)</text>
-<line x1="74.0" y1="192.77" x2="644.0" y2="192.77" stroke="#e2e8f0" stroke-width="1"/>
-<text x="66.0" y="196.27" text-anchor="end" font-size="10.5" fill="#475569">100</text>
+<line x1="74.0" y1="323.84" x2="644.0" y2="323.84" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="327.34" text-anchor="end" font-size="10.5" fill="#475569">100</text>
+<line x1="74.0" y1="268.39" x2="644.0" y2="268.39" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="271.89" text-anchor="end" font-size="10.5" fill="#475569">200</text>
+<line x1="74.0" y1="195.08" x2="644.0" y2="195.08" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="198.58" text-anchor="end" font-size="10.5" fill="#475569">500</text>
+<line x1="74.0" y1="139.63" x2="644.0" y2="139.63" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="143.13" text-anchor="end" font-size="10.5" fill="#475569">1k</text>
 <line x1="74.00" y1="112.0" x2="74.00" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
 <text x="74.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.80</text>
 <line x1="216.50" y1="112.0" x2="216.50" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
@@ -34,10 +40,14 @@
 <text x="359.0" y="426.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Recall@100 (epsilon = 1e-3)</text>
 <defs><clipPath id="clip-cqadupstack-lemur-2048-ip-0"><rect x="74.0" y="112.0" width="570.0" height="280.0"/></clipPath></defs>
 <g clip-path="url(#clip-cqadupstack-lemur-2048-ip-0)">
-<path d="M74.00,-27.50 L74.00,81.32 L74.00,88.05 L74.00,122.02 L74.00,184.62 L102.78,238.79 L158.87,267.56" fill="none" stroke="#4f46e5" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
-<polygon points="106.58,238.79 104.68,242.08 100.89,242.08 98.99,238.79 100.89,235.50 104.68,235.50" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
-<polygon points="162.67,267.56 160.77,270.84 156.98,270.84 155.08,267.56 156.98,264.27 160.77,264.27" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
-<path d="M74.00,-126.06" fill="none" stroke="#d97706" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M74.00,-322.64 L74.00,-270.01 L74.00,-213.41 L74.00,-150.74 L74.00,-81.03 L74.00,-12.73 L74.00,48.36 L74.00,103.50 L74.00,156.09 L74.00,159.32" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M74.00,248.49 L74.00,285.71 L74.00,288.02 L74.00,299.64 L74.00,321.05 L102.78,339.59 L158.87,349.43" fill="none" stroke="#4f46e5" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="106.58,339.59 104.68,342.87 100.89,342.87 98.99,339.59 100.89,336.30 104.68,336.30" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
+<polygon points="162.67,349.43 160.77,352.71 156.98,352.71 155.08,349.43 156.98,346.14 160.77,346.14" fill="#4f46e5" stroke="#ffffff" stroke-width="0.8"/>
+<path d="M74.00,214.77" fill="none" stroke="#d97706" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M74.00,107.94 L74.00,110.81 L74.00,153.82 L74.00,155.50 L145.34,162.58 L329.73,207.45 L459.29,251.65 L544.11,294.53" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="145.34" cy="162.58" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="329.73" cy="207.45" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="459.29" cy="251.65" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="544.11" cy="294.53" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 </g>
 </svg>

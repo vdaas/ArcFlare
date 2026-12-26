@@ -36,8 +36,8 @@ Raw merged data: [`benchmarks/ann-benchmarks-zen5-avx512/results.json`](benchmar
 | `glove-25-angular`            | Batch | **2,497,803** (5.24x FAISS-HNSW)  | **1,775,564** (6.50x FAISS-HNSW) | **798,589** (5.27x FAISS-HNSW)     |
 | `glove-100-angular`           | 1T    | **21,117** (1.08x Descartes)      | **16,417** (1.59x Descartes)     | **6,695** (2.47x ScaNN)            |
 | `glove-100-angular`           | Batch | **296,787** (2.78x ScaNN)         | **222,552** (2.86x ScaNN)        | **84,780** (2.68x ScaNN)           |
-| `glove-200-angular`           | 1T    | **10,918** (1.88x ScaNN)          | **4,987** (1.70x ScaNN)          | `-` (`maxR=0.9883` vs ScaNN 739)   |
-| `glove-200-angular`           | Batch | **128,292** (2.26x ScaNN)         | **64,276** (2.12x ScaNN)         | `-` (`maxR=0.9883` vs ScaNN 8,794) |
+| `glove-200-angular`           | 1T    | **10,918** (1.88x ScaNN)          | **4,987** (1.70x ScaNN)          | **1,013** (1.37x ScaNN)            |
+| `glove-200-angular`           | Batch | **128,292** (2.26x ScaNN)         | **64,276** (2.12x ScaNN)         | **11,918** (1.36x ScaNN)           |
 
 |                                        `fashion-mnist-784-euclidean`                                         |                                    `mnist-784-euclidean`                                     |
 | :----------------------------------------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------: |
@@ -59,30 +59,32 @@ Compared against `DEG-QG`, `RiNND-SQ`, `PyNNDescent-SQ`, `LoRANN`, `Glass`, and 
 
 | Dataset                              | Split | >= 0.90 Recall (QPS)         | >= 0.95 Recall (QPS)           | >= 0.99 Recall (QPS)          |
 | ------------------------------------ | ----- | ---------------------------- | ------------------------------ | ----------------------------- |
-| `agnews-mxbai-1024-euclidean`        | ID    | **14,416** (0.93x DEG-QG)    | **11,747** (1.10x PyNNDescent) | **6,558** (1.10x PyNNDescent) |
+| `agnews-mxbai-1024-euclidean`        | ID    | **15,692** (1.01x DEG-QG)    | **11,747** (1.10x PyNNDescent) | **6,558** (1.10x PyNNDescent) |
 | `agnews-mxbai-1024-euclidean-uint8`  | ID    | **17,544** (2.06x LoRANN)    | **13,541** (2.90x LoRANN)      | **7,451** (3.52x SVS)         |
 | `agnews-mxbai-1024-hamming-binary`   | ID    | **26,972** (3.18x FAISS)     | **26,972** (5.51x FAISS)       | **18,464** (12.68x FAISS)     |
 | `agnews-pplx-1024-cosine-int8`       | ID    | **10,685** (only `OK`)       | **7,106** (only `OK`)          | **2,670** (only `OK`)         |
 | `arxiv-nomic-768-normalized`         | ID    | **16,693** (1.06x DEG-QG)    | **14,051** (1.19x DEG-QG)      | **10,160** (1.39x DEG-QG)     |
-| `cqadupstack-lemur-2048-ip`          | ID    | `-` (`maxR=0.7679`)          | `-`                            | `-`                           |
-| `glove-200-cosine`                   | ID    | **3,012** (0.97x ScaNN)      | **1,576** (2.61x DEG-QG)       | **566** (only >= 0.99)        |
-| `gooaq-distilroberta-768-normalized` | ID    | **15,968** (0.63x DEG-QG)    | **13,941** (0.95x DEG-QG)      | **9,813** (1.20x DEG-QG)      |
-| `imagenet-align-640-normalized`      | OOD   | **5,742** (0.38x DEG-QG)     | **5,742** (0.55x DEG-QG)       | **4,396** (1.07x DEG-QG)      |
-| `imagenet-clip-512-normalized`       | ID    | **19,077** (0.62x DEG-QG)    | **19,077** (0.89x DEG-QG)      | **12,778** (0.97x DEG-QG)     |
-| `inaturalist-resnet-2048-cosine`     | ID    | **9,663** (0.64x DEG-QG)     | **7,624** (0.65x DEG-QG)       | **2,900** (0.50x DEG-QG)      |
-| `laion-clip-512-normalized`          | OOD   | **4,335** (0.51x DEG-QG)     | **4,335** (1.13x DEG-QG)       | **1,773** (0.99x DEG-QG)      |
-| `landmark-dino-768-cosine`           | ID    | **13,691** (0.92x LoRANN)    | **11,366** (0.98x DEG-QG)      | **7,280** (0.99x DEG-QG)      |
+| `cqadupstack-lemur-2048-ip`          | OOD   | **247** (only >= 0.90)       | **144** (only >= 0.95)         | `-` (`maxR=0.9649`, `fit_ood`)|
+| `cqadupstack-muvera-5120-ip`         | OOD   | **432** (2.29x LoRANN)       | **215** (only >= 0.95)         | `-` (`maxR=0.9707`, `fit_ood`)|
+| `glove-200-cosine`                   | ID    | **3,720** (1.20x ScaNN)      | **1,576** (2.61x DEG-QG)       | **566** (only >= 0.99)        |
+| `gooaq-distilroberta-768-normalized` | ID    | **23,646** (0.93x DEG-QG)    | **15,844** (1.07x DEG-QG)      | **9,916** (1.21x DEG-QG)      |
+| `hotpotqa-harrier-640-normalized`    | OOD   | **4,626** (8.33x LoRANN)     | `-` (`maxR=0.9380`, `fit_ood`) | `-`                           |
+| `imagenet-align-640-normalized`      | OOD   | **18,790** (1.24x DEG-QG)    | **12,326** (1.19x DEG-QG)      | **6,596** (1.60x DEG-QG)      |
+| `imagenet-clip-512-normalized`       | ID    | **34,881** (1.13x DEG-QG)    | **21,963** (1.02x DEG-QG)      | **12,778** (0.97x DEG-QG)     |
+| `inaturalist-resnet-2048-cosine`     | ID    | **15,293** (1.02x DEG-QG)    | **11,119** (0.94x DEG-QG)      | **6,018** (1.04x DEG-QG)      |
+| `laion-clip-512-normalized`          | OOD   | **12,280** (1.45x DEG-QG)    | **7,722** (2.01x DEG-QG)       | **3,577** (1.99x DEG-QG)      |
+| `landmark-dino-768-cosine`           | ID    | **19,579** (1.31x LoRANN)    | **12,710** (1.09x DEG-QG)      | **8,171** (1.11x DEG-QG)      |
 | `landmark-nomic-768-euclidean-uint8` | ID    | **21,571** (1.17x LoRANN)    | **21,571** (1.57x LoRANN)      | **14,421** (3.02x LoRANN)     |
-| `landmark-nomic-768-normalized`      | ID    | **23,076** (0.76x DEG-QG)    | **19,454** (0.83x DEG-QG)      | **18,448** (1.11x DEG-QG)     |
+| `landmark-nomic-768-normalized`      | ID    | **36,861** (1.21x DEG-QG)    | **28,890** (1.23x DEG-QG)      | **18,822** (1.13x DEG-QG)     |
 | `llama-128-ip`                       | OOD   | **28,766** (1.71x RoarGraph) | **24,119** (2.12x RoarGraph)   | **9,828** (3.27x LoRANN)      |
-| `yahoo-minilm-384-normalized`        | ID    | **18,610** (0.81x DEG-QG)    | **15,503** (0.95x DEG-QG)      | **10,261** (1.15x DEG-QG)     |
-| `yandex-200-cosine`                  | OOD   | **13,404** (0.89x RiNND-SQ)  | **13,402** (1.21x RiNND-SQ)    | **7,189** (1.20x RiNND-SQ)    |
+| `yahoo-minilm-384-normalized`        | ID    | **22,718** (0.99x DEG-QG)    | **15,503** (0.95x DEG-QG)      | **10,261** (1.15x DEG-QG)     |
+| `yandex-200-cosine`                  | OOD   | **15,279** (1.02x RiNND-SQ)  | **13,402** (1.21x RiNND-SQ)    | **7,189** (1.20x RiNND-SQ)    |
 | `yi-128-ip`                          | OOD   | **30,444** (2.06x RiNND-SQ)  | **22,708** (2.23x RiNND-SQ)    | **6,430** (1.34x RiNND-SQ)    |
 
-> **Large-scale / high-dim VIBE dataset status (6 remaining datasets)**:
+> **Large-scale VIBE dataset status (4 remaining ultra-scale datasets)**:
 >
-> - `cqadupstack-muvera-5120-ip` (`5120D`) and `hotpotqa-harrier-640-normalized`: `LoRANN` completed (`189 QPS` / `555 QPS` @ `>=0.90`); `ArcFlare` and all other graph engines hit the 1800s per-run `TIMEOUT`.
-> - `dpr-jina-768-euclidean-uint8`, `dpr-jina-768-hamming-binary`, `dpr-jina-768-normalized`, `msmarco-qwen-1024-normalized`: `TIMEOUT` / `OOM` / `ERROR` across all evaluated engines under the 108 GiB container cap.
+> - `dpr-jina-768-euclidean-uint8`, `dpr-jina-768-hamming-binary`, `dpr-jina-768-normalized` (21M vectors), and `msmarco-qwen-1024-normalized` (8.8M vectors): `TIMEOUT` / `OOM` / `ERROR` across all evaluated engines under the 108 GiB container cap.
+> - `cqadupstack-lemur-2048-ip`, `cqadupstack-muvera-5120-ip`, and `hotpotqa-harrier-640-normalized` used `fit_ood` (`has_ood=True` in HDF5); `lemur` non-OOD reached `0.8324` (`#1` among non-OOD runs).
 
 |                                        `agnews-mxbai-1024-euclidean`                                         |                                       `agnews-mxbai-1024-euclidean-uint8`                                        |
 | :----------------------------------------------------------------------------------------------------------: | :--------------------------------------------------------------------------------------------------------------: |
@@ -91,6 +93,8 @@ Compared against `DEG-QG`, `RiNND-SQ`, `PyNNDescent-SQ`, `LoRANN`, `Glass`, and 
 | ![agnews-mxbai-1024-hamming-binary Pareto](benchmarks/vibe-zen5-avx512/agnews-mxbai-1024-hamming-binary.svg) |       ![agnews-pplx-1024-cosine-int8 Pareto](benchmarks/vibe-zen5-avx512/agnews-pplx-1024-cosine-int8.svg)       |
 |                                         `arxiv-nomic-768-normalized`                                         |                                           `cqadupstack-lemur-2048-ip`                                            |
 |       ![arxiv-nomic-768-normalized Pareto](benchmarks/vibe-zen5-avx512/arxiv-nomic-768-normalized.svg)       |          ![cqadupstack-lemur-2048-ip Pareto](benchmarks/vibe-zen5-avx512/cqadupstack-lemur-2048-ip.svg)          |
+|                                         `cqadupstack-muvera-5120-ip`                                         |                                        `hotpotqa-harrier-640-normalized`                                         |
+|       ![cqadupstack-muvera-5120-ip Pareto](benchmarks/vibe-zen5-avx512/cqadupstack-muvera-5120-ip.svg)       |    ![hotpotqa-harrier-640-normalized Pareto](benchmarks/vibe-zen5-avx512/hotpotqa-harrier-640-normalized.svg)    |
 |                                              `glove-200-cosine`                                              |                                       `gooaq-distilroberta-768-normalized`                                       |
 |                 ![glove-200-cosine Pareto](benchmarks/vibe-zen5-avx512/glove-200-cosine.svg)                 | ![gooaq-distilroberta-768-normalized Pareto](benchmarks/vibe-zen5-avx512/gooaq-distilroberta-768-normalized.svg) |
 |                                       `imagenet-align-640-normalized`                                        |                                          `imagenet-clip-512-normalized`                                          |
@@ -118,13 +122,13 @@ Measured on `proart` (Zen 5 AVX-512, 32 threads) using the official `big-ann-ben
 
 | Algorithm   | Best QPS (>= 0.90) | Best QPS (>= 0.95) | Best QPS (>= 0.99) | Max Recall@10 | Build Time |
 | ----------- | -----------------: | -----------------: | -----------------: | ------------: | ---------: |
-| `ArcFlare`  |        **317,485** |        **254,470** |                  — |        0.9825 |     400.4s |
+| `ArcFlare`  |        **425,913** |        **377,242** |        **133,616** |    **0.9964** |     359.3s |
 | `ParlayIVF` |             68,603 |                  — |                  — |        0.9485 |          — |
 | `PyANNS`    |             16,487 |                  — |                  — |        0.9107 |     597.8s |
-| `FAISS`     |              9,506 |              3,883 |                  — |    **0.9861** |     636.2s |
+| `FAISS`     |              9,506 |              3,883 |                  — |        0.9861 |     636.2s |
 | `CUFE`      |              7,283 |                  — |                  — |        0.9412 | **314.6s** |
 
-- **#1 Filtered Throughput**: `ArcFlare` (`m=24, ef_construction=200, quantization=sq4u`, using `TagSubGraph` 64B-aligned `COLOC` packing + L1 `VisitedHashTable` + `G=2/4` batch query interleaving) achieves **317,485 QPS** at `>= 0.90` Recall@10 (`0.9139` at `ef=32`, **4.63x** faster than `ParlayIVF`, **19.3x** faster than `PyANNS`, **33.4x** faster than `FAISS`, **43.6x** faster than `CUFE`), **254,470 QPS** at `>= 0.95` (`0.9505` at `ef=64`, **65.5x** faster than `FAISS`), **133,664 QPS** at `0.9825` (`ef=256`), and **363,894 QPS** at `ef=16` (`0.8566`).
+- **#1 Filtered Throughput & Recall**: `ArcFlare` (`m=24, ef_construction=200, quantization=sq4u, skip_global_graph=True`, using `TagSubGraph` 64B-aligned `COLOC` packing + `raw_s8_` exact rerank + `kHeavyTagThresh=32K` packed-arena 2-tag filtering + L1 `VisitedHashTable` + `G=2/4` batch query interleaving) achieves **425,913 QPS** at `>= 0.90` Recall@10 (`0.9125`, `pca=0, ef=16`, **6.21x** faster than `ParlayIVF`, **25.8x** faster than `PyANNS`, **44.8x** faster than `FAISS`, **58.5x** faster than `CUFE`), **377,242 QPS** at `>= 0.95` (`0.9549`, `pca=128, ef=32`, **97.2x** faster than `FAISS`), **133,616 QPS** at `>= 0.99` (`0.9940`, `pca=128, ef=256`, only engine reaching `>= 0.99`), and **`0.9964`** peak Recall@10 (`46,493 QPS`, `ef=1024`), cutting peak RSS to **28.99 GB** (`-7.4 GB`) and build time to **359.3s** (`pca=128`; `393.4s` for `pca=0`).
 
 ### Track 2: Sparse (`sparse-1M`)
 
@@ -132,24 +136,24 @@ Measured on `proart` (Zen 5 AVX-512, 32 threads) using the official `big-ann-ben
 
 | Algorithm  | Best QPS (>= 0.90) | Best QPS (>= 0.95) | Best QPS (>= 0.99) | Max Recall@10 | Build Time |
 | ---------- | -----------------: | -----------------: | -----------------: | ------------: | ---------: |
-| `ArcFlare` |         **19,034** |         **19,034** |         **10,808** |    **1.0000** |      1.88s |
+| `ArcFlare` |         **47,907** |         **35,059** |         **20,924** |    **1.0000** |      0.86s |
 | `LinScan`  |              3,285 |                  — |                  — |        0.9300 |     21.03s |
 | `CUFE`     |              2,796 |                  — |                  — |        0.9226 |     27.43s |
 | `spmat`    |                570 |                429 |                411 |    **1.0000** |  **0.78s** |
 
-- **#1 Sparse Throughput**: `ArcFlare` (`SparseIndex`, Block-Max `uint16_t` AVX-512 accumulation + `(top1, top2)` clustering) achieves **19,034 QPS** at `>= 0.95` Recall@10 (**5.79x** faster than `LinScan` at `0.90`, **44.4x** faster than `spmat` at `0.95`), and **10,808 QPS** at `>= 0.99` (**26.3x** faster than `spmat`), while building in **1.88s** (**11.2x** faster than `LinScan`).
+- **#1 Sparse Throughput**: `ArcFlare` (`SparseIndex`, parallel flat-CSR build + segment-linked `QBlkNode` + Block-Max `uint16_t` AVX-512 accumulation + opt-in `inv_keep_mass`) achieves **47,907 QPS** at `>= 0.90` Recall@10 (`ikm=0.85`, **14.6x** faster than `LinScan`, **17.1x** faster than `CUFE`, **84.0x** faster than `spmat`), **35,059 QPS** at `>= 0.95` (`ikm=0.85`, **81.7x** faster than `spmat`), **20,924 QPS** at `>= 0.99` (`ikm=1.0`, **50.9x** faster than `spmat`), and **13,076 QPS** at exact `1.0000`, building in **0.865s** (`ikm=1.0`, **24.3x** faster than `LinScan`).
 
 ### Track 3: Streaming (`msturing-10M-clustered`, `clustered_runbook.yaml`)
 
 Dynamic insert / delete + search with exact Faiss step ground truth (`k=10`). Note that the NeurIPS'23 `clustered_runbook.yaml` harness reports mean step-wise Recall@10 (`qps=0.0` in output HDF5s). Raw data: [`bigann-streaming-zen5-avx512/results.json`](benchmarks/bigann-streaming-zen5-avx512/results.json).
 
-| Algorithm  | Max Mean Step-wise Recall@10 | Notes                               |
-| ---------- | ---------------------------: | ----------------------------------- |
-| `ScaNN`    |                   **0.9967** | `tree=700/5000, AH2, reorder=317`   |
-| `PyANNS`   |                       0.8204 | `R32_L100`                          |
-| `DiskANN`  |                       0.7651 | `R64_L50`                           |
-| `CUFE`     |                       0.6884 | `R64_L50`                           |
-| `ArcFlare` |                       0.6585 | `m=24, efc=128, sq4u, ef=32` (88 B) |
+| Algorithm  | Max Mean Step-wise Recall@10 | Notes                                                       |
+| ---------- | ---------------------------: | ----------------------------------------------------------- |
+| `ScaNN`    |                   **0.9967** | `tree=700/5000, AH2, reorder=317` (brute force up to 4M)    |
+| `ArcFlare` |                       0.9876 | `m=32, efc=200, sq4u, rebalance_at=[0.8..8.5M], ef=1024`    |
+| `PyANNS`   |                       0.8204 | `R32_L100`                                                  |
+| `DiskANN`  |                       0.7651 | `R64_L50`                                                   |
+| `CUFE`     |                       0.6884 | `R64_L50`                                                   |
 
 ### Track 4: OOD (`text2image-10M`)
 

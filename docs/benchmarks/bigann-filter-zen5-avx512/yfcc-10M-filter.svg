@@ -78,11 +78,14 @@
 <polygon points="355.10,313.35 350.96,321.63 359.24,321.63" fill="#059669" stroke="#ffffff" stroke-width="0.8"/>
 <polygon points="466.91,333.65 462.77,341.93 471.05,341.93" fill="#059669" stroke="#ffffff" stroke-width="0.8"/>
 <polygon points="476.31,336.12 472.17,344.40 480.45,344.40" fill="#059669" stroke="#ffffff" stroke-width="0.8"/>
-<path d="M235.36,149.67 L398.70,156.25 L502.92,166.93 L562.30,179.90 L594.12,198.00" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="235.36" cy="149.67" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="398.70" cy="156.25" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="502.92" cy="166.93" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="562.30" cy="179.90" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="594.12" cy="198.00" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<path d="M345.54,139.39 L394.67,142.08 L515.37,147.93 L586.37,163.16 L614.66,176.82 L626.79,198.02 L631.69,223.57 L633.84,248.96" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="345.54" cy="139.39" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="394.67" cy="142.08" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="515.37" cy="147.93" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="586.37" cy="163.16" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="614.66" cy="176.82" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="626.79" cy="198.02" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="631.69" cy="223.57" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="633.84" cy="248.96" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 </g>
 </svg>

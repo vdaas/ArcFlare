@@ -421,57 +421,156 @@
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc200_sq4u_ef16",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef16",
         "nq": 100000,
-        "recall": 0.856616,
-        "qps": 363894.30651665427,
+        "recall": 0.895276,
+        "qps": 450279.0153410128,
         "best_search_time": 0.0,
-        "build_time": 400.433256149292,
-        "index_size": 36349384.0
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc200_sq4u_ef32",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef16",
         "nq": 100000,
-        "recall": 0.91393,
-        "qps": 317485.25094958604,
+        "recall": 0.912517,
+        "qps": 425912.79270496964,
         "best_search_time": 0.0,
-        "build_time": 400.433256149292,
-        "index_size": 36349384.0
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc200_sq4u_ef64",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef32",
         "nq": 100000,
-        "recall": 0.950499,
-        "qps": 254470.13499165783,
+        "recall": 0.95465,
+        "qps": 357249.0579665706,
         "best_search_time": 0.0,
-        "build_time": 400.433256149292,
-        "index_size": 36349384.0
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc200_sq4u_ef128",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef32",
         "nq": 100000,
-        "recall": 0.971332,
-        "qps": 194507.71180628176,
+        "recall": 0.954868,
+        "qps": 377241.58710600046,
         "best_search_time": 0.0,
-        "build_time": 400.433256149292,
-        "index_size": 36349384.0
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc200_sq4u_ef256",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef64",
         "nq": 100000,
-        "recall": 0.982498,
-        "qps": 133663.99549259292,
+        "recall": 0.977608,
+        "qps": 265503.78445237956,
         "best_search_time": 0.0,
-        "build_time": 400.433256149292,
-        "index_size": 36349384.0
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef64",
+        "nq": 100000,
+        "recall": 0.979779,
+        "qps": 275138.4448260797,
+        "best_search_time": 0.0,
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef128",
+        "nq": 100000,
+        "recall": 0.988363,
+        "qps": 197926.0327483912,
+        "best_search_time": 0.0,
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef128",
+        "nq": 100000,
+        "recall": 0.989705,
+        "qps": 207327.7176672033,
+        "best_search_time": 0.0,
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef256",
+        "nq": 100000,
+        "recall": 0.993287,
+        "qps": 128862.1747802374,
+        "best_search_time": 0.0,
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef256",
+        "nq": 100000,
+        "recall": 0.993961,
+        "qps": 133616.3049773404,
+        "best_search_time": 0.0,
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef512",
+        "nq": 100000,
+        "recall": 0.995351,
+        "qps": 77477.91282168367,
+        "best_search_time": 0.0,
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef512",
+        "nq": 100000,
+        "recall": 0.995681,
+        "qps": 78683.09724799832,
+        "best_search_time": 0.0,
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca0_sg1_ef1024",
+        "nq": 100000,
+        "recall": 0.996256,
+        "qps": 46426.81659426977,
+        "best_search_time": 0.0,
+        "build_time": 393.36228585243225,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef1024",
+        "nq": 100000,
+        "recall": 0.996434,
+        "qps": 46493.37445382004,
+        "best_search_time": 0.0,
+        "build_time": 359.3273870944977,
+        "index_size": 0.0
       }
     ]
   }

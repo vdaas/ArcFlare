@@ -6,46 +6,57 @@
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc128_sq4u_ef32",
+        "name": "arcflare_m24_efc128_sq4u_rb1500k-4500k_ef64",
         "nq": 10000,
-        "recall": 0.6585253125,
+        "recall": 0.8422237499999999,
         "qps": 0.0,
         "best_search_time": 0.0,
-        "build_time": 0.00035190582275390625,
-        "index_size": 88.0
+        "build_time": 0.0036771297454833984,
+        "index_size": 78216.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc128_sq4u_ef64",
+        "name": "arcflare_m24_efc128_sq4u_rb1500k-4500k_ef128",
         "nq": 10000,
-        "recall": 0.29639125,
+        "recall": 0.9060818749999999,
         "qps": 0.0,
         "best_search_time": 0.0,
-        "build_time": 0.00035190582275390625,
-        "index_size": 88.0
+        "build_time": 0.003615140914916992,
+        "index_size": 78224.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc128_sq4u_ef128",
+        "name": "arcflare_m24_efc128_sq4u_rb1500k-4500k_ef256",
         "nq": 10000,
-        "recall": 0.2190328125,
+        "recall": 0.94668875,
         "qps": 0.0,
         "best_search_time": 0.0,
-        "build_time": 0.00035190582275390625,
-        "index_size": 88.0
+        "build_time": 0.0035729408264160156,
+        "index_size": 78232.0
       },
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_m24_efc128_sq4u_ef256",
+        "name": "arcflare_m32_efc200_sq4u_rb800k-1800k-3500k-6000k-8500k_ef768",
         "nq": 10000,
-        "recall": 0.16969,
+        "recall": 0.9839890625000001,
         "qps": 0.0,
         "best_search_time": 0.0,
-        "build_time": 0.00035190582275390625,
-        "index_size": 88.0
+        "build_time": 0.0034847259521484375,
+        "index_size": 78220.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m32_efc200_sq4u_rb800k-1800k-3500k-6000k-8500k_ef1024",
+        "nq": 10000,
+        "recall": 0.9875859375,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.003484010696411133,
+        "index_size": 78264.0
       }
     ],
     "diskann": [

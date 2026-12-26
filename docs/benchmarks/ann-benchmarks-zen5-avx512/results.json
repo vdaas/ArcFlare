@@ -7272,6 +7272,14 @@
                   "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 900, 'rerank_n': 160, 'term_eps': 0.15})"
                 },
                 {
+                  "recall": 0.98107,
+                  "qps": 1942.2271502020747,
+                  "median_qps": 1937.7754429452714,
+                  "cv_pct": 0.21,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 720, 'rerank_n': 224})"
+                },
+                {
                   "recall": 0.98173,
                   "qps": 1620.113451261481,
                   "median_qps": 1620.0801370058573,
@@ -7280,15 +7288,55 @@
                   "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1024, 'rerank_n': 256})"
                 },
                 {
-                  "recall": 0.98831,
-                  "qps": 1164.0074866974862,
-                  "median_qps": 1163.7778451013107,
+                  "recall": 0.98177,
+                  "qps": 1575.8505368753406,
+                  "median_qps": 1570.0598007109916,
+                  "cv_pct": 0.21,
+                  "bt": 125.983,
+                  "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1024, 'rerank_n': 256})"
+                },
+                {
+                  "recall": 0.98851,
+                  "qps": 1401.502480848909,
+                  "median_qps": 1401.4504954346019,
                   "cv_pct": 0.01,
-                  "bt": 125.313,
-                  "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1400, 'rerank_n': 320})"
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1024, 'rerank_n': 256})"
+                },
+                {
+                  "recall": 0.99274,
+                  "qps": 1012.5298880174798,
+                  "median_qps": 1012.1548820668363,
+                  "cv_pct": 0.02,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1400, 'rerank_n': 320})"
+                },
+                {
+                  "recall": 0.99529,
+                  "qps": 782.6524479906716,
+                  "median_qps": 782.3940200469689,
+                  "cv_pct": 0.03,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1800, 'rerank_n': 384})"
+                },
+                {
+                  "recall": 0.9969,
+                  "qps": 581.3970052551945,
+                  "median_qps": 581.316277490246,
+                  "cv_pct": 0.02,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 2400, 'rerank_n': 384})"
+                },
+                {
+                  "recall": 0.99801,
+                  "qps": 431.2760312804495,
+                  "median_qps": 431.1657445767791,
+                  "cv_pct": 0.02,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 3200, 'rerank_n': 384})"
                 }
               ],
-              "raw_count": 71,
+              "raw_count": 56,
               "min_bt_s": 26.035,
               "median_cv_pct": 0.59
             },
@@ -8081,6 +8129,14 @@
                   "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 900, 'rerank_n': 160, 'term_eps': 0.15})"
                 },
                 {
+                  "recall": 0.98092,
+                  "qps": 22457.196862731646,
+                  "median_qps": 22142.316854059965,
+                  "cv_pct": 0.87,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 720, 'rerank_n': 224})"
+                },
+                {
                   "recall": 0.98165,
                   "qps": 19278.78471504904,
                   "median_qps": 19275.581401340507,
@@ -8089,15 +8145,55 @@
                   "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1024, 'rerank_n': 256})"
                 },
                 {
-                  "recall": 0.98828,
-                  "qps": 14262.732539655935,
-                  "median_qps": 14129.036053062615,
-                  "cv_pct": 0.56,
-                  "bt": 125.313,
-                  "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1400, 'rerank_n': 320})"
+                  "recall": 0.98177,
+                  "qps": 19205.583105431513,
+                  "median_qps": 19123.013367337684,
+                  "cv_pct": 0.76,
+                  "bt": 125.983,
+                  "name": "ArcFlare({'m': 48, 'ef_construction': 400, 'quantization': 'sq4u', 'm0': 96, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1024, 'rerank_n': 256})"
+                },
+                {
+                  "recall": 0.98839,
+                  "qps": 16171.341023612935,
+                  "median_qps": 16129.975628771363,
+                  "cv_pct": 0.3,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1024, 'rerank_n': 256})"
+                },
+                {
+                  "recall": 0.99273,
+                  "qps": 11917.675102483012,
+                  "median_qps": 11886.606528956709,
+                  "cv_pct": 0.54,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1400, 'rerank_n': 320})"
+                },
+                {
+                  "recall": 0.99532,
+                  "qps": 9379.954749515446,
+                  "median_qps": 9350.458094714235,
+                  "cv_pct": 0.4,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 1800, 'rerank_n': 512})"
+                },
+                {
+                  "recall": 0.99691,
+                  "qps": 7109.68091912479,
+                  "median_qps": 7064.228575504516,
+                  "cv_pct": 0.34,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 2400, 'rerank_n': 512})"
+                },
+                {
+                  "recall": 0.99801,
+                  "qps": 5288.4681747179675,
+                  "median_qps": 5264.579325462794,
+                  "cv_pct": 0.47,
+                  "bt": 186.205,
+                  "name": "ArcFlare({'m': 64, 'ef_construction': 500, 'quantization': 'sq4u', 'm0': 128, 'upper_m': 16, 'pca_dim': 0, 'reorder_mode': 'gorder', 'k_clusters': 32, 'n_threads': 16}, {'ef': 3200, 'rerank_n': 384})"
                 }
               ],
-              "raw_count": 71,
+              "raw_count": 59,
               "min_bt_s": 26.035,
               "median_cv_pct": 0.56
             },

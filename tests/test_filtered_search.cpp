@@ -476,6 +476,301 @@ static void test_tag_subgraph_free_adj_and_nonheavy_packed() {
     }
 }
 
+static void test_zero_rerank_skip_global_and_tight_coloc() {
+    // 1. Tight sg_coloc STRIDE=32 (pca_dim=64, M=23 -> adj_raw=96B + 32B = exact 128B [2 CL]),
+    //    plus rerank_n < 0 (true zero-rerank) across ALL filtered paths.
+    // Generate clustered vectors spanning a 48D subspace inside D=128 (realistic embedding spectrum
+    // so pca_dim=64 STRIDE=32 preserves nearly all variance and achieves high recall).
+    const size_t N = 8000;
+    const int D = 128;
+    const int K = 10;
+    const int nq = 24;
+    const int kSub = 48;
+    const int nCent = 32;
+    std::mt19937_64 rng(2028);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> basis(static_cast<size_t>(kSub) * D);
+    for (auto& x : basis) x = nd(rng) * (1.0f / std::sqrt(static_cast<float>(D)));
+    std::vector<float> cents(static_cast<size_t>(nCent) * kSub);
+    for (auto& x : cents) x = nd(rng) * 30.0f;
+    auto make_clustered = [&](size_t cnt) {
+        std::vector<float> out(cnt * static_cast<size_t>(D), 0.0f);
+        std::uniform_int_distribution<int> cdist(0, nCent - 1);
+        for (size_t i = 0; i < cnt; ++i) {
+            const int c = cdist(rng);
+            float coeff[kSub];
+            for (int r = 0; r < kSub; ++r) coeff[r] = cents[static_cast<size_t>(c) * kSub + r] + nd(rng) * 8.0f;
+            float* dst = out.data() + i * static_cast<size_t>(D);
+            for (int d = 0; d < D; ++d) {
+                float v = 128.0f + nd(rng) * 1.5f;
+                for (int r = 0; r < kSub; ++r) v += coeff[r] * basis[static_cast<size_t>(r) * D + d];
+                dst[d] = std::round(std::clamp(v, 0.0f, 255.0f));
+            }
+        }
+        return out;
+    };
+    std::vector<float> data = make_clustered(N);
+    std::vector<float> queries = make_clustered(static_cast<size_t>(nq));
+
+    // tag 0: 6000 docs (TagSubGraph, M=23 -> tight 128B coloc with STRIDE=32)
+    // tag 1: 2000 docs (small_packed_arena)
+    // tag 2: 5500 docs (TagSubGraph, non-heavy)
+    // tag 3: 5200 docs (TagSubGraph, overlaps tag 0 -> 2-tag subgraph)
+    // tag 4:  300 docs (small_packed_arena -> also exercises FilteredScan for IdList)
+    // tag 5: 5050 docs (TagSubGraph, rare intersection with tag 6 -> est_inter <= 2048!)
+    // tag 6: 5050 docs (TagSubGraph, rare intersection with tag 5 -> ~100 docs!)
+    std::vector<uint64_t> doc_indptr(N + 1u, 0ULL);
+    std::vector<uint32_t> doc_tags;
+    for (size_t i = 0; i < N; ++i) {
+        if ((i % 4) != 0) doc_tags.push_back(0);
+        if ((i % 4) == 0) doc_tags.push_back(1);
+        if (i < 5500) doc_tags.push_back(2);
+        if (i >= 1000 && i < 6200) doc_tags.push_back(3);
+        if (i < 300) doc_tags.push_back(4);
+        if (i < 5050) doc_tags.push_back(5);
+        if (i >= 2950) doc_tags.push_back(6);
+        doc_indptr[i + 1] = doc_tags.size();
+    }
+
+    auto verify_zero_rerank_and_parity = [&](const Index& idx, const char* label, bool has_global) {
+        auto check_tag_case = [&](const std::vector<uint32_t>& tags, const std::vector<uint8_t>& allow,
+                                  const char* case_name, bool check_interleaved) {
+            SearchConfig sc_rr;
+            sc_rr.k = K;
+            sc_rr.ef = 64;
+            sc_rr.advanced.rerank_n = -1;
+
+            SearchConfig sc_auto;
+            sc_auto.k = K;
+            sc_auto.ef = 64;
+            sc_auto.advanced.rerank_n = 0;
+
+            std::vector<uint64_t> q_indptr(static_cast<size_t>(nq) + 1u, 0ULL);
+            std::vector<uint32_t> q_tags;
+            for (int q = 0; q < nq; ++q) {
+                for (uint32_t t : tags) q_tags.push_back(t);
+                q_indptr[static_cast<size_t>(q) + 1u] = q_tags.size();
+            }
+
+            std::vector<uint32_t> b_ids(static_cast<size_t>(nq) * K, UINT32_MAX);
+            std::vector<float> b_dists(static_cast<size_t>(nq) * K, -1.0f);
+            idx.searchBatchTags(queries.data(), static_cast<size_t>(nq), q_indptr.data(),
+                                q_tags.empty() ? nullptr : q_tags.data(), sc_rr, b_ids.data(), b_dists.data());
+
+            double r_zero = 0.0;
+            double r_auto = 0.0;
+            int exact_match_cnt = 0;
+            for (int q = 0; q < nq; ++q) {
+                const float* qp = queries.data() + static_cast<size_t>(q) * D;
+                const uint64_t sp[2] = {0ULL, static_cast<uint64_t>(tags.size())};
+                std::vector<uint32_t> s_ids(K, UINT32_MAX), a_ids(K, UINT32_MAX);
+                std::vector<float> s_dists(K, -1.0f), a_dists(K, -1.0f);
+                idx.searchBatchTags(qp, 1, sp, tags.empty() ? nullptr : tags.data(), sc_rr, s_ids.data(),
+                                    s_dists.data());
+                idx.searchBatchTags(qp, 1, sp, tags.empty() ? nullptr : tags.data(), sc_auto, a_ids.data(),
+                                    a_dists.data());
+
+                auto gt = exact_filtered_topk(data.data(), N, D, Metric::L2, qp, allow, K);
+                std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+                int hit_z = 0, hit_a = 0;
+                for (int j = 0; j < K; ++j) {
+                    const uint32_t id = s_ids[static_cast<size_t>(j)];
+                    const float dist = s_dists[static_cast<size_t>(j)];
+                    assert(id < N && allow[id] == 1);
+                    assert(std::isfinite(dist));
+                    if (j > 0) assert(dist >= s_dists[static_cast<size_t>(j - 1)] - 1e-6f);
+                    if (check_interleaved) {
+                        assert(b_ids[static_cast<size_t>(q) * K + j] == id);
+                        assert(std::fabs(b_dists[static_cast<size_t>(q) * K + j] - dist) <= 1e-4f);
+                    }
+                    if (gt_set.count(id)) ++hit_z;
+                    if (gt_set.count(a_ids[static_cast<size_t>(j)])) ++hit_a;
+
+                    // Count whether emitted distance equals exact fp32 L2^2 (zero-rerank uses SQ4U L2^2 approx)
+                    float d2 = 0.0f;
+                    const float* bp = data.data() + static_cast<size_t>(id) * D;
+                    for (int d = 0; d < D; ++d) {
+                        const float diff = qp[d] - bp[d];
+                        d2 += diff * diff;
+                    }
+                    if (std::fabs(dist - d2) <= 1e-2f) ++exact_match_cnt;
+                    // Auto rerank (rerank_n=0) must emit exact distances.
+                    float a_d2 = 0.0f;
+                    const float* abp = data.data() + static_cast<size_t>(a_ids[static_cast<size_t>(j)]) * D;
+                    for (int d = 0; d < D; ++d) {
+                        const float diff = qp[d] - abp[d];
+                        a_d2 += diff * diff;
+                    }
+                    assert(std::fabs(a_dists[static_cast<size_t>(j)] - a_d2) <= 1e-2f);
+                }
+                r_zero += static_cast<double>(hit_z) / K;
+                r_auto += static_cast<double>(hit_a) / K;
+            }
+            const double avg_z = r_zero / nq;
+            const double avg_a = r_auto / nq;
+            std::printf("[%s/%s] rr=-1 avg_r=%.4f rr=0 avg_r=%.4f exact_dist_hits=%d/%d\n", label, case_name, avg_z,
+                        avg_a, exact_match_cnt, nq * K);
+            assert(avg_z >= 0.50);
+            assert(avg_a >= 0.75);
+            // Zero-rerank emits quantized SQ4U distances, not exact L2^2 distances.
+            assert(exact_match_cnt < (nq * K) / 4);
+        };
+
+        std::vector<uint8_t> allow_all(N, 1), allow0(N, 0), allow1(N, 0), allow03(N, 0), allow12(N, 0), allow56(N, 0);
+        for (size_t i = 0; i < N; ++i) {
+            allow0[i] = ((i % 4) != 0) ? 1 : 0;
+            allow1[i] = ((i % 4) == 0) ? 1 : 0;
+            allow03[i] = (((i % 4) != 0) && i >= 1000 && i < 6200) ? 1 : 0;
+            allow12[i] = (((i % 4) == 0) && i < 5500) ? 1 : 0;
+            allow56[i] = (i >= 2950 && i < 5050) ? 1 : 0;
+        }
+        check_tag_case({0u}, allow0, "1tag_sg", true);
+        check_tag_case({1u}, allow1, "1tag_packed", false);
+        check_tag_case({0u, 3u}, allow03, "2tag_sg", true);
+        check_tag_case({1u, 2u}, allow12, "2tag_packed", false);
+        check_tag_case({5u, 6u}, allow56, "2tag_rare", false);
+
+        // 0-tag query: must return valid exact/approx results without crashing even on skip_global_graph=True.
+        {
+            SearchConfig sc0;
+            sc0.k = K;
+            sc0.ef = 64;
+            sc0.advanced.rerank_n = 0;
+            std::vector<uint64_t> q0_indptr = {0ULL, 0ULL};
+            double r0 = 0.0;
+            for (int q = 0; q < nq; ++q) {
+                const float* qp = queries.data() + static_cast<size_t>(q) * D;
+                std::vector<uint32_t> o_ids(K, UINT32_MAX);
+                std::vector<float> o_dists(K, -1.0f);
+                idx.searchBatchTags(qp, 1, q0_indptr.data(), nullptr, sc0, o_ids.data(), o_dists.data());
+                auto gt = exact_filtered_topk(data.data(), N, D, Metric::L2, qp, allow_all, K);
+                std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+                int hit = 0;
+                for (int j = 0; j < K; ++j) {
+                    assert(o_ids[static_cast<size_t>(j)] < N);
+                    if (gt_set.count(o_ids[static_cast<size_t>(j)])) ++hit;
+                }
+                r0 += static_cast<double>(hit) / K;
+            }
+            std::printf("[%s/0tag] avg_r=%.4f\n", label, r0 / nq);
+            assert(r0 / nq >= (has_global ? 0.50 : 0.70));
+        }
+
+        // FilterView IdList (FilteredScan SQ4U path, n_ids=300 > 64) with rerank_n=-1 vs 0
+        {
+            std::vector<uint32_t> id_list;
+            std::vector<uint8_t> allow_id(N, 0);
+            for (uint32_t i = 0; i < 300; ++i) {
+                id_list.push_back(i);
+                allow_id[i] = 1;
+            }
+            const FilterView fv = FilterView::fromIds(id_list.data(), id_list.size(), FilterScope::External);
+            SearchConfig sc_rr;
+            sc_rr.k = K;
+            sc_rr.ef = 64;
+            sc_rr.advanced.rerank_n = -1;
+            int exact_hits = 0;
+            double recall = 0.0;
+            for (int q = 0; q < nq; ++q) {
+                const float* qp = queries.data() + static_cast<size_t>(q) * D;
+                auto res = idx.searchFiltered(qp, fv, sc_rr);
+                assert(res.size() == static_cast<size_t>(K));
+                auto gt = exact_filtered_topk(data.data(), N, D, Metric::L2, qp, allow_id, K);
+                std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+                for (const auto& r : res) {
+                    assert(r.id < N && allow_id[r.id] == 1);
+                    if (gt_set.count(r.id)) ++recall;
+                    float d2 = 0.0f;
+                    const float* bp = data.data() + static_cast<size_t>(r.id) * D;
+                    for (int d = 0; d < D; ++d) {
+                        const float diff = qp[d] - bp[d];
+                        d2 += diff * diff;
+                    }
+                    if (std::fabs(r.distance - d2) <= 1e-2f) ++exact_hits;
+                }
+            }
+            recall /= static_cast<double>(nq * K);
+            std::printf("[%s/filtered_scan_rr-1] avg_r=%.4f exact_dist_hits=%d/%d\n", label, recall, exact_hits,
+                        nq * K);
+            assert(recall >= 0.50);
+            assert(exact_hits < (nq * K) / 4);
+        }
+
+        // FilterView Bitmask (TwoHopGraph sel=0.25 and InlineGraph sel=0.80) with rerank_n=-1
+        for (double sel : {0.25, 0.80}) {
+            std::vector<uint8_t> allow_b(N, 0);
+            std::vector<uint64_t> mask((N + 63u) >> 6, 0ULL);
+            for (size_t i = 0; i < N; ++i) {
+                if ((i % 100) < static_cast<size_t>(sel * 100.0)) {
+                    allow_b[i] = 1;
+                    mask[i >> 6] |= (1ULL << (i & 63u));
+                }
+            }
+            const FilterView fv = FilterView::fromBitset(mask.data(), N, FilterScope::External);
+            SearchConfig sc_rr;
+            sc_rr.k = K;
+            sc_rr.ef = 64;
+            sc_rr.advanced.rerank_n = -1;
+            double recall = 0.0;
+            int exact_hits = 0;
+            for (int q = 0; q < nq; ++q) {
+                const float* qp = queries.data() + static_cast<size_t>(q) * D;
+                auto res = idx.searchFiltered(qp, fv, sc_rr);
+                assert(res.size() == static_cast<size_t>(K));
+                auto gt = exact_filtered_topk(data.data(), N, D, Metric::L2, qp, allow_b, K);
+                std::unordered_set<uint32_t> gt_set(gt.begin(), gt.end());
+                for (const auto& r : res) {
+                    assert(r.id < N && allow_b[r.id] == 1);
+                    if (gt_set.count(r.id)) ++recall;
+                    float d2 = 0.0f;
+                    const float* bp = data.data() + static_cast<size_t>(r.id) * D;
+                    for (int d = 0; d < D; ++d) {
+                        const float diff = qp[d] - bp[d];
+                        d2 += diff * diff;
+                    }
+                    if (std::fabs(r.distance - d2) <= 1e-2f) ++exact_hits;
+                }
+            }
+            recall /= static_cast<double>(nq * K);
+            std::printf("[%s/bitset_sel%.2f_rr-1] avg_r=%.4f exact_dist_hits=%d/%d\n", label, sel, recall, exact_hits,
+                        nq * K);
+            assert(recall >= 0.50);
+            assert(exact_hits < (nq * K) / 4);
+        }
+    };
+
+    // (a)+(c): Global graph + pca_dim=64 (STRIDE=32 tight sg_coloc packing)
+    {
+        Config cfg;
+        cfg.dimension = D;
+        cfg.metric = Metric::L2;
+        cfg.m = 24;
+        cfg.ef_construction = 100;
+        cfg.quantization = Quantization::SQ4U;
+        cfg.advanced.pca_dim = 64;
+        Index idx(cfg);
+        idx.build(data.data(), N);
+        idx.buildTags(doc_indptr.data(), doc_tags.data(), N, 7);
+        verify_zero_rerank_and_parity(idx, "pca64_tight_coloc", true);
+    }
+
+    // (b): skip_global_graph=True + pca_dim=64 (STRIDE=32) + 0-tag / 1-tag / 2-tag / FilterView
+    {
+        Config cfg;
+        cfg.dimension = D;
+        cfg.metric = Metric::L2;
+        cfg.m = 24;
+        cfg.ef_construction = 100;
+        cfg.quantization = Quantization::SQ4U;
+        cfg.advanced.pca_dim = 64;
+        cfg.advanced.skip_global_graph = true;
+        Index idx(cfg);
+        idx.build(data.data(), N);
+        idx.buildTags(doc_indptr.data(), doc_tags.data(), N, 7);
+        verify_zero_rerank_and_parity(idx, "skip_global_pca64", false);
+    }
+}
+
 int main() {
     test_selectivity_sweep(Metric::L2, Quantization::SQ4U);
     test_selectivity_sweep(Metric::Cosine, Quantization::SQ4U);
@@ -488,6 +783,7 @@ int main() {
     test_csr_tag_index();
     test_filtered_batch_mixed_tags_sorted_order();
     test_tag_subgraph_free_adj_and_nonheavy_packed();
+    test_zero_rerank_skip_global_and_tight_coloc();
     std::printf("test_filtered_search: ALL PASSED\n");
     return 0;
 }

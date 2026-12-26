@@ -570,6 +570,105 @@ int main() {
         CHECK(r_pd1.size() == 10 && r_pdb.size() == qs.size(), "H11: Angular perdim_sq8 search failed");
     }
 
+    // H12: distance-sorted level-0 CSR (both FP16 and zero-copy raw_s8_).
+    {
+        constexpr int N12 = 600, D12 = 64, M12 = 16;
+        auto ds12 = clusteredVecs(N12, D12, 1212);
+        ArcFlareIndex idx_f = buildMTWithProp(
+            ds12, D12,
+            [] {
+                ArcFlareIndex::Property p;
+                p.dimension = D12;
+                p.max_edges = 0;
+                p.k_clusters = 16;
+                p.metric = MetricType::L2;
+                return p;
+            }(),
+            /*multi_tier=*/false);
+        idx_f.buildMultiTierLight();
+        HnswBuildParams bp;
+        bp.M = M12;
+        bp.ef_construction = 80;
+        bp.n_threads = 2;
+        bp.seed = 42;
+        buildHnswGraph(idx_f, bp);
+        for (uint32_t i = 0; i < N12; ++i) {
+            const auto nb = idx_f.graph_->getNeighbors(i);
+            float prev = -1.0f;
+            for (size_t j = 0; j < nb.size(); ++j) {
+                const float d = idx_f.rawDistNodes(i, nb[j]);
+                CHECK(d + 1e-3f >= prev, "H12 fp16: node %u nbr[%zu]=%u dist %.5f < prev %.5f", i, j, nb[j], d, prev);
+                prev = d;
+            }
+        }
+
+        // Zero-copy raw_s8_ path
+        std::mt19937 rng(4242);
+        std::uniform_int_distribution<int> ud(0, 255);
+        std::vector<uint8_t> u8(static_cast<size_t>(N12) * D12);
+        for (auto& v : u8) v = static_cast<uint8_t>(ud(rng));
+        ArcFlareIndex::Property pu;
+        pu.dimension = D12;
+        pu.max_edges = 0;
+        pu.k_clusters = 16;
+        pu.metric = MetricType::L2;
+        SignQuantizer bq;
+        bq.init(D12);
+        auto g = std::make_unique<SoAGraph>((D12 + 63) / 64);
+        ArcFlareIndex idx_u(pu, std::move(bq), std::move(g), {}, {});
+        idx_u.releaseSignMag();
+        idx_u.setRawU8(u8.data(), N12, D12, 2);
+        CHECK(idx_u.hasRawU8Only() && idx_u.rawFlat() == nullptr, "H12 u8: expected raw_s8_-only store");
+        idx_u.buildMultiTierLight();
+        buildHnswGraph(idx_u, bp);
+        CHECK(idx_u.hasRawU8Only() && idx_u.rawFlat() == nullptr, "H12 u8: raw_flat_ materialized unexpectedly");
+        for (uint32_t i = 0; i < N12; ++i) {
+            const auto nb = idx_u.graph_->getNeighbors(i);
+            int64_t prev = -1;
+            for (size_t j = 0; j < nb.size(); ++j) {
+                int64_t d = 0;
+                for (int c = 0; c < D12; ++c) {
+                    const int64_t df = static_cast<int64_t>(u8[static_cast<size_t>(i) * D12 + c]) -
+                                       u8[static_cast<size_t>(nb[j]) * D12 + c];
+                    d += df * df;
+                }
+                CHECK(d >= prev, "H12 u8: node %u nbr[%zu]=%u dist %lld < prev %lld", i, j, nb[j], (long long)d,
+                      (long long)prev);
+                prev = d;
+            }
+        }
+    }
+
+    // H13: parallel HnswBuilder publishes bottom-up with serial warmup so zero alive nodes become orphaned.
+    {
+        constexpr int N13 = 500, D13 = 64;
+        std::mt19937 rng13(999);
+        std::normal_distribution<float> nd13(0.0f, 1.0f);
+        std::vector<float> data13(static_cast<size_t>(N13) * D13);
+        for (auto& v : data13) v = nd13(rng13);
+        std::vector<char> alive13(static_cast<size_t>(N13), 1);
+        HnswBuildParams p13;
+        p13.M = 48;
+        p13.M0 = 96;
+        p13.ef_construction = 256;
+        p13.n_threads = 2;
+        for (int trial = 0; trial < 10; ++trial) {
+            detail::HnswBuilder b(data13.data(), static_cast<size_t>(N13), D13, false, alive13, p13);
+            b.build();
+            const auto adj = b.level0();
+            std::vector<int> in_deg(static_cast<size_t>(N13), 0);
+            for (int v = 0; v < N13; ++v) {
+                for (uint32_t nb : adj[static_cast<size_t>(v)]) {
+                    if (nb < static_cast<uint32_t>(N13)) ++in_deg[nb];
+                }
+            }
+            for (int u = 0; u < N13; ++u) {
+                CHECK(in_deg[static_cast<size_t>(u)] >= 1, "H13 trial %d: node %d orphaned (in_deg=0, out_deg=%zu)",
+                      trial, u, adj[static_cast<size_t>(u)].size());
+            }
+        }
+    }
+
     if (g_fail) {
         std::printf("test_hnsw_build FAILED (%d)\n", g_fail);
         return 1;

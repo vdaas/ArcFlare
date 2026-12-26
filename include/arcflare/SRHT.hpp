@@ -252,6 +252,21 @@ private:
         for (int blk = 0; blk < 12; ++blk) {
             float* p = buf + static_cast<size_t>(blk) * static_cast<size_t>(B);
 #if defined(__AVX512F__)
+            if (B == 32) {
+                __m512 r0 = _mm512_loadu_ps(p);
+                __m512 r1 = _mm512_loadu_ps(p + 16);
+                wht32_avx512_noscale(r0, r1);
+                _mm512_storeu_ps(p, r0);
+                _mm512_storeu_ps(p + 16, r1);
+                continue;
+            }
+            if (B == 64) {
+                __m512 r[4];
+                for (int t = 0; t < 4; ++t) r[t] = _mm512_loadu_ps(p + t * 16);
+                wht64_avx512_noscale(r);
+                for (int t = 0; t < 4; ++t) _mm512_storeu_ps(p + t * 16, r[t]);
+                continue;
+            }
             if (B == 256) {
                 __m512 r[16];
                 for (int t = 0; t < 16; ++t) r[t] = _mm512_loadu_ps(p + t * 16);
@@ -264,6 +279,26 @@ private:
                 for (int t = 0; t < 32; ++t) r[t] = _mm512_loadu_ps(p + t * 16);
                 wht512_avx512(r);
                 for (int t = 0; t < 32; ++t) _mm512_storeu_ps(p + t * 16, r[t]);
+                continue;
+            }
+#elif defined(__AVX2__)
+            if (B == 32) {
+                __m256 r0 = _mm256_loadu_ps(p);
+                __m256 r1 = _mm256_loadu_ps(p + 8);
+                __m256 r2 = _mm256_loadu_ps(p + 16);
+                __m256 r3 = _mm256_loadu_ps(p + 24);
+                wht32_avx2_noscale(r0, r1, r2, r3);
+                _mm256_storeu_ps(p, r0);
+                _mm256_storeu_ps(p + 8, r1);
+                _mm256_storeu_ps(p + 16, r2);
+                _mm256_storeu_ps(p + 24, r3);
+                continue;
+            }
+            if (B == 64) {
+                __m256 r[8];
+                for (int t = 0; t < 8; ++t) r[t] = _mm256_loadu_ps(p + t * 8);
+                wht64_avx2_noscale(r);
+                for (int t = 0; t < 8; ++t) _mm256_storeu_ps(p + t * 8, r[t]);
                 continue;
             }
 #endif
@@ -436,6 +471,26 @@ private:
         return _mm512_mul_ps(wht16_avx512_noscale(v), scale_v);
     }
 
+    // In-ZMM 32-element (5-stage) WHT butterfly, unnormalized.
+    static inline __attribute__((always_inline)) void wht32_avx512_noscale(__m512& r0, __m512& r1) {
+        const __m512 a0 = _mm512_add_ps(r0, r1);
+        const __m512 a1 = _mm512_sub_ps(r0, r1);
+        r0 = wht16_avx512_noscale(a0);
+        r1 = wht16_avx512_noscale(a1);
+    }
+
+    // In-ZMM 64-element (6-stage) WHT butterfly, unnormalized.
+    static inline __attribute__((always_inline)) void wht64_avx512_noscale(__m512 r[4]) {
+        const __m512 a0 = _mm512_add_ps(r[0], r[2]);
+        const __m512 a1 = _mm512_add_ps(r[1], r[3]);
+        const __m512 a2 = _mm512_sub_ps(r[0], r[2]);
+        const __m512 a3 = _mm512_sub_ps(r[1], r[3]);
+        r[0] = wht16_avx512_noscale(_mm512_add_ps(a0, a1));
+        r[1] = wht16_avx512_noscale(_mm512_sub_ps(a0, a1));
+        r[2] = wht16_avx512_noscale(_mm512_add_ps(a2, a3));
+        r[3] = wht16_avx512_noscale(_mm512_sub_ps(a2, a3));
+    }
+
     // D=128 SRHT via AVX-512F. Executes all 7 WHT butterfly stages in-register
     // using 512-bit ZMM registers (16 floats each), with no intermediate memory stores.
     //
@@ -582,6 +637,17 @@ private:
     }
     static inline __attribute__((always_inline)) __m256 wht8_avx2(__m256 v, __m256 scale_v) {
         return _mm256_mul_ps(wht8_avx2_noscale(v), scale_v);
+    }
+    static inline __attribute__((always_inline)) void wht32_avx2_noscale(__m256& r0, __m256& r1, __m256& r2,
+                                                                         __m256& r3) {
+        const __m256 a0 = _mm256_add_ps(r0, r2);
+        const __m256 a1 = _mm256_add_ps(r1, r3);
+        const __m256 a2 = _mm256_sub_ps(r0, r2);
+        const __m256 a3 = _mm256_sub_ps(r1, r3);
+        r0 = wht8_avx2_noscale(_mm256_add_ps(a0, a1));
+        r1 = wht8_avx2_noscale(_mm256_sub_ps(a0, a1));
+        r2 = wht8_avx2_noscale(_mm256_add_ps(a2, a3));
+        r3 = wht8_avx2_noscale(_mm256_sub_ps(a2, a3));
     }
     static inline __attribute__((always_inline)) void wht64_avx2_noscale(__m256 r[8]) {
         for (int k = 0; k < 4; ++k) {

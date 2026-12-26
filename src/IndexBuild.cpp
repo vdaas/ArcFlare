@@ -70,7 +70,8 @@ void ArcFlareIndex::rebuild() {
     std::unique_lock<std::shared_mutex> lock(graph_->mutex());
     ++struct_epoch_;
     ensureRpqLoaded();
-    ensureRawFp16();
+    const bool u8_only = raw_flat_.empty() && has_raw_u8_ && raw_u8_dpad_ >= prop_.dimension;
+    if (!u8_only) ensureRawFp16();
     const size_t N = graph_->size();
     const int D = prop_.dimension;
     // Step 1: Build old→new contiguous ID mapping; skip tombstoned nodes.
@@ -79,26 +80,14 @@ void ArcFlareIndex::rebuild() {
     for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
         if (!graph_->isTombstone(i)) old_to_new[i] = next_id++;
     }
+    const bool has_compaction = (next_id != N);
     hnsw_upper_.remap(old_to_new, next_id); // B1: drop compacted-away nodes, re-key survivors
     upper_has_tombstones_ = false;
     invalidateUpperCaches();
 
-    std::decay_t<decltype(raw_flat_)> new_flat(static_cast<size_t>(next_id) * D);
-    for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
-        if (old_to_new[i] == static_cast<uint32_t>(-1)) continue;
-        size_t src_off = static_cast<size_t>(i) * D;
-        size_t dst_off = static_cast<size_t>(old_to_new[i]) * D;
-        if (src_off + D <= raw_flat_.size()) {
-            std::copy(raw_flat_.begin() + static_cast<ptrdiff_t>(src_off),
-                      raw_flat_.begin() + static_cast<ptrdiff_t>(src_off + D),
-                      new_flat.begin() + static_cast<ptrdiff_t>(dst_off));
-        }
-    }
-    raw_flat_ = std::move(new_flat);
-
     // Compact per-node code arrays using old_to_new mapping
     auto compact_codes = [&](auto& vec, size_t stride) {
-        if (vec.empty()) return;
+        if (vec.empty() || !has_compaction) return;
         using T = typename std::decay_t<decltype(vec)>::value_type;
         std::decay_t<decltype(vec)> new_vec((size_t)next_id * stride);
         for (uint32_t i = 0; i < (uint32_t)N; ++i) {
@@ -107,6 +96,26 @@ void ArcFlareIndex::rebuild() {
         }
         vec.swap(new_vec);
     };
+
+    if (u8_only) {
+        if (has_compaction) {
+            compact_codes(raw_s8_, static_cast<size_t>(raw_u8_dpad_));
+            compact_codes(raw_u8_nsq_, static_cast<size_t>(1));
+        }
+    } else if (has_compaction) {
+        std::decay_t<decltype(raw_flat_)> new_flat(static_cast<size_t>(next_id) * D);
+        for (uint32_t i = 0; i < static_cast<uint32_t>(N); ++i) {
+            if (old_to_new[i] == static_cast<uint32_t>(-1)) continue;
+            size_t src_off = static_cast<size_t>(i) * D;
+            size_t dst_off = static_cast<size_t>(old_to_new[i]) * D;
+            if (src_off + D <= raw_flat_.size()) {
+                std::copy(raw_flat_.begin() + static_cast<ptrdiff_t>(src_off),
+                          raw_flat_.begin() + static_cast<ptrdiff_t>(src_off + D),
+                          new_flat.begin() + static_cast<ptrdiff_t>(dst_off));
+            }
+        }
+        raw_flat_ = std::move(new_flat);
+    }
 
     // Compact EVERY per-node store from the single registry (raw_flat_ handled above).
     // Driving the loop from AF_INDEX_PER_NODE_STORES makes it structurally impossible to
@@ -228,7 +237,8 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
     const size_t N = graph_->size();
     if (N == 0) return;
     ensureRpqLoaded();
-    ensureRawFp16();
+    const bool u8_only = raw_flat_.empty() && has_raw_u8_ && raw_u8_dpad_ >= prop_.dimension;
+    if (!u8_only) ensureRawFp16();
     // Fold online-inserted backlinks into the CSR before computing the locality
     // ordering — the BFS/RCM/GORDER passes below read getNeighbors() (CSR only).
     graph_->consolidateOverflow();
@@ -379,6 +389,31 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         // pad with zero rows (tombstones are never scored) so all N rows can be moved safely.
         if (vec.size() < N * stride) vec.resize(N * stride);
         using T = typename std::decay_t<decltype(vec)>::value_type;
+        if (vec.size() * sizeof(T) >= (size_t{256} << 20)) {
+            // In-place cycle-following permutation avoids doubling multi-GB raw vector stores.
+            std::vector<uint64_t> done((N + 63u) >> 6, 0u);
+            std::vector<T> tmp_a(stride), tmp_b(stride);
+            const size_t row_bytes = stride * sizeof(T);
+            for (uint32_t start = 0; start < static_cast<uint32_t>(N); ++start) {
+                if ((done[start >> 6] >> (start & 63u)) & 1u) continue;
+                uint32_t cur = o2n[start];
+                if (cur == start) {
+                    done[start >> 6] |= 1ull << (start & 63u);
+                    continue;
+                }
+                std::memcpy(tmp_a.data(), &vec[static_cast<size_t>(start) * stride], row_bytes);
+                while (cur != start) {
+                    std::memcpy(tmp_b.data(), &vec[static_cast<size_t>(cur) * stride], row_bytes);
+                    std::memcpy(&vec[static_cast<size_t>(cur) * stride], tmp_a.data(), row_bytes);
+                    done[cur >> 6] |= 1ull << (cur & 63u);
+                    tmp_a.swap(tmp_b);
+                    cur = o2n[cur];
+                }
+                std::memcpy(&vec[static_cast<size_t>(start) * stride], tmp_a.data(), row_bytes);
+                done[start >> 6] |= 1ull << (start & 63u);
+            }
+            return;
+        }
         std::decay_t<decltype(vec)> nv(vec.size());
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (N * stride >= 65536)
@@ -388,6 +423,10 @@ void ArcFlareIndex::reorderForLocality(ReorderMode mode) {
         vec.swap(nv);
     };
     permute_rows(raw_flat_, (size_t)prop_.dimension); // stride = original dim, not d_eff_
+    if (u8_only) {
+        permute_rows(raw_s8_, static_cast<size_t>(raw_u8_dpad_));
+        permute_rows(raw_u8_nsq_, static_cast<size_t>(1));
+    }
     // Every other per-node store comes from the AF_INDEX_PER_NODE_STORES registry, so a
     // newly registered store cannot be forgotten here (rabitq_x0_/secondary_cid_/
     // global_sign_codes_ were, when this was a hand-written list). id_to_external_ is
@@ -489,6 +528,216 @@ __attribute__((noinline, cold)) void ArcFlareIndex::setRawFlat(const float* data
         encode_fp16_row(data + static_cast<size_t>(i) * d, d, norm_unit, raw_flat_.data() + static_cast<size_t>(i) * d);
     }
     resetRawU8();
+}
+
+void ArcFlareIndex::setRawU8(const uint8_t* data, size_t n, int d, int n_threads) {
+    if (is_angular_ || is_inner_product_) throw std::invalid_argument("setRawU8: only L2 metric is supported");
+    if (d <= 0 || d != prop_.dimension || d > 4096)
+        throw std::invalid_argument("setRawU8: invalid dimension (must match prop and be <= 4096)");
+    if (n > 0 && !data) throw std::invalid_argument("setRawU8: data is null");
+    const int d_pad = (d + 63) & ~63;
+    if (n > 0 && n > raw_s8_.max_size() / static_cast<size_t>(d_pad))
+        throw std::length_error("setRawU8: size overflow");
+
+    std::unique_lock<std::shared_mutex> lock;
+    if (graph_) lock = std::unique_lock<std::shared_mutex>(graph_->mutex());
+    ++struct_epoch_;
+
+    if (graph_) {
+        if (graph_->size() == 0 && n > 0) {
+            if (graph_->words() > 0)
+                throw std::logic_error("setRawU8: call releaseSignMag() before populating empty graph");
+            for (size_t i = 0; i < n; ++i) graph_->addNode(nullptr);
+            graph_->finalizeCSR();
+        } else if (graph_->size() != n) {
+            throw std::runtime_error("setRawU8: vector count does not match graph size");
+        }
+    }
+
+    freeVecMem(raw_flat_);
+    raw_u8_once_ = std::make_unique<std::once_flag>();
+    freeVecMem(raw_u8_perm_);
+    raw_u8_dpad_ = d_pad;
+    raw_s8_.assign(n * static_cast<size_t>(d_pad), int8_t{0});
+    raw_u8_nsq_.assign(n, 0);
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+#pragma omp parallel for schedule(static) num_threads(nt) if (n >= 4096)
+#else
+    (void)n_threads;
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* src = data + i * static_cast<size_t>(d);
+        int8_t* dst = raw_s8_.data() + i * static_cast<size_t>(d_pad);
+        int32_t nsq = 0;
+        for (int j = 0; j < d; ++j) {
+            const int v = static_cast<int>(src[j]);
+            dst[j] = static_cast<int8_t>(v - 128);
+            nsq += v * v;
+        }
+        raw_u8_nsq_[i] = nsq;
+    }
+    has_raw_u8_ = true;
+    resetSq4uProjI8();
+    resetRawPerDimU8();
+    if (graph_ && n > 0) {
+        entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
+        extendExternalIdentity(id_to_external_, graph_->size(), next_external_id_);
+    }
+}
+
+void ArcFlareIndex::appendRawBuildChunk(const float* data, size_t n, int src_dim, bool normalize_unit, int n_threads) {
+    if (n == 0) return;
+    if (!data) throw std::invalid_argument("appendRawBuildChunk: data is null");
+    const int D = prop_.dimension;
+    if (src_dim <= 0 || src_dim > D) throw std::invalid_argument("appendRawBuildChunk: invalid src_dim");
+    std::unique_lock<std::shared_mutex> lock;
+    if (graph_) lock = std::unique_lock<std::shared_mutex>(graph_->mutex());
+    if (graph_ && graph_->words() > 0)
+        throw std::logic_error("appendRawBuildChunk: call releaseSignMag() before streaming ingest");
+    const size_t base_n = raw_flat_.size() / static_cast<size_t>(D);
+    if (n > raw_flat_.max_size() / static_cast<size_t>(D) - base_n)
+        throw std::length_error("appendRawBuildChunk: size overflow");
+    const size_t new_elems = (base_n + n) * static_cast<size_t>(D);
+    if (raw_flat_.capacity() < new_elems) {
+        raw_flat_.reserve(std::max(new_elems, raw_flat_.capacity() + raw_flat_.capacity() / 2));
+    }
+    raw_flat_.resize(new_elems);
+    if (graph_) {
+        for (size_t i = 0; i < n; ++i) graph_->addNode(nullptr);
+    }
+    uint16_t* dst_base = raw_flat_.data() + base_n * static_cast<size_t>(D);
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+#pragma omp parallel for schedule(static) num_threads(nt) if (n >= 4096)
+#else
+    (void)n_threads;
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        const float* src = data + i * static_cast<size_t>(src_dim);
+        uint16_t* dst = dst_base + i * static_cast<size_t>(D);
+        if (src_dim == D) {
+            encode_fp16_row(src, D, normalize_unit, dst);
+        } else {
+            // Un-normalized staging for spherical IP transform: store raw dims and zero-pad tail.
+            for (int d = 0; d < src_dim; ++d) dst[d] = float_to_fp16(src[d]);
+            for (int d = src_dim; d < D; ++d) dst[d] = 0u;
+        }
+    }
+    resetRawU8();
+}
+
+void ArcFlareIndex::finalizeRawSphericalIP(float max_norm, int n_threads) {
+    const int D = prop_.dimension;
+    if (D < 2) return;
+    const int dim = D - 1;
+    std::unique_lock<std::shared_mutex> lock;
+    if (graph_) lock = std::unique_lock<std::shared_mutex>(graph_->mutex());
+    ++struct_epoch_;
+    const size_t N = raw_flat_.size() / static_cast<size_t>(D);
+    if (N == 0) return;
+    const float denom = (max_norm > 0.0f) ? max_norm : 1.0f;
+    const float inv = 1.0f / denom;
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+#pragma omp parallel for schedule(static) num_threads(nt) if (N >= 4096)
+#else
+    (void)n_threads;
+#endif
+    for (size_t i = 0; i < N; ++i) {
+        uint16_t* row = raw_flat_.data() + i * static_cast<size_t>(D);
+        float s2 = 0.0f;
+        for (int d = 0; d < dim; ++d) {
+            const float v = fp16_to_float(row[d]) * inv;
+            row[d] = float_to_fp16(v);
+            s2 += v * v;
+        }
+        const float rem = 1.0f - s2;
+        row[dim] = float_to_fp16((rem > 0.0f) ? std::sqrt(rem) : 0.0f);
+    }
+    resetRawU8();
+}
+
+void ArcFlareIndex::finalizeRawBuild() {
+    std::unique_lock<std::shared_mutex> lock;
+    if (graph_) lock = std::unique_lock<std::shared_mutex>(graph_->mutex());
+    ++struct_epoch_;
+    if (graph_) {
+        graph_->finalizeCSR();
+        if (graph_->size() > 0) {
+            entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
+            extendExternalIdentity(id_to_external_, graph_->size(), next_external_id_);
+        }
+    }
+}
+
+void ArcFlareIndex::saveCompatible(const std::string& path) {
+    const int expected_words = (prop_.dimension + 63) / 64;
+    if (!graph_ || graph_->words() == expected_words) {
+        save(path);
+        return;
+    }
+    // IndexIO::load() requires graph_->words() == (D + 63) / 64. Populate a temporary SoAGraph with
+    // encoded sign words for serialization only, then restore the zero-word graph so RAM stays lean.
+    std::unique_ptr<SoAGraph> tmp_graph;
+    {
+        std::unique_lock<std::shared_mutex> lock(graph_->mutex());
+        graph_->consolidateOverflow();
+        const size_t N = graph_->size();
+        const int D = prop_.dimension;
+        const bool u8_only = raw_flat_.empty() && has_raw_u8_ && raw_u8_dpad_ >= D;
+        const bool u8_has_perm = u8_only && (raw_u8_perm_.size() == static_cast<size_t>(D));
+        const size_t bq_stride = static_cast<size_t>(expected_words) * 2u;
+        tmp_graph = std::make_unique<SoAGraph>(expected_words);
+        std::vector<uint64_t> bq_buf(bq_stride, 0u);
+        std::vector<float> row_f32(static_cast<size_t>(D), 0.0f);
+        std::vector<std::vector<uint32_t>> adj(N);
+        for (size_t i = 0; i < N; ++i) {
+            const uint32_t id = static_cast<uint32_t>(i);
+            bool have_vec = false;
+            if (u8_only && i < rawNodeCount()) {
+                const int8_t* s8 = raw_s8_.data() + i * static_cast<size_t>(raw_u8_dpad_);
+                if (u8_has_perm) {
+                    for (int j = 0; j < D; ++j)
+                        row_f32[raw_u8_perm_[static_cast<size_t>(j)]] =
+                            static_cast<float>(static_cast<int>(s8[j]) + 128);
+                } else {
+                    for (int j = 0; j < D; ++j) row_f32[j] = static_cast<float>(static_cast<int>(s8[j]) + 128);
+                }
+                have_vec = true;
+            } else if (raw_flat_.size() >= (i + 1) * static_cast<size_t>(D)) {
+                decode_fp16_row(raw_flat_.data() + i * static_cast<size_t>(D), row_f32.data(), D);
+                have_vec = true;
+            }
+            if (have_vec) {
+                std::fill(bq_buf.begin(), bq_buf.end(), 0u);
+                bq_.encode(row_f32.data(), bq_buf.data());
+            } else {
+                std::fill(bq_buf.begin(), bq_buf.end(), 0u);
+            }
+            tmp_graph->addNode(bq_buf.data());
+            if (graph_->isTombstone(id)) tmp_graph->removeNode(id);
+            const auto nb = graph_->getNeighbors(id);
+            adj[i].assign(nb.begin(), nb.end());
+        }
+        tmp_graph->resetEdges(adj);
+        tmp_graph->finalizeCSR();
+        if (graph_->hasCids()) {
+            tmp_graph->reserveCids(N, 0u);
+            for (size_t i = 0; i < N; ++i)
+                tmp_graph->setCentroidId(static_cast<uint32_t>(i), graph_->centroidId(static_cast<uint32_t>(i)));
+        }
+        if (has_routing_pq_ && !routing_pq_codes_.empty()) {
+            tmp_graph->buildRoutingPQ(routingPQM(), routing_pq_codes_.data(), routing_pq_norm_sq_.data());
+        }
+    }
+    graph_.swap(tmp_graph);
+    struct RestoreGuard {
+        std::unique_ptr<SoAGraph>& dst;
+        std::unique_ptr<SoAGraph>& orig;
+        ~RestoreGuard() { dst.swap(orig); }
+    } guard{graph_, tmp_graph};
+    save(path);
 }
 
 // fixHoleTombstones
@@ -1794,7 +2043,8 @@ void ArcFlareIndex::buildMultiTierLight() {
     const size_t N = graph_->size();
     const int D = prop_.dimension;
     if (N == 0) throw std::runtime_error("buildMultiTierLight: index is empty");
-    if (raw_flat_.size() < N * static_cast<size_t>(D))
+    const bool has_u8_only = raw_flat_.empty() && has_raw_u8_ && rawNodeCount() >= N;
+    if (!has_u8_only && raw_flat_.size() < N * static_cast<size_t>(D))
         throw std::runtime_error("buildMultiTierLight: raw_flat_ smaller than N*D");
 
     is_angular_ = (prop_.metric == MetricType::Angular || prop_.metric == MetricType::Cosine);
@@ -2056,17 +2306,33 @@ void ArcFlareIndex::retrainKMeans(int new_k_clusters) {
 void ArcFlareIndex::buildSQ4U(int pca_dim, const float* pca_train_data, size_t pca_train_n) {
     std::unique_lock<std::shared_mutex> lock(graph_->mutex());
     ++struct_epoch_;
-    ensureRawFp16();
+    const bool u8_only = raw_flat_.empty() && has_raw_u8_ && raw_u8_dpad_ >= prop_.dimension;
+    if (!u8_only) ensureRawFp16();
     const size_t N = graph_->size();
     const int Draw = prop_.dimension;
-    if (raw_flat_.size() < N * static_cast<size_t>(Draw)) throw std::runtime_error("buildSQ4U: raw_flat_ is required");
+    if (u8_only) {
+        if (rawNodeCount() < N) throw std::runtime_error("buildSQ4U: raw_s8_ is shorter than N");
+    } else if (raw_flat_.size() < N * static_cast<size_t>(Draw)) {
+        throw std::runtime_error("buildSQ4U: raw_flat_ is required");
+    }
     std::vector<uint32_t> live;
     live.reserve(N);
     for (size_t i = 0; i < N; ++i)
         if (!graph_->isTombstone((uint32_t)i)) live.push_back((uint32_t)i);
     if (live.empty()) throw std::runtime_error("buildSQ4U: no live nodes");
 
+    const bool u8_has_perm = u8_only && (raw_u8_perm_.size() == static_cast<size_t>(Draw));
     auto recover_raw = [&](uint32_t id, float* out) {
+        if (u8_only) {
+            const int8_t* s8 = raw_s8_.data() + static_cast<size_t>(id) * static_cast<size_t>(raw_u8_dpad_);
+            if (u8_has_perm) {
+                for (int j = 0; j < Draw; ++j)
+                    out[raw_u8_perm_[static_cast<size_t>(j)]] = static_cast<float>(static_cast<int>(s8[j]) + 128);
+            } else {
+                for (int j = 0; j < Draw; ++j) out[j] = static_cast<float>(static_cast<int>(s8[j]) + 128);
+            }
+            return;
+        }
         decode_fp16_row(raw_flat_.data() + static_cast<size_t>(id) * Draw, out, Draw);
     };
 

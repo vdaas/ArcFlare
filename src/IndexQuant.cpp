@@ -1392,58 +1392,52 @@ void ArcFlareIndex::ensureUpperPdsq8Codes() const {
 
 void ArcFlareIndex::ensureSq4uNbrBlocks() const {
     std::call_once(*sq4u_nbr_once_, [this]() {
-        const int max_stride = 128;
-        if (!hasSQ4U() || sq4u_stride_ <= 0 || sq4u_stride_ > max_stride || !graph_) return;
+        if (!hasSQ4U() || sq4u_stride_ <= 0 || sq4u_stride_ > 128 || !graph_) return;
         if (graph_->hasAnyOverflow() || graph_->hasTombstones()) return;
         const size_t n_edges = graph_->edgeCount();
         if (n_edges == 0) return;
-        if (sq4u_stride_ == 128 && n_edges > (6ULL << 30) / 128ULL) return;
-        if (sq4u_rec_.size() <= (8ULL << 20) && n_edges * static_cast<size_t>(sq4u_stride_) > (8ULL << 20)) return;
-        const size_t max_bytes = [&]() -> size_t {
-            if (sq4u_stride_ <= 32) return 1024ULL << 20;
-            if (sq4u_stride_ == 128) {
-                size_t cap = 6ULL << 30;
-#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
-                const long pages = sysconf(_SC_PHYS_PAGES);
-                const long psz = sysconf(_SC_PAGE_SIZE);
-                if (pages > 0 && psz > 0) {
-                    const size_t quarter_ram = (static_cast<size_t>(pages) * static_cast<size_t>(psz)) / 4;
-                    cap = std::min(cap, quarter_ram);
-                }
-#endif
-                return cap;
-            }
-            size_t cap = 5632ULL << 20;
-#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+
+        auto coloc_ram_cap = [](size_t hard_cap) -> size_t {
+            size_t cap = hard_cap;
+#if defined(_SC_PHYS_PAGES) && (defined(_SC_PAGESIZE) || defined(_SC_PAGE_SIZE))
             const long pages = sysconf(_SC_PHYS_PAGES);
+#if defined(_SC_PAGESIZE)
+            const long psz = sysconf(_SC_PAGESIZE);
+#else
             const long psz = sysconf(_SC_PAGE_SIZE);
+#endif
             if (pages > 0 && psz > 0) {
-                const size_t quarter_ram = (static_cast<size_t>(pages) * static_cast<size_t>(psz)) / 4;
-                cap = std::min(cap, std::max<size_t>(2560ULL << 20, quarter_ram));
+                const size_t quarter_ram = (static_cast<size_t>(pages) / 4) * static_cast<size_t>(psz);
+                cap = std::min(cap, quarter_ram);
             }
 #endif
             return cap;
-        }();
-        if (n_edges > max_bytes / static_cast<size_t>(sq4u_stride_)) return;
+        };
 
-        const size_t stride = static_cast<size_t>(sq4u_stride_);
         const size_t n_nodes = graph_->size();
         const uint32_t* eids = graph_->edgeIdsData();
-        sq4u_nbr_blocks_.resize(n_edges * stride);
+        const size_t stride = static_cast<size_t>(sq4u_stride_);
+
+        // Full co-located SQ4U neighbor blocks for stride <= 128.
+        const bool tiny_l3_skip = (sq4u_rec_.size() <= (8ULL << 20) && n_edges * stride > (8ULL << 20));
+        const size_t max_bytes = (sq4u_stride_ == 128) ? coloc_ram_cap(6ULL << 30) : coloc_ram_cap(12ULL << 30);
+        if (!tiny_l3_skip && n_edges <= max_bytes / stride) {
+            sq4u_nbr_blocks_.resize(n_edges * stride);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 4096)
 #endif
-        for (size_t e = 0; e < n_edges; ++e) {
-            if (e + 4 < n_edges) {
-                const uint32_t u_pf = eids[e + 4];
-                if (u_pf < n_nodes) __builtin_prefetch(sq4uAt(u_pf), 0, 1);
-            }
-            const uint32_t u = eids[e];
-            uint8_t* dst = sq4u_nbr_blocks_.data() + e * stride;
-            if (u < n_nodes) {
-                std::memcpy(dst, sq4uAt(u), stride);
-            } else {
-                std::memset(dst, 0, stride);
+            for (size_t e = 0; e < n_edges; ++e) {
+                if (e + 4 < n_edges) {
+                    const uint32_t u_pf = eids[e + 4];
+                    if (u_pf < n_nodes) __builtin_prefetch(sq4uAt(u_pf), 0, 1);
+                }
+                const uint32_t u = eids[e];
+                uint8_t* dst = sq4u_nbr_blocks_.data() + e * stride;
+                if (u < n_nodes) {
+                    std::memcpy(dst, sq4uAt(u), stride);
+                } else {
+                    std::memset(dst, 0, stride);
+                }
             }
         }
     });

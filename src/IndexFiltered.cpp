@@ -30,14 +30,66 @@ namespace ArcFlare {
 
 namespace detail {
 extern thread_local int tl_filtered_scan_ef;
+extern thread_local int tl_filtered_scan_rerank_n;
 struct ScopedFilteredScanEf {
     int prev;
     explicit ScopedFilteredScanEf(int ef) noexcept : prev(tl_filtered_scan_ef) { tl_filtered_scan_ef = ef; }
     ~ScopedFilteredScanEf() noexcept { tl_filtered_scan_ef = prev; }
 };
+struct ScopedFilteredScanRerank {
+    int prev;
+    explicit ScopedFilteredScanRerank(int rr) noexcept : prev(tl_filtered_scan_rerank_n) {
+        tl_filtered_scan_rerank_n = rr;
+    }
+    ~ScopedFilteredScanRerank() noexcept { tl_filtered_scan_rerank_n = prev; }
+};
 } // namespace detail
 
 namespace {
+
+template <class IdAtFn, class DistAtFn>
+inline void writeDirectPoolAndPad(int pool_sz, int k_out, const std::vector<uint32_t>& id_to_external,
+                                  uint32_t* __restrict__ out_ids, float* __restrict__ out_dists, IdAtFn&& id_at,
+                                  DistAtFn&& dist_at) noexcept {
+    const int got = std::min(k_out, pool_sz);
+    const bool has_ext = !id_to_external.empty();
+    const size_t ext_n = id_to_external.size();
+    for (int i = 0; i < got; ++i) {
+        const uint32_t iid = id_at(i);
+        out_ids[i] = (has_ext && iid < ext_n) ? id_to_external[iid] : iid;
+        if (out_dists) out_dists[i] = dist_at(i);
+    }
+    for (int i = got; i < k_out; ++i) {
+        out_ids[i] = UINT32_MAX;
+        if (out_dists) out_dists[i] = std::numeric_limits<float>::max();
+    }
+}
+
+template <int STRIDE>
+inline void unpackSq4uRecToQperm(const uint8_t* __restrict__ rec, int8_t* __restrict__ qperm, int32_t& qq2) noexcept {
+    int32_t s2 = 0;
+    for (int o = 0; o < STRIDE;) {
+#if defined(__AVX512BW__)
+        const int w = (STRIDE - o >= 64) ? 64 : (STRIDE - o >= 32) ? 32 : 16;
+#else
+        const int w = (STRIDE - o >= 32) ? 32 : 16;
+#endif
+        for (int i = 0; i < w; ++i) {
+            const uint8_t b = rec[o + i];
+            const int8_t qe = static_cast<int8_t>((b & 0x0Fu) << 1);
+            const int8_t qo = static_cast<int8_t>(((b >> 4) & 0x0Fu) << 1);
+            qperm[2 * o + i] = qe;
+            qperm[2 * o + w + i] = qo;
+            s2 += static_cast<int32_t>(qe) * qe + static_cast<int32_t>(qo) * qo;
+        }
+        o += w;
+    }
+    qq2 = s2;
+}
+
+struct alignas(64) PaddedMutex {
+    std::mutex m;
+};
 
 template <class RRVec, class IdAtFn, class EvalS8Fn>
 inline void rerankRawS8AndWriteOut(RRVec& rr, size_t rr_n, int k_out, const int8_t* __restrict__ s8_base,
@@ -261,6 +313,13 @@ void ArcFlareIndex::searchFilteredSq4uImpl(const float* query, int dim, int regi
 
     auto rerank_and_write = [&](const IntBeamPool& pool) {
         const int pool_sz = pool.size_;
+        if (params.rerank_n < 0) {
+            writeDirectPoolAndPad(
+                pool_sz, k_out, id_to_external_, out_ids, out_dists,
+                [&](int i) noexcept { return IntBeamPool::rawid(pool.ids_[i]); },
+                [&](int i) noexcept { return ec.i32_to_dist1(pool.dists_[i]); });
+            return;
+        }
         const size_t rr_n = static_cast<size_t>(std::min(pool_sz, std::max(params.rerank_n, k_out * 4)));
         auto& rr = scratch.match_res;
         const bool use_raw_s8 = !use_ip && !is_angular_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
@@ -831,6 +890,7 @@ void ArcFlareIndex::searchFilteredLocked(const float* query, int dim, const Filt
     auto& scratch = ctx.ensureFilterScratch();
     const int ef_eff_scan = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
     detail::ScopedFilteredScanEf ef_guard(ef_eff_scan);
+    detail::ScopedFilteredScanRerank rr_guard(params.rerank_n);
     const int fast_thresh = std::max(4096, 4 * k_out);
     const bool map_ext = (filter.scope == FilterScope::External) && !id_to_external_.empty();
 
@@ -926,12 +986,31 @@ void ArcFlareIndex::searchFilteredLocked(const float* query, int dim, const Filt
         sel = static_cast<double>(s_live) / static_cast<double>(n_live);
         regime = chooseRegime(s_live, n_live, k_out);
 
-        if (regime == FilterRoutingMode::ExactScan) {
+        if (regime == FilterRoutingMode::ExactScan || graph_->edgeCount() == 0) {
             scratch.decoded_ids.resize(s_live + 16u);
             const size_t cnt = extractSetBits(allow, N, scratch.decoded_ids.data());
             filteredExactScanImpl(query, dim, scratch.decoded_ids.data(), cnt, k_out, out_ids, out_dists);
             return;
         }
+    }
+
+    if (graph_->edgeCount() == 0) {
+        // Large-N on-the-fly bitmask with skip_global_graph=True: materialize matching live IDs and exact-scan.
+        scratch.decoded_ids.clear();
+        for (size_t i = 0; i < N; ++i) {
+            const uint32_t iid = static_cast<uint32_t>(i);
+            if (graph_->isTombstone(iid)) continue;
+            const uint32_t qid = (map_ext && iid < id_to_external_.size()) ? id_to_external_[iid] : iid;
+            const bool b = testBit(otf_bits, otf_nbits, qid);
+            if (filter.invert ? !b : b) scratch.decoded_ids.push_back(iid);
+        }
+        if (scratch.decoded_ids.empty()) {
+            writeEmptyDense(k_out, out_ids, out_dists);
+            return;
+        }
+        filteredExactScanImpl(query, dim, scratch.decoded_ids.data(), scratch.decoded_ids.size(), k_out, out_ids,
+                              out_dists);
+        return;
     }
 
     auto test_pass = [&](uint32_t iid) noexcept -> bool {
@@ -1252,7 +1331,7 @@ void ArcFlareIndex::searchFilteredLocked(const float* query, int dim, const Filt
     }
 
     std::sort(match_res.begin(), match_res.end());
-    if (use_sq4u_beam && !match_res.empty()) {
+    if (use_sq4u_beam && !match_res.empty() && params.rerank_n >= 0) {
         const size_t rr_n = std::min(match_res.size(), static_cast<size_t>(std::max(params.rerank_n, k_out * 4)));
         for (size_t i = 0; i < rr_n; ++i) {
             match_res[i].first = score_exact_one(match_res[i].second);
@@ -1382,7 +1461,7 @@ template <int STRIDE, class PrepFn, class FallbackFn, class PassFn>
 void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uint32_t* __restrict__ plist, size_t cnt,
                               const float* __restrict__ query, int use_dim, int D,
                               const uint16_t* __restrict__ raw_base, bool has_raw, const int8_t* __restrict__ s8_base,
-                              size_t s8_stride, bool use_raw_s8, float sq4u_step, int k_out, int ef,
+                              size_t s8_stride, bool use_raw_s8, float sq4u_step, int k_out, int ef, int rerank_n,
                               const std::vector<uint32_t>& id_to_external, uint32_t* __restrict__ out_ids,
                               float* __restrict__ out_dists, const uint64_t* __restrict__ heavy_bits,
                               const PassFn* pass_fn, const uint64_t* __restrict__ pf_sig_base, PrepFn&& prep_fn,
@@ -1393,7 +1472,10 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
     const float h2 = (sq4u_step * 0.5f) * (sq4u_step * 0.5f);
     const Sq4uEvalCtx<STRIDE> ec(tl_q_sq4u.data(), qq2, sq4u_step, h2, 0.0);
 
-    const size_t rr_cap = static_cast<size_t>((ef > 0 && ef <= 32) ? std::max(k_out * 2, 24) : std::max(k_out * 4, 48));
+    const bool skip_rerank = (rerank_n < 0);
+    const size_t rr_cap =
+        skip_rerank ? static_cast<size_t>(k_out)
+                    : static_cast<size_t>((ef > 0 && ef <= 32) ? std::max(k_out * 2, 24) : std::max(k_out * 4, 48));
     const size_t rr_n = std::min<size_t>(cnt, rr_cap);
     using SqEntry = std::pair<int32_t, uint32_t>;
     thread_local std::vector<SqEntry> heap;
@@ -1413,46 +1495,75 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
 
     size_t i = 0;
 #if defined(__AVX512BW__) || defined(__AVX2__)
-    for (; i + 8u <= cnt; i += 8u) {
-        if (i + 16u <= cnt) {
-            af_pf_l1(packed_base + (i + 16u) * static_cast<size_t>(STRIDE));
-            if constexpr (STRIDE >= 64) {
-                af_pf_l1(packed_base + (i + 16u) * static_cast<size_t>(STRIDE) + 64);
-            }
-            if (pf_sig_base) {
-                for (size_t pi = i + 16u; pi < std::min<size_t>(cnt, i + 24u); ++pi) {
-                    af_pf_l1(pf_sig_base + plist[pi]);
-                }
-            }
-        }
-        int pass_mask = 0xFF;
+    constexpr size_t kPfDist = (STRIDE <= 32) ? 64u : 32u;
+    auto eval_pass_mask8 = [&](size_t base) noexcept -> int {
         if (heavy_bits) {
-            pass_mask = 0;
+            int pm = 0;
             for (int b = 0; b < 8; ++b) {
-                const uint32_t id = plist[i + static_cast<size_t>(b)];
-                pass_mask |= static_cast<int>((heavy_bits[id >> 6] >> (id & 63u)) & 1ULL) << b;
+                const uint32_t id = plist[base + static_cast<size_t>(b)];
+                pm |= static_cast<int>((heavy_bits[id >> 6] >> (id & 63u)) & 1ULL) << b;
             }
-            if (pass_mask == 0) continue;
-        } else if (pass_fn) {
-            pass_mask = 0;
-            for (int b = 0; b < 8; ++b) {
-                const uint32_t id = plist[i + static_cast<size_t>(b)];
-                if ((*pass_fn)(id)) pass_mask |= (1 << b);
-            }
-            if (pass_mask == 0) continue;
+            return pm;
         }
-        const __m256i vs8 = ec.eval8_contig_i32(packed_base + i * static_cast<size_t>(STRIDE));
-        alignas(32) int32_t s8[8];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
+        if (pass_fn) {
+            int pm = 0;
+            for (int b = 0; b < 8; ++b) {
+                const uint32_t id = plist[base + static_cast<size_t>(b)];
+                if ((*pass_fn)(id)) pm |= (1 << b);
+            }
+            return pm;
+        }
+        return 0xFF;
+    };
+    auto eval_and_push8 = [&](size_t base, int pass_mask) {
+        if (pass_mask == 0) return;
+        const __m256i vs8 = ec.eval8_contig_i32(packed_base + base * static_cast<size_t>(STRIDE));
         const int32_t thr = (heap.size() == rr_n) ? heap.front().first : std::numeric_limits<int32_t>::max();
         int mask =
             (thr == std::numeric_limits<int32_t>::max()) ? 0xFF : af_cmpgt_i32_mask8(_mm256_set1_epi32(thr), vs8);
         mask &= pass_mask;
+        if (!mask) return;
+        alignas(32) int32_t s8[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
         while (mask) {
             const int b = std::countr_zero(static_cast<unsigned>(mask));
             mask &= mask - 1;
-            push_sq(s8[b], plist[i + static_cast<size_t>(b)]);
+            push_sq(s8[b], plist[base + static_cast<size_t>(b)]);
         }
+    };
+
+    // 4x8 unrolled contiguous SIMD scan (32 records per iter) with +32..+64 lookahead prefetch.
+    for (; i + 32u <= cnt; i += 32u) {
+        if (i + kPfDist < cnt) {
+            const uint8_t* pf_base = packed_base + (i + kPfDist) * static_cast<size_t>(STRIDE);
+            const size_t pf_bytes = std::min<size_t>(cnt - (i + kPfDist), 32u) * static_cast<size_t>(STRIDE);
+            for (size_t off = 0; off < pf_bytes; off += 64u) af_pf_l1(pf_base + off);
+            if (pf_sig_base) {
+                const size_t pf_end = std::min<size_t>(cnt, i + kPfDist + 32u);
+                for (size_t pi = i + kPfDist; pi < pf_end; ++pi) af_pf_l1(pf_sig_base + plist[pi]);
+            }
+        }
+        const int pm0 = eval_pass_mask8(i);
+        const int pm1 = eval_pass_mask8(i + 8u);
+        const int pm2 = eval_pass_mask8(i + 16u);
+        const int pm3 = eval_pass_mask8(i + 24u);
+        if ((pm0 | pm1 | pm2 | pm3) == 0) continue;
+        eval_and_push8(i, pm0);
+        eval_and_push8(i + 8u, pm1);
+        eval_and_push8(i + 16u, pm2);
+        eval_and_push8(i + 24u, pm3);
+    }
+    for (; i + 8u <= cnt; i += 8u) {
+        if (i + kPfDist <= cnt) {
+            const uint8_t* pf_base = packed_base + (i + kPfDist) * static_cast<size_t>(STRIDE);
+            const size_t pf_bytes = std::min<size_t>(cnt - (i + kPfDist), 8u) * static_cast<size_t>(STRIDE);
+            for (size_t off = 0; off < pf_bytes; off += 64u) af_pf_l1(pf_base + off);
+            if (pf_sig_base) {
+                const size_t pf_end = std::min<size_t>(cnt, i + kPfDist + 8u);
+                for (size_t pi = i + kPfDist; pi < pf_end; ++pi) af_pf_l1(pf_sig_base + plist[pi]);
+            }
+        }
+        eval_and_push8(i, eval_pass_mask8(i));
     }
 #endif
     for (; i < cnt; ++i) {
@@ -1479,6 +1590,15 @@ void searchPackedSmallTagSq4u(const uint8_t* __restrict__ packed_base, const uin
             out_ids[j] = UINT32_MAX;
             if (out_dists) out_dists[j] = std::numeric_limits<float>::max();
         }
+        return;
+    }
+
+    if (skip_rerank) {
+        std::sort(heap.begin(), heap.end());
+        writeDirectPoolAndPad(
+            static_cast<int>(n_rr), k_out, id_to_external, out_ids, out_dists,
+            [&](int j) noexcept { return heap[static_cast<size_t>(j)].second; },
+            [&](int j) noexcept { return ec.i32_to_dist1(heap[static_cast<size_t>(j)].first); });
         return;
     }
 
@@ -1523,6 +1643,10 @@ void ArcFlareIndex::buildTagIndex(const uint64_t* doc_indptr, const uint32_t* do
         return (d < ext_sz) ? ext_to_internal_[d] : UINT32_MAX;
     };
 
+    // Pass 1: parallel count per internal document (no shared tag_off_ writes).
+#ifdef _OPENMP
+#pragma omp parallel for if (n_docs >= 4096u) schedule(static, 1024)
+#endif
     for (size_t d = 0; d < n_docs; ++d) {
         const uint32_t iid = ext_to_int(static_cast<uint32_t>(d));
         if (iid >= N) continue;
@@ -1530,47 +1654,109 @@ void ArcFlareIndex::buildTagIndex(const uint64_t* doc_indptr, const uint32_t* do
         const uint64_t e = doc_indptr[d + 1];
         uint32_t cnt = 0;
         for (uint64_t p = s; p < e; ++p) {
-            const uint32_t t = doc_tags[p];
-            if (t < n_tags) {
-                ++cnt;
-                ++ti->tag_off_[static_cast<size_t>(t) + 1u];
-            }
+            if (doc_tags[p] < n_tags) ++cnt;
         }
         ti->doc_tag_off_[iid + 1u] = cnt;
     }
 
     for (size_t i = 1; i <= N; ++i) ti->doc_tag_off_[i] += ti->doc_tag_off_[i - 1u];
-    for (size_t t = 1; t <= n_tags; ++t) ti->tag_off_[t] += ti->tag_off_[t - 1u];
 
+    // Pass 2: parallel scatter into doc_tags_, compute node_tag_sig_, and sort each doc's tag list.
     ti->doc_tags_.resize(ti->doc_tag_off_[N]);
-    ti->tag_ids_.resize(ti->tag_off_[n_tags]);
-    std::vector<uint32_t> doc_cur(ti->doc_tag_off_.begin(), ti->doc_tag_off_.end());
-
+#ifdef _OPENMP
+#pragma omp parallel for if (n_docs >= 4096u) schedule(static, 1024)
+#endif
     for (size_t d = 0; d < n_docs; ++d) {
         const uint32_t iid = ext_to_int(static_cast<uint32_t>(d));
         if (iid >= N) continue;
         const uint64_t s = doc_indptr[d];
         const uint64_t e = doc_indptr[d + 1];
+        const uint32_t dst_lo = ti->doc_tag_off_[iid];
+        uint32_t dst = dst_lo;
         uint64_t sig = 0ULL;
         for (uint64_t p = s; p < e; ++p) {
             const uint32_t t = doc_tags[p];
             if (t < n_tags) {
-                ti->doc_tags_[doc_cur[iid]++] = t;
+                ti->doc_tags_[dst++] = t;
                 sig |= TagIndex::tagSig(t);
             }
         }
         ti->node_tag_sig_[iid] = sig;
-        std::sort(ti->doc_tags_.begin() + ti->doc_tag_off_[iid], ti->doc_tags_.begin() + ti->doc_tag_off_[iid + 1u]);
+        if (dst - dst_lo > 1u) {
+            std::sort(ti->doc_tags_.begin() + dst_lo, ti->doc_tags_.begin() + dst);
+        }
     }
 
-    // Build inverted lists in internal ID order [0..N-1] so each posting list is sorted by internal ID
-    std::vector<uint64_t> tag_cur(ti->tag_off_.begin(), ti->tag_off_.end());
-    for (uint32_t iid = 0; iid < static_cast<uint32_t>(N); ++iid) {
-        const uint32_t lo = ti->doc_tag_off_[iid];
-        const uint32_t hi = ti->doc_tag_off_[iid + 1u];
-        for (uint32_t p = lo; p < hi; ++p) {
-            const uint32_t t = ti->doc_tags_[p];
-            ti->tag_ids_[tag_cur[t]++] = iid;
+    // Pass 3: build inverted lists in internal ID order [0..N-1] so each posting list is sorted by internal ID.
+#ifdef _OPENMP
+    const int max_nt = omp_get_max_threads();
+    const int max_p = (n_tags > 0) ? std::max(1, static_cast<int>((64ULL << 20) / (n_tags * sizeof(uint32_t)))) : 1;
+    const int P = (max_nt > 1 && N >= 4096u && n_tags <= 262144u) ? std::min(max_nt, max_p) : 1;
+#else
+    const int P = 1;
+#endif
+    if (P > 1) {
+        std::vector<uint32_t> chunk_hist(static_cast<size_t>(P) * n_tags, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(P) schedule(static)
+#endif
+        for (int c = 0; c < P; ++c) {
+            const uint32_t lo_id = static_cast<uint32_t>((static_cast<uint64_t>(c) * N) / static_cast<uint64_t>(P));
+            const uint32_t hi_id = static_cast<uint32_t>((static_cast<uint64_t>(c + 1) * N) / static_cast<uint64_t>(P));
+            uint32_t* h = chunk_hist.data() + static_cast<size_t>(c) * n_tags;
+            for (uint32_t iid = lo_id; iid < hi_id; ++iid) {
+                const uint32_t lo = ti->doc_tag_off_[iid];
+                const uint32_t hi = ti->doc_tag_off_[iid + 1u];
+                for (uint32_t p = lo; p < hi; ++p) ++h[ti->doc_tags_[p]];
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for if (n_tags >= 4096u) num_threads(P) schedule(static)
+#endif
+        for (size_t t = 0; t < n_tags; ++t) {
+            uint32_t sum = 0;
+            for (int c = 0; c < P; ++c) {
+                const size_t idx = static_cast<size_t>(c) * n_tags + t;
+                const uint32_t cnt = chunk_hist[idx];
+                chunk_hist[idx] = sum;
+                sum += cnt;
+            }
+            ti->tag_off_[t + 1u] = sum;
+        }
+        for (size_t t = 1; t <= n_tags; ++t) ti->tag_off_[t] += ti->tag_off_[t - 1u];
+        ti->tag_ids_.resize(ti->tag_off_[n_tags]);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(P) schedule(static)
+#endif
+        for (int c = 0; c < P; ++c) {
+            const uint32_t lo_id = static_cast<uint32_t>((static_cast<uint64_t>(c) * N) / static_cast<uint64_t>(P));
+            const uint32_t hi_id = static_cast<uint32_t>((static_cast<uint64_t>(c + 1) * N) / static_cast<uint64_t>(P));
+            uint32_t* h = chunk_hist.data() + static_cast<size_t>(c) * n_tags;
+            for (uint32_t iid = lo_id; iid < hi_id; ++iid) {
+                const uint32_t lo = ti->doc_tag_off_[iid];
+                const uint32_t hi = ti->doc_tag_off_[iid + 1u];
+                for (uint32_t p = lo; p < hi; ++p) {
+                    const uint32_t t = ti->doc_tags_[p];
+                    ti->tag_ids_[ti->tag_off_[t] + h[t]++] = iid;
+                }
+            }
+        }
+    } else {
+        for (uint32_t iid = 0; iid < static_cast<uint32_t>(N); ++iid) {
+            const uint32_t lo = ti->doc_tag_off_[iid];
+            const uint32_t hi = ti->doc_tag_off_[iid + 1u];
+            for (uint32_t p = lo; p < hi; ++p) ++ti->tag_off_[static_cast<size_t>(ti->doc_tags_[p]) + 1u];
+        }
+        for (size_t t = 1; t <= n_tags; ++t) ti->tag_off_[t] += ti->tag_off_[t - 1u];
+        ti->tag_ids_.resize(ti->tag_off_[n_tags]);
+        std::vector<uint64_t> tag_cur(ti->tag_off_.begin(), ti->tag_off_.end());
+        for (uint32_t iid = 0; iid < static_cast<uint32_t>(N); ++iid) {
+            const uint32_t lo = ti->doc_tag_off_[iid];
+            const uint32_t hi = ti->doc_tag_off_[iid + 1u];
+            for (uint32_t p = lo; p < hi; ++p) {
+                const uint32_t t = ti->doc_tags_[p];
+                ti->tag_ids_[tag_cur[t]++] = iid;
+            }
         }
     }
 
@@ -1642,11 +1828,18 @@ void ArcFlareIndex::buildTagIndex(const uint64_t* doc_indptr, const uint32_t* do
             const uint32_t* plist = tag_index_->tag_ids_.data() + lo;
             uint8_t* dst = ext->small_packed_arena.data() + ext->tag_to_packed_off[t];
             for (size_t i = 0; i < cnt; ++i) {
+                if (i + 8u < cnt) {
+                    const uint8_t* pf = sq4u_base + static_cast<size_t>(plist[i + 8u]) * stride;
+                    for (size_t off = 0; off < stride; off += 64u) af_pf_l1(pf + off);
+                }
                 std::memcpy(dst + i * stride, sq4u_base + static_cast<size_t>(plist[i]) * stride, stride);
             }
         }
 
-        // 3. TagSubGraph 64B-aligned colocated adjacency + SQ4U packing (sg_coloc)
+        // 3. TagSubGraph colocated adjacency + SQ4U packing (sg_coloc).
+        //    Only pad adj to 64B when SQ4U stride >= 64 (AVX-512 aligned loads); for stride 16/32
+        //    the kernels use unaligned loads so tight packing eliminates wasted cache-line padding
+        //    (e.g. M=23, stride=32 -> 96B + 32B = exact 128B [2 CL] instead of 160B [3 CL]).
         const size_t n_subs = tag_index_->subgraphs_.size();
         ext->sg_coloc_adj_bytes.resize(n_subs);
         ext->sg_coloc_stride.resize(n_subs);
@@ -1657,13 +1850,17 @@ void ArcFlareIndex::buildTagIndex(const uint64_t* doc_indptr, const uint32_t* do
         for (size_t sid = 0; sid < n_subs; ++sid) {
             auto& sg = tag_index_->subgraphs_[sid];
             const size_t adj_raw_bytes = static_cast<size_t>(sg.stride) * sizeof(uint32_t);
-            const size_t adj_bytes = (adj_raw_bytes + 63u) & ~size_t(63u);
+            const size_t adj_bytes = (stride >= 64u) ? ((adj_raw_bytes + 63u) & ~size_t(63u)) : adj_raw_bytes;
             const size_t coloc_stride = adj_bytes + stride;
             ext->sg_coloc_adj_bytes[sid] = adj_bytes;
             ext->sg_coloc_stride[sid] = coloc_stride;
             auto& buf = ext->sg_coloc[sid];
             buf.assign(static_cast<size_t>(sg.n) * coloc_stride, 0);
             for (uint32_t lid = 0; lid < sg.n; ++lid) {
+                if (lid + 8u < sg.n) {
+                    const uint8_t* pf = sq4u_base + static_cast<size_t>(sg.gids[lid + 8u]) * stride;
+                    for (size_t off = 0; off < stride; off += 64u) af_pf_l1(pf + off);
+                }
                 uint8_t* dst = buf.data() + static_cast<size_t>(lid) * coloc_stride;
                 std::memcpy(dst, sg.adj.data() + static_cast<size_t>(lid) * sg.stride, adj_raw_bytes);
                 std::memcpy(dst + adj_bytes, sq4u_base + static_cast<size_t>(sg.gids[lid]) * stride, stride);
@@ -1803,235 +2000,252 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
 #endif
     for (size_t si = 0; si < ti.subgraphs_.size(); ++si) init_subgraph(ti.subgraphs_[si]);
 
-    auto prepare_node_sq4u = [&](uint32_t gid, std::vector<int8_t, AlignedAlloc<int8_t, 64>>& qbuf, int32_t& qq2,
-                                 std::vector<float>& qf_tmp) {
-        if ((static_cast<size_t>(gid) + 1u) * static_cast<size_t>(D) <= raw_flat_.size()) {
-            prepareSq4uQueryFp16(raw_flat_.data() + static_cast<size_t>(gid) * static_cast<size_t>(D), qbuf, qq2);
-        } else if (fast_u8) {
-            qf_tmp.resize(static_cast<size_t>(D));
-            const int8_t* s8 = s8_base + static_cast<size_t>(gid) * s8_pad;
-            for (int j = 0; j < D; ++j)
-                qf_tmp[static_cast<size_t>(j)] = static_cast<float>(static_cast<int>(s8[j]) + 128);
-            prepareSq4uQueryFloat(qf_tmp.data(), qbuf, qq2);
+    auto build_one_node = [&]<int STRIDE>(
+                              TagIndex::TagSubGraph& sg, std::vector<PaddedMutex>* locks, int ef_c, size_t keep_cap,
+                              float alpha, uint32_t u, VisitedHashTable& vis_ht, std::vector<uint64_t>& vis,
+                              std::vector<uint32_t>& dirty, std::vector<int8_t, AlignedAlloc<int8_t, 64>>& qbuf,
+                              IntBeamPool& ilp, std::vector<std::pair<int32_t, uint32_t>>& cands,
+                              std::vector<std::pair<float, uint32_t>>& exact_cands, std::vector<uint32_t>& pruned) {
+        const uint32_t n = sg.n;
+        const size_t n_words = (static_cast<size_t>(n) + 63u) >> 6;
+        const bool use_ht = (n >= 32768u);
+        if (use_ht) {
+            vis_ht.reset(2048, n);
+        } else if (vis.size() < n_words) {
+            vis.assign(n_words, 0ULL);
         }
-    };
+        bool vis_spilled = !use_ht;
+        LocalVisGuard vguard{vis, dirty};
 
-    auto build_one_node =
-        [&]<int STRIDE>(TagIndex::TagSubGraph& sg, uint32_t u, int ef_c, size_t keep_cap, float alpha,
-                        std::mutex* stripe_locks, VisitedHashTable& vis_ht, std::vector<uint64_t>& vis,
-                        std::vector<uint32_t>& dirty, std::vector<int8_t, AlignedAlloc<int8_t, 64>>& qbuf,
-                        std::vector<float>& qf_tmp, IntBeamPool& ilp, std::vector<std::pair<int32_t, uint32_t>>& cands,
-                        std::vector<std::pair<float, uint32_t>>& exact_cands, std::vector<uint32_t>& pruned) {
-            const uint32_t n = sg.n;
-            const size_t n_words = (static_cast<size_t>(n) + 63u) >> 6;
-            const bool use_ht = (n >= 32768u);
-            if (use_ht) {
-                vis_ht.reset(2048, n);
-            } else if (vis.size() < n_words) {
-                vis.assign(n_words, 0ULL);
-            }
-            bool vis_spilled = !use_ht;
-            LocalVisGuard vguard{vis, dirty};
-
-            auto check_vis = [&](uint32_t id) noexcept -> bool {
-                if (!vis_spilled) {
-                    if (vis_ht.can_fit(1)) return vis_ht.check_and_mark(id);
-                    if (vis.size() < n_words) vis.assign(n_words, 0ULL);
-                    if (vis_ht.epoch_mode_) {
-                        const uint32_t g = vis_ht.gen_;
-                        for (uint32_t v : vis_ht.table_) {
-                            if ((v >> 24) == g) {
-                                const uint32_t vid = v & 0x00FFFFFFu;
-                                const uint32_t w = vid >> 6;
-                                const uint64_t m = 1ULL << (vid & 63u);
-                                if (vis[w] == 0ULL) dirty.push_back(w);
-                                vis[w] |= m;
-                            }
-                        }
-                    } else {
-                        for (uint32_t vid : vis_ht.table_) {
-                            if (vid != VisitedHashTable::kEmpty) {
-                                const uint32_t w = vid >> 6;
-                                const uint64_t m = 1ULL << (vid & 63u);
-                                if (vis[w] == 0ULL) dirty.push_back(w);
-                                vis[w] |= m;
-                            }
+        auto check_vis = [&](uint32_t id) noexcept -> bool {
+            if (!vis_spilled) {
+                if (vis_ht.can_fit(1)) return vis_ht.check_and_mark(id);
+                if (vis.size() < n_words) vis.assign(n_words, 0ULL);
+                if (vis_ht.epoch_mode_) {
+                    const uint32_t g = vis_ht.gen_;
+                    for (uint32_t v : vis_ht.table_) {
+                        if ((v >> 24) == g) {
+                            const uint32_t vid = v & 0x00FFFFFFu;
+                            const uint32_t w = vid >> 6;
+                            const uint64_t m = 1ULL << (vid & 63u);
+                            if (vis[w] == 0ULL) dirty.push_back(w);
+                            vis[w] |= m;
                         }
                     }
-                    vis_spilled = true;
-                }
-                return checkAndMarkLocalVis(id, vis, dirty);
-            };
-
-            const uint32_t u_gid = sg.gids[u];
-            int32_t qq2 = 0;
-            prepare_node_sq4u(u_gid, qbuf, qq2, qf_tmp);
-            const Sq4uEvalCtx<STRIDE> ec(qbuf.data(), qq2, sq4u_step_, sq4u_h2, 0.0);
-
-            ilp.reset(ef_c);
-            cands.clear();
-            check_vis(u);
-
-            auto seed_node = [&](uint32_t sid) {
-                if (sid < n && !check_vis(sid)) {
-                    const int32_t s =
-                        sq4u::S_kernel(sq4u_base + static_cast<size_t>(sg.gids[sid]) * STRIDE, ec.uq, STRIDE);
-                    ilp.insert(sid, s);
-                    cands.emplace_back(s, sid);
-                }
-            };
-            seed_node(sg.entry);
-            if (n > 16u) {
-                seed_node(n / 4u);
-                seed_node(n / 2u);
-                seed_node((3u * n) / 4u);
-            }
-
-            constexpr int kRecCl = (STRIDE + 63) / 64;
-            uint32_t nbr_buf[32];
-            uint32_t unvis_ids[32];
-            const uint8_t* unvis_ptrs[32];
-
-            while (ilp.has_next()) {
-                const uint32_t x = ilp.pop();
-                if (ilp.cur_ < ilp.size_) {
-                    const uint32_t nxt = IntBeamPool::rawid(ilp.ids_[ilp.cur_]);
-                    af_pf_l1(sg.adj.data() + static_cast<size_t>(nxt) * sg.stride);
-                }
-                uint32_t deg = 0;
-                if (stripe_locks) {
-                    std::lock_guard<std::mutex> lk(stripe_locks[x & 4095u]);
-                    const uint32_t* row = sg.adj.data() + static_cast<size_t>(x) * sg.stride;
-                    deg = std::min(row[0], sg.M);
-                    std::memcpy(nbr_buf, row + 1u, deg * sizeof(uint32_t));
                 } else {
-                    const uint32_t* row = sg.adj.data() + static_cast<size_t>(x) * sg.stride;
-                    deg = std::min(row[0], sg.M);
-                    std::memcpy(nbr_buf, row + 1u, deg * sizeof(uint32_t));
-                }
-
-                int ucnt = 0;
-                for (uint32_t j = 0; j < deg; ++j) {
-                    if (j + 4u < deg) {
-                        const uint32_t pf_nb = nbr_buf[j + 4u];
-                        if (pf_nb < n)
-                            __builtin_prefetch(sq4u_base + static_cast<size_t>(sg.gids[pf_nb]) * STRIDE, 0, 1);
-                    }
-                    const uint32_t nb = nbr_buf[j];
-                    if (nb < n && !check_vis(nb)) {
-                        const uint8_t* vp = sq4u_base + static_cast<size_t>(sg.gids[nb]) * STRIDE;
-                        if (ucnt < 16) {
-                            for (int c = 0; c < kRecCl; ++c) af_pf_l1(vp + 64 * c);
+                    for (uint32_t vid : vis_ht.table_) {
+                        if (vid != VisitedHashTable::kEmpty) {
+                            const uint32_t w = vid >> 6;
+                            const uint64_t m = 1ULL << (vid & 63u);
+                            if (vis[w] == 0ULL) dirty.push_back(w);
+                            vis[w] |= m;
                         }
-                        unvis_ids[ucnt] = nb;
-                        unvis_ptrs[ucnt] = vp;
-                        ++ucnt;
                     }
                 }
-                if (ucnt <= 0) continue;
-                int ui = 0;
+                vis_spilled = true;
+            }
+            return checkAndMarkLocalVis(id, vis, dirty);
+        };
+
+        const uint32_t u_gid = sg.gids[u];
+        // Reuse pre-encoded sq4u_rec_ directly (zero SRHT/PCA/FP16 decode, thread-safe, 0 extra RAM).
+        qbuf.resize(static_cast<size_t>(STRIDE) * 2u);
+        int32_t qq2 = 0;
+        unpackSq4uRecToQperm<STRIDE>(sq4u_base + static_cast<size_t>(u_gid) * STRIDE, qbuf.data(), qq2);
+        const Sq4uEvalCtx<STRIDE> ec(qbuf.data(), qq2, sq4u_step_, sq4u_h2, 0.0);
+
+        ilp.reset(ef_c);
+        cands.clear();
+        check_vis(u);
+
+        auto seed_node = [&](uint32_t sid) {
+            if (sid < n && !check_vis(sid)) {
+                const int32_t s = sq4u::S_kernel(sq4u_base + static_cast<size_t>(sg.gids[sid]) * STRIDE, ec.uq, STRIDE);
+                ilp.insert(sid, s);
+                cands.emplace_back(s, sid);
+            }
+        };
+        seed_node(sg.entry);
+        if (n > 16u) {
+            seed_node(n / 4u);
+            seed_node(n / 2u);
+            seed_node((3u * n) / 4u);
+        }
+
+        constexpr int kRecCl = (STRIDE + 63) / 64;
+        uint32_t unvis_ids[32];
+        const uint8_t* unvis_ptrs[32];
+
+        while (ilp.has_next()) {
+            const uint32_t x = ilp.pop();
+            if (ilp.cur_ < ilp.size_) {
+                const uint32_t nxt = IntBeamPool::rawid(ilp.ids_[ilp.cur_]);
+                af_pf_l1(sg.adj.data() + static_cast<size_t>(nxt) * sg.stride);
+            }
+            uint32_t* row = sg.adj.data() + static_cast<size_t>(x) * sg.stride;
+            uint32_t local_nbrs[32];
+            uint32_t deg = 0;
+            if (locks) {
+                // Lock-free atomic relaxed snapshot of in-place progressive Vamana row.
+                deg = std::min(std::atomic_ref<uint32_t>(row[0]).load(std::memory_order_acquire), std::min(sg.M, 32u));
+                for (uint32_t j = 0; j < deg; ++j)
+                    local_nbrs[j] = std::atomic_ref<uint32_t>(row[1u + j]).load(std::memory_order_relaxed);
+            } else {
+                deg = std::min(row[0], std::min(sg.M, 32u));
+            }
+            const uint32_t* nbrs = locks ? local_nbrs : (row + 1u);
+
+            int ucnt = 0;
+            for (uint32_t j = 0; j < deg; ++j) {
+                if (j + 4u < deg) {
+                    const uint32_t pf_nb = nbrs[j + 4u];
+                    if (pf_nb < n) __builtin_prefetch(sq4u_base + static_cast<size_t>(sg.gids[pf_nb]) * STRIDE, 0, 1);
+                }
+                const uint32_t nb = nbrs[j];
+                if (nb < n && !check_vis(nb)) {
+                    const uint8_t* vp = sq4u_base + static_cast<size_t>(sg.gids[nb]) * STRIDE;
+                    if (ucnt < 16) {
+                        for (int c = 0; c < kRecCl; ++c) af_pf_l1(vp + 64 * c);
+                    }
+                    unvis_ids[ucnt] = nb;
+                    unvis_ptrs[ucnt] = vp;
+                    ++ucnt;
+                }
+            }
+            if (ucnt <= 0) continue;
+            int ui = 0;
 #if defined(__AVX512BW__) || defined(__AVX2__)
-                for (; ui + 8 <= ucnt; ui += 8) {
-                    const __m256i vs8 = ec.eval8_ptrs_i32(unvis_ptrs, ui);
-                    alignas(32) int32_t s8[8];
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
-                    for (int b = 0; b < 8; ++b) {
-                        const uint32_t id = unvis_ids[ui + b];
-                        const int32_t sv = s8[b];
-                        ilp.insert(id, sv);
-                        cands.emplace_back(sv, id);
-                    }
-                }
-#endif
-                for (; ui < ucnt; ++ui) {
-                    const uint32_t id = unvis_ids[ui];
-                    const int32_t sv = sq4u::S_kernel(unvis_ptrs[ui], ec.uq, STRIDE);
+            for (; ui + 8 <= ucnt; ui += 8) {
+                const __m256i vs8 = ec.eval8_ptrs_i32(unvis_ptrs, ui);
+                alignas(32) int32_t s8[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
+                for (int b = 0; b < 8; ++b) {
+                    const uint32_t id = unvis_ids[ui + b];
+                    const int32_t sv = s8[b];
                     ilp.insert(id, sv);
                     cands.emplace_back(sv, id);
                 }
             }
-
-            if (cands.empty()) return;
-            const size_t keep_n = std::min<size_t>(cands.size(), keep_cap);
-            std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep_n), cands.end(),
-                              [](const auto& a, const auto& b) { return a.first < b.first; });
-
-            exact_cands.clear();
-            exact_cands.reserve(keep_n);
-            for (size_t ci = 0; ci < keep_n; ++ci) {
-                if (fast_u8 && ci + 4u < keep_n) {
-                    const uint32_t pf_gid = sg.gids[cands[ci + 4u].second];
-                    const int8_t* pf_ptr = s8_base + static_cast<size_t>(pf_gid) * s8_pad;
-                    af_pf_l1(pf_ptr);
-                    if (D > 64) af_pf_l1(pf_ptr + 64);
-                }
-                const uint32_t c = cands[ci].second;
-                if (c != u) exact_cands.emplace_back(fast_dist(u_gid, sg.gids[c]), c);
+#endif
+            for (; ui < ucnt; ++ui) {
+                const uint32_t id = unvis_ids[ui];
+                const int32_t sv = sq4u::S_kernel(unvis_ptrs[ui], ec.uq, STRIDE);
+                ilp.insert(id, sv);
+                cands.emplace_back(sv, id);
             }
-            std::sort(exact_cands.begin(), exact_cands.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
 
-            // alpha-RNG RobustPrune in ascending d_uc order
-            pruned.clear();
-            for (size_t ci = 0; ci < exact_cands.size() && pruned.size() < sg.M; ++ci) {
-                if (fast_u8 && ci + 1u < exact_cands.size()) {
-                    const int8_t* pf_ptr = s8_base + static_cast<size_t>(sg.gids[exact_cands[ci + 1u].second]) * s8_pad;
-                    af_pf_l1(pf_ptr);
-                    if (D > 64) af_pf_l1(pf_ptr + 64);
+        if (cands.empty()) return;
+        const size_t keep_n = std::min<size_t>(cands.size(), keep_cap);
+        std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep_n), cands.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        exact_cands.clear();
+        exact_cands.reserve(keep_n);
+        for (size_t ci = 0; ci < keep_n; ++ci) {
+            if (fast_u8 && ci + 4u < keep_n) {
+                const uint32_t pf_gid = sg.gids[cands[ci + 4u].second];
+                const int8_t* pf_ptr = s8_base + static_cast<size_t>(pf_gid) * s8_pad;
+                af_pf_l1(pf_ptr);
+                if (D > 64) af_pf_l1(pf_ptr + 64);
+            }
+            const uint32_t c = cands[ci].second;
+            if (c != u) exact_cands.emplace_back(fast_dist(u_gid, sg.gids[c]), c);
+        }
+        std::sort(exact_cands.begin(), exact_cands.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        // alpha-RNG RobustPrune in ascending d_uc order
+        pruned.clear();
+        for (size_t ci = 0; ci < exact_cands.size() && pruned.size() < sg.M; ++ci) {
+            if (fast_u8 && ci + 1u < exact_cands.size()) {
+                const int8_t* pf_ptr = s8_base + static_cast<size_t>(sg.gids[exact_cands[ci + 1u].second]) * s8_pad;
+                af_pf_l1(pf_ptr);
+                if (D > 64) af_pf_l1(pf_ptr + 64);
+            }
+            const float d_uc = exact_cands[ci].first;
+            const uint32_t c = exact_cands[ci].second;
+            bool occl = false;
+            if (fast_u8 && !pruned.empty()) {
+                const int8_t* pf_p0 = s8_base + static_cast<size_t>(sg.gids[pruned[0]]) * s8_pad;
+                af_pf_l1(pf_p0);
+                if (D > 64) af_pf_l1(pf_p0 + 64);
+            }
+            for (size_t pi = 0; pi < pruned.size(); ++pi) {
+                if (fast_u8 && pi + 1u < pruned.size()) {
+                    const int8_t* pf_p = s8_base + static_cast<size_t>(sg.gids[pruned[pi + 1u]]) * s8_pad;
+                    af_pf_l1(pf_p);
+                    if (D > 64) af_pf_l1(pf_p + 64);
                 }
-                const float d_uc = exact_cands[ci].first;
-                const uint32_t c = exact_cands[ci].second;
-                bool occl = false;
-                for (uint32_t p : pruned) {
-                    const float d_pc = fast_dist(sg.gids[p], sg.gids[c]);
-                    if (alpha * d_pc < d_uc) {
-                        occl = true;
+                const float d_pc = fast_dist(sg.gids[pruned[pi]], sg.gids[c]);
+                if (alpha * d_pc < d_uc) {
+                    occl = true;
+                    break;
+                }
+            }
+            if (!occl) pruned.push_back(c);
+        }
+        if (pruned.empty() && !exact_cands.empty()) pruned.push_back(exact_cands[0].second);
+
+        uint32_t* urow = sg.adj.data() + static_cast<size_t>(u) * sg.stride;
+        const uint32_t new_deg = static_cast<uint32_t>(pruned.size());
+        if (locks) {
+            std::lock_guard<std::mutex> lk((*locks)[u & 4095u].m);
+            for (uint32_t j = 0; j < new_deg; ++j)
+                std::atomic_ref<uint32_t>(urow[1u + j]).store(pruned[j], std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(urow[0]).store(new_deg, std::memory_order_release);
+        } else {
+            urow[0] = new_deg;
+            std::memcpy(urow + 1u, pruned.data(), new_deg * sizeof(uint32_t));
+        }
+
+        // Attach reverse edges in-place so concurrent threads see progressive Vamana links immediately.
+        for (uint32_t v : pruned) {
+            const uint32_t v_gid = sg.gids[v];
+            uint32_t* vrow = sg.adj.data() + static_cast<size_t>(v) * sg.stride;
+            if (locks) {
+                std::lock_guard<std::mutex> lk((*locks)[v & 4095u].m);
+                const uint32_t vdeg =
+                    std::min(std::atomic_ref<uint32_t>(vrow[0]).load(std::memory_order_relaxed), sg.M);
+                bool dup = false;
+                for (uint32_t j = 0; j < vdeg; ++j) {
+                    if (std::atomic_ref<uint32_t>(vrow[1u + j]).load(std::memory_order_relaxed) == u) {
+                        dup = true;
                         break;
                     }
                 }
-                if (!occl) pruned.push_back(c);
-            }
-            if (pruned.empty() && !exact_cands.empty()) pruned.push_back(exact_cands[0].second);
-
-            auto write_row = [&](uint32_t dst, const uint32_t* new_nbrs, uint32_t new_deg) {
-                uint32_t* row = sg.adj.data() + static_cast<size_t>(dst) * sg.stride;
-                row[0] = new_deg;
-                std::memcpy(row + 1u, new_nbrs, new_deg * sizeof(uint32_t));
-            };
-            if (stripe_locks) {
-                std::lock_guard<std::mutex> lk(stripe_locks[u & 4095u]);
-                write_row(u, pruned.data(), static_cast<uint32_t>(pruned.size()));
+                if (dup) continue;
+                if (vdeg < sg.M) {
+                    std::atomic_ref<uint32_t>(vrow[1u + vdeg]).store(u, std::memory_order_relaxed);
+                    std::atomic_ref<uint32_t>(vrow[0]).store(vdeg + 1u, std::memory_order_release);
+                } else if (sg.M > 0) {
+                    const uint32_t tail = std::atomic_ref<uint32_t>(vrow[sg.M]).load(std::memory_order_relaxed);
+                    if (fast_dist(v_gid, u_gid) < fast_dist(v_gid, sg.gids[tail])) {
+                        std::atomic_ref<uint32_t>(vrow[sg.M]).store(u, std::memory_order_relaxed);
+                    }
+                }
             } else {
-                write_row(u, pruned.data(), static_cast<uint32_t>(pruned.size()));
-            }
-
-            // Reverse edge insertion (only replace last slot if closer)
-            for (uint32_t v : pruned) {
-                const uint32_t v_gid = sg.gids[v];
-                auto add_rev = [&]() {
-                    uint32_t* vrow = sg.adj.data() + static_cast<size_t>(v) * sg.stride;
-                    const uint32_t vdeg = std::min(vrow[0], sg.M);
-                    for (uint32_t j = 0; j < vdeg; ++j) {
-                        if (vrow[1u + j] == u) return;
+                const uint32_t vdeg = std::min(vrow[0], sg.M);
+                bool dup = false;
+                for (uint32_t j = 0; j < vdeg; ++j) {
+                    if (vrow[1u + j] == u) {
+                        dup = true;
+                        break;
                     }
-                    if (vdeg < sg.M) {
-                        vrow[1u + vdeg] = u;
-                        vrow[0] = vdeg + 1u;
-                    } else if (sg.M > 0) {
-                        const uint32_t tail = vrow[sg.M];
-                        if (fast_dist(v_gid, u_gid) < fast_dist(v_gid, sg.gids[tail])) {
-                            vrow[sg.M] = u;
-                        }
+                }
+                if (dup) continue;
+                if (vdeg < sg.M) {
+                    vrow[1u + vdeg] = u;
+                    vrow[0] = vdeg + 1u;
+                } else if (sg.M > 0) {
+                    const uint32_t tail = vrow[sg.M];
+                    if (fast_dist(v_gid, u_gid) < fast_dist(v_gid, sg.gids[tail])) {
+                        vrow[sg.M] = u;
                     }
-                };
-                if (stripe_locks) {
-                    std::lock_guard<std::mutex> lk(stripe_locks[v & 4095u]);
-                    add_rev();
-                } else {
-                    add_rev();
                 }
             }
-        };
+        }
+    };
 
     auto run_for_stride = [&]<int STRIDE>() {
 #ifdef _OPENMP
@@ -2043,7 +2257,6 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
             std::vector<uint64_t> vis;
             std::vector<uint32_t> dirty;
             std::vector<int8_t, AlignedAlloc<int8_t, 64>> qbuf;
-            std::vector<float> qf_tmp;
             IntBeamPool ilp;
             std::vector<std::pair<int32_t, uint32_t>> cands;
             std::vector<std::pair<float, uint32_t>> exact_cands;
@@ -2053,19 +2266,19 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
                 const size_t keep_cap = (pass == 0) ? 48u : 64u;
                 const float alpha = (pass == 0) ? 1.0f : 1.2f;
                 for (uint32_t u = 0; u < sg.n; ++u) {
-                    build_one_node.template operator()<STRIDE>(sg, u, ef_c, keep_cap, alpha, nullptr, vis_ht, vis,
-                                                               dirty, qbuf, qf_tmp, ilp, cands, exact_cands, pruned);
+                    build_one_node.template operator()<STRIDE>(sg, nullptr, ef_c, keep_cap, alpha, u, vis_ht, vis,
+                                                               dirty, qbuf, ilp, cands, exact_cands, pruned);
                 }
             }
         }
 
         if (!large_subs.empty()) {
-            std::vector<std::mutex> locks(4096);
+            std::vector<PaddedMutex> locks(4096);
             for (uint32_t sid : large_subs) {
                 auto& sg = ti.subgraphs_[sid];
                 for (int pass = 0; pass < 2; ++pass) {
-                    const int ef_c = (pass == 0) ? 64 : 96;
-                    const size_t keep_cap = (pass == 0) ? 48u : 64u;
+                    const int ef_c = (pass == 0) ? 32 : 64;
+                    const size_t keep_cap = (pass == 0) ? 32u : 48u;
                     const float alpha = (pass == 0) ? 1.0f : 1.2f;
 #ifdef _OPENMP
 #pragma omp parallel
@@ -2075,7 +2288,6 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
                         std::vector<uint64_t> vis;
                         std::vector<uint32_t> dirty;
                         std::vector<int8_t, AlignedAlloc<int8_t, 64>> qbuf;
-                        std::vector<float> qf_tmp;
                         IntBeamPool ilp;
                         std::vector<std::pair<int32_t, uint32_t>> cands;
                         std::vector<std::pair<float, uint32_t>> exact_cands;
@@ -2084,9 +2296,9 @@ void ArcFlareIndex::buildTagSubGraphs(TagIndex& ti) {
 #pragma omp for schedule(dynamic, 256)
 #endif
                         for (uint32_t u = 0; u < sg.n; ++u) {
-                            build_one_node.template operator()<STRIDE>(sg, u, ef_c, keep_cap, alpha, locks.data(),
-                                                                       vis_ht, vis, dirty, qbuf, qf_tmp, ilp, cands,
-                                                                       exact_cands, pruned);
+                            build_one_node.template operator()<STRIDE>(sg, &locks, ef_c, keep_cap, alpha, u, vis_ht,
+                                                                       vis, dirty, qbuf, ilp, cands, exact_cands,
+                                                                       pruned);
                         }
                     }
                 }
@@ -2234,6 +2446,13 @@ void ArcFlareIndex::searchTagSubGraph1Tag(const TagIndex::TagSubGraph& sg, const
             sq4u_score_unvis_lp<STRIDE, 0, true, IntBeamPool, false>(ec, unvis_ids, unvis_ptrs, ucnt, ctx.ilp);
     }
 
+    if (params.rerank_n < 0) {
+        writeDirectPoolAndPad(
+            ctx.ilp.size_, k_out, id_to_external_, out_ids, out_dists,
+            [&](int i) noexcept { return gids[IntBeamPool::rawid(ctx.ilp.ids_[i])]; },
+            [&](int i) noexcept { return ec.i32_to_dist1(ctx.ilp.dists_[i]); });
+        return;
+    }
     const int rr_n = std::min(ctx.ilp.size_, std::max(params.rerank_n, std::max(k_out * 2, std::clamp(ef, 24, 96))));
     auto& rr = ctx.ensureFilterScratch().match_res;
     const bool use_raw_s8 = !use_ip && !is_angular_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
@@ -2461,6 +2680,13 @@ void ArcFlareIndex::searchTagSubGraphFiltered(const TagIndex::TagSubGraph& sg, c
         }
     }
 
+    if (params.rerank_n < 0) {
+        writeDirectPoolAndPad(
+            tl_match_ilp.size_, k_out, id_to_external_, out_ids, out_dists,
+            [&](int i) noexcept { return gids[IntBeamPool::rawid(tl_match_ilp.ids_[i])]; },
+            [&](int i) noexcept { return ec.i32_to_dist1(tl_match_ilp.dists_[i]); });
+        return;
+    }
     const int rr_n =
         std::min(tl_match_ilp.size_, std::max(params.rerank_n, std::max(k_out * 2, std::clamp(ef_match, 24, 96))));
     auto& rr = ctx.ensureFilterScratch().match_res;
@@ -2492,7 +2718,24 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         writeEmptyDense(k_out, out_ids, out_dists);
         return;
     }
+    const bool has_global_graph = (graph_->edgeCount() > 0);
     if (n_qtags == 0 || !q_tags) {
+        if (!has_global_graph) {
+            // skip_global_graph=True: global CSR is empty, exact-scan all live nodes instead of searchFlat.
+            auto& scratch0 = ctx.ensureFilterScratch();
+            const int ef0 = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
+            detail::ScopedFilteredScanEf ef0_guard(ef0);
+            detail::ScopedFilteredScanRerank rr0_guard(params.rerank_n);
+            scratch0.decoded_ids.clear();
+            scratch0.decoded_ids.reserve(n_live);
+            for (size_t i = 0; i < N; ++i) {
+                const uint32_t iid = static_cast<uint32_t>(i);
+                if (!graph_->isTombstone(iid)) scratch0.decoded_ids.push_back(iid);
+            }
+            filteredExactScanImpl(query, dim, scratch0.decoded_ids.data(), scratch0.decoded_ids.size(), k_out, out_ids,
+                                  out_dists);
+            return;
+        }
         searchFlat(query, dim, params, ctx, out_ids, out_dists);
         return;
     }
@@ -2517,6 +2760,7 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
     const bool map_ext = !id_to_external_.empty();
     const int ef_eff = std::max(params.ef > 0 ? params.ef : std::max(64, k_out), k_out);
     detail::ScopedFilteredScanEf ef_guard(ef_eff);
+    detail::ScopedFilteredScanRerank rr_guard(params.rerank_n);
     const bool use_raw_s8 = !is_angular_ && !is_inner_product_ && has_raw_u8_ && !raw_s8_.empty() && raw_u8_dpad_ > 0 &&
                             rawNodeCount() >= graph_->size();
     const int8_t* __restrict__ s8_base = use_raw_s8 ? raw_s8_.data() : nullptr;
@@ -2537,24 +2781,33 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
         };
         if (sq4u_stride_ == 16)
             searchPackedSmallTagSq4u<16>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
-                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
-                                         out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
+                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, params.rerank_n,
+                                         id_to_external_, out_ids, out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn,
+                                         fb_fn);
         else if (sq4u_stride_ == 32)
             searchPackedSmallTagSq4u<32>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
-                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
-                                         out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
+                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, params.rerank_n,
+                                         id_to_external_, out_ids, out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn,
+                                         fb_fn);
         else if (sq4u_stride_ == 64)
             searchPackedSmallTagSq4u<64>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
-                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
-                                         out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
+                                         s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, params.rerank_n,
+                                         id_to_external_, out_ids, out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn,
+                                         fb_fn);
         else
             searchPackedSmallTagSq4u<128>(packed_ptr, plist, cnt, query, use_dim, D, raw_base, has_raw, s8_base,
-                                          s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, id_to_external_, out_ids,
-                                          out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn, fb_fn);
+                                          s8_stride, use_raw_s8, sq4u_step_, k_out, ef_eff, params.rerank_n,
+                                          id_to_external_, out_ids, out_dists, heavy_bs, pass_fn, pf_sig_base, prep_fn,
+                                          fb_fn);
     };
 
     auto dispatch_sq4u = [&](FilterRoutingMode regime, size_t s_live, double sel, const auto& test_pass,
                              const uint32_t* seed_ids, size_t n_seed_ids) {
+        if (!has_global_graph) {
+            // skip_global_graph=True: seed_ids holds the full matching posting/intersection list here.
+            filteredExactScanImpl(query, dim, seed_ids, n_seed_ids, k_out, out_ids, out_dists);
+            return;
+        }
         const bool coloc_ok = !graph_->hasAnyOverflow() && !sq4u_nbr_blocks_.empty() &&
                               sq4u_nbr_blocks_.size() == graph_->edgeCount() * static_cast<size_t>(sq4u_stride_);
         const int reg_i = static_cast<int>(regime);
@@ -2868,7 +3121,7 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
     }
     const size_t est_inter =
         (hits == 0) ? 0u : static_cast<size_t>(static_cast<double>(small_cnt) * (static_cast<double>(hits) / sampled));
-    if (est_inter <= kTagExactThresh) {
+    if (est_inter <= kTagExactThresh || !has_global_graph) {
         scratch.decoded_ids.clear();
         for (size_t i = 0; i < small_cnt; ++i) {
             const uint32_t iid = plist[i];
@@ -2879,7 +3132,7 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
             writeEmptyDense(k_out, out_ids, out_dists);
             return;
         }
-        if (m_cnt <= kTagExactThresh) {
+        if (m_cnt <= kTagExactThresh || !has_global_graph) {
             filteredExactScanImpl(query, dim, scratch.decoded_ids.data(), m_cnt, k_out, out_ids, out_dists);
             return;
         }
@@ -2902,7 +3155,7 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
     const int k_out = (params.k > 0) ? params.k : 1;
     const int nt = resolveSearchThreads(n_threads);
     std::shared_lock<std::shared_mutex> lock(graph_->mutex());
-    if (params.sq4u && sq4u_stride_ > 0 && sq4u_stride_ <= 64) ensureSq4uNbrBlocks();
+    if (graph_->edgeCount() > 0 && params.sq4u && sq4u_stride_ > 0 && sq4u_stride_ <= 64) ensureSq4uNbrBlocks();
 
     const bool can_interleave =
         tag_index_ != nullptr && hasSQ4U() && !is_inner_product_ && !sq4u_rec_.empty() && params.sq4u &&
@@ -3267,6 +3520,13 @@ void ArcFlareIndex::searchFilteredTagsLocked(const float* query, int dim, const 
             if (sl.vis_spilled) clear_dirty_vis_bitset(sl.vis_words, ctx.vis, ctx.vis_dirty);
 
             const IntBeamPool& pool = sl.is_2tag ? match_ilps[s] : ctx.ilp;
+            if (params.rerank_n < 0) {
+                writeDirectPoolAndPad(
+                    pool.size_, k_out, id_to_external_, q_out_ids, q_out_dists,
+                    [&](int i) noexcept { return gids[IntBeamPool::rawid(pool.ids_[i])]; },
+                    [&](int i) noexcept { return ecs[s]->i32_to_dist1(pool.dists_[i]); });
+                continue;
+            }
             const int rr_n =
                 std::min(pool.size_, std::max(params.rerank_n, std::max(k_out * 2, std::clamp(sl.ef_match, 24, 96))));
             auto& rr = ctx.ensureFilterScratch().match_res;

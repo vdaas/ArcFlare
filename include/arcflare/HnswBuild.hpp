@@ -91,6 +91,23 @@ public:
         if (N > 0 && !raw_fp16_) throw std::invalid_argument("HnswBuilder: raw_fp16 must not be null");
     }
 
+    // Zero-copy shifted-int8 constructor used by buildHnswGraph() for uint8-native L2 indexes:
+    // borrows raw_s8 [N x d_pad] and raw_nsq [N] directly without duplicating x_s8_.
+    HnswBuilder(const int8_t* raw_s8, const int32_t* raw_nsq, int d_pad, size_t N, int D,
+                const std::vector<char>& alive, const HnswBuildParams& p)
+        : data_(nullptr), raw_fp16_(nullptr), ext_s8_(raw_s8), ext_nsq_(raw_nsq), N_(N), D_(D), angular_(false),
+          alive_(alive), M_(std::max(2, p.M)), M_up_(p.M_upper > 0 ? std::max(2, p.M_upper) : std::max(2, p.M)),
+          M0_(p.M0 > 0 ? std::max(2, p.M0) : 2 * std::max(2, p.M)), efc_(std::max(p.ef_construction, std::max(2, p.M))),
+          seed_(p.seed), n_threads_(p.n_threads), alpha_sq_(p.alpha * p.alpha), keep_pruned_(p.keep_pruned),
+          release_data_(nullptr), stride0_((static_cast<size_t>(M0_) + 2 + 15) & ~size_t{15}),
+          strideU_(static_cast<size_t>(M_up_) + 1), d_pad_(d_pad) {
+        if (alive.size() != N) throw std::invalid_argument("HnswBuilder: alive mask size != N");
+        if (D <= 0) throw std::invalid_argument("HnswBuilder: dimension must be positive");
+        if (d_pad < D || (d_pad & 63) != 0) throw std::invalid_argument("HnswBuilder: invalid d_pad");
+        if (!(p.alpha >= 1.0f)) throw std::invalid_argument("HnswBuilder: alpha must be >= 1.0");
+        if (N > 0 && (!ext_s8_ || !ext_nsq_)) throw std::invalid_argument("HnswBuilder: raw_s8/nsq must not be null");
+    }
+
     void build() {
         levels_.assign(N_, 0);
         // Each node's level-0 row: [seq, deg, nbr_0..nbr_{M0-1}, pad...], 64B-aligned & 64B-strided.
@@ -132,41 +149,65 @@ public:
             Scratch sc(N_, static_cast<size_t>(M0_), static_cast<size_t>(efc_), static_cast<size_t>(D_));
             for (size_t k = 1; k < order.size(); ++k) insert(order[k], sc);
         } else {
+            // Seed a connected initial core serially before parallel inserts so workers
+            // always descend into a populated layer-0 graph.
+            const size_t warmup = std::min<size_t>(order.size(), std::max<size_t>(static_cast<size_t>(M0_), 64u));
+            if (warmup > 1) {
+                single_thread_ = true;
+                Scratch sc(N_, static_cast<size_t>(M0_), static_cast<size_t>(efc_), static_cast<size_t>(D_));
+                for (size_t k = 1; k < warmup; ++k) insert(order[k], sc);
+                single_thread_ = false;
+            }
+            if (warmup < order.size()) {
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nt)
-            {
-                Scratch sc(N_, static_cast<size_t>(M0_), static_cast<size_t>(efc_), static_cast<size_t>(D_));
+                {
+                    Scratch sc(N_, static_cast<size_t>(M0_), static_cast<size_t>(efc_), static_cast<size_t>(D_));
 #pragma omp for schedule(dynamic, 16)
-                for (long long k = 1; k < static_cast<long long>(order.size()); ++k)
-                    insert(order[static_cast<size_t>(k)], sc);
-            }
+                    for (long long k = static_cast<long long>(warmup); k < static_cast<long long>(order.size()); ++k)
+                        insert(order[static_cast<size_t>(k)], sc);
+                }
 #else
-            Scratch sc(N_, static_cast<size_t>(M0_), static_cast<size_t>(efc_), static_cast<size_t>(D_));
-            for (size_t k = 1; k < order.size(); ++k) insert(order[k], sc);
+                Scratch sc(N_, static_cast<size_t>(M0_), static_cast<size_t>(efc_), static_cast<size_t>(D_));
+                for (size_t k = warmup; k < order.size(); ++k) insert(order[k], sc);
 #endif
+            }
         }
 
         // Sort level-0 neighbor lists by ascending edge distance (tie-break by id) so
         // beam expansion visits closest/most-promising neighbors first.
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt) if (N_ >= 4096)
+#pragma omp parallel num_threads(nt) if (N_ >= 4096)
 #endif
-        for (size_t i = 0; i < N_; ++i) {
-            if (!alive_[i]) continue;
-            uint32_t* l = &l0_[i * stride0_ + 1];
-            const size_t deg = std::min<size_t>(l[0], static_cast<size_t>(M0_));
-            if (deg <= 1) continue;
-            float* ld = &l0_dist_[i * static_cast<size_t>(M0_)];
-            std::pair<float, uint32_t> tmp_buf[512];
-            std::vector<std::pair<float, uint32_t>> tmp_heap;
-            auto* pairs = (deg <= 512) ? tmp_buf : (tmp_heap.resize(deg), tmp_heap.data());
-            for (size_t j = 0; j < deg; ++j) pairs[j] = {ld[j], l[1 + j]};
-            std::sort(pairs, pairs + deg, [](const auto& a, const auto& b) {
-                return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
-            });
-            for (size_t j = 0; j < deg; ++j) {
-                ld[j] = pairs[j].first;
-                l[1 + j] = pairs[j].second;
+        {
+            std::vector<float> q_f32(M0_ > 512 ? static_cast<size_t>(D_) : 0);
+            std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> q_u8(M0_ > 512 ? ((static_cast<size_t>(D_) + 63) & ~63)
+                                                                           : 0);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (size_t i = 0; i < N_; ++i) {
+                if (!alive_[i]) continue;
+                uint32_t* l = &l0_[i * stride0_ + 1];
+                const size_t deg = std::min<size_t>(l[0], static_cast<size_t>(M0_));
+                if (deg <= 1) continue;
+                float* ld = &l0_dist_[i * static_cast<size_t>(M0_)];
+                std::pair<float, uint32_t> tmp_buf[512];
+                std::vector<std::pair<float, uint32_t>> tmp_heap;
+                auto* pairs = (deg <= 512) ? tmp_buf : (tmp_heap.resize(deg), tmp_heap.data());
+                if (M0_ > 512) {
+                    const QueryRef qi = makeQuery(static_cast<uint32_t>(i), q_f32, q_u8);
+                    for (size_t j = 0; j < deg; ++j) pairs[j] = {dist1(qi, l[1 + j]), l[1 + j]};
+                } else {
+                    for (size_t j = 0; j < deg; ++j) pairs[j] = {ld[j], l[1 + j]};
+                }
+                std::sort(pairs, pairs + deg, [](const auto& a, const auto& b) {
+                    return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                });
+                for (size_t j = 0; j < deg; ++j) {
+                    ld[j] = pairs[j].first;
+                    l[1 + j] = pairs[j].second;
+                }
             }
         }
     }
@@ -239,9 +280,11 @@ private:
         std::vector<uint32_t> vis_list, nbrs, unvis, kept_ids, sel;
         std::vector<float> q_f32, sel_q_f32, nb_q_f32;
         std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> q_u8, sel_q_u8, nb_q_u8;
+        std::vector<std::vector<uint32_t>> layer_sel;
+        std::vector<std::vector<float>> layer_dists;
         Scratch(size_t n, size_t m0, size_t efc, size_t dim)
             : vis((n + 63) / 64, 0), nbrs(m0 + 1), q_f32(dim), sel_q_f32(dim), nb_q_f32(dim), q_u8((dim + 63) & ~63),
-              sel_q_u8((dim + 63) & ~63), nb_q_u8((dim + 63) & ~63) {
+              sel_q_u8((dim + 63) & ~63), nb_q_u8((dim + 63) & ~63), layer_sel(16), layer_dists(16) {
             top.reserve(efc + 2);
             cand.reserve(efc * 4);
             asc.reserve(efc + 2);
@@ -252,6 +295,8 @@ private:
             unvis.reserve(m0 + 1);
             kept_ids.reserve(m0 + 2);
             sel.reserve(m0 + 1);
+            for (auto& v : layer_sel) v.reserve(m0 + 1);
+            for (auto& v : layer_dists) v.reserve(m0 + 1);
         }
         bool visited(uint32_t i) const { return (vis[i >> 6] >> (i & 63)) & 1u; }
         void mark(uint32_t i) {
@@ -287,6 +332,31 @@ private:
 
     void prepareCompactVectors() {
         use_u8_s8_ = false;
+        if (ext_s8_) {
+            use_u8_s8_ = true;
+            s8_ptr_ = ext_s8_;
+            nsq_ptr_ = ext_nsq_;
+            x_sum128_.assign(N_, 0);
+            x_le127_.assign(N_, uint8_t{0});
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (N_ >= 4096)
+#endif
+            for (size_t i = 0; i < N_; ++i) {
+                if (!alive_[i]) continue;
+                const int8_t* s8 = s8_ptr_ + i * static_cast<size_t>(d_pad_);
+                int32_t sum = 0;
+                uint8_t or_u8 = 0;
+                for (int d = 0; d < D_; ++d) {
+                    const uint8_t uv = static_cast<uint8_t>(static_cast<int>(s8[d]) + 128);
+                    or_u8 |= uv;
+                    sum += uv;
+                }
+                x_sum128_[i] = 128 * sum;
+                x_le127_[i] = (or_u8 <= 127) ? uint8_t{1} : uint8_t{0};
+            }
+            pf_lines_ = std::min(4, (d_pad_ + 63) / 64);
+            return;
+        }
         if (!angular_ && D_ <= 8192) {
             std::atomic<bool> all_u8{true};
             auto row_is_u8_ptr = [&](const float* v) -> bool {
@@ -365,6 +435,8 @@ private:
                     x_le127_[i] = (or_u8 <= 127) ? uint8_t{1} : uint8_t{0};
                 }
             }
+            s8_ptr_ = x_s8_.data();
+            nsq_ptr_ = x_nsq_.data();
             pf_lines_ = std::min(4, (d_pad_ + 63) / 64);
             if (release_data_) {
                 release_data_->clear();
@@ -395,7 +467,7 @@ private:
     QueryRef makeQuery(uint32_t id, std::vector<float>& f32_buf,
                        std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>& u8_buf) const {
         if (use_u8_s8_) {
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(x_s8_.data() + static_cast<size_t>(id) * d_pad_);
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(s8_ptr_ + static_cast<size_t>(id) * d_pad_);
             uint8_t* dst = u8_buf.data();
             int d = 0;
 #if defined(__AVX512BW__)
@@ -414,7 +486,7 @@ private:
 #endif
             for (; d < D_; ++d) dst[d] = static_cast<uint8_t>(src[d] ^ 0x80u);
             if (D_ < d_pad_) std::memset(dst + D_, 0, static_cast<size_t>(d_pad_ - D_));
-            return {nullptr, dst, x_nsq_[id], x_sum128_[id], x_le127_[id] != 0};
+            return {nullptr, dst, nsq_ptr_[id], x_sum128_[id], x_le127_[id] != 0};
         }
         if (data_) {
             return {vec(id), nullptr, 0, 0, false};
@@ -431,15 +503,15 @@ private:
     }
 
     void prefetchVec(uint32_t i) const {
-        const char* p = use_u8_s8_ ? reinterpret_cast<const char*>(x_s8_.data() + static_cast<size_t>(i) * d_pad_)
+        const char* p = use_u8_s8_ ? reinterpret_cast<const char*>(s8_ptr_ + static_cast<size_t>(i) * d_pad_)
                                    : reinterpret_cast<const char*>(fp16_ptr_ + static_cast<size_t>(i) * D_);
         for (int l = 0; l < pf_lines_; ++l) __builtin_prefetch(p + 64 * l, 0, 1);
     }
 
     float dist1(const QueryRef& q, uint32_t nb) const {
         if (use_u8_s8_) {
-            return l2_sq_u8_s8<false>(q.u8, q.nsq, q.sum128, x_s8_.data() + static_cast<size_t>(nb) * d_pad_,
-                                      x_nsq_[nb], d_pad_);
+            return l2_sq_u8_s8<false>(q.u8, q.nsq, q.sum128, s8_ptr_ + static_cast<size_t>(nb) * d_pad_, nsq_ptr_[nb],
+                                      d_pad_);
         }
         const uint16_t* xb = fp16_ptr_ + static_cast<size_t>(nb) * D_;
         return angular_ ? (1.0f - ip_f32_fp16(q.f32, xb, D_)) : l2_sq_f32_fp16(q.f32, xb, D_);
@@ -447,11 +519,11 @@ private:
 
     void dist4(const QueryRef& q, const uint32_t* nbs, float* out) const {
         if (use_u8_s8_) {
-            const int8_t* p0 = x_s8_.data() + static_cast<size_t>(nbs[0]) * d_pad_;
-            const int8_t* p1 = x_s8_.data() + static_cast<size_t>(nbs[1]) * d_pad_;
-            const int8_t* p2 = x_s8_.data() + static_cast<size_t>(nbs[2]) * d_pad_;
-            const int8_t* p3 = x_s8_.data() + static_cast<size_t>(nbs[3]) * d_pad_;
-            const int32_t xnsq[4] = {x_nsq_[nbs[0]], x_nsq_[nbs[1]], x_nsq_[nbs[2]], x_nsq_[nbs[3]]};
+            const int8_t* p0 = s8_ptr_ + static_cast<size_t>(nbs[0]) * d_pad_;
+            const int8_t* p1 = s8_ptr_ + static_cast<size_t>(nbs[1]) * d_pad_;
+            const int8_t* p2 = s8_ptr_ + static_cast<size_t>(nbs[2]) * d_pad_;
+            const int8_t* p3 = s8_ptr_ + static_cast<size_t>(nbs[3]) * d_pad_;
+            const int32_t xnsq[4] = {nsq_ptr_[nbs[0]], nsq_ptr_[nbs[1]], nsq_ptr_[nbs[2]], nsq_ptr_[nbs[3]]};
             l2_sq_u8_s8_4x<false>(q.u8, q.nsq, q.sum128, p0, p1, p2, p3, xnsq, d_pad_, out);
             return;
         }
@@ -472,16 +544,13 @@ private:
 
     void dist8(const QueryRef& q, const uint32_t* nbs, float* out) const {
         if (use_u8_s8_) {
-            const int8_t* ptrs[8] = {x_s8_.data() + static_cast<size_t>(nbs[0]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[1]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[2]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[3]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[4]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[5]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[6]) * d_pad_,
-                                     x_s8_.data() + static_cast<size_t>(nbs[7]) * d_pad_};
-            const int32_t xnsq[8] = {x_nsq_[nbs[0]], x_nsq_[nbs[1]], x_nsq_[nbs[2]], x_nsq_[nbs[3]],
-                                     x_nsq_[nbs[4]], x_nsq_[nbs[5]], x_nsq_[nbs[6]], x_nsq_[nbs[7]]};
+            const int8_t* ptrs[8] = {
+                s8_ptr_ + static_cast<size_t>(nbs[0]) * d_pad_, s8_ptr_ + static_cast<size_t>(nbs[1]) * d_pad_,
+                s8_ptr_ + static_cast<size_t>(nbs[2]) * d_pad_, s8_ptr_ + static_cast<size_t>(nbs[3]) * d_pad_,
+                s8_ptr_ + static_cast<size_t>(nbs[4]) * d_pad_, s8_ptr_ + static_cast<size_t>(nbs[5]) * d_pad_,
+                s8_ptr_ + static_cast<size_t>(nbs[6]) * d_pad_, s8_ptr_ + static_cast<size_t>(nbs[7]) * d_pad_};
+            const int32_t xnsq[8] = {nsq_ptr_[nbs[0]], nsq_ptr_[nbs[1]], nsq_ptr_[nbs[2]], nsq_ptr_[nbs[3]],
+                                     nsq_ptr_[nbs[4]], nsq_ptr_[nbs[5]], nsq_ptr_[nbs[6]], nsq_ptr_[nbs[7]]};
             l2_sq_u8_s8_8x<false>(q.u8, q.nsq, q.sum128, ptrs, xnsq, d_pad_, out, true, q.all_le127);
             return;
         }
@@ -678,22 +747,25 @@ private:
         }
     }
 
-    // Link `id` to its selected neighbors at `layer` and re-prune neighbor lists that overflow.
-    // Consumes sc.top. Returns the nearest selected neighbor (entry point for the next layer down).
-    uint32_t connect(uint32_t id, int layer, Scratch& sc) {
+    // Select neighbors for `layer` without publishing edges. Consumes sc.top.
+    // Returns the nearest selected neighbor (entry point for the next layer down).
+    uint32_t selectLayer(int layer, Scratch& sc, std::vector<uint32_t>& out_sel, std::vector<float>& out_dists) const {
         const size_t sel_cap = (layer == 0) ? static_cast<size_t>(std::min(M_, M0_)) : static_cast<size_t>(M_up_);
         selectNeighbors(sc.top, sel_cap, sc);
-        std::vector<uint32_t>& sel = sc.sel;
-        sel.clear();
         const size_t sel_n = sc.top.size();
-        StackOrHeapBuf<float, 512> sel_dists(sel_n);
+        out_sel.resize(sel_n);
+        out_dists.resize(sel_n);
         for (size_t k = sel_n; k-- > 0;) {
             const Cand c = popMax(sc.top);
-            sel.push_back(c.second);
-            sel_dists[k] = c.first;
+            out_sel[k] = c.second;
+            out_dists[k] = c.first;
         }
-        std::reverse(sel.begin(), sel.end()); // nearest first, matching overflow-pruned lists
-        const uint32_t nearest = sel[0];
+        return out_sel[0];
+    }
+
+    // Publish `id`'s selected neighbors at `layer` and attach/re-prune reverse edges.
+    void connectLayer(uint32_t id, int layer, const std::vector<uint32_t>& sel, const std::vector<float>& sel_dists,
+                      Scratch& sc) {
         {
             std::unique_lock<std::mutex> g;
             if (!single_thread_) g = std::unique_lock<std::mutex>(writer_locks_[id & (kWriterLocks - 1)].mu);
@@ -932,7 +1004,6 @@ private:
             }
             if (!use_tmp) sc.nbrs.resize(static_cast<size_t>(M0_) + 1);
         }
-        return nearest;
     }
 
     void insert(uint32_t id, Scratch& sc) {
@@ -975,9 +1046,22 @@ private:
                 }
             }
         }
-        for (int lev = std::min(level, maxl); lev >= 0; --lev) {
-            searchLayer(cur, q, lev, sc);
-            cur = connect(id, lev, sc);
+        const int top_lev = std::min(level, maxl);
+        if (top_lev >= 0) {
+            const size_t need = static_cast<size_t>(top_lev) + 1;
+            if (sc.layer_sel.size() < need) sc.layer_sel.resize(need);
+            if (sc.layer_dists.size() < need) sc.layer_dists.resize(need);
+            // Select all layers top-down without publishing edges, then publish bottom-up so
+            // upper-layer links never expose a node whose layer-0 list is still empty.
+            for (int lev = top_lev; lev >= 0; --lev) {
+                searchLayer(cur, q, lev, sc);
+                cur = selectLayer(lev, sc, sc.layer_sel[static_cast<size_t>(lev)],
+                                  sc.layer_dists[static_cast<size_t>(lev)]);
+            }
+            for (int lev = 0; lev <= top_lev; ++lev) {
+                connectLayer(id, lev, sc.layer_sel[static_cast<size_t>(lev)], sc.layer_dists[static_cast<size_t>(lev)],
+                             sc);
+            }
         }
         if (level > maxl) {
             enter_.store(id, std::memory_order_release);
@@ -988,6 +1072,10 @@ private:
     const float* data_;
     const uint16_t* raw_fp16_;
     const uint16_t* fp16_ptr_ = nullptr;
+    const int8_t* ext_s8_ = nullptr;
+    const int32_t* ext_nsq_ = nullptr;
+    const int8_t* s8_ptr_ = nullptr;
+    const int32_t* nsq_ptr_ = nullptr;
     size_t N_;
     int D_;
     bool angular_;
@@ -1034,8 +1122,11 @@ inline void buildHnswGraph(ArcFlareIndex& idx, const HnswBuildParams& params = {
     const size_t N = idx.nodeCount();
     const int D = idx.dim();
     const uint16_t* raw = idx.rawFlat();
-    if (N == 0 || D <= 0 || !raw) throw std::runtime_error("buildHnswGraph: index has no vectors");
     const bool angular = (metric != MetricType::L2);
+    const bool use_raw_s8 = !raw && !angular && idx.hasRawU8Only() && idx.rawS8Data() != nullptr &&
+                            idx.rawU8NsqData() != nullptr && idx.rawU8Dpad() >= D && (idx.rawU8Dpad() & 63) == 0 &&
+                            idx.rawNodeCount() >= N;
+    if (N == 0 || D <= 0 || (!raw && !use_raw_s8)) throw std::runtime_error("buildHnswGraph: index has no vectors");
 
     const auto t0 = Clock::now();
     std::vector<char> alive(N, 0);
@@ -1060,22 +1151,32 @@ inline void buildHnswGraph(ArcFlareIndex& idx, const HnswBuildParams& params = {
         }
     }
     const int eff_m0 = (params.M0 > 0) ? std::max(2, params.M0) : 2 * std::max(2, params.M);
-    std::fprintf(stderr,
-                 "[hnsw-build] nodes=%zu live=%zu M=%d M0=%d ef_construction=%d alpha=%.2f keep_pruned=%d threads=%d\n",
-                 N, n_alive, params.M, eff_m0, params.ef_construction, params.alpha, params.keep_pruned ? 1 : 0,
-                 params.n_threads);
+    std::fprintf(
+        stderr,
+        "[hnsw-build] nodes=%zu live=%zu M=%d M0=%d ef_construction=%d alpha=%.2f keep_pruned=%d threads=%d%s\n", N,
+        n_alive, params.M, eff_m0, params.ef_construction, params.alpha, params.keep_pruned ? 1 : 0, params.n_threads,
+        use_raw_s8 ? " mode=raw_s8" : "");
 
-    detail::HnswBuilder b(raw, N, D, angular, alive, params);
-    b.build();
-    const auto t1 = Clock::now();
-    auto adj = b.level0();
-    HnswUpper up = b.upper();
-    std::fprintf(stderr, "[hnsw-build] graph built in %.2fs (maxlevel=%d entry=%u)\n",
-                 std::chrono::duration<double>(t1 - t0).count(), b.maxLevel(), b.entry());
+    auto finish_build = [&](detail::HnswBuilder& b) {
+        b.build();
+        const auto t1 = Clock::now();
+        auto adj = b.level0();
+        HnswUpper up = b.upper();
+        std::fprintf(stderr, "[hnsw-build] graph built in %.2fs (maxlevel=%d entry=%u)\n",
+                     std::chrono::duration<double>(t1 - t0).count(), b.maxLevel(), b.entry());
 
-    idx.replaceGraphEdges(adj); // drops any previous hierarchy: attach the new one afterwards
-    if (!up.empty()) idx.setHnswUpper(std::move(up));
-    std::fprintf(stderr, "[hnsw-build] installed in %.2fs\n", std::chrono::duration<double>(Clock::now() - t1).count());
+        idx.replaceGraphEdges(adj); // drops any previous hierarchy: attach the new one afterwards
+        if (!up.empty()) idx.setHnswUpper(std::move(up));
+        std::fprintf(stderr, "[hnsw-build] installed in %.2fs\n",
+                     std::chrono::duration<double>(Clock::now() - t1).count());
+    };
+    if (use_raw_s8) {
+        detail::HnswBuilder b(idx.rawS8Data(), idx.rawU8NsqData(), idx.rawU8Dpad(), N, D, alive, params);
+        finish_build(b);
+    } else {
+        detail::HnswBuilder b(raw, N, D, angular, alive, params);
+        finish_build(b);
+    }
 }
 
 } // namespace ArcFlare

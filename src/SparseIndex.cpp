@@ -115,35 +115,39 @@ inline void accumBlock16Dirty(uint16_t* __restrict acc, uint16_t* __restrict dir
                               uint16_t q16) {
     uint32_t i = 0;
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-    const __m512i vq = _mm512_set1_epi16(static_cast<int16_t>(q16));
-    alignas(64) uint16_t tmp32[32];
-    for (; i + 32 <= len; i += 32) {
-        const __m256i w8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i));
-        const __m512i w16 = _mm512_cvtepu8_epi16(w8);
-        const __m512i prod = _mm512_mullo_epi16(w16, vq);
-        _mm512_store_si512(reinterpret_cast<__m512i*>(tmp32), prod);
-        for (int k = 0; k < 32; ++k) {
-            const uint16_t d = docs[i + k];
-            const uint16_t p = tmp32[k];
-            const uint16_t prev = acc[d];
-            if (prev == 0 && p != 0) dirty[ndirty++] = d;
-            acc[d] = static_cast<uint16_t>(prev + p);
+    if (len >= 32u) {
+        const __m512i vq = _mm512_set1_epi16(static_cast<int16_t>(q16));
+        alignas(64) uint16_t tmp32[32];
+        for (; i + 32 <= len; i += 32) {
+            const __m256i w8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i));
+            const __m512i w16 = _mm512_cvtepu8_epi16(w8);
+            const __m512i prod = _mm512_mullo_epi16(w16, vq);
+            _mm512_store_si512(reinterpret_cast<__m512i*>(tmp32), prod);
+            for (int k = 0; k < 32; ++k) {
+                const uint16_t d = docs[i + k];
+                const uint16_t p = tmp32[k];
+                const uint16_t prev = acc[d];
+                if (prev == 0 && p != 0) dirty[ndirty++] = d;
+                acc[d] = static_cast<uint16_t>(prev + p);
+            }
         }
     }
 #elif defined(__AVX2__)
-    const __m256i vq = _mm256_set1_epi16(static_cast<int16_t>(q16));
-    alignas(32) uint16_t tmp16[16];
-    for (; i + 16 <= len; i += 16) {
-        const __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + i));
-        const __m256i w16 = _mm256_cvtepu8_epi16(w8);
-        const __m256i prod = _mm256_mullo_epi16(w16, vq);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp16), prod);
-        for (int k = 0; k < 16; ++k) {
-            const uint16_t d = docs[i + k];
-            const uint16_t p = tmp16[k];
-            const uint16_t prev = acc[d];
-            if (prev == 0 && p != 0) dirty[ndirty++] = d;
-            acc[d] = static_cast<uint16_t>(prev + p);
+    if (len >= 16u) {
+        const __m256i vq = _mm256_set1_epi16(static_cast<int16_t>(q16));
+        alignas(32) uint16_t tmp16[16];
+        for (; i + 16 <= len; i += 16) {
+            const __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + i));
+            const __m256i w16 = _mm256_cvtepu8_epi16(w8);
+            const __m256i prod = _mm256_mullo_epi16(w16, vq);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(tmp16), prod);
+            for (int k = 0; k < 16; ++k) {
+                const uint16_t d = docs[i + k];
+                const uint16_t p = tmp16[k];
+                const uint16_t prev = acc[d];
+                if (prev == 0 && p != 0) dirty[ndirty++] = d;
+                acc[d] = static_cast<uint16_t>(prev + p);
+            }
         }
     }
 #elif defined(__SSE2__) && !defined(ARCFLARE_DISABLE_SIMD)
@@ -193,27 +197,31 @@ inline void accumBlock16(uint16_t* __restrict acc, const uint16_t* __restrict do
                          uint32_t len, uint16_t q16) {
     uint32_t i = 0;
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-    const __m512i vq = _mm512_set1_epi16(static_cast<int16_t>(q16));
-    alignas(64) uint16_t tmp32[32];
-    for (; i + 32 <= len; i += 32) {
-        const __m256i w8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i));
-        const __m512i w16 = _mm512_cvtepu8_epi16(w8);
-        const __m512i prod = _mm512_mullo_epi16(w16, vq);
-        _mm512_store_si512(reinterpret_cast<__m512i*>(tmp32), prod);
-        for (int k = 0; k < 32; ++k) {
-            acc[docs[i + k]] += tmp32[k];
+    if (len >= 32u) {
+        const __m512i vq = _mm512_set1_epi16(static_cast<int16_t>(q16));
+        alignas(64) uint16_t tmp32[32];
+        for (; i + 32 <= len; i += 32) {
+            const __m256i w8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i));
+            const __m512i w16 = _mm512_cvtepu8_epi16(w8);
+            const __m512i prod = _mm512_mullo_epi16(w16, vq);
+            _mm512_store_si512(reinterpret_cast<__m512i*>(tmp32), prod);
+            for (int k = 0; k < 32; ++k) {
+                acc[docs[i + k]] += tmp32[k];
+            }
         }
     }
 #elif defined(__AVX2__)
-    const __m256i vq = _mm256_set1_epi16(static_cast<int16_t>(q16));
-    alignas(32) uint16_t tmp16[16];
-    for (; i + 16 <= len; i += 16) {
-        const __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + i));
-        const __m256i w16 = _mm256_cvtepu8_epi16(w8);
-        const __m256i prod = _mm256_mullo_epi16(w16, vq);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp16), prod);
-        for (int k = 0; k < 16; ++k) {
-            acc[docs[i + k]] += tmp16[k];
+    if (len >= 16u) {
+        const __m256i vq = _mm256_set1_epi16(static_cast<int16_t>(q16));
+        alignas(32) uint16_t tmp16[16];
+        for (; i + 16 <= len; i += 16) {
+            const __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + i));
+            const __m256i w16 = _mm256_cvtepu8_epi16(w8);
+            const __m256i prod = _mm256_mullo_epi16(w16, vq);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(tmp16), prod);
+            for (int k = 0; k < 16; ++k) {
+                acc[docs[i + k]] += tmp16[k];
+            }
         }
     }
 #elif defined(__SSE2__) && !defined(ARCFLARE_DISABLE_SIMD)
@@ -440,6 +448,7 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
     std::vector<uint64_t> row_dirty_off;
     std::vector<std::vector<uint32_t>> dirty_idx_chunks(static_cast<size_t>(nthreads));
     std::vector<std::vector<float>> dirty_val_chunks(static_cast<size_t>(nthreads));
+    std::atomic<bool> bad_off{false};
     std::atomic<bool> bad_val{false};
     std::atomic<bool> any_dirty{false};
     bool any_neg = false;
@@ -463,7 +472,15 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
             const uint64_t beg = offsets[i];
             const uint64_t end = offsets[i + 1];
+            if (end < beg) {
+                bad_off.store(true, std::memory_order_relaxed);
+                continue;
+            }
             if (beg == end) continue;
+            if (!indices || !values) {
+                bad_off.store(true, std::memory_order_relaxed);
+                continue;
+            }
 
             // Single-pass check: finite values, strictly ascending indices, all pass min_weight & non-zero.
             bool clean = true;
@@ -582,6 +599,9 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
             }
         }
     }
+    if (bad_off.load()) {
+        throw std::invalid_argument("SparseIndex::build: offsets must be non-decreasing");
+    }
     if (bad_val.load()) {
         throw std::invalid_argument("SparseIndex::build: non-finite (NaN/Inf) value in input");
     }
@@ -614,15 +634,20 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
             }
         }
         std::vector<uint32_t> bucket_off(static_cast<size_t>(nb) + 1u, 0u);
-        for (uint32_t b = 0; b < nb; ++b) {
+#ifdef _OPENMP
+#pragma omp parallel for if (nb >= 4096u) num_threads(nt_r) schedule(static)
+#endif
+        for (int64_t bi = 0; bi < static_cast<int64_t>(nb); ++bi) {
+            const uint32_t b = static_cast<uint32_t>(bi);
             uint32_t sum = 0;
             for (int t = 0; t < nt_r; ++t) {
                 const uint32_t c = hist[static_cast<size_t>(t) * nb + b];
                 hist[static_cast<size_t>(t) * nb + b] = sum;
                 sum += c;
             }
-            bucket_off[b + 1u] = bucket_off[b] + sum;
+            bucket_off[b + 1u] = sum;
         }
+        for (uint32_t b = 0; b < nb; ++b) bucket_off[b + 1u] += bucket_off[b];
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nt_r)
 #endif
@@ -642,7 +667,7 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
             }
         }
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
 #endif
         for (int64_t b = 0; b < static_cast<int64_t>(nb); ++b) {
             const uint32_t lo = bucket_off[static_cast<size_t>(b)];
@@ -792,23 +817,77 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
     D.dim = max_tid + 1u;
 
     const bool has_dirty = !row_dirty_tid.empty();
+    const bool fuse_flat_count = (D.dim <= kFlatVocabLimit && D.p.inv_keep_mass >= 1.0f);
+    std::vector<uint32_t> doc_splits_fused;
+    std::vector<uint32_t> local_df_fused;
+    std::vector<float> local_max_fused;
+    int P_fused = 1;
+    if (fuse_flat_count) {
+        const int max_p = std::max(1, static_cast<int>((128ULL << 20) / (static_cast<size_t>(D.dim) * 8u)));
+        P_fused = (nthreads > 1 && n >= 2048u) ? std::min({nthreads, max_p, 64}) : 1;
+        doc_splits_fused.assign(static_cast<size_t>(P_fused) + 1u, 0u);
+        for (int c = 1; c < P_fused; ++c) {
+            const uint64_t target = (nnz * static_cast<uint64_t>(c)) / static_cast<uint64_t>(P_fused);
+            const auto it = std::lower_bound(D.doc_off.begin(), D.doc_off.end(), target);
+            doc_splits_fused[static_cast<size_t>(c)] =
+                static_cast<uint32_t>(std::min<ptrdiff_t>(it - D.doc_off.begin(), static_cast<ptrdiff_t>(n)));
+        }
+        doc_splits_fused[static_cast<size_t>(P_fused)] = n;
+        const size_t stride_t = static_cast<size_t>(D.dim);
+        local_df_fused.assign(static_cast<size_t>(P_fused) * stride_t, 0u);
+        local_max_fused.assign(static_cast<size_t>(P_fused) * stride_t, 0.0f);
+#ifdef _OPENMP
+#pragma omp parallel for if (P_fused > 1) num_threads(P_fused) schedule(static)
+#endif
+        for (int c = 0; c < P_fused; ++c) {
+            uint32_t* ldf = local_df_fused.data() + static_cast<size_t>(c) * stride_t;
+            float* lmx = local_max_fused.data() + static_cast<size_t>(c) * stride_t;
+            const uint32_t dbeg = doc_splits_fused[static_cast<size_t>(c)];
+            const uint32_t dend = doc_splits_fused[static_cast<size_t>(c) + 1u];
+            for (uint32_t int_id = dbeg; int_id < dend; ++int_id) {
+                const uint64_t dst = D.doc_off[int_id];
+                const uint64_t len = D.doc_off[int_id + 1u] - dst;
+                if (len == 0) continue;
+                const uint32_t ext_id = D.internal_to_external[int_id];
+                uint32_t* d_idx = D.doc_idx.data() + dst;
+                float* d_val = D.doc_val.data() + dst;
+                if (has_dirty && row_dirty[ext_id]) {
+                    const uint32_t dt = row_dirty_tid[ext_id];
+                    const uint64_t doff = row_dirty_off[ext_id];
+                    std::memcpy(d_idx, dirty_idx_chunks[dt].data() + doff, len * sizeof(uint32_t));
+                    std::memcpy(d_val, dirty_val_chunks[dt].data() + doff, len * sizeof(float));
+                } else {
+                    const uint64_t src = offsets[ext_id];
+                    std::memcpy(d_idx, indices + src, len * sizeof(uint32_t));
+                    std::memcpy(d_val, values + src, len * sizeof(float));
+                }
+                for (uint64_t p = 0; p < len; ++p) {
+                    const uint32_t tid = d_idx[p];
+                    const float w = std::fabs(d_val[p]);
+                    ++ldf[tid];
+                    if (w > lmx[tid]) lmx[tid] = w;
+                }
+            }
+        }
+    } else {
 #ifdef _OPENMP
 #pragma omp parallel for if (nthreads > 1 && n >= 1024u) num_threads(nthreads) schedule(static, 256)
 #endif
-    for (int64_t int_id = 0; int_id < static_cast<int64_t>(n); ++int_id) {
-        const uint64_t dst = D.doc_off[static_cast<size_t>(int_id)];
-        const uint64_t len = D.doc_off[static_cast<size_t>(int_id) + 1u] - dst;
-        if (len == 0) continue;
-        const uint32_t ext_id = D.internal_to_external[static_cast<size_t>(int_id)];
-        if (has_dirty && row_dirty[ext_id]) {
-            const uint32_t dt = row_dirty_tid[ext_id];
-            const uint64_t doff = row_dirty_off[ext_id];
-            std::memcpy(D.doc_idx.data() + dst, dirty_idx_chunks[dt].data() + doff, len * sizeof(uint32_t));
-            std::memcpy(D.doc_val.data() + dst, dirty_val_chunks[dt].data() + doff, len * sizeof(float));
-        } else {
-            const uint64_t src = offsets[ext_id];
-            std::memcpy(D.doc_idx.data() + dst, indices + src, len * sizeof(uint32_t));
-            std::memcpy(D.doc_val.data() + dst, values + src, len * sizeof(float));
+        for (int64_t int_id = 0; int_id < static_cast<int64_t>(n); ++int_id) {
+            const uint64_t dst = D.doc_off[static_cast<size_t>(int_id)];
+            const uint64_t len = D.doc_off[static_cast<size_t>(int_id) + 1u] - dst;
+            if (len == 0) continue;
+            const uint32_t ext_id = D.internal_to_external[static_cast<size_t>(int_id)];
+            if (has_dirty && row_dirty[ext_id]) {
+                const uint32_t dt = row_dirty_tid[ext_id];
+                const uint64_t doff = row_dirty_off[ext_id];
+                std::memcpy(D.doc_idx.data() + dst, dirty_idx_chunks[dt].data() + doff, len * sizeof(uint32_t));
+                std::memcpy(D.doc_val.data() + dst, dirty_val_chunks[dt].data() + doff, len * sizeof(float));
+            } else {
+                const uint64_t src = offsets[ext_id];
+                std::memcpy(D.doc_idx.data() + dst, indices + src, len * sizeof(uint32_t));
+                std::memcpy(D.doc_val.data() + dst, values + src, len * sizeof(float));
+            }
         }
     }
     dirty_idx_chunks.clear();
@@ -876,44 +955,51 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         D.use_flat_vocab = true;
         D.term_to_list.assign(D.dim, kNone);
 
-        const int max_p = std::max(1, static_cast<int>((128ULL << 20) / (static_cast<size_t>(D.dim) * 8u)));
-        const int P = (nthreads > 1 && n >= 2048u) ? std::min({nthreads, max_p, 64}) : 1;
-
-        std::vector<uint32_t> doc_splits(static_cast<size_t>(P) + 1u, 0u);
-        for (int c = 1; c < P; ++c) {
-            const uint64_t target = (nnz * static_cast<uint64_t>(c)) / static_cast<uint64_t>(P);
-            const auto it = std::lower_bound(D.doc_off.begin(), D.doc_off.end(), target);
-            doc_splits[static_cast<size_t>(c)] =
-                static_cast<uint32_t>(std::min<ptrdiff_t>(it - D.doc_off.begin(), static_cast<ptrdiff_t>(n)));
-        }
-        doc_splits[static_cast<size_t>(P)] = n;
-
+        int P = P_fused;
+        std::vector<uint32_t> doc_splits;
+        std::vector<uint32_t> local_df;
+        std::vector<float> local_max;
         const size_t stride_t = static_cast<size_t>(D.dim);
-        std::vector<uint32_t> local_df(static_cast<size_t>(P) * stride_t, 0u);
-        std::vector<float> local_max(static_cast<size_t>(P) * stride_t, 0.0f);
-
+        if (fuse_flat_count) {
+            doc_splits = std::move(doc_splits_fused);
+            local_df = std::move(local_df_fused);
+            local_max = std::move(local_max_fused);
+        } else {
+            const int max_p = std::max(1, static_cast<int>((128ULL << 20) / (static_cast<size_t>(D.dim) * 8u)));
+            P = (nthreads > 1 && n >= 2048u) ? std::min({nthreads, max_p, 64}) : 1;
+            doc_splits.assign(static_cast<size_t>(P) + 1u, 0u);
+            for (int c = 1; c < P; ++c) {
+                const uint64_t target = (nnz * static_cast<uint64_t>(c)) / static_cast<uint64_t>(P);
+                const auto it = std::lower_bound(D.doc_off.begin(), D.doc_off.end(), target);
+                doc_splits[static_cast<size_t>(c)] =
+                    static_cast<uint32_t>(std::min<ptrdiff_t>(it - D.doc_off.begin(), static_cast<ptrdiff_t>(n)));
+            }
+            doc_splits[static_cast<size_t>(P)] = n;
+            local_df.assign(static_cast<size_t>(P) * stride_t, 0u);
+            local_max.assign(static_cast<size_t>(P) * stride_t, 0.0f);
 #ifdef _OPENMP
 #pragma omp parallel for if (P > 1) num_threads(P) schedule(static)
 #endif
-        for (int c = 0; c < P; ++c) {
-            uint32_t* ldf = local_df.data() + static_cast<size_t>(c) * stride_t;
-            float* lmx = local_max.data() + static_cast<size_t>(c) * stride_t;
-            const uint64_t pbeg = D.doc_off[doc_splits[static_cast<size_t>(c)]];
-            const uint64_t pend = D.doc_off[doc_splits[static_cast<size_t>(c) + 1u]];
-            if (inv_keep.empty()) {
-                for (uint64_t p = pbeg; p < pend; ++p) {
-                    const uint32_t tid = D.doc_idx[p];
-                    const float w = std::fabs(D.doc_val[p]);
-                    ++ldf[tid];
-                    if (w > lmx[tid]) lmx[tid] = w;
-                }
-            } else {
-                for (uint64_t p = pbeg; p < pend; ++p) {
-                    if (!inv_keep[p]) continue;
-                    const uint32_t tid = D.doc_idx[p];
-                    const float w = std::fabs(D.doc_val[p]);
-                    ++ldf[tid];
-                    if (w > lmx[tid]) lmx[tid] = w;
+            for (int c = 0; c < P; ++c) {
+                uint32_t* ldf = local_df.data() + static_cast<size_t>(c) * stride_t;
+                float* lmx = local_max.data() + static_cast<size_t>(c) * stride_t;
+                const uint64_t pbeg = D.doc_off[doc_splits[static_cast<size_t>(c)]];
+                const uint64_t pend = D.doc_off[doc_splits[static_cast<size_t>(c) + 1u]];
+                if (inv_keep.empty()) {
+                    for (uint64_t p = pbeg; p < pend; ++p) {
+                        const uint32_t tid = D.doc_idx[p];
+                        const float w = std::fabs(D.doc_val[p]);
+                        ++ldf[tid];
+                        if (w > lmx[tid]) lmx[tid] = w;
+                    }
+                } else {
+                    for (uint64_t p = pbeg; p < pend; ++p) {
+                        if (!inv_keep[p]) continue;
+                        const uint32_t tid = D.doc_idx[p];
+                        const float w = std::fabs(D.doc_val[p]);
+                        ++ldf[tid];
+                        if (w > lmx[tid]) lmx[tid] = w;
+                    }
                 }
             }
         }
@@ -1050,63 +1136,73 @@ void buildIndex(SparseData& D, const uint64_t* offsets, const uint32_t* indices,
         }
     }
 
-    // 4. Partition each term's postings into segment blocks & quantize weights to uint8_t [1..255].
+    // 4. Fused single-pass partition into segment blocks, uint8 quantization, and BlockEntry emit.
     const uint32_t B = D.p.block_size;
     D.term_block_off.assign(static_cast<size_t>(T) + 1u, 0u);
     D.post_doc.resize(inv_nnz);
     D.post_w.resize(inv_nnz);
 
     std::vector<uint32_t> term_nblocks(T, 0);
+    const int P4 = (nt > 1 && T >= 256u) ? std::min(nt, static_cast<int>(T / 64u)) : 1;
+    std::vector<std::vector<BlockEntry>> local_blocks(static_cast<size_t>(P4));
+    std::vector<uint32_t> term_splits(static_cast<size_t>(P4) + 1u, 0u);
+    for (int c = 1; c < P4; ++c) {
+        const uint64_t target = (inv_nnz * static_cast<uint64_t>(c)) / static_cast<uint64_t>(P4);
+        const auto it = std::lower_bound(raw_off.begin(), raw_off.end(), target);
+        term_splits[static_cast<size_t>(c)] =
+            static_cast<uint32_t>(std::min<ptrdiff_t>(it - raw_off.begin(), static_cast<ptrdiff_t>(T)));
+    }
+    term_splits[static_cast<size_t>(P4)] = T;
+
 #ifdef _OPENMP
-#pragma omp parallel for if (nt > 1 && T >= 256) num_threads(nt) schedule(dynamic, 64)
+#pragma omp parallel for if (P4 > 1) num_threads(P4) schedule(static)
 #endif
-    for (int64_t ti = 0; ti < static_cast<int64_t>(T); ++ti) {
-        const uint32_t t = static_cast<uint32_t>(ti);
-        const uint64_t beg = raw_off[t];
-        const uint64_t end = raw_off[t + 1];
-        const float inv_scale = (term_max_w[t] > 0.0f) ? (255.0f / term_max_w[t]) : 0.0f;
-        uint32_t nb = 0;
-        uint32_t prev_seg = kNone;
-        for (uint64_t p = beg; p < end; ++p) {
-            const uint32_t doc = raw_doc[p];
-            const uint32_t seg = doc / B;
-            if (seg != prev_seg) {
+    for (int c = 0; c < P4; ++c) {
+        const uint32_t tbeg = term_splits[static_cast<size_t>(c)];
+        const uint32_t tend = term_splits[static_cast<size_t>(c) + 1u];
+        auto& lblk = local_blocks[static_cast<size_t>(c)];
+        lblk.reserve(static_cast<size_t>(tend - tbeg) * 2u);
+        for (uint32_t t = tbeg; t < tend; ++t) {
+            const uint64_t beg = raw_off[t];
+            const uint64_t end = raw_off[t + 1];
+            const float inv_scale = (term_max_w[t] > 0.0f) ? (255.0f / term_max_w[t]) : 0.0f;
+            uint32_t nb = 0;
+            uint64_t p = beg;
+            while (p < end) {
+                const uint32_t seg = raw_doc[p] / B;
+                uint64_t p2 = p;
+                float bmax = 0.0f;
+                uint16_t bmax_w8 = 0;
+                do {
+                    const uint32_t doc = raw_doc[p2];
+                    D.post_doc[p2] = static_cast<uint16_t>(doc - seg * B);
+                    const float w = raw_val[p2];
+                    if (w > bmax) bmax = w;
+                    const int q = (w > 0.0f) ? static_cast<int>(std::lround(w * inv_scale)) : 0;
+                    const uint8_t q8 = static_cast<uint8_t>(std::clamp(q, (w > 0.0f ? 1 : 0), 255));
+                    D.post_w[p2] = q8;
+                    if (q8 > bmax_w8) bmax_w8 = q8;
+                    ++p2;
+                } while (p2 < end && (raw_doc[p2] / B) == seg);
+                lblk.push_back(BlockEntry{seg, static_cast<uint32_t>(p), static_cast<uint16_t>(p2 - p), bmax_w8, bmax});
                 ++nb;
-                prev_seg = seg;
+                p = p2;
             }
-            D.post_doc[p] = static_cast<uint16_t>(doc % B);
-            const float w = raw_val[p];
-            const int q = (w > 0.0f) ? static_cast<int>(std::lround(w * inv_scale)) : 0;
-            D.post_w[p] = static_cast<uint8_t>(std::clamp(q, (w > 0.0f ? 1 : 0), 255));
+            term_nblocks[t] = nb;
         }
-        term_nblocks[t] = nb;
     }
 
     for (uint32_t t = 0; t < T; ++t) D.term_block_off[t + 1] = D.term_block_off[t] + term_nblocks[t];
     D.blocks.resize(D.term_block_off[T]);
 
 #ifdef _OPENMP
-#pragma omp parallel for if (nt > 1 && T >= 256) num_threads(nt) schedule(dynamic, 64)
+#pragma omp parallel for if (P4 > 1) num_threads(P4) schedule(static)
 #endif
-    for (int64_t ti = 0; ti < static_cast<int64_t>(T); ++ti) {
-        const uint32_t t = static_cast<uint32_t>(ti);
-        const uint64_t beg = raw_off[t];
-        const uint64_t end = raw_off[t + 1];
-        uint32_t b_idx = D.term_block_off[t];
-        uint64_t p = beg;
-        while (p < end) {
-            const uint32_t seg = raw_doc[p] / B;
-            uint64_t p2 = p;
-            float bmax = 0.0f;
-            uint16_t bmax_w8 = 0;
-            while (p2 < end && (raw_doc[p2] / B) == seg) {
-                if (raw_val[p2] > bmax) bmax = raw_val[p2];
-                if (D.post_w[p2] > bmax_w8) bmax_w8 = D.post_w[p2];
-                ++p2;
-            }
-            D.blocks[b_idx++] = BlockEntry{seg, static_cast<uint32_t>(p), static_cast<uint16_t>(p2 - p), bmax_w8, bmax};
-            p = p2;
-        }
+    for (int c = 0; c < P4; ++c) {
+        const auto& lblk = local_blocks[static_cast<size_t>(c)];
+        if (lblk.empty()) continue;
+        const uint32_t dst_off = D.term_block_off[term_splits[static_cast<size_t>(c)]];
+        std::memcpy(D.blocks.data() + dst_off, lblk.data(), lblk.size() * sizeof(BlockEntry));
     }
 }
 
@@ -1137,10 +1233,6 @@ void SparseIndex::build(const uint64_t* offsets, const uint32_t* indices, const 
     if (n >= kNone) throw std::invalid_argument("SparseIndex::build: n must be < 2^32 - 1");
     if (!offsets) throw std::invalid_argument("SparseIndex::build: offsets is null");
     if (offsets[0] != 0) throw std::invalid_argument("SparseIndex::build: offsets[0] must be 0");
-    for (uint32_t i = 0; i < n; ++i) {
-        if (offsets[i + 1] < offsets[i])
-            throw std::invalid_argument("SparseIndex::build: offsets must be non-decreasing");
-    }
     if (offsets[n] != 0 && (!indices || !values)) {
         throw std::invalid_argument("SparseIndex::build: indices/values null with non-zero offsets[n]");
     }
@@ -1170,17 +1262,24 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
     }
 
     SparseScratch& S = tls_sparse;
-    // Normalize query: sort & sum duplicate term_ids.
-    S.q_exact.clear();
-    S.q_exact.reserve(qlen);
+    // Normalize query directly into S.q_idx / S.q_val; skip S.q_exact copy when already strictly ascending.
+    S.q_idx.clear();
+    S.q_val.clear();
+    S.q_idx.reserve(qlen);
+    S.q_val.reserve(qlen);
     bool strictly_asc = true;
     for (uint32_t i = 0; i < qlen; ++i) {
         const float v = q_values[i];
         if (!std::isfinite(v)) throw std::invalid_argument("SparseIndex::search: non-finite query value");
         if (i > 0 && q_indices[i - 1] >= q_indices[i]) strictly_asc = false;
-        if (v != 0.0f) S.q_exact.emplace_back(q_indices[i], v);
+        if (v != 0.0f) {
+            S.q_idx.push_back(q_indices[i]);
+            S.q_val.push_back(v);
+        }
     }
-    if (!strictly_asc && S.q_exact.size() > 1) {
+    if (!strictly_asc && S.q_idx.size() > 1) {
+        S.q_exact.resize(S.q_idx.size());
+        for (size_t i = 0; i < S.q_idx.size(); ++i) S.q_exact[i] = {S.q_idx[i], S.q_val[i]};
         std::sort(S.q_exact.begin(), S.q_exact.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         size_t w = 0;
         for (size_t r = 0; r < S.q_exact.size();) {
@@ -1191,17 +1290,15 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
                 sum += S.q_exact[r2].second;
                 ++r2;
             }
-            if (sum != 0.0f) S.q_exact[w++] = {tid, sum};
+            if (sum != 0.0f) {
+                S.q_idx[w] = tid;
+                S.q_val[w] = sum;
+                ++w;
+            }
             r = r2;
         }
-        S.q_exact.resize(w);
-    }
-
-    S.q_idx.resize(S.q_exact.size());
-    S.q_val.resize(S.q_exact.size());
-    for (size_t i = 0; i < S.q_exact.size(); ++i) {
-        S.q_idx[i] = S.q_exact[i].first;
-        S.q_val[i] = S.q_exact[i].second;
+        S.q_idx.resize(w);
+        S.q_val.resize(w);
     }
 
     // Fallback exact scan if dataset has negative weights or all query terms are negative.
@@ -1236,10 +1333,10 @@ uint32_t SparseIndex::search(const uint32_t* q_indices, const float* q_values, u
     // Build active query terms for quantized block-max phase (positive query weights).
     S.qterms.clear();
     double total_mass = 0.0;
-    for (size_t i = 0; i < S.q_exact.size(); ++i) {
-        const float qv = S.q_exact[i].second;
+    for (size_t i = 0; i < S.q_idx.size(); ++i) {
+        const float qv = S.q_val[i];
         if (qv <= 0.0f) continue;
-        const uint32_t lid = D.lookupTerm(S.q_exact[i].first);
+        const uint32_t lid = D.lookupTerm(S.q_idx[i]);
         if (lid == kNone) continue;
         total_mass += static_cast<double>(qv);
         S.qterms.push_back({lid, qv, qv * D.term_scale[lid], 0u});
@@ -1698,7 +1795,7 @@ void SparseIndex::searchBatch(const uint64_t* q_off, const uint32_t* q_indices, 
     }
     const int nt = resolveThreads(n_threads);
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
 #else
     (void)nt;
 #endif

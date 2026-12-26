@@ -656,6 +656,76 @@ static void test_parallel_build_and_tight_blocks_parity() {
     }
 }
 
+static void test_strictly_asc_short_blocks_and_fused_build() {
+    // 1. Decreasing offsets throw even when offsets[n] == 0 and indices/values are null.
+    {
+        SparseIndex idx;
+        uint64_t bad_off[4] = {0, 5, 2, 0};
+        bool threw = false;
+        try {
+            idx.build(bad_off, nullptr, nullptr, 3, 4);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw, "decreasing offsets with null indices/values must throw");
+    }
+
+    // 2. Short blocks (block_size = 8, 12 -> posting block len < 16 & < 32), fused Step 1b+2 & Step 4,
+    //    and strictly_asc vs unsorted+duplicate query exact parity.
+    const uint32_t n = 4096;
+    const uint32_t vocab = 2048;
+    const uint32_t nq = 64;
+    const uint32_t k = 10;
+    const SparseCsr db = genZipfSparse(n, vocab, 4, 20, 0xA11CE5EEDULL);
+    const SparseCsr qs = genZipfSparse(nq, vocab, 3, 18, 0xBEEF5EEDULL);
+
+    for (uint32_t bs : {8u, 12u, 64u}) {
+        SparseIndexParams p;
+        p.block_size = bs;
+        SparseIndex idx1(p), idx8(p);
+        idx1.build(db.off.data(), db.idx.data(), db.val.data(), n, 1);
+        idx8.build(db.off.data(), db.idx.data(), db.val.data(), n, 8);
+
+        SparseSearchParams sp{1.0f, 1.0f, 64};
+        std::vector<uint32_t> ids1(static_cast<size_t>(nq) * k), ids8(static_cast<size_t>(nq) * k);
+        std::vector<float> sc1(static_cast<size_t>(nq) * k), sc8(static_cast<size_t>(nq) * k);
+        idx1.searchBatch(qs.off.data(), qs.idx.data(), qs.val.data(), nq, k, sp, 1, ids1.data(), sc1.data());
+        idx8.searchBatch(qs.off.data(), qs.idx.data(), qs.val.data(), nq, k, sp, 4, ids8.data(), sc8.data());
+        CHECK(ids1 == ids8, "short-block bs=%u ids mismatch serial vs parallel", bs);
+        CHECK(sc1 == sc8, "short-block bs=%u scores mismatch serial vs parallel", bs);
+
+        // Compare strictly ascending query vs shuffled/duplicated equivalent query.
+        for (uint32_t q = 0; q < nq; ++q) {
+            const uint64_t beg = qs.off[q];
+            const uint64_t end = qs.off[q + 1];
+            std::vector<uint32_t> qi_dup;
+            std::vector<float> qv_dup;
+            for (uint64_t pos = end; pos-- > beg;) {
+                if (pos == beg) {
+                    qi_dup.push_back(qs.idx[pos]);
+                    qv_dup.push_back(qs.val[pos] * 0.25f);
+                    qi_dup.push_back(qs.idx[pos]);
+                    qv_dup.push_back(qs.val[pos] * 0.75f);
+                } else {
+                    qi_dup.push_back(qs.idx[pos]);
+                    qv_dup.push_back(qs.val[pos]);
+                }
+            }
+            std::vector<uint32_t> d_ids(k);
+            std::vector<float> d_sc(k);
+            idx8.search(qi_dup.data(), qv_dup.data(), static_cast<uint32_t>(qi_dup.size()), k, sp, d_ids.data(),
+                        d_sc.data());
+            for (uint32_t j = 0; j < k; ++j) {
+                CHECK(d_ids[j] == ids8[static_cast<size_t>(q) * k + j],
+                      "bs=%u q=%u j=%u strictly_asc vs dup id mismatch", bs, q, j);
+                CHECK(std::fabs(d_sc[j] - sc8[static_cast<size_t>(q) * k + j]) <= 1e-5f,
+                      "bs=%u q=%u j=%u strictly_asc vs dup score mismatch", bs, q, j);
+            }
+        }
+    }
+    std::printf("[test_sparse_index] strictly_asc + short blocks + fused build parity OK\n");
+}
+
 int main(int argc, char** argv) {
     bool bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -666,6 +736,7 @@ int main(int argc, char** argv) {
     test_reordering_and_u16_bounds();
     test_inv_keep_mass_pruning();
     test_parallel_build_and_tight_blocks_parity();
+    test_strictly_asc_short_blocks_and_fused_build();
     if (bench) run_benchmark();
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d checks\n", g_fail);

@@ -723,6 +723,220 @@ static void test_clustered_insert_batch_and_rebalance() {
     }
 }
 
+static void test_uint8_native_no_raw_flat() {
+    constexpr int N = 600;
+    constexpr int D = 128;
+    std::mt19937 rng(777);
+    std::uniform_int_distribution<int> ud(0, 255);
+    std::vector<uint8_t> u8(static_cast<size_t>(N) * D);
+    for (auto& v : u8) v = static_cast<uint8_t>(ud(rng));
+
+    ArcFlare::Config cfg;
+    cfg.dimension = D;
+    cfg.metric = ArcFlare::Metric::L2;
+    cfg.m = 16;
+    cfg.ef_construction = 120;
+    cfg.advanced.n_threads = 2;
+    cfg.advanced.reorder = true;
+
+    ArcFlare::Index idx(cfg);
+    idx.buildUint8(u8.data(), N);
+    assert(idx.size() == N);
+    assert(idx.rawDense()->rawFlat() == nullptr);
+    assert(idx.rawDense()->hasRawU8Only());
+    assert(idx.rawDense()->hasSQ4U());
+    assert(idx.rawDense()->hasHnswUpper());
+
+    constexpr int NQ = 16;
+    std::vector<float> qs(static_cast<size_t>(NQ) * D);
+    for (int q = 0; q < NQ; ++q) {
+        for (int d = 0; d < D; ++d)
+            qs[static_cast<size_t>(q) * D + d] = static_cast<float>(u8[static_cast<size_t>(q * 13) * D + d]);
+    }
+    ArcFlare::SearchConfig sc;
+    sc.k = 10;
+    sc.ef = 128;
+    for (int q = 0; q < NQ; ++q) {
+        auto r = idx.search(qs.data() + static_cast<size_t>(q) * D, sc);
+        assert(r.size() == 10 && r[0].id == static_cast<uint32_t>(q * 13));
+    }
+    std::vector<uint32_t> b_ids(NQ * 10);
+    std::vector<float> b_dists(NQ * 10);
+    idx.searchBatch(qs.data(), NQ, sc, b_ids.data(), b_dists.data());
+    for (int q = 0; q < NQ; ++q) {
+        assert(b_ids[static_cast<size_t>(q) * 10] == static_cast<uint32_t>(q * 13));
+    }
+    // Still zero raw_flat_ after search + searchBatch!
+    assert(idx.rawDense()->rawFlat() == nullptr);
+    assert(idx.rawDense()->hasRawU8Only());
+
+    // Save/load roundtrip preserves exact search parity.
+    const std::string dir = "/tmp/af_test_u8_native";
+    fs::remove_all(dir);
+    idx.save(dir);
+    auto loaded = ArcFlare::Index::load(dir);
+    assert(loaded.size() == N);
+    for (int q = 0; q < NQ; ++q) {
+        auto r = loaded.search(qs.data() + static_cast<size_t>(q) * D, sc);
+        assert(r.size() == 10 && r[0].id == static_cast<uint32_t>(q * 13));
+    }
+    fs::remove_all(dir);
+}
+
+static void test_chunked_streaming_build() {
+    constexpr int N = 450;
+    constexpr int D = 64;
+    std::mt19937 rng(888);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> data(static_cast<size_t>(N) * D);
+    for (auto& v : data) v = nd(rng);
+
+    // Error state checks
+    {
+        ArcFlare::Config cfg;
+        cfg.dimension = D;
+        cfg.metric = ArcFlare::Metric::L2;
+        ArcFlare::Index idx(cfg);
+        bool threw = false;
+        try {
+            idx.appendBuildChunk(data.data(), 10);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        assert(threw);
+
+        threw = false;
+        try {
+            idx.finalizeBuild();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        assert(threw);
+
+        idx.beginBuild(100);
+        threw = false;
+        try {
+            idx.finalizeBuild();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw);
+
+        idx.beginBuild(50);
+        idx.appendBuildChunk(data.data(), 30);
+        threw = false;
+        try {
+            idx.appendBuildChunk(data.data() + 30 * D, 21);
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+
+    for (auto metric : {ArcFlare::Metric::L2, ArcFlare::Metric::Cosine, ArcFlare::Metric::InnerProduct}) {
+        std::vector<float> vecs = data;
+        if (metric == ArcFlare::Metric::Cosine || metric == ArcFlare::Metric::InnerProduct) {
+            for (int i = 0; i < N; ++i) {
+                float s = 0.0f;
+                for (int d = 0; d < D; ++d)
+                    s += vecs[static_cast<size_t>(i) * D + d] * vecs[static_cast<size_t>(i) * D + d];
+                const float scale =
+                    (metric == ArcFlare::Metric::InnerProduct ? (0.5f + 0.5f * (i % 7) / 6.0f) : 1.0f) / std::sqrt(s);
+                for (int d = 0; d < D; ++d) vecs[static_cast<size_t>(i) * D + d] *= scale;
+            }
+        }
+        ArcFlare::Config cfg;
+        cfg.dimension = D;
+        cfg.metric = metric;
+        cfg.m = 16;
+        cfg.ef_construction = 100;
+        cfg.advanced.n_threads = 2;
+        cfg.advanced.reorder = false;
+
+        ArcFlare::Index mono(cfg);
+        mono.build(vecs.data(), N);
+
+        ArcFlare::Index stream(cfg);
+        stream.beginBuild(N);
+        stream.appendBuildChunk(vecs.data(), 100);
+        stream.appendBuildChunk(vecs.data() + 100 * D, 150);
+        stream.appendBuildChunk(vecs.data() + 250 * D, 200);
+        stream.finalizeBuild();
+        assert(stream.size() == N);
+
+        ArcFlare::SearchConfig sc;
+        sc.k = 10;
+        sc.ef = 100;
+        size_t overlap = 0;
+        for (int q = 0; q < 20; ++q) {
+            const float* qp = vecs.data() + static_cast<size_t>(q * 11) * D;
+            auto r_mono = mono.search(qp, sc);
+            auto r_stream = stream.search(qp, sc);
+            assert(r_stream.size() == 10);
+            if (metric != ArcFlare::Metric::InnerProduct) {
+                assert(r_stream[0].id == static_cast<uint32_t>(q * 11));
+            }
+            for (const auto& rs : r_stream) {
+                for (const auto& rm : r_mono) {
+                    if (rs.id == rm.id) {
+                        ++overlap;
+                        break;
+                    }
+                }
+            }
+        }
+        assert(static_cast<double>(overlap) / 200.0 >= 0.85);
+    }
+}
+
+static void test_defer_build_and_rebalance_params() {
+    constexpr int N = 500;
+    constexpr int D = 64;
+    std::mt19937 rng(999);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> data(static_cast<size_t>(N) * D);
+    for (auto& v : data) v = nd(rng);
+
+    ArcFlare::Config cfg;
+    cfg.dimension = D;
+    cfg.metric = ArcFlare::Metric::L2;
+    cfg.m = 8;
+    cfg.ef_construction = 40;
+    cfg.advanced.n_threads = 2;
+    cfg.advanced.defer_build = true;
+    cfg.advanced.reorder = false;
+
+    ArcFlare::Index idx(cfg);
+    idx.insertBatch(data.data(), 200, 2);
+    idx.insertBatch(data.data() + 200 * D, 300, 2);
+    assert(idx.size() == N);
+    assert(!idx.rawDense()->hasMultiTier());
+    assert(!idx.rawDense()->hasHnswUpper());
+    assert(!idx.rawDense()->hasSQ4U());
+
+    // Exact flat search while deferred.
+    ArcFlare::SearchConfig sc;
+    sc.k = 10;
+    sc.ef = 100;
+    for (int q = 0; q < 10; ++q) {
+        auto r = idx.search(data.data() + static_cast<size_t>(q * 37) * D, sc);
+        assert(r.size() == 10 && r[0].id == static_cast<uint32_t>(q * 37));
+    }
+
+    // rebalance(48, 256) updates config and builds full HNSW + SQ4U.
+    idx.rebalance(48, 256);
+    assert(idx.config().m == 48);
+    assert(idx.config().ef_construction == 256);
+    assert(idx.rawDense()->hasMultiTier());
+    assert(idx.rawDense()->hasHnswUpper());
+    assert(idx.rawDense()->hasSQ4U());
+
+    for (int q = 0; q < 20; ++q) {
+        auto r = idx.search(data.data() + static_cast<size_t>(q * 19) * D, sc);
+        assert(r.size() == 10 && r[0].id == static_cast<uint32_t>(q * 19));
+    }
+}
+
 int main() {
     test_dense_l2_and_save_load();
     test_cosine_ip_uint8_ood();
@@ -732,6 +946,9 @@ int main() {
     test_paley12_srht_orthogonality();
     test_rerank_skip_and_skip_global_graph();
     test_clustered_insert_batch_and_rebalance();
+    test_uint8_native_no_raw_flat();
+    test_chunked_streaming_build();
+    test_defer_build_and_rebalance_params();
     std::cout << "test_unified_index: ALL PASSED\n";
     return 0;
 }

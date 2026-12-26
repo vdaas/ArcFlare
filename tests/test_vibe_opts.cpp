@@ -282,6 +282,111 @@ void testLargeDimPdsq8AndSq4u(int D) {
     std::printf("testLargeDimPdsq8AndSq4u D=%d: OK (pd_hits=%d/20, sq_hits=%d/20)\n", D, pd_hits, sq_hits);
 }
 
+void testSearchBatchExactFlatMetric(ArcFlare::MetricType metric, int N, int NQ, bool with_deletes, bool with_idmap) {
+    constexpr int D = 64;
+    constexpr int K = 10;
+    std::mt19937 rng(31415 + static_cast<int>(metric) * 17 + N + NQ + (with_deletes ? 1 : 0) + (with_idmap ? 2 : 0));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<float> data(static_cast<size_t>(N) * D);
+    const bool is_ang = (metric == ArcFlare::MetricType::Angular);
+    for (int i = 0; i < N; ++i) {
+        float nsq = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            const float v = nd(rng);
+            data[static_cast<size_t>(i) * D + d] = v;
+            nsq += v * v;
+        }
+        if (is_ang && nsq > 0.0f) {
+            const float inv = 1.0f / std::sqrt(nsq);
+            for (int d = 0; d < D; ++d) data[static_cast<size_t>(i) * D + d] *= inv;
+        }
+    }
+
+    std::vector<float> queries(static_cast<size_t>(NQ) * D);
+    for (int q = 0; q < NQ; ++q) {
+        for (int d = 0; d < D; ++d) queries[static_cast<size_t>(q) * D + d] = nd(rng) * (is_ang ? 2.5f : 1.0f);
+    }
+
+    ArcFlare::ArcFlareIndex::Property prop;
+    prop.dimension = D;
+    prop.alpha = 1.2f;
+    prop.max_edges = 0;
+    prop.k_clusters = 8;
+    prop.n_entry_points = 4;
+    prop.metric = metric;
+
+    ArcFlare::SignQuantizer bq;
+    bq.init(D);
+    bq.setRandomRotation(42);
+    auto graph = std::make_unique<ArcFlare::SoAGraph>((D + 63) / 64);
+    ArcFlare::ArcFlareIndex idx(prop, std::move(bq), std::move(graph), {}, {});
+    idx.insertBatch(data.data(), N, 2);
+
+    if (with_idmap) {
+        idx.reorderForLocality();
+        assert(!idx.idToExternal().empty());
+    }
+
+    std::vector<bool> dead(static_cast<size_t>(N), false);
+    if (with_deletes) {
+        const auto& i2e = idx.idToExternal();
+        for (int i = 0; i < N; i += 7) {
+            const uint32_t ext_id = (!i2e.empty() && static_cast<size_t>(i) < i2e.size()) ? i2e[static_cast<size_t>(i)]
+                                                                                          : static_cast<uint32_t>(i);
+            dead[ext_id] = true;
+            idx.remove(static_cast<uint32_t>(i));
+        }
+    }
+    assert(!idx.hasMultiTier());
+
+    ArcFlare::SearchParameters sp;
+    sp.k = K;
+    std::vector<uint32_t> got_ids(static_cast<size_t>(NQ) * K, UINT32_MAX);
+    std::vector<float> got_dists(static_cast<size_t>(NQ) * K, 0.0f);
+    idx.searchBatchFlat(queries.data(), NQ, D, sp, 4, got_ids.data(), got_dists.data());
+
+    // Exact brute-force reference via single-query !has_multi_tier_ exact scan (uses evalExactStoreDist).
+    ArcFlare::SearchContext ctx;
+    for (int q = 0; q < NQ; ++q) {
+        std::vector<float> qv(queries.begin() + static_cast<size_t>(q) * D,
+                              queries.begin() + static_cast<size_t>(q + 1) * D);
+        if (is_ang) {
+            float nsq = 0.0f;
+            for (float v : qv) nsq += v * v;
+            const float inv = (nsq > 0.0f) ? (1.0f / std::sqrt(nsq)) : 0.0f;
+            for (float& v : qv) v *= inv;
+        }
+        auto ref = idx.search(qv, sp, ctx);
+        const int got_n = static_cast<int>(ref.size());
+        assert(got_n == std::min(K, N - (with_deletes ? ((N + 6) / 7) : 0)));
+        for (int j = 0; j < got_n; ++j) {
+            const uint32_t gid = got_ids[static_cast<size_t>(q) * K + j];
+            const float gd = got_dists[static_cast<size_t>(q) * K + j];
+            assert(gid < static_cast<uint32_t>(N));
+            assert(!dead[gid]);
+            if (j > 0) assert(got_dists[static_cast<size_t>(q) * K + j - 1] <= gd);
+            // Allow tie permutation with equal distance.
+            const float ref_d = ref[static_cast<size_t>(j)].distance;
+            const float diff = std::fabs(gd - ref_d);
+            assert(diff <= 1e-4f * (1.0f + std::fabs(ref_d)));
+            bool found = false;
+            for (int r = 0; r < got_n; ++r) {
+                if (ref[static_cast<size_t>(r)].id == gid) {
+                    found = true;
+                    break;
+                }
+            }
+            assert(found);
+        }
+        for (int j = got_n; j < K; ++j) {
+            assert(got_ids[static_cast<size_t>(q) * K + j] == UINT32_MAX);
+        }
+    }
+    std::printf("testSearchBatchExactFlat metric=%d N=%d NQ=%d del=%d idmap=%d: OK (recall=1.0000)\n",
+                static_cast<int>(metric), N, NQ, with_deletes ? 1 : 0, with_idmap ? 1 : 0);
+}
+
 } // namespace
 
 int main() {
@@ -292,6 +397,11 @@ int main() {
     testDecoupledEfAndZeroRerank();
     testLargeDimPdsq8AndSq4u(512);
     testLargeDimPdsq8AndSq4u(640);
+    testSearchBatchExactFlatMetric(ArcFlare::MetricType::L2, 300, 72, false, false);
+    testSearchBatchExactFlatMetric(ArcFlare::MetricType::Angular, 300, 72, false, false);
+    testSearchBatchExactFlatMetric(ArcFlare::MetricType::InnerProduct, 300, 72, false, false);
+    testSearchBatchExactFlatMetric(ArcFlare::MetricType::L2, 4200, 12, true, true);
+    testSearchBatchExactFlatMetric(ArcFlare::MetricType::Angular, 300, 16, true, true);
     std::printf("test_vibe_opts: ALL PASSED\n");
     return 0;
 }

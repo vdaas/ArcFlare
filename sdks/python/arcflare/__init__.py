@@ -120,6 +120,7 @@ class AdvancedConfig:
     ood_max_extra_deg: int = 0
     ood_max_total_deg: int = 0
     skip_global_graph: bool = False
+    defer_build: bool = False
 
 
 @dataclass
@@ -233,6 +234,7 @@ class Index:
             ood_max_extra_deg=int(adv.ood_max_extra_deg),
             ood_max_total_deg=int(adv.ood_max_total_deg),
             skip_global_graph=bool(adv.skip_global_graph),
+            defer_build=bool(adv.defer_build),
         )
         self._bind_hot_paths()
 
@@ -278,6 +280,19 @@ class Index:
         else:
             arr = np.ascontiguousarray(X, dtype=np.float32)
             self._impl.build(arr)
+        return self
+
+    def begin_build(self, expected_n: int) -> "Index":
+        self._impl.begin_build(int(expected_n))
+        return self
+
+    def append_build_chunk(self, chunk: np.ndarray) -> "Index":
+        arr = np.ascontiguousarray(chunk, dtype=np.float32)
+        self._impl.append_build_chunk(arr)
+        return self
+
+    def finalize_build(self) -> "Index":
+        self._impl.finalize_build()
         return self
 
     def build_ood(self, X: np.ndarray, X_learn: np.ndarray, learn_neighbors: np.ndarray) -> "Index":
@@ -564,8 +579,8 @@ class Index:
     def remove(self, node_id: int) -> bool:
         return bool(self._impl.remove(int(node_id)))
 
-    def rebalance(self) -> Index:
-        self._impl.rebalance()
+    def rebalance(self, m: int = 0, ef_construction: int = 0) -> Index:
+        self._impl.rebalance(int(m), int(ef_construction))
         return self
 
     def save(self, directory: os.PathLike[str] | str) -> None:

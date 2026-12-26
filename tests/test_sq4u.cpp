@@ -1499,6 +1499,110 @@ static void testSq4uProjectOutlierGuard() {
     }
 }
 
+static void testStrideGt128RecallParity(int D) {
+    constexpr int N = 320;
+    constexpr int NQ = 24;
+    constexpr int K = 10;
+    auto ds = clusteredVecs(N, D, 500 + D);
+    auto qs = clusteredVecs(NQ, D, 900 + D);
+
+    ArcFlareIndex::Property prop;
+    prop.dimension = D;
+    prop.n_entry_points = 8;
+    prop.max_edges = 32;
+    prop.k_clusters = 32;
+    prop.metric = MetricType::L2;
+    ArcFlareIndex idx = buildMTWithProp(ds, D, prop, /*multi_tier=*/false, /*n_threads=*/2);
+    idx.buildMultiTierLight();
+    idx.setHnswUpper(makeHierarchy(ds, 8, 48, 0));
+    idx.buildSQ4U();
+    CHECK(idx.hasSQ4U(), "D=%d SQ4U build failed", D);
+    CHECK(idx.sq4u_stride_ > 128 && (idx.sq4u_stride_ % 64 == 0), "D=%d unexpected stride %d", D, idx.sq4u_stride_);
+
+    // Exact L2 brute-force reference.
+    std::vector<std::vector<uint32_t>> gt(NQ);
+    for (int i = 0; i < NQ; ++i) {
+        std::vector<std::pair<float, uint32_t>> dists(N);
+        for (int j = 0; j < N; ++j) {
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) {
+                const float df = qs[i][c] - ds[j][c];
+                s += df * df;
+            }
+            dists[j] = {s, static_cast<uint32_t>(j)};
+        }
+        std::partial_sort(dists.begin(), dists.begin() + K, dists.end());
+        gt[i].resize(K);
+        for (int j = 0; j < K; ++j) gt[i][j] = dists[j].second;
+    }
+
+    SearchParameters p;
+    p.k = K;
+    p.ef = 64;
+    p.beam_mode = BeamMode::SQ4U;
+    p.hnsw_seed = true;
+    p.sq4u = true;
+    p.pf2hop = true;
+    p.rerank_n = 48;
+
+    std::vector<float> flat_qs(static_cast<size_t>(NQ) * D);
+    for (int i = 0; i < NQ; ++i) std::copy(qs[i].begin(), qs[i].end(), flat_qs.data() + static_cast<size_t>(i) * D);
+
+    std::vector<uint32_t> ids_1t(static_cast<size_t>(NQ) * K);
+    std::vector<uint32_t> ids_b(static_cast<size_t>(NQ) * K);
+    std::vector<float> dists_b(static_cast<size_t>(NQ) * K);
+    SearchContext ctx;
+    for (int i = 0; i < NQ; ++i) {
+        auto r = idx.search(qs[i], p, ctx);
+        CHECK(static_cast<int>(r.size()) == K, "D=%d search size=%zu", D, r.size());
+        for (int j = 0; j < K; ++j) ids_1t[static_cast<size_t>(i) * K + j] = r[j].id;
+    }
+    idx.searchBatchFlat(flat_qs.data(), NQ, D, p, 2, ids_b.data(), dists_b.data());
+
+    SearchParameters p_term = p;
+    p_term.term_eps = 0.05f;
+    std::vector<uint32_t> ids_bt(static_cast<size_t>(NQ) * K);
+    std::vector<float> dists_bt(static_cast<size_t>(NQ) * K);
+    idx.searchBatchFlat(flat_qs.data(), NQ, D, p_term, 2, ids_bt.data(), dists_bt.data());
+
+    auto recall_vs = [&](const std::vector<uint32_t>& got) -> double {
+        int hits = 0;
+        for (int i = 0; i < NQ; ++i) {
+            for (int j = 0; j < K; ++j) {
+                const uint32_t id = got[static_cast<size_t>(i) * K + j];
+                for (int l = 0; l < K; ++l) {
+                    if (gt[i][l] == id) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+        }
+        return static_cast<double>(hits) / static_cast<double>(NQ * K);
+    };
+    const double r_1t = recall_vs(ids_1t);
+    const double r_b = recall_vs(ids_b);
+    const double r_bt = recall_vs(ids_bt);
+    CHECK(r_1t >= 0.90, "D=%d 1T STRIDE>128 recall %.3f < 0.90", D, r_1t);
+    CHECK(r_b >= 0.90, "D=%d batch STRIDE>128 recall %.3f < 0.90", D, r_b);
+    CHECK(r_bt >= 0.90, "D=%d batch term_eps STRIDE>128 recall %.3f < 0.90", D, r_bt);
+    // 1T and interleaved batch should match tightly.
+    int ov = 0;
+    for (int i = 0; i < NQ; ++i) {
+        for (int j = 0; j < K; ++j) {
+            const uint32_t id = ids_1t[static_cast<size_t>(i) * K + j];
+            for (int l = 0; l < K; ++l) {
+                if (ids_b[static_cast<size_t>(i) * K + l] == id) {
+                    ++ov;
+                    break;
+                }
+            }
+        }
+    }
+    const double ov_r = static_cast<double>(ov) / static_cast<double>(NQ * K);
+    CHECK(ov_r >= 0.95, "D=%d 1T vs interleaved batch overlap %.3f < 0.95", D, ov_r);
+}
+
 int main() {
     constexpr int D = 128, N = 600;
     auto ds = clusteredVecs(N, D, 42);
@@ -1520,6 +1624,10 @@ int main() {
     testPcaSq4uI8Projection();
     testColoc64Equivalence(ds, qs, D);
     testSq4uProjectOutlierGuard();
+    testStrideGt128RecallParity(384);
+    testStrideGt128RecallParity(512);
+    testStrideGt128RecallParity(768);
+    testStrideGt128RecallParity(2048);
     if (g_fail) {
         std::printf("test_sq4u: %d failure(s)\n", g_fail);
         return 1;

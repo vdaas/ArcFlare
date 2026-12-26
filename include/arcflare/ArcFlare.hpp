@@ -68,6 +68,7 @@ struct AdvancedConfig {
     int ood_max_extra_deg = 0;                    // Max extra OOD degree per node (0 = m)
     int ood_max_total_deg = 0;                    // Max total degree after OOD injection (0 = max(64, 3*m))
     bool skip_global_graph = false;               // Skip HNSW build (keep raw, SRHT, quantizer) for tag-only workloads
+    bool defer_build = false;                     // Append vectors only; defer graph/quantizer build to rebalance()
 };
 
 // Primary user configuration for index construction.
@@ -136,13 +137,19 @@ public:
     void buildOodUint8(const uint8_t* data, size_t n, const float* learn_data, size_t n_learn,
                        const int32_t* learn_nbrs, int k_nbrs);
 
+    // ── Chunked streaming float32 build (avoids full N x D float32 RAM peak) ──
+    void beginBuild(size_t expected_n);
+    void appendBuildChunk(const float* data, size_t n);
+    void finalizeBuild();
+
     // ── Dynamic updates ───────────────────────────────────────────────────────
     uint32_t insert(const float* vec);
     void insertBatch(const float* data, size_t n, int n_threads = 0);
     uint32_t insertBinary(const uint8_t* vec);
     bool remove(uint32_t id);
     // Rebuild HNSW graph and re-calibrate quantizer cleanly over all current live vectors.
-    void rebalance();
+    // Non-zero new_m / new_ef_construction update Config before rebuilding.
+    void rebalance(size_t new_m = 0, size_t new_ef_construction = 0);
 
     // ── Optional Out-of-Line Metadata Store (0 B overhead when unused) ────────
     MetadataStore& metadata();
@@ -305,6 +312,9 @@ private:
     std::unique_ptr<ArcFlareIndex> dense_;
     std::unique_ptr<BinaryIndex> binary_;
     std::unique_ptr<MetadataStore> metadata_;
+    bool build_in_progress_ = false;
+    size_t build_expected_n_ = 0;
+    size_t build_ingested_n_ = 0;
 
     void initEngine(size_t n_hint);
     void ingestFloat32(const float* data, size_t n);

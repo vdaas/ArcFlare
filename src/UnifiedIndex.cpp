@@ -226,6 +226,11 @@ void Index::ingestUint8(const uint8_t* data, size_t n) {
     const int nt = cfg_.advanced.n_threads;
     const size_t bs = static_cast<size_t>(std::max(1, cfg_.advanced.batch_size));
     const int dim = cfg_.dimension;
+    if (cfg_.metric == Metric::L2 && dim <= 4096) {
+        dense_->releaseSignMag();
+        dense_->setRawU8(data, n, dim, nt);
+        return;
+    }
     const size_t chunk = std::min(bs, n);
     dense_->reserveRaw(n);
 
@@ -340,6 +345,7 @@ void Index::build(const float* data, size_t n) {
     if (n == 0) return;
 
     ingestFloat32(data, n);
+    if (cfg_.advanced.defer_build) return;
     buildGraphAndFinalize(nullptr, 0, nullptr, 0);
 }
 
@@ -355,6 +361,7 @@ void Index::buildUint8(const uint8_t* data, size_t n) {
     if (n == 0) return;
 
     ingestUint8(data, n);
+    if (cfg_.advanced.defer_build) return;
     buildGraphAndFinalize(nullptr, 0, nullptr, 0);
 }
 
@@ -411,18 +418,79 @@ void Index::buildOodUint8(const uint8_t* data, size_t n, const float* learn_data
     buildGraphAndFinalize(learn_data, n_learn, learn_nbrs, k_nbrs);
 }
 
+void Index::beginBuild(size_t expected_n) {
+    if (cfg_.metric == Metric::Hamming) {
+        throw std::invalid_argument("ArcFlare::Index::beginBuild: Hamming is not supported");
+    }
+    initEngine(expected_n);
+    dense_->releaseSignMag();
+    if (expected_n > 0) dense_->reserveRaw(expected_n);
+    ip_max_norm_ = 0.0f;
+    build_in_progress_ = true;
+    build_expected_n_ = expected_n;
+    build_ingested_n_ = 0;
+}
+
+void Index::appendBuildChunk(const float* data, size_t n) {
+    if (!build_in_progress_) {
+        throw std::logic_error("ArcFlare::Index::appendBuildChunk: call beginBuild() first");
+    }
+    if (n == 0) return;
+    if (!data) {
+        throw std::invalid_argument("ArcFlare::Index::appendBuildChunk: data is null");
+    }
+    if (n > build_expected_n_ - build_ingested_n_) {
+        throw std::length_error("ArcFlare::Index::appendBuildChunk: chunk exceeds expected_n");
+    }
+    const int nt = cfg_.advanced.n_threads;
+    if (cfg_.metric == Metric::InnerProduct) {
+        const float chunk_max = computeMaxNormParallel(data, n, cfg_.dimension, nt);
+        if (chunk_max > ip_max_norm_) ip_max_norm_ = chunk_max;
+        dense_->appendRawBuildChunk(data, n, cfg_.dimension, /*normalize_unit=*/false, nt);
+    } else {
+        const bool normalize_unit = (cfg_.metric == Metric::Cosine);
+        dense_->appendRawBuildChunk(data, n, cfg_.dimension, normalize_unit, nt);
+    }
+    build_ingested_n_ += n;
+}
+
+void Index::finalizeBuild() {
+    if (!build_in_progress_) {
+        throw std::logic_error("ArcFlare::Index::finalizeBuild: call beginBuild() first");
+    }
+    build_in_progress_ = false;
+    const size_t n = build_ingested_n_;
+    build_expected_n_ = 0;
+    build_ingested_n_ = 0;
+    if (n == 0) {
+        throw std::runtime_error("ArcFlare::Index::finalizeBuild: no vectors appended");
+    }
+    const int nt = cfg_.advanced.n_threads;
+    if (cfg_.metric == Metric::InnerProduct) {
+        if (ip_max_norm_ <= 0.0f) ip_max_norm_ = 1.0f;
+        dense_->finalizeRawSphericalIP(ip_max_norm_, nt);
+    }
+    dense_->finalizeRawBuild();
+    if (cfg_.advanced.defer_build) return;
+    buildGraphAndFinalize(nullptr, 0, nullptr, 0);
+}
+
 uint32_t Index::insert(const float* vec) {
     if (cfg_.metric == Metric::Hamming) {
         throw std::invalid_argument("ArcFlare::Index::insert: use insertBinary() for Metric::Hamming");
     }
     if (!vec) throw std::invalid_argument("ArcFlare::Index::insert: vec is null");
     if (!dense_) initEngine(0);
-    if (dense_->prop().max_edges <= 0) {
-        dense_->setMaxEdges((cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m));
-    }
-    if (dense_->hasSQ4U()) {
-        dense_->enableFastDynamic(true);
-        dense_->setInsertSq4uCandidates(true, cfg_.ef_construction);
+    const bool deferred = cfg_.advanced.defer_build && !dense_->hasMultiTier();
+    if (!deferred) {
+        if (dense_->prop().max_edges <= 0) {
+            dense_->setMaxEdges((cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m));
+        }
+        if (dense_->hasSQ4U()) {
+            dense_->enableFastDynamic(true);
+            const int ef_cand = std::max(cfg_.ef_construction, std::max(48, std::min(2 * cfg_.m, 256)));
+            dense_->setInsertSq4uCandidates(true, ef_cand);
+        }
     }
 
     std::vector<float> v(static_cast<size_t>(internal_dim_));
@@ -449,6 +517,10 @@ uint32_t Index::insert(const float* vec) {
     } else {
         std::memcpy(v.data(), vec, static_cast<size_t>(cfg_.dimension) * sizeof(float));
     }
+    if (deferred) {
+        dense_->insertBatch(v.data(), 1, 1);
+        return dense_->externalIdOf(static_cast<uint32_t>(dense_->size() - 1));
+    }
     const uint32_t iid = dense_->insert(v);
     return dense_->externalIdOf(iid);
 }
@@ -460,12 +532,16 @@ void Index::insertBatch(const float* data, size_t n, int n_threads) {
     if (n == 0) return;
     if (!data) throw std::invalid_argument("ArcFlare::Index::insertBatch: data is null");
     if (!dense_) initEngine(n);
-    if (dense_->prop().max_edges <= 0) {
-        dense_->setMaxEdges((cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m));
-    }
-    if (dense_->hasSQ4U()) {
-        dense_->enableFastDynamic(true);
-        dense_->setInsertSq4uCandidates(true, cfg_.ef_construction);
+    const bool deferred = cfg_.advanced.defer_build && !dense_->hasMultiTier();
+    if (!deferred) {
+        if (dense_->prop().max_edges <= 0) {
+            dense_->setMaxEdges((cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m));
+        }
+        if (dense_->hasSQ4U()) {
+            dense_->enableFastDynamic(true);
+            const int ef_cand = std::max(cfg_.ef_construction, std::max(48, std::min(2 * cfg_.m, 256)));
+            dense_->setInsertSq4uCandidates(true, ef_cand);
+        }
     }
 
     const int nt = (n_threads > 0) ? n_threads : cfg_.advanced.n_threads;
@@ -510,7 +586,14 @@ bool Index::remove(uint32_t id) {
     return ok;
 }
 
-void Index::rebalance() {
+void Index::rebalance(size_t new_m, size_t new_ef_construction) {
+    if (new_m > 0) {
+        if (new_m < 2) throw std::invalid_argument("ArcFlare::Index::rebalance: new_m must be >= 2");
+        cfg_.m = static_cast<int>(new_m);
+    }
+    if (new_ef_construction > 0) {
+        cfg_.ef_construction = static_cast<int>(new_ef_construction);
+    }
     if (cfg_.metric == Metric::Hamming || !dense_) return;
     dense_->rebuild();
     if (dense_->size() == 0) return;
@@ -1101,7 +1184,8 @@ void Index::save(const std::string& dir) const {
     meta.ood_k_use = cfg_.advanced.ood_k_use;
     meta.ood_max_extra_deg = cfg_.advanced.ood_max_extra_deg;
     meta.ood_max_total_deg = cfg_.advanced.ood_max_total_deg;
-    meta.reserved[0] = ((metadata_ && !metadata_->empty()) ? 1u : 0u) | (cfg_.advanced.skip_global_graph ? 2u : 0u);
+    meta.reserved[0] = ((metadata_ && !metadata_->empty()) ? 1u : 0u) | (cfg_.advanced.skip_global_graph ? 2u : 0u) |
+                       (cfg_.advanced.defer_build ? 4u : 0u);
 
     {
         const std::string meta_path = (fs::path(dir) / "arcflare_unified.meta").string();
@@ -1115,7 +1199,7 @@ void Index::save(const std::string& dir) const {
         binary_->save((fs::path(dir) / "binary.afidx").string());
     } else {
         if (!dense_) throw std::runtime_error("ArcFlare::Index::save: dense index is null");
-        dense_->save((fs::path(dir) / "aqindex").string());
+        dense_->saveCompatible((fs::path(dir) / "aqindex").string());
         dense_->saveMultiTier(dir);
     }
     if (metadata_ && !metadata_->empty()) {
@@ -1159,6 +1243,7 @@ Index Index::load(const std::string& dir) {
     cfg.advanced.ood_max_extra_deg = meta.ood_max_extra_deg;
     cfg.advanced.ood_max_total_deg = meta.ood_max_total_deg;
     cfg.advanced.skip_global_graph = ((meta.reserved[0] & 2u) != 0u);
+    cfg.advanced.defer_build = ((meta.reserved[0] & 4u) != 0u);
 
     Index idx(cfg);
     idx.resolved_quant_ = static_cast<Quantization>(meta.resolved_quant);

@@ -23,6 +23,8 @@ namespace ArcFlare {
 namespace detail {
 extern thread_local int tl_filtered_scan_ef;
 thread_local int tl_filtered_scan_ef = 0;
+extern thread_local int tl_filtered_scan_rerank_n;
+thread_local int tl_filtered_scan_rerank_n = 0;
 } // namespace detail
 
 namespace {
@@ -45,7 +47,11 @@ void filteredExactScanSq4u(const ArcFlareIndex* idx, const float* __restrict__ q
     const Sq4uEvalCtx<STRIDE> ec(tl_q_sq4u.data(), qq2, sq4u_step, h2, 0.0);
 
     const int ef = detail::tl_filtered_scan_ef;
-    const size_t rr_cap = static_cast<size_t>((ef > 0 && ef <= 32) ? std::max(k_out * 2, 24) : std::max(k_out * 4, 48));
+    const int rerank_n = detail::tl_filtered_scan_rerank_n;
+    const bool skip_rerank = (rerank_n < 0);
+    const size_t rr_cap =
+        skip_rerank ? static_cast<size_t>(k_out)
+                    : static_cast<size_t>((ef > 0 && ef <= 32) ? std::max(k_out * 2, 24) : std::max(k_out * 4, 48));
     const size_t rr_n = std::min<size_t>(n_ids, rr_cap);
     using SqEntry = std::pair<int32_t, uint32_t>;
     thread_local std::vector<SqEntry> heap;
@@ -99,8 +105,24 @@ void filteredExactScanSq4u(const ArcFlareIndex* idx, const float* __restrict__ q
     }
 
     const size_t n_rr = heap.size();
-    thread_local std::vector<std::pair<float, uint32_t>, AlignedAlloc<std::pair<float, uint32_t>, 64>> rr;
     (void)idx;
+    if (skip_rerank) {
+        std::sort(heap.begin(), heap.end());
+        const int got = std::min<int>(k_out, static_cast<int>(n_rr));
+        const bool has_ext = !id_to_external.empty();
+        const size_t ext_n = id_to_external.size();
+        for (int j = 0; j < got; ++j) {
+            const uint32_t iid = heap[static_cast<size_t>(j)].second;
+            out_ids[j] = (has_ext && iid < ext_n) ? id_to_external[iid] : iid;
+            if (out_dists) out_dists[j] = ec.i32_to_dist1(heap[static_cast<size_t>(j)].first);
+        }
+        for (int j = got; j < k_out; ++j) {
+            out_ids[j] = UINT32_MAX;
+            if (out_dists) out_dists[j] = std::numeric_limits<float>::max();
+        }
+        return;
+    }
+    thread_local std::vector<std::pair<float, uint32_t>, AlignedAlloc<std::pair<float, uint32_t>, 64>> rr;
     if (use_raw_s8) {
         rr.resize(n_rr);
         for (size_t j = 0; j < n_rr; ++j) {

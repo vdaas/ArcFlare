@@ -128,6 +128,79 @@ static void test_walshhadamard_d4() {
     for (int i = 0; i < D; ++i) EXPECT_NEAR(y[i], 0.5f, 1e-5f);
 }
 
+static void test_paley12_vs_reference(int D) {
+    ArcFlare::SRHT srht(D, 2025 + D);
+    const auto& diag = srht.diag();
+    const int B = D / 12;
+    const float inv_sqrt_d = 1.f / std::sqrt(static_cast<float>(D));
+
+    // Build reference Paley-12 matrix H12.
+    float H12[12][12]{};
+    for (int i = 0; i < 12; ++i) {
+        H12[0][i] = 1.0f;
+        H12[i][0] = 1.0f;
+    }
+    auto is_qr = [](int d) -> bool { return d == 1 || d == 3 || d == 4 || d == 5 || d == 9; };
+    for (int r = 1; r < 12; ++r) {
+        for (int c = 1; c < 12; ++c) {
+            if (r == c) {
+                H12[r][c] = -1.0f;
+            } else {
+                const int diff = ((r - c) % 11 + 11) % 11;
+                H12[r][c] = is_qr(diff) ? 1.0f : -1.0f;
+            }
+        }
+    }
+
+    auto ref_paley12 = [&](const std::vector<float>& x, bool with_diag) -> std::vector<float> {
+        std::vector<float> buf(D), out(D);
+        for (int i = 0; i < D; ++i) buf[i] = (with_diag ? diag[i] : 1.0f) * inv_sqrt_d * x[i];
+        for (int blk = 0; blk < 12; ++blk) {
+            float* p = buf.data() + static_cast<size_t>(blk) * B;
+            for (int len = B >> 1; len >= 1; len >>= 1) {
+                for (int i = 0; i < B; i += len << 1) {
+                    for (int j = 0; j < len; ++j) {
+                        const float a = p[i + j];
+                        const float b = p[i + j + len];
+                        p[i + j] = a + b;
+                        p[i + j + len] = a - b;
+                    }
+                }
+            }
+        }
+        for (int j = 0; j < B; ++j) {
+            for (int r = 0; r < 12; ++r) {
+                float acc = 0.0f;
+                for (int c = 0; c < 12; ++c) acc += H12[r][c] * buf[static_cast<size_t>(c) * B + j];
+                out[static_cast<size_t>(r) * B + j] = acc;
+            }
+        }
+        return out;
+    };
+
+    std::mt19937 rng(900 + D);
+    std::normal_distribution<float> dist(0.f, 1.f);
+    for (int trial = 0; trial < 16; ++trial) {
+        std::vector<float> x(D), y(D), yh(D);
+        for (int i = 0; i < D; ++i) x[i] = dist(rng);
+        const std::vector<float> ref = ref_paley12(x, true);
+        const std::vector<float> ref_h = ref_paley12(x, false);
+        srht.apply(x.data(), y.data());
+        srht.apply_hadamard_only(x.data(), yh.data());
+        double max_err = 0.0, max_err_h = 0.0;
+        double norm_in = 0.0, norm_out = 0.0;
+        for (int i = 0; i < D; ++i) {
+            max_err = std::max(max_err, static_cast<double>(std::abs(y[i] - ref[i])));
+            max_err_h = std::max(max_err_h, static_cast<double>(std::abs(yh[i] - ref_h[i])));
+            norm_in += static_cast<double>(x[i]) * x[i];
+            norm_out += static_cast<double>(y[i]) * y[i];
+        }
+        EXPECT_TRUE(max_err < 1e-4);
+        EXPECT_TRUE(max_err_h < 1e-4);
+        EXPECT_NEAR(std::sqrt(norm_out), std::sqrt(norm_in), std::sqrt(norm_in) * 0.001);
+    }
+}
+
 int main() {
     test_norm_preservation();
     test_norm_preservation_d256();
@@ -140,8 +213,11 @@ int main() {
     test_d1024_exact_vs_scalar();
     test_different_seeds_differ();
     test_walshhadamard_d4();
+    test_paley12_vs_reference(384);  // B=32
+    test_paley12_vs_reference(768);  // B=64
+    test_paley12_vs_reference(3072); // B=256
     if (failures == 0) {
-        printf("OK (11 tests)\n");
+        printf("OK (14 tests)\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED\n", failures);

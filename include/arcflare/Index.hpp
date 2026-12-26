@@ -238,6 +238,11 @@ public:
     uint32_t insertCommit(InsertPlan& plan);
     void enableFastDynamic(bool on = true) noexcept { fast_dynamic_ = on; }
     void reserveRaw(size_t n_vectors);
+    // Streaming raw-only float32 ingest helpers (used by Index::beginBuild/appendBuildChunk/finalizeBuild).
+    // When normalize_unit is false, stores raw FP16 values un-normalized (used for deferred IP spherical transform).
+    void appendRawBuildChunk(const float* data, size_t n, int src_dim, bool normalize_unit, int n_threads = 0);
+    void finalizeRawSphericalIP(float max_norm, int n_threads = 0);
+    void finalizeRawBuild();
     void setMaxEdges(int max_edges) noexcept { prop_.max_edges = max_edges; }
     void enablePagedDynamic(int max_deg = 0);
     void enableSlotReuse(bool on = true);
@@ -358,6 +363,15 @@ public:
     const uint16_t* rawFlat() const { return raw_flat_.empty() ? nullptr : raw_flat_.data(); }
     // Replace raw_flat_ from a float32 source [n × d] (row-major, C-contiguous).
     void setRawFlat(const float* data, int n, int d);
+    // Populate raw_s8_ + raw_u8_nsq_ directly from uint8 [n × d] (L2 only, no raw_flat_ allocation).
+    void setRawU8(const uint8_t* data, size_t n, int d, int n_threads = 0);
+    bool hasRawU8() const noexcept { return has_raw_u8_; }
+    bool hasRawU8Only() const noexcept { return raw_flat_.empty() && has_raw_u8_; }
+    int rawU8Dpad() const noexcept { return raw_u8_dpad_; }
+    const int8_t* rawS8Data() const noexcept { return raw_s8_.empty() ? nullptr : raw_s8_.data(); }
+    const int32_t* rawU8NsqData() const noexcept { return raw_u8_nsq_.empty() ? nullptr : raw_u8_nsq_.data(); }
+    // Saves aqindex even when sign_mag_data_ was released (buildUint8/beginBuild) without permanently keeping it.
+    void saveCompatible(const std::string& path);
     // Returns the internal→external ID mapping set by reorderForLocality().
     // id_to_external_[internal_id] == original_data_index.
     // Empty when no reorder was applied (internal ID == external ID).
@@ -576,6 +590,11 @@ private:
     template <int G, int STRIDE, bool COLOC, bool HAS_DYN = false, bool USE_TERM_EPS = false>
     void runBatchSq4uInterleaved(const float* queries, int nq, int dim, const SearchParameters& params, int nt,
                                  uint32_t* out_ids, float* out_dists, bool can_preproj_sq4u) const;
+    template <int G, bool USE_TERM_EPS = false>
+    void runBatchSq4uInterleavedDyn(const float* queries, int nq, int dim, const SearchParameters& params, int nt,
+                                    uint32_t* out_ids, float* out_dists, bool can_preproj_sq4u) const;
+    void searchBatchExactFlat(const float* queries, int nq, int dim, const SearchParameters& params, int n_threads,
+                              uint32_t* out_ids, float* out_dists) const;
     template <int G, bool HAS_DYN = false, int PD_DMAIN_T = 0, bool USE_TERM_EPS = false>
     void runBatchPdsq8Interleaved(const float* queries, int nq, int dim, const SearchParameters& params, int nt,
                                   uint32_t* out_ids, float* out_dists) const;
@@ -684,7 +703,13 @@ private:
         freeVecMem(upper_sq4u_codes_);
         upper_pdsq8_once_ = std::make_unique<std::once_flag>();
         upper_pdsq8_codes_.clear();
-        resetRawU8();
+        if (!raw_flat_.empty() || !has_raw_u8_) {
+            resetRawU8();
+        } else {
+            // Keep raw_s8_/raw_u8_nsq_ intact when they are the sole raw vector store.
+            resetSq4uProjI8();
+            resetRawPerDimU8();
+        }
         clearRpqRawCentroidCaches();
     }
 

@@ -17,12 +17,12 @@
 <line x1="630.00" y1="96.0" x2="630.00" y2="332.0" stroke="#e2e8f0" stroke-width="1"/>
 <text x="630.00" y="348.0" text-anchor="middle" font-size="10.5" fill="#475569">1.0</text>
 <text x="380.0" y="366.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Mean Step-wise 10-NN Recall</text>
-<text x="120.0" y="127.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">ScaNN</text>
-<rect x="130.0" y="108.0" width="498.34" height="30" rx="4" fill="#059669" opacity="0.9"/>
-<text x="578.34" y="127.8" font-size="11.5" font-weight="600" fill="#ffffff">0.9967</text>
-<text x="120.0" y="171.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">ArcFlare</text>
-<rect x="130.0" y="152.0" width="493.79" height="30" rx="4" fill="#e11d48" opacity="0.9"/>
-<text x="573.79" y="171.8" font-size="11.5" font-weight="600" fill="#ffffff">0.9876</text>
+<text x="120.0" y="127.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">ArcFlare</text>
+<rect x="130.0" y="108.0" width="499.23" height="30" rx="4" fill="#e11d48" opacity="0.9"/>
+<text x="579.23" y="127.8" font-size="11.5" font-weight="600" fill="#ffffff">0.9985</text>
+<text x="120.0" y="171.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">ScaNN</text>
+<rect x="130.0" y="152.0" width="498.34" height="30" rx="4" fill="#059669" opacity="0.9"/>
+<text x="578.34" y="171.8" font-size="11.5" font-weight="600" fill="#ffffff">0.9967</text>
 <text x="120.0" y="215.8" text-anchor="end" font-size="12" font-weight="600" fill="#1e293b">PyANNS</text>
 <rect x="130.0" y="196.0" width="410.21" height="30" rx="4" fill="#7c3aed" opacity="0.9"/>
 <text x="546.21" y="215.8" font-size="11.5" font-weight="600" fill="#0f172a">0.8204</text>

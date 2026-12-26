@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="470" viewBox="0 0 1120 470" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
 <rect x="1" y="1" width="1118" height="468" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
 <text x="28" y="34" font-size="16" font-weight="700" fill="#0f172a">nytimes-256-angular</text>
-<text x="28" y="53" font-size="11" fill="#475569">AMD Ryzen AI MAX+ 395 (Zen 5 AVX-512) | 290,000 x 256D (angular) | Low-Noise Serial</text>
+<text x="28" y="53" font-size="11" fill="#475569">AMD Ryzen AI MAX+ 395 (Zen 5 AVX-512) | 290,000 x 256D (angular) | Low-Noise governor=performance</text>
 <line x1="28.0" y1="72.0" x2="46.0" y2="72.0" stroke="#e11d48" stroke-width="2.8"/>
 <circle cx="37.00" cy="72.00" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <text x="52.0" y="76.0" font-size="11.5" font-weight="600" fill="#1e293b">ArcFlare</text>

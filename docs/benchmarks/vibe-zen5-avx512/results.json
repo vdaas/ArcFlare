@@ -6781,10 +6781,79 @@
         "1t": {
           "algorithms": {
             "arcflare": {
-              "pareto": [],
-              "raw_count": 0,
-              "min_bt_s": null,
-              "median_cv_pct": null
+              "pareto": [
+                {
+                  "recall": 0.80007,
+                  "qps": 14910.6702528716,
+                  "median_qps": 14779.7498912794,
+                  "cv_pct": 0.47,
+                  "bt": 757.152,
+                  "rss_build_gib": 41.76,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.85977,
+                  "qps": 12239.375499276639,
+                  "median_qps": 12211.383327537194,
+                  "cv_pct": 1.05,
+                  "bt": 757.152,
+                  "rss_build_gib": 41.76,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.89732,
+                  "qps": 8388.256553348723,
+                  "median_qps": 8384.893729540625,
+                  "cv_pct": 0.18,
+                  "bt": 757.152,
+                  "rss_build_gib": 41.76,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=144, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.91301,
+                  "qps": 5834.733742019445,
+                  "median_qps": 5830.25046560521,
+                  "cv_pct": 0.2,
+                  "bt": 757.152,
+                  "rss_build_gib": 41.76,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=220, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.95356,
+                  "qps": 5525.794975962731,
+                  "median_qps": 5517.258122525581,
+                  "cv_pct": 0.14,
+                  "bt": 757.152,
+                  "rss_build_gib": 41.76,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=220, rr=220, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.96982,
+                  "qps": 3977.2533877677,
+                  "median_qps": 3969.7377644652042,
+                  "cv_pct": 0.1,
+                  "bt": 757.152,
+                  "rss_build_gib": 41.76,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=320, rr=320, term_eps=-1.0) [sq4u_m16]"
+                }
+              ],
+              "raw_count": 6,
+              "min_bt_s": 757.152,
+              "median_cv_pct": 0.19,
+              "status": "OK",
+              "peak_rss_gib": 41.76
             },
             "deg-qg": {
               "pareto": [],
@@ -6882,10 +6951,90 @@
         "1t": {
           "algorithms": {
             "arcflare": {
-              "pareto": [],
-              "raw_count": 0,
-              "min_bt_s": null,
-              "median_cv_pct": null
+              "pareto": [
+                {
+                  "recall": 0.88333,
+                  "qps": 16462.888841494318,
+                  "median_qps": 16393.514741073865,
+                  "cv_pct": 0.85,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=120) [binary_m16]"
+                },
+                {
+                  "recall": 0.92465,
+                  "qps": 11746.594323905585,
+                  "median_qps": 11729.627279625187,
+                  "cv_pct": 0.38,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=180) [binary_m16]"
+                },
+                {
+                  "recall": 0.95273,
+                  "qps": 8572.751745602192,
+                  "median_qps": 8570.364353546693,
+                  "cv_pct": 0.09,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=260) [binary_m16]"
+                },
+                {
+                  "recall": 0.97253,
+                  "qps": 5773.373138922615,
+                  "median_qps": 5769.5779189610585,
+                  "cv_pct": 0.04,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=400) [binary_m16]"
+                },
+                {
+                  "recall": 0.98473,
+                  "qps": 3791.1932020978497,
+                  "median_qps": 3790.7430430319723,
+                  "cv_pct": 0.14,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=620) [binary_m16]"
+                },
+                {
+                  "recall": 0.99094,
+                  "qps": 2640.441971915892,
+                  "median_qps": 2638.0259011358335,
+                  "cv_pct": 0.07,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=900) [binary_m16]"
+                },
+                {
+                  "recall": 0.9945,
+                  "qps": 1804.0587292315336,
+                  "median_qps": 1803.725995364992,
+                  "cv_pct": 0.03,
+                  "bt": 328.563,
+                  "rss_build_gib": 15.846,
+                  "tag": "binary_m16",
+                  "ood": false,
+                  "name": "ArcFlareBinary(M=16, efc=200, alpha=1.0, ef=1300) [binary_m16]"
+                }
+              ],
+              "raw_count": 7,
+              "min_bt_s": 328.563,
+              "median_cv_pct": 0.09,
+              "status": "OK",
+              "peak_rss_gib": 15.846
             },
             "deg-qg": {
               "pareto": [],
@@ -6983,10 +7132,79 @@
         "1t": {
           "algorithms": {
             "arcflare": {
-              "pareto": [],
-              "raw_count": 0,
-              "min_bt_s": null,
-              "median_cv_pct": null
+              "pareto": [
+                {
+                  "recall": 0.81955,
+                  "qps": 14912.872341689736,
+                  "median_qps": 14783.181738251273,
+                  "cv_pct": 0.62,
+                  "bt": 1558.52,
+                  "rss_build_gib": 42.219,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.87573,
+                  "qps": 12195.039185819935,
+                  "median_qps": 12180.63461113096,
+                  "cv_pct": 1.28,
+                  "bt": 1558.52,
+                  "rss_build_gib": 42.219,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.91695,
+                  "qps": 8378.962586675638,
+                  "median_qps": 8351.727586576077,
+                  "cv_pct": 0.51,
+                  "bt": 1558.52,
+                  "rss_build_gib": 42.219,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=144, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.93308,
+                  "qps": 5854.602210627797,
+                  "median_qps": 5848.252370729698,
+                  "cv_pct": 0.14,
+                  "bt": 1558.52,
+                  "rss_build_gib": 42.219,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=220, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.97288,
+                  "qps": 5379.599578023501,
+                  "median_qps": 5369.902127662381,
+                  "cv_pct": 0.1,
+                  "bt": 1558.52,
+                  "rss_build_gib": 42.219,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=220, rr=220, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.98384,
+                  "qps": 3953.7094861437467,
+                  "median_qps": 3949.8574115907236,
+                  "cv_pct": 0.11,
+                  "bt": 1558.52,
+                  "rss_build_gib": 42.219,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=320, rr=320, term_eps=-1.0) [sq4u_m16]"
+                }
+              ],
+              "raw_count": 6,
+              "min_bt_s": 1558.52,
+              "median_cv_pct": 0.33,
+              "status": "OK",
+              "peak_rss_gib": 42.219
             },
             "deg-qg": {
               "pareto": [],
@@ -9003,28 +9221,48 @@
                   "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=44, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
-                  "recall": 0.9126,
-                  "qps": 23646.173495178886,
-                  "median_qps": 23279.06625138556,
-                  "cv_pct": 0.94,
-                  "bt": 118.858,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
+                  "recall": 0.90428,
+                  "qps": 25516.17253618306,
+                  "median_qps": 25487.15542768759,
+                  "cv_pct": 0.16,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=40, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
-                  "recall": 0.91824,
-                  "qps": 21990.508179271797,
-                  "median_qps": 21951.460193629402,
-                  "cv_pct": 0.47,
-                  "bt": 155.982,
-                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=52, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
+                  "recall": 0.91509,
+                  "qps": 23905.031615841694,
+                  "median_qps": 23889.896186791997,
+                  "cv_pct": 0.37,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=44, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
-                  "recall": 0.92416,
-                  "qps": 19499.310666879028,
-                  "median_qps": 19499.194962001624,
-                  "cv_pct": 0.24,
-                  "bt": 118.753,
-                  "name": "ArcFlare(mode=perdim_sq8, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [perdim_sq8_full_m16]"
+                  "recall": 0.92374,
+                  "qps": 22547.497247333853,
+                  "median_qps": 22511.548556896803,
+                  "cv_pct": 0.42,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=48, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
+                },
+                {
+                  "recall": 0.93092,
+                  "qps": 21372.300995895854,
+                  "median_qps": 21314.71300235036,
+                  "cv_pct": 0.13,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=52, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
                   "recall": 0.93262,
@@ -9035,28 +9273,48 @@
                   "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
-                  "recall": 0.93974,
-                  "qps": 17024.459566208236,
-                  "median_qps": 17009.024453161688,
-                  "cv_pct": 0.72,
-                  "bt": 180.97,
-                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
-                },
-                {
-                  "recall": 0.94541,
-                  "qps": 16565.957239027735,
-                  "median_qps": 16514.075178410083,
+                  "recall": 0.94161,
+                  "qps": 19240.768096056665,
+                  "median_qps": 19194.255597761814,
                   "cv_pct": 0.17,
-                  "bt": 155.26,
-                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
-                  "recall": 0.94583,
-                  "qps": 15967.882710870505,
-                  "median_qps": 15808.597103364096,
-                  "cv_pct": 0.49,
-                  "bt": 83.873,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=120, rr=120, term_eps=-1.0)"
+                  "recall": 0.9483,
+                  "qps": 17641.263119374857,
+                  "median_qps": 17636.85632193545,
+                  "cv_pct": 0.11,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=72, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
+                },
+                {
+                  "recall": 0.9491,
+                  "qps": 16424.485953126765,
+                  "median_qps": 16353.76106956011,
+                  "cv_pct": 0.22,
+                  "bt": 116.431,
+                  "rss_build_gib": 7.561,
+                  "tag": "sq4u_full_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
+                },
+                {
+                  "recall": 0.95347,
+                  "qps": 16314.403396375454,
+                  "median_qps": 16304.683162421812,
+                  "cv_pct": 0.19,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
                   "recall": 0.9569,
@@ -9107,6 +9365,28 @@
                   "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=190, rr=190, term_eps=-1.0)"
                 },
                 {
+                  "recall": 0.98961,
+                  "qps": 10310.336818151289,
+                  "median_qps": 10305.271052394843,
+                  "cv_pct": 0.11,
+                  "bt": 140.723,
+                  "rss_build_gib": 7.892,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=120, rr=192, term_eps=-1.0) [sq4u_full_m24_a1.08]"
+                },
+                {
+                  "recall": 0.99105,
+                  "qps": 10003.927301575224,
+                  "median_qps": 9997.234611173919,
+                  "cv_pct": 0.07,
+                  "bt": 152.833,
+                  "rss_build_gib": 7.819,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=192, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
                   "recall": 0.99281,
                   "qps": 9915.734044472876,
                   "median_qps": 9891.356750011755,
@@ -9121,6 +9401,17 @@
                   "cv_pct": 0.06,
                   "bt": 116.163,
                   "name": "ArcFlare(mode=sq4u, M=32, efc=200, alpha=1.0, pca=-1, ef=190, rr=190, term_eps=-1.0)"
+                },
+                {
+                  "recall": 0.99434,
+                  "qps": 8665.223303183378,
+                  "median_qps": 8634.086755980405,
+                  "cv_pct": 0.19,
+                  "bt": 152.833,
+                  "rss_build_gib": 7.819,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=144, rr=192, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
                   "recall": 0.99626,
@@ -9291,9 +9582,9 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=32, efc=200, alpha=1.1, pca=0, ef=2400, rr=128, term_eps=-1.0)"
                 }
               ],
-              "raw_count": 157,
-              "min_bt_s": 83.071,
-              "median_cv_pct": 0.2,
+              "raw_count": 208,
+              "min_bt_s": 83.873,
+              "median_cv_pct": 0.24,
               "status": "OK"
             },
             "deg-qg": {
@@ -12879,12 +13170,45 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=48, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
+                  "recall": 0.94468,
+                  "qps": 23975.695348327445,
+                  "median_qps": 23966.878336642454,
+                  "cv_pct": 0.82,
+                  "bt": 60.141,
+                  "rss_build_gib": 4.843,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
                   "recall": 0.94723,
                   "qps": 23774.57619903795,
                   "median_qps": 23755.63330347116,
                   "cv_pct": 0.27,
                   "bt": 63.04,
                   "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=56, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
+                },
+                {
+                  "recall": 0.94911,
+                  "qps": 23180.99503605571,
+                  "median_qps": 23161.189609387366,
+                  "cv_pct": 0.49,
+                  "bt": 64.992,
+                  "rss_build_gib": 5.023,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
+                },
+                {
+                  "recall": 0.95199,
+                  "qps": 22237.665919297637,
+                  "median_qps": 22182.777416647103,
+                  "cv_pct": 0.14,
+                  "bt": 59.789,
+                  "rss_build_gib": 5.023,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
                 },
                 {
                   "recall": 0.95438,
@@ -12903,6 +13227,17 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
                 },
                 {
+                  "recall": 0.95642,
+                  "qps": 20819.288357131507,
+                  "median_qps": 20805.40010572566,
+                  "cv_pct": 0.1,
+                  "bt": 64.836,
+                  "rss_build_gib": 5.023,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
+                },
+                {
                   "recall": 0.96077,
                   "qps": 20297.18320375405,
                   "median_qps": 20278.765439473078,
@@ -12911,28 +13246,59 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
-                  "recall": 0.96093,
-                  "qps": 17415.05758621539,
-                  "median_qps": 17413.741443290586,
+                  "recall": 0.96332,
+                  "qps": 19476.77504205003,
+                  "median_qps": 19437.993394733996,
                   "cv_pct": 0.12,
-                  "bt": 68.143,
-                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=128, term_eps=-1.0) [pdsq8_full_m32]"
+                  "bt": 59.681,
+                  "rss_build_gib": 5.022,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
                 },
                 {
-                  "recall": 0.96606,
-                  "qps": 17139.47945220753,
-                  "median_qps": 17116.096627664723,
-                  "cv_pct": 0.07,
-                  "bt": 63.04,
-                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
+                  "recall": 0.96511,
+                  "qps": 18084.230976622057,
+                  "median_qps": 18028.08567532874,
+                  "cv_pct": 0.15,
+                  "bt": 64.836,
+                  "rss_build_gib": 5.023,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
-                  "recall": 0.96911,
-                  "qps": 16243.974232965136,
-                  "median_qps": 16003.494220964752,
-                  "cv_pct": 0.84,
-                  "bt": 37.511,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=150, rr=128, term_eps=-1.0)"
+                  "recall": 0.96577,
+                  "qps": 18078.29252909925,
+                  "median_qps": 18018.40847203574,
+                  "cv_pct": 0.3,
+                  "bt": 64.777,
+                  "rss_build_gib": 5.022,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
+                },
+                {
+                  "recall": 0.96921,
+                  "qps": 17252.962117139596,
+                  "median_qps": 17227.846911496745,
+                  "cv_pct": 0.24,
+                  "bt": 59.681,
+                  "rss_build_gib": 5.022,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
+                },
+                {
+                  "recall": 0.97047,
+                  "qps": 16078.21599907877,
+                  "median_qps": 16071.46552806233,
+                  "cv_pct": 0.27,
+                  "bt": 64.777,
+                  "rss_build_gib": 5.022,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
                   "recall": 0.98378,
@@ -12951,12 +13317,70 @@
                   "name": "ArcFlare(mode=sq4u, M=32, efc=200, alpha=1.0, pca=-1, ef=150, rr=150, term_eps=-1.0)"
                 },
                 {
-                  "recall": 0.99393,
-                  "qps": 12778.111719932029,
-                  "median_qps": 11902.0962960192,
-                  "cv_pct": 3.49,
-                  "bt": 37.511,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=190, rr=190, term_eps=-1.0)"
+                  "recall": 0.98792,
+                  "qps": 14242.459642895743,
+                  "median_qps": 14206.78128606466,
+                  "cv_pct": 0.16,
+                  "bt": 60.28,
+                  "rss_build_gib": 4.844,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=108, rr=128, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
+                  "recall": 0.99008,
+                  "qps": 13655.637954048034,
+                  "median_qps": 13629.634436267617,
+                  "cv_pct": 0.1,
+                  "bt": 59.681,
+                  "rss_build_gib": 5.022,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=108, rr=128, term_eps=-1.0) [pdsq8_full_m24]"
+                },
+                {
+                  "recall": 0.9902,
+                  "qps": 13640.439228536488,
+                  "median_qps": 13618.298940134102,
+                  "cv_pct": 1.36,
+                  "bt": 64.778,
+                  "rss_build_gib": 5.022,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=108, rr=128, term_eps=-1.0) [sq4u_full_m32]"
+                },
+                {
+                  "recall": 0.99499,
+                  "qps": 13075.786826774212,
+                  "median_qps": 13034.026300938309,
+                  "cv_pct": 0.18,
+                  "bt": 60.28,
+                  "rss_build_gib": 4.844,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=128, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
+                  "recall": 0.9952,
+                  "qps": 13020.285264769123,
+                  "median_qps": 12980.060705471127,
+                  "cv_pct": 0.16,
+                  "bt": 60.141,
+                  "rss_build_gib": 4.843,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=128, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
+                  "recall": 0.99642,
+                  "qps": 12619.03141418234,
+                  "median_qps": 12515.793356960863,
+                  "cv_pct": 0.66,
+                  "bt": 64.992,
+                  "rss_build_gib": 5.023,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=128, term_eps=-1.0) [sq4u_full_m32]"
                 },
                 {
                   "recall": 0.99666,
@@ -12968,11 +13392,25 @@
                 },
                 {
                   "recall": 0.99749,
-                  "qps": 10828.40313939051,
-                  "median_qps": 10820.545375612244,
-                  "cv_pct": 0.05,
-                  "bt": 68.143,
-                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=128, term_eps=-1.0) [pdsq8_full_m32]"
+                  "qps": 11380.66916750937,
+                  "median_qps": 11350.531755650261,
+                  "cv_pct": 0.24,
+                  "bt": 60.28,
+                  "rss_build_gib": 4.844,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=144, rr=128, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
+                  "recall": 0.9984,
+                  "qps": 10904.801407417139,
+                  "median_qps": 10897.122531232226,
+                  "cv_pct": 0.06,
+                  "bt": 64.778,
+                  "rss_build_gib": 5.022,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=144, rr=128, term_eps=-1.0) [sq4u_full_m32]"
                 },
                 {
                   "recall": 0.99909,
@@ -13071,9 +13509,9 @@
                   "name": "ArcFlare(mode=sq4u, M=32, efc=200, alpha=1.0, pca=-1, ef=900, rr=900, term_eps=-1.0)"
                 }
               ],
-              "raw_count": 206,
-              "min_bt_s": 36.762,
-              "median_cv_pct": 0.58,
+              "raw_count": 274,
+              "min_bt_s": 37.511,
+              "median_cv_pct": 0.31,
               "status": "OK"
             },
             "deg-qg": {
@@ -14599,12 +15037,15 @@
                   "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=54, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
                 },
                 {
-                  "recall": 0.92964,
-                  "qps": 13077.675336019573,
-                  "median_qps": 13047.395264172297,
-                  "cv_pct": 0.13,
-                  "bt": 81.482,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
+                  "recall": 0.93175,
+                  "qps": 13699.846264385751,
+                  "median_qps": 10451.295945805703,
+                  "cv_pct": 14.52,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=36, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
                   "recall": 0.93183,
@@ -14615,12 +15056,15 @@
                   "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=48, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
-                  "recall": 0.93238,
-                  "qps": 12537.466499970124,
-                  "median_qps": 12530.098582796403,
-                  "cv_pct": 0.05,
-                  "bt": 100.392,
-                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=44, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
+                  "recall": 0.94156,
+                  "qps": 12758.080223434154,
+                  "median_qps": 12749.049653148926,
+                  "cv_pct": 0.06,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=40, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
                   "recall": 0.94337,
@@ -14631,59 +15075,80 @@
                   "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=54, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
-                  "recall": 0.94675,
-                  "qps": 11440.537668343666,
-                  "median_qps": 11440.07441757152,
-                  "cv_pct": 0.27,
-                  "bt": 81.482,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=72, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
+                  "recall": 0.94966,
+                  "qps": 11902.043342425875,
+                  "median_qps": 11883.223122631854,
+                  "cv_pct": 0.34,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=44, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
-                  "recall": 0.9518,
-                  "qps": 11119.451788678214,
-                  "median_qps": 11072.117030430394,
-                  "cv_pct": 0.2,
-                  "bt": 96.209,
-                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
-                },
-                {
-                  "recall": 0.95863,
-                  "qps": 10063.333541193324,
-                  "median_qps": 10062.932326530732,
-                  "cv_pct": 0.06,
-                  "bt": 100.392,
-                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
-                },
-                {
-                  "recall": 0.95968,
-                  "qps": 9883.255828918293,
-                  "median_qps": 9881.037660642494,
+                  "recall": 0.95579,
+                  "qps": 11216.339753901055,
+                  "median_qps": 11213.095276089452,
                   "cv_pct": 0.02,
-                  "bt": 81.482,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=88, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=48, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
-                  "recall": 0.96275,
-                  "qps": 9762.172807916782,
-                  "median_qps": 9757.479767228879,
-                  "cv_pct": 0.04,
-                  "bt": 96.209,
-                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=72, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
+                  "recall": 0.96032,
+                  "qps": 10662.398100103583,
+                  "median_qps": 10637.704915149972,
+                  "cv_pct": 0.2,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=52, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
-                  "recall": 0.96645,
-                  "qps": 8968.244694616968,
-                  "median_qps": 8962.885659968455,
-                  "cv_pct": 0.08,
-                  "bt": 81.482,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=100, rr=-1, term_eps=-1.0) [sq4u_full_m16]"
+                  "recall": 0.96389,
+                  "qps": 10158.45134939994,
+                  "median_qps": 10133.204681784775,
+                  "cv_pct": 0.18,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=56, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
+                },
+                {
+                  "recall": 0.96669,
+                  "qps": 9677.011610164758,
+                  "median_qps": 9658.870021016568,
+                  "cv_pct": 0.14,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=60, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
+                },
+                {
+                  "recall": 0.96864,
+                  "qps": 9013.934437791391,
+                  "median_qps": 8995.168328442598,
+                  "cv_pct": 0.67,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [sq4u_full_m24_a1.08]"
                 },
                 {
                   "recall": 0.97084,
-                  "qps": 8421.235881048406,
-                  "median_qps": 8418.697939169377,
-                  "cv_pct": 0.05,
-                  "bt": 96.209,
+                  "qps": 8439.952359515562,
+                  "median_qps": 8426.112081786778,
+                  "cv_pct": 0.22,
+                  "bt": 90.45,
+                  "rss_build_gib": 7.024,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
                   "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=88, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
@@ -14693,6 +15158,17 @@
                   "cv_pct": 0.1,
                   "bt": 100.392,
                   "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
+                },
+                {
+                  "recall": 0.97394,
+                  "qps": 7654.385697040352,
+                  "median_qps": 7651.302107973119,
+                  "cv_pct": 0.14,
+                  "bt": 96.101,
+                  "rss_build_gib": 7.03,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=88, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
                 },
                 {
                   "recall": 0.97498,
@@ -14711,6 +15187,17 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=88, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
                 },
                 {
+                  "recall": 0.98547,
+                  "qps": 6960.947739651593,
+                  "median_qps": 6954.782808980278,
+                  "cv_pct": 0.1,
+                  "bt": 77.61,
+                  "rss_build_gib": 6.964,
+                  "tag": "sq4u_full_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m16]"
+                },
+                {
                   "recall": 0.9855,
                   "qps": 6867.188651433296,
                   "median_qps": 6862.581556411027,
@@ -14719,12 +15206,37 @@
                   "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m16]"
                 },
                 {
-                  "recall": 0.98617,
-                  "qps": 6146.431921696466,
-                  "median_qps": 6144.105406105185,
-                  "cv_pct": 0.02,
-                  "bt": 97.299,
-                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
+                  "recall": 0.98579,
+                  "qps": 6730.459301275753,
+                  "median_qps": 6567.002246935658,
+                  "cv_pct": 1.5,
+                  "bt": 78.162,
+                  "rss_build_gib": 6.964,
+                  "tag": "sq4u_full_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m16]"
+                },
+                {
+                  "recall": 0.98975,
+                  "qps": 6271.906853737397,
+                  "median_qps": 6261.937153348247,
+                  "cv_pct": 0.13,
+                  "bt": 77.61,
+                  "rss_build_gib": 6.964,
+                  "tag": "sq4u_full_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=300, alpha=1.0, pca=0, kp=0, ef=128, rr=128, term_eps=-1.0) [sq4u_full_m16]"
+                },
+                {
+                  "recall": 0.9928,
+                  "qps": 6042.550694168093,
+                  "median_qps": 6036.534310043495,
+                  "cv_pct": 0.08,
+                  "bt": 90.45,
+                  "rss_build_gib": 7.024,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
                   "recall": 0.99286,
@@ -14735,28 +15247,48 @@
                   "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m24]"
                 },
                 {
-                  "recall": 0.9934,
-                  "qps": 5384.888036298388,
-                  "median_qps": 5380.451646342172,
+                  "recall": 0.9949,
+                  "qps": 5564.022955201169,
+                  "median_qps": 5559.964604956976,
                   "cv_pct": 0.09,
-                  "bt": 97.299,
-                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [perdim_sq8_full_m24]"
+                  "bt": 96.101,
+                  "rss_build_gib": 7.03,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m32]"
                 },
                 {
-                  "recall": 0.99593,
-                  "qps": 5264.47519600152,
-                  "median_qps": 5252.728355911591,
+                  "recall": 0.99533,
+                  "qps": 5444.714468702092,
+                  "median_qps": 5442.534753435658,
+                  "cv_pct": 0.22,
+                  "bt": 90.45,
+                  "rss_build_gib": 7.024,
+                  "tag": "sq4u_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=128, rr=128, term_eps=-1.0) [sq4u_full_m24]"
+                },
+                {
+                  "recall": 0.99616,
+                  "qps": 5277.922768868178,
+                  "median_qps": 5267.603192077535,
+                  "cv_pct": 0.15,
+                  "bt": 97.654,
+                  "rss_build_gib": 7.062,
+                  "tag": "sq4u_full_m24_a1.08",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.08, pca=0, kp=0, ef=112, rr=128, term_eps=-1.0) [sq4u_full_m24_a1.08]"
+                },
+                {
+                  "recall": 0.99677,
+                  "qps": 5025.4479606241375,
+                  "median_qps": 5024.713881911816,
                   "cv_pct": 0.19,
-                  "bt": 100.392,
-                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=128, term_eps=-1.0) [sq4u_full_m32]"
-                },
-                {
-                  "recall": 0.99638,
-                  "qps": 4724.929348690829,
-                  "median_qps": 4672.535343580757,
-                  "cv_pct": 0.58,
-                  "bt": 100.401,
-                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=120, rr=128, term_eps=-1.0) [pdsq8_full_m32]"
+                  "bt": 96.101,
+                  "rss_build_gib": 7.03,
+                  "tag": "sq4u_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=128, rr=128, term_eps=-1.0) [sq4u_full_m32]"
                 },
                 {
                   "recall": 0.99852,
@@ -14839,9 +15371,9 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=32, efc=200, alpha=1.1, pca=0, ef=440, rr=128, term_eps=-1.0)"
                 }
               ],
-              "raw_count": 224,
-              "min_bt_s": 63.33,
-              "median_cv_pct": 0.15,
+              "raw_count": 275,
+              "min_bt_s": 77.61,
+              "median_cv_pct": 0.16,
               "status": "OK"
             },
             "deg-qg": {
@@ -24082,10 +24614,79 @@
         "1t": {
           "algorithms": {
             "arcflare": {
-              "pareto": [],
-              "raw_count": 0,
-              "min_bt_s": null,
-              "median_cv_pct": null
+              "pareto": [
+                {
+                  "recall": 0.86871,
+                  "qps": 17233.824047572234,
+                  "median_qps": 16925.944839297168,
+                  "cv_pct": 2.04,
+                  "bt": 763.763,
+                  "rss_build_gib": 58.26,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.92053,
+                  "qps": 13750.305299520867,
+                  "median_qps": 13737.40729062582,
+                  "cv_pct": 1.8,
+                  "bt": 763.763,
+                  "rss_build_gib": 58.26,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.94674,
+                  "qps": 9546.59564834517,
+                  "median_qps": 9472.01418948964,
+                  "cv_pct": 1.09,
+                  "bt": 763.763,
+                  "rss_build_gib": 58.26,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=144, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.95647,
+                  "qps": 6601.709403238599,
+                  "median_qps": 6586.176802642228,
+                  "cv_pct": 0.26,
+                  "bt": 763.763,
+                  "rss_build_gib": 58.26,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=220, rr=-1, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.98196,
+                  "qps": 5849.720472451838,
+                  "median_qps": 5844.180648594339,
+                  "cv_pct": 0.14,
+                  "bt": 763.763,
+                  "rss_build_gib": 58.26,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=220, rr=220, term_eps=-1.0) [sq4u_m16]"
+                },
+                {
+                  "recall": 0.98951,
+                  "qps": 4363.083108110606,
+                  "median_qps": 4361.593453593005,
+                  "cv_pct": 0.07,
+                  "bt": 763.763,
+                  "rss_build_gib": 58.26,
+                  "tag": "sq4u_m16",
+                  "ood": false,
+                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=0, kp=0, ef=320, rr=320, term_eps=-1.0) [sq4u_m16]"
+                }
+              ],
+              "raw_count": 6,
+              "min_bt_s": 763.763,
+              "median_cv_pct": 0.68,
+              "status": "OK",
+              "peak_rss_gib": 58.255
             },
             "deg-qg": {
               "pareto": [],
@@ -24305,52 +24906,103 @@
                   "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=58, rr=-1, term_eps=-1.0) [perdim_sq8_full_m24]"
                 },
                 {
-                  "recall": 0.91243,
-                  "qps": 20462.159987476967,
-                  "median_qps": 20369.987360575593,
-                  "cv_pct": 0.26,
-                  "bt": 37.26,
-                  "name": "ArcFlare(mode=sq4u, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=84, rr=-1, term_eps=-1.0) [sq4u_full_m24]"
+                  "recall": 0.91637,
+                  "qps": 20894.073941869156,
+                  "median_qps": 20824.996120436113,
+                  "cv_pct": 0.27,
+                  "bt": 33.725,
+                  "rss_build_gib": 2.285,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
                 },
                 {
-                  "recall": 0.91896,
-                  "qps": 18879.1022252598,
-                  "median_qps": 18756.453253279513,
-                  "cv_pct": 1.28,
-                  "bt": 42.913,
-                  "name": "ArcFlare(mode=sq4u, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [sq4u_full_m32]"
+                  "recall": 0.91678,
+                  "qps": 20278.944822232967,
+                  "median_qps": 20198.89063649945,
+                  "cv_pct": 0.41,
+                  "bt": 39.417,
+                  "rss_build_gib": 2.286,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=56, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
-                  "recall": 0.93271,
-                  "qps": 18609.64150163463,
-                  "median_qps": 18418.07413039682,
-                  "cv_pct": 0.59,
-                  "bt": 20.55,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=120, rr=120, term_eps=-1.0)"
+                  "recall": 0.93137,
+                  "qps": 19470.49720645991,
+                  "median_qps": 19204.013151535954,
+                  "cv_pct": 0.72,
+                  "bt": 33.725,
+                  "rss_build_gib": 2.285,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=72, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
                 },
                 {
-                  "recall": 0.9397,
-                  "qps": 17795.52494453358,
-                  "median_qps": 17773.033035646004,
-                  "cv_pct": 0.2,
-                  "bt": 42.752,
+                  "recall": 0.9316,
+                  "qps": 19465.560320091754,
+                  "median_qps": 19437.040224088923,
+                  "cv_pct": 0.16,
+                  "bt": 33.827,
+                  "rss_build_gib": 2.288,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=72, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
+                },
+                {
+                  "recall": 0.93503,
+                  "qps": 18869.324615577472,
+                  "median_qps": 18839.303622099727,
+                  "cv_pct": 0.33,
+                  "bt": 39.417,
+                  "rss_build_gib": 2.286,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
                   "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=64, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
-                  "recall": 0.9473,
-                  "qps": 16416.917879275832,
-                  "median_qps": 16377.030590901719,
+                  "recall": 0.94275,
+                  "qps": 17795.706919371994,
+                  "median_qps": 17761.67079217868,
                   "cv_pct": 0.3,
-                  "bt": 26.105,
-                  "name": "ArcFlare(mode=sq4u, M=24, efc=200, alpha=1.0, pca=-1, ef=120, rr=120, term_eps=-1.0)"
+                  "bt": 33.725,
+                  "rss_build_gib": 2.285,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=80, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
                 },
                 {
-                  "recall": 0.95395,
-                  "qps": 15502.717490055771,
-                  "median_qps": 15381.796955134887,
-                  "cv_pct": 0.38,
-                  "bt": 20.55,
-                  "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=150, rr=128, term_eps=-1.0)"
+                  "recall": 0.94767,
+                  "qps": 17784.04195992599,
+                  "median_qps": 17778.380055285677,
+                  "cv_pct": 0.23,
+                  "bt": 39.467,
+                  "rss_build_gib": 2.289,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=72, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
+                },
+                {
+                  "recall": 0.95849,
+                  "qps": 16364.43355124962,
+                  "median_qps": 15826.160970041174,
+                  "cv_pct": 1.62,
+                  "bt": 33.827,
+                  "rss_build_gib": 2.288,
+                  "tag": "pdsq8_full_m24",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=24, efc=300, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [pdsq8_full_m24]"
+                },
+                {
+                  "recall": 0.9609,
+                  "qps": 15844.389980235457,
+                  "median_qps": 15826.03833143573,
+                  "cv_pct": 0.27,
+                  "bt": 39.467,
+                  "rss_build_gib": 2.289,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=84, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
                   "recall": 0.96625,
@@ -24361,12 +25013,15 @@
                   "name": "ArcFlare(mode=sq4u, M=16, efc=200, alpha=1.0, pca=-1, ef=150, rr=150, term_eps=-1.0)"
                 },
                 {
-                  "recall": 0.96851,
-                  "qps": 13539.118177720178,
-                  "median_qps": 13493.750913112897,
-                  "cv_pct": 0.18,
-                  "bt": 42.752,
-                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=88, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
+                  "recall": 0.96984,
+                  "qps": 14335.113238936512,
+                  "median_qps": 14303.16786193245,
+                  "cv_pct": 0.12,
+                  "bt": 39.467,
+                  "rss_build_gib": 2.289,
+                  "tag": "pdsq8_full_m32",
+                  "ood": false,
+                  "name": "ArcFlare(mode=perdim_sq8, M=32, efc=300, alpha=1.0, pca=0, kp=0, ef=96, rr=-1, term_eps=-1.0) [pdsq8_full_m32]"
                 },
                 {
                   "recall": 0.97921,
@@ -24553,9 +25208,9 @@
                   "name": "ArcFlare(mode=sq4u, M=32, efc=200, alpha=1.0, pca=-1, ef=1500, rr=1500, term_eps=-1.0)"
                 }
               ],
-              "raw_count": 171,
-              "min_bt_s": 20.385,
-              "median_cv_pct": 0.24,
+              "raw_count": 245,
+              "min_bt_s": 20.55,
+              "median_cv_pct": 0.28,
               "status": "OK"
             },
             "deg-qg": {

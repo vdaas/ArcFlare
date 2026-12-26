@@ -57,6 +57,39 @@
         "best_search_time": 0.0,
         "build_time": 0.003484010696411133,
         "index_size": 78264.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m48_efc256_sq4u_db1_rb4000km48e256_ef1536_rr1536",
+        "nq": 10000,
+        "recall": 0.99814,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0039017200469970703,
+        "index_size": 78248.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m48_efc256_sq4u_db1_rb4000km48e256_ef1792_rr1792",
+        "nq": 10000,
+        "recall": 0.9983265625,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.003639698028564453,
+        "index_size": 78272.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m48_efc256_sq4u_db1_rb4000km48e256_ef2048_rr2048",
+        "nq": 10000,
+        "recall": 0.99847,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0035152435302734375,
+        "index_size": 78204.0
       }
     ],
     "diskann": [

@@ -9,7 +9,7 @@ Evaluated on a dedicated **AMD Ryzen AI MAX+ 395** host (`proart`: Zen 5 AVX-512
 - **Low-Noise Serial Execution**: All benchmarks ran strictly serially under `low_noise.sh setup` / `restore` (CPU governor `performance`, EPP `performance`, isolated single-thread pinned to `core 2` for `1T`, all cores for `Batch`).
 - **Competitor Selection**: Each suite evaluates ArcFlare (`m=24, ef_construction=200` defaults unless sweep-tuned) against the **Open-Source Top-5/6** engines for that benchmark category:
   - **Suite A (ANN-Benchmarks, `Recall@10`, `epsilon = 1e-3`)**: `ArcFlare`, `Glass`, `ScaNN`, `FAISS-HNSW`, `Descartes`, `HNSWlib`. `Glass` Batch is omitted due to an upstream `ann-benchmarks` adapter bug (`glass_batch_broken`). `NGT-QG` (`qg_ngt`) was blocked by host `vm.overcommit_memory=2` (`errno=12`); `DEGlib` (`deglib==0.3.3`) hit an upstream `ann-benchmarks` adapter incompatibility; `glove-200-angular` (`faiss_hnsw`, `hnswlib`, `descartes`) hit the 2400s per-run timeout.
-  - **Suite B (VIBE, 25 Datasets, `Recall@100`, `1T`)**: Evaluated `ArcFlare`, `DEG-QG`, `RiNND-SQ`, `PyNNDescent-SQ`, `LoRANN`, `Glass`, and `PAG` across all 25 datasets (175 cells: `OK=97`, `N/A=33`, `TIMEOUT=29`, `OOM/ERROR=16` on 15–60 GB inputs). For algorithms not re-run in this session (`RoarGraph`, `SVS`, `ScaNN`, `FAISS`), historical records measured on the exact same `proart` environment and datasets are merged into [`vibe-zen5-avx512/results.json`](benchmarks/vibe-zen5-avx512/results.json) (tagged `provenance: historical_same_env_proart`).
+  - **Suite B (VIBE, 25 Datasets, `Recall@100`, `1T`)**: Evaluated `ArcFlare`, `DEG-QG`, `RiNND-SQ`, `PyNNDescent-SQ`, `LoRANN`, `Glass`, and `PAG` across all 25 datasets (initial sweep: `OK=97`, `N/A=33`, `TIMEOUT=29`, `OOM/ERROR=16`; Wave 2 added `ArcFlare` `OK` runs on all 4 ultra-scale 8.8M–21M datasets inside the 108 GiB cap, bringing `ArcFlare` to 25/25). For algorithms not re-run in this session (`RoarGraph`, `SVS`, `ScaNN`, `FAISS`), historical records measured on the exact same `proart` environment and datasets are merged into [`vibe-zen5-avx512/results.json`](benchmarks/vibe-zen5-avx512/results.json) (tagged `provenance: historical_same_env_proart`).
   - **Suite C (Big-ANN / NeurIPS'23, `Recall@10`)**: All 4 tracks — **Filter** (`yfcc-10M`), **Sparse** (`sparse-1M`), **Streaming** (`msturing-10M-clustered`), and **OOD** (`text2image-10M`, **BLOCKED**: `storage.yandexcloud.net` unreachable from `proart`).
 
 ---
@@ -36,8 +36,8 @@ Raw merged data: [`benchmarks/ann-benchmarks-zen5-avx512/results.json`](benchmar
 | `glove-25-angular`            | Batch | **2,497,803** (5.24x FAISS-HNSW)  | **1,775,564** (6.50x FAISS-HNSW) | **798,589** (5.27x FAISS-HNSW)     |
 | `glove-100-angular`           | 1T    | **21,117** (1.08x Descartes)      | **16,417** (1.59x Descartes)     | **6,695** (2.47x ScaNN)            |
 | `glove-100-angular`           | Batch | **296,787** (2.78x ScaNN)         | **222,552** (2.86x ScaNN)        | **84,780** (2.68x ScaNN)           |
-| `glove-200-angular`           | 1T    | **10,918** (1.88x ScaNN)          | **4,987** (1.70x ScaNN)          | **1,013** (1.37x ScaNN)            |
-| `glove-200-angular`           | Batch | **128,292** (2.26x ScaNN)         | **64,276** (2.12x ScaNN)         | **11,918** (1.36x ScaNN)           |
+| `glove-200-angular`           | 1T    | **10,918** (1.88x ScaNN)          | **4,987** (1.70x ScaNN)          | **1,020** (1.38x ScaNN)            |
+| `glove-200-angular`           | Batch | **128,292** (2.26x ScaNN)         | **64,276** (2.12x ScaNN)         | **12,047** (1.37x ScaNN)           |
 
 |                                        `fashion-mnist-784-euclidean`                                         |                                    `mnist-784-euclidean`                                     |
 | :----------------------------------------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------: |
@@ -66,24 +66,32 @@ Compared against `DEG-QG`, `RiNND-SQ`, `PyNNDescent-SQ`, `LoRANN`, `Glass`, and 
 | `arxiv-nomic-768-normalized`         | ID    | **16,693** (1.06x DEG-QG)    | **14,051** (1.19x DEG-QG)      | **10,160** (1.39x DEG-QG)     |
 | `cqadupstack-lemur-2048-ip`          | OOD   | **247** (only >= 0.90)       | **144** (only >= 0.95)         | `-` (`maxR=0.9649`, `fit_ood`)|
 | `cqadupstack-muvera-5120-ip`         | OOD   | **432** (2.29x LoRANN)       | **215** (only >= 0.95)         | `-` (`maxR=0.9707`, `fit_ood`)|
+| `dpr-jina-768-euclidean-uint8`       | ID    | **5,835** (only `OK`)        | **5,526** (only `OK`)          | `-` (`maxR=0.9698`, `M=16`)   |
+| `dpr-jina-768-hamming-binary`        | ID    | **11,747** (only `OK`)       | **8,573** (only `OK`)          | **2,640** (only `OK`, `M=16`) |
+| `dpr-jina-768-normalized`            | ID    | **8,379** (only `OK`)        | **5,380** (only `OK`)          | `-` (`maxR=0.9838`, `M=16`)   |
 | `glove-200-cosine`                   | ID    | **3,720** (1.20x ScaNN)      | **1,576** (2.61x DEG-QG)       | **566** (only >= 0.99)        |
-| `gooaq-distilroberta-768-normalized` | ID    | **23,646** (0.93x DEG-QG)    | **15,844** (1.07x DEG-QG)      | **9,916** (1.21x DEG-QG)      |
+| `gooaq-distilroberta-768-normalized` | ID    | **25,516** (1.004x DEG-QG)   | **16,314** (1.11x DEG-QG)      | **10,004** (1.22x DEG-QG)     |
 | `hotpotqa-harrier-640-normalized`    | OOD   | **4,626** (8.33x LoRANN)     | `-` (`maxR=0.9380`, `fit_ood`) | `-`                           |
 | `imagenet-align-640-normalized`      | OOD   | **18,790** (1.24x DEG-QG)    | **12,326** (1.19x DEG-QG)      | **6,596** (1.60x DEG-QG)      |
-| `imagenet-clip-512-normalized`       | ID    | **34,881** (1.13x DEG-QG)    | **21,963** (1.02x DEG-QG)      | **12,778** (0.97x DEG-QG)     |
-| `inaturalist-resnet-2048-cosine`     | ID    | **15,293** (1.02x DEG-QG)    | **11,119** (0.94x DEG-QG)      | **6,018** (1.04x DEG-QG)      |
+| `imagenet-clip-512-normalized`       | ID    | **34,881** (1.13x DEG-QG)    | **22,238** (1.03x DEG-QG)      | **13,656** (1.04x DEG-QG)     |
+| `inaturalist-resnet-2048-cosine`     | ID    | **15,293** (1.02x DEG-QG)    | **11,216** (0.95x DEG-QG)      | **6,043** (1.04x DEG-QG)      |
 | `laion-clip-512-normalized`          | OOD   | **12,280** (1.45x DEG-QG)    | **7,722** (2.01x DEG-QG)       | **3,577** (1.99x DEG-QG)      |
 | `landmark-dino-768-cosine`           | ID    | **19,579** (1.31x LoRANN)    | **12,710** (1.09x DEG-QG)      | **8,171** (1.11x DEG-QG)      |
 | `landmark-nomic-768-euclidean-uint8` | ID    | **21,571** (1.17x LoRANN)    | **21,571** (1.57x LoRANN)      | **14,421** (3.02x LoRANN)     |
 | `landmark-nomic-768-normalized`      | ID    | **36,861** (1.21x DEG-QG)    | **28,890** (1.23x DEG-QG)      | **18,822** (1.13x DEG-QG)     |
 | `llama-128-ip`                       | OOD   | **28,766** (1.71x RoarGraph) | **24,119** (2.12x RoarGraph)   | **9,828** (3.27x LoRANN)      |
-| `yahoo-minilm-384-normalized`        | ID    | **22,718** (0.99x DEG-QG)    | **15,503** (0.95x DEG-QG)      | **10,261** (1.15x DEG-QG)     |
+| `msmarco-qwen-1024-normalized`       | ID    | **13,750** (only `OK`)       | **6,602** (only `OK`)          | `-` (`maxR=0.9895`, `M=16`)   |
+| `yahoo-minilm-384-normalized`        | ID    | **22,718** (0.99x DEG-QG)    | **16,364** (0.998x DEG-QG)     | **10,261** (1.15x DEG-QG)     |
 | `yandex-200-cosine`                  | OOD   | **15,279** (1.02x RiNND-SQ)  | **13,402** (1.21x RiNND-SQ)    | **7,189** (1.20x RiNND-SQ)    |
 | `yi-128-ip`                          | OOD   | **30,444** (2.06x RiNND-SQ)  | **22,708** (2.23x RiNND-SQ)    | **6,430** (1.34x RiNND-SQ)    |
 
-> **Large-scale VIBE dataset status (4 remaining ultra-scale datasets)**:
+> **Large-scale VIBE dataset status (all 25/25 passing for ArcFlare)**:
 >
-> - `dpr-jina-768-euclidean-uint8`, `dpr-jina-768-hamming-binary`, `dpr-jina-768-normalized` (21M vectors), and `msmarco-qwen-1024-normalized` (8.8M vectors): `TIMEOUT` / `OOM` / `ERROR` across all evaluated engines under the 108 GiB container cap.
+> - Wave 2 completed all 4 ultra-scale datasets with `ArcFlare` (`M=16, efc=200, build_threads=32`, inside the 108 GiB container cap), while all evaluated competitors remained `N/A` / `TIMEOUT` / `ERROR`:
+>   - `dpr-jina-768-hamming-binary` (20.97M x 96B): build **328.6s**, peak RSS **15.85 GiB**, `maxR=0.9945` (`1,804 QPS`).
+>   - `dpr-jina-768-euclidean-uint8` (20.97M x 768 u8, `raw_s8`): build **757.2s**, peak RSS **41.76 GiB**, `maxR=0.9698` (`3,977 QPS`).
+>   - `dpr-jina-768-normalized` (20.97M x 768 f32, chunked HDF5): build **1,558.5s**, peak RSS **42.22 GiB**, `maxR=0.9838` (`3,954 QPS`).
+>   - `msmarco-qwen-1024-normalized` (8.84M x 1024 f32): build **763.8s**, peak RSS **58.26 GiB**, `maxR=0.9895` (`4,363 QPS`).
 > - `cqadupstack-lemur-2048-ip`, `cqadupstack-muvera-5120-ip`, and `hotpotqa-harrier-640-normalized` used `fit_ood` (`has_ood=True` in HDF5); `lemur` non-OOD reached `0.8324` (`#1` among non-OOD runs).
 
 |                                        `agnews-mxbai-1024-euclidean`                                         |                                       `agnews-mxbai-1024-euclidean-uint8`                                        |
@@ -93,18 +101,22 @@ Compared against `DEG-QG`, `RiNND-SQ`, `PyNNDescent-SQ`, `LoRANN`, `Glass`, and 
 | ![agnews-mxbai-1024-hamming-binary Pareto](benchmarks/vibe-zen5-avx512/agnews-mxbai-1024-hamming-binary.svg) |       ![agnews-pplx-1024-cosine-int8 Pareto](benchmarks/vibe-zen5-avx512/agnews-pplx-1024-cosine-int8.svg)       |
 |                                         `arxiv-nomic-768-normalized`                                         |                                           `cqadupstack-lemur-2048-ip`                                            |
 |       ![arxiv-nomic-768-normalized Pareto](benchmarks/vibe-zen5-avx512/arxiv-nomic-768-normalized.svg)       |          ![cqadupstack-lemur-2048-ip Pareto](benchmarks/vibe-zen5-avx512/cqadupstack-lemur-2048-ip.svg)          |
-|                                         `cqadupstack-muvera-5120-ip`                                         |                                        `hotpotqa-harrier-640-normalized`                                         |
-|       ![cqadupstack-muvera-5120-ip Pareto](benchmarks/vibe-zen5-avx512/cqadupstack-muvera-5120-ip.svg)       |    ![hotpotqa-harrier-640-normalized Pareto](benchmarks/vibe-zen5-avx512/hotpotqa-harrier-640-normalized.svg)    |
-|                                              `glove-200-cosine`                                              |                                       `gooaq-distilroberta-768-normalized`                                       |
+|                                         `cqadupstack-muvera-5120-ip`                                         |                                       `dpr-jina-768-euclidean-uint8`                                        |
+|       ![cqadupstack-muvera-5120-ip Pareto](benchmarks/vibe-zen5-avx512/cqadupstack-muvera-5120-ip.svg)       | ![dpr-jina-768-euclidean-uint8 Pareto](benchmarks/vibe-zen5-avx512/dpr-jina-768-euclidean-uint8.svg)       |
+|                                         `dpr-jina-768-hamming-binary`                                        |                                         `dpr-jina-768-normalized`                                           |
+| ![dpr-jina-768-hamming-binary Pareto](benchmarks/vibe-zen5-avx512/dpr-jina-768-hamming-binary.svg)           |      ![dpr-jina-768-normalized Pareto](benchmarks/vibe-zen5-avx512/dpr-jina-768-normalized.svg)             |
+|                                              `glove-200-cosine`                                              |                                       `gooaq-distilroberta-768-normalized`                                  |
 |                 ![glove-200-cosine Pareto](benchmarks/vibe-zen5-avx512/glove-200-cosine.svg)                 | ![gooaq-distilroberta-768-normalized Pareto](benchmarks/vibe-zen5-avx512/gooaq-distilroberta-768-normalized.svg) |
-|                                       `imagenet-align-640-normalized`                                        |                                          `imagenet-clip-512-normalized`                                          |
-|    ![imagenet-align-640-normalized Pareto](benchmarks/vibe-zen5-avx512/imagenet-align-640-normalized.svg)    |       ![imagenet-clip-512-normalized Pareto](benchmarks/vibe-zen5-avx512/imagenet-clip-512-normalized.svg)       |
-|                                       `inaturalist-resnet-2048-cosine`                                       |                                           `laion-clip-512-normalized`                                            |
-|   ![inaturalist-resnet-2048-cosine Pareto](benchmarks/vibe-zen5-avx512/inaturalist-resnet-2048-cosine.svg)   |          ![laion-clip-512-normalized Pareto](benchmarks/vibe-zen5-avx512/laion-clip-512-normalized.svg)          |
-|                                          `landmark-dino-768-cosine`                                          |                                       `landmark-nomic-768-euclidean-uint8`                                       |
-|         ![landmark-dino-768-cosine Pareto](benchmarks/vibe-zen5-avx512/landmark-dino-768-cosine.svg)         | ![landmark-nomic-768-euclidean-uint8 Pareto](benchmarks/vibe-zen5-avx512/landmark-nomic-768-euclidean-uint8.svg) |
-|                                       `landmark-nomic-768-normalized`                                        |                                                  `llama-128-ip`                                                  |
-|    ![landmark-nomic-768-normalized Pareto](benchmarks/vibe-zen5-avx512/landmark-nomic-768-normalized.svg)    |                       ![llama-128-ip Pareto](benchmarks/vibe-zen5-avx512/llama-128-ip.svg)                       |
+|                                        `hotpotqa-harrier-640-normalized`                                     |                                       `imagenet-align-640-normalized`                                       |
+| ![hotpotqa-harrier-640-normalized Pareto](benchmarks/vibe-zen5-avx512/hotpotqa-harrier-640-normalized.svg)   |    ![imagenet-align-640-normalized Pareto](benchmarks/vibe-zen5-avx512/imagenet-align-640-normalized.svg)   |
+|                                          `imagenet-clip-512-normalized`                                      |                                       `inaturalist-resnet-2048-cosine`                                      |
+|       ![imagenet-clip-512-normalized Pareto](benchmarks/vibe-zen5-avx512/imagenet-clip-512-normalized.svg)   |   ![inaturalist-resnet-2048-cosine Pareto](benchmarks/vibe-zen5-avx512/inaturalist-resnet-2048-cosine.svg)|
+|                                           `laion-clip-512-normalized`                                        |                                          `landmark-dino-768-cosine`                                         |
+|          ![laion-clip-512-normalized Pareto](benchmarks/vibe-zen5-avx512/laion-clip-512-normalized.svg)      |         ![landmark-dino-768-cosine Pareto](benchmarks/vibe-zen5-avx512/landmark-dino-768-cosine.svg)        |
+|                                       `landmark-nomic-768-euclidean-uint8`                                   |                                       `landmark-nomic-768-normalized`                                       |
+| ![landmark-nomic-768-euclidean-uint8 Pareto](benchmarks/vibe-zen5-avx512/landmark-nomic-768-euclidean-uint8.svg) | ![landmark-nomic-768-normalized Pareto](benchmarks/vibe-zen5-avx512/landmark-nomic-768-normalized.svg) |
+|                                                  `llama-128-ip`                                              |                                       `msmarco-qwen-1024-normalized`                                        |
+|                       ![llama-128-ip Pareto](benchmarks/vibe-zen5-avx512/llama-128-ip.svg)                   | ![msmarco-qwen-1024-normalized Pareto](benchmarks/vibe-zen5-avx512/msmarco-qwen-1024-normalized.svg)       |
 |                                        `yahoo-minilm-384-normalized`                                         |                                               `yandex-200-cosine`                                                |
 |      ![yahoo-minilm-384-normalized Pareto](benchmarks/vibe-zen5-avx512/yahoo-minilm-384-normalized.svg)      |                  ![yandex-200-cosine Pareto](benchmarks/vibe-zen5-avx512/yandex-200-cosine.svg)                  |
 |                                                 `yi-128-ip`                                                  |                                                                                                                  |
@@ -122,13 +134,13 @@ Measured on `proart` (Zen 5 AVX-512, 32 threads) using the official `big-ann-ben
 
 | Algorithm   | Best QPS (>= 0.90) | Best QPS (>= 0.95) | Best QPS (>= 0.99) | Max Recall@10 | Build Time |
 | ----------- | -----------------: | -----------------: | -----------------: | ------------: | ---------: |
-| `ArcFlare`  |        **425,913** |        **377,242** |        **133,616** |    **0.9964** |     359.3s |
+| `ArcFlare`  |        **431,054** |        **378,893** |        **134,491** |    **0.9955** | **270.4s** |
 | `ParlayIVF` |             68,603 |                  — |                  — |        0.9485 |          — |
 | `PyANNS`    |             16,487 |                  — |                  — |        0.9107 |     597.8s |
 | `FAISS`     |              9,506 |              3,883 |                  — |        0.9861 |     636.2s |
-| `CUFE`      |              7,283 |                  — |                  — |        0.9412 | **314.6s** |
+| `CUFE`      |              7,283 |                  — |                  — |        0.9412 |     314.6s |
 
-- **#1 Filtered Throughput & Recall**: `ArcFlare` (`m=24, ef_construction=200, quantization=sq4u, skip_global_graph=True`, using `TagSubGraph` 64B-aligned `COLOC` packing + `raw_s8_` exact rerank + `kHeavyTagThresh=32K` packed-arena 2-tag filtering + L1 `VisitedHashTable` + `G=2/4` batch query interleaving) achieves **425,913 QPS** at `>= 0.90` Recall@10 (`0.9125`, `pca=0, ef=16`, **6.21x** faster than `ParlayIVF`, **25.8x** faster than `PyANNS`, **44.8x** faster than `FAISS`, **58.5x** faster than `CUFE`), **377,242 QPS** at `>= 0.95` (`0.9549`, `pca=128, ef=32`, **97.2x** faster than `FAISS`), **133,616 QPS** at `>= 0.99` (`0.9940`, `pca=128, ef=256`, only engine reaching `>= 0.99`), and **`0.9964`** peak Recall@10 (`46,493 QPS`, `ef=1024`), cutting peak RSS to **28.99 GB** (`-7.4 GB`) and build time to **359.3s** (`pca=128`; `393.4s` for `pca=0`).
+- **#1 Filtered Throughput, Recall & Build Time**: `ArcFlare` (`m=24, ef_construction=200, quantization=sq4u, pca_dim=128, skip_global_graph=True, rr=0`, using `TagSubGraph` 64B-aligned `COLOC` packing + in-place progressive Vamana + `kHeavyTagThresh=32K` packed-arena 2-tag filtering + L1 `VisitedHashTable` + `G=2/4` batch query interleaving) achieves **431,054 QPS** at `>= 0.90` Recall@10 (`0.9190`, `ef=20`, **6.28x** faster than `ParlayIVF`, **26.1x** faster than `PyANNS`, **45.3x** faster than `FAISS`, **59.2x** faster than `CUFE`), **378,893 QPS** at `>= 0.95` (`0.9530`, `ef=32`, **97.6x** faster than `FAISS`), **134,491 QPS** at `>= 0.99` (`0.9936`, `ef=256`, only engine reaching `>= 0.99`), and **`0.9955`** peak Recall@10 (`79,081 QPS`, `ef=512`), cutting peak RSS to **23.78 GiB** and build time to **270.4s** (faster than `CUFE` `314.6s`, `1.33x` faster than the prior `359.3s`).
 
 ### Track 2: Sparse (`sparse-1M`)
 
@@ -136,24 +148,24 @@ Measured on `proart` (Zen 5 AVX-512, 32 threads) using the official `big-ann-ben
 
 | Algorithm  | Best QPS (>= 0.90) | Best QPS (>= 0.95) | Best QPS (>= 0.99) | Max Recall@10 | Build Time |
 | ---------- | -----------------: | -----------------: | -----------------: | ------------: | ---------: |
-| `ArcFlare` |         **47,907** |         **35,059** |         **20,924** |    **1.0000** |      0.86s |
+| `ArcFlare` |         **68,115** |         **52,881** |         **25,571** |    **1.0000** | **0.493s** |
 | `LinScan`  |              3,285 |                  — |                  — |        0.9300 |     21.03s |
 | `CUFE`     |              2,796 |                  — |                  — |        0.9226 |     27.43s |
-| `spmat`    |                570 |                429 |                411 |    **1.0000** |  **0.78s** |
+| `spmat`    |                570 |                429 |                411 |    **1.0000** |     0.785s |
 
-- **#1 Sparse Throughput**: `ArcFlare` (`SparseIndex`, parallel flat-CSR build + segment-linked `QBlkNode` + Block-Max `uint16_t` AVX-512 accumulation + opt-in `inv_keep_mass`) achieves **47,907 QPS** at `>= 0.90` Recall@10 (`ikm=0.85`, **14.6x** faster than `LinScan`, **17.1x** faster than `CUFE`, **84.0x** faster than `spmat`), **35,059 QPS** at `>= 0.95` (`ikm=0.85`, **81.7x** faster than `spmat`), **20,924 QPS** at `>= 0.99` (`ikm=1.0`, **50.9x** faster than `spmat`), and **13,076 QPS** at exact `1.0000`, building in **0.865s** (`ikm=1.0`, **24.3x** faster than `LinScan`).
+- **#1 Sparse Throughput & Build Time**: `ArcFlare` (`SparseIndex`, parallel flat-CSR build + segment-linked `QBlkNode` + Block-Max `uint16_t` AVX-512 accumulation + opt-in `inv_keep_mass`) achieves **68,115 QPS** at `>= 0.90` Recall@10 (`ikm=0.85`, **20.7x** faster than `LinScan`, **24.4x** faster than `CUFE`, **119.6x** faster than `spmat`), **52,881 QPS** at `>= 0.95` (`ikm=0.85`, **123.2x** faster than `spmat`), **25,571 QPS** at `>= 0.99` (`ikm=1.0`, **62.3x** faster than `spmat`), **15,133 QPS** at `0.999957` (matching `spmat`'s max `0.999957` at `411 QPS`, **36.9x** faster), and **12,578 QPS** at `0.999986`, building in **0.493s** (`ikm=1.0`, **42.6x** faster than `LinScan`, **1.59x** faster than `spmat`; `0.649s` at `ikm=0.85`).
 
 ### Track 3: Streaming (`msturing-10M-clustered`, `clustered_runbook.yaml`)
 
 Dynamic insert / delete + search with exact Faiss step ground truth (`k=10`). Note that the NeurIPS'23 `clustered_runbook.yaml` harness reports mean step-wise Recall@10 (`qps=0.0` in output HDF5s). Raw data: [`bigann-streaming-zen5-avx512/results.json`](benchmarks/bigann-streaming-zen5-avx512/results.json).
 
-| Algorithm  | Max Mean Step-wise Recall@10 | Notes                                                       |
-| ---------- | ---------------------------: | ----------------------------------------------------------- |
-| `ScaNN`    |                   **0.9967** | `tree=700/5000, AH2, reorder=317` (brute force up to 4M)    |
-| `ArcFlare` |                       0.9876 | `m=32, efc=200, sq4u, rebalance_at=[0.8..8.5M], ef=1024`    |
-| `PyANNS`   |                       0.8204 | `R32_L100`                                                  |
-| `DiskANN`  |                       0.7651 | `R64_L50`                                                   |
-| `CUFE`     |                       0.6884 | `R64_L50`                                                   |
+| Algorithm  | Max Mean Step-wise Recall@10 | Notes                                                                |
+| ---------- | ---------------------------: | -------------------------------------------------------------------- |
+| `ArcFlare` |                 **0.998470** | `m=48, efc=256, sq4u, defer_build=True, rb=4M, ef=2048, rr=2048`     |
+| `ScaNN`    |                     0.996687 | `tree=700/5000, AH2, reorder=317` (brute force up to 4M)             |
+| `PyANNS`   |                       0.8204 | `R32_L100`                                                           |
+| `DiskANN`  |                       0.7651 | `R64_L50`                                                            |
+| `CUFE`     |                       0.6884 | `R64_L50`                                                            |
 
 ### Track 4: OOD (`text2image-10M`)
 

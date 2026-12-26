@@ -6,188 +6,12 @@
       {
         "file": "",
         "algo": "arcflare",
-        "name": "arcflare_sparse_bs512_ikm0.85_qmr0.4_hr0.35_rr24",
-        "nq": 6980,
-        "recall": 0.3808452722063037,
-        "qps": 106736.57662650163,
-        "best_search_time": 0.0,
-        "build_time": 1.1484980583190918,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs1024_ikm0.85_qmr0.4_hr0.35_rr24",
-        "nq": 6980,
-        "recall": 0.3938538681948424,
-        "qps": 182758.34422657953,
-        "best_search_time": 0.0,
-        "build_time": 1.1528167724609375,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.35_rr24",
-        "nq": 6980,
-        "recall": 0.41385386819484243,
-        "qps": 324944.96892203874,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.35_rr32",
-        "nq": 6980,
-        "recall": 0.44292263610315186,
-        "qps": 274628.68699755165,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.35_rr24",
-        "nq": 6980,
-        "recall": 0.4763323782234957,
-        "qps": 244280.139844969,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.35_rr48",
-        "nq": 6980,
-        "recall": 0.48792263610315184,
-        "qps": 207372.60261940685,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.35_rr32",
-        "nq": 6980,
-        "recall": 0.5105300859598854,
-        "qps": 201868.91950408893,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.35_rr64",
-        "nq": 6980,
-        "recall": 0.5239684813753581,
-        "qps": 167273.6939778311,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.45_rr24",
-        "nq": 6980,
-        "recall": 0.5376074498567335,
-        "qps": 214798.98104126312,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs512_ikm0.85_qmr0.5_hr0.45_rr32",
-        "nq": 6980,
-        "recall": 0.5598280802292264,
-        "qps": 84114.80478435631,
-        "best_search_time": 0.0,
-        "build_time": 1.1484980583190918,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.35_rr48",
-        "nq": 6980,
-        "recall": 0.5639828080229227,
-        "qps": 151625.16596489592,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.45_rr32",
-        "nq": 6980,
-        "recall": 0.5806303724928367,
-        "qps": 178461.4376280113,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.35_rr64",
-        "nq": 6980,
-        "recall": 0.6044555873925501,
-        "qps": 121983.32480562662,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs1024_ikm0.85_qmr0.5_hr0.45_rr32",
-        "nq": 6980,
-        "recall": 0.6056446991404012,
-        "qps": 114883.57880031707,
-        "best_search_time": 0.0,
-        "build_time": 1.1528167724609375,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.45_rr48",
-        "nq": 6980,
-        "recall": 0.6415042979942693,
-        "qps": 135518.0802844023,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr24",
         "nq": 6980,
         "recall": 0.6473638968481376,
-        "qps": 127256.47087460934,
+        "qps": 180545.91265093678,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.4_hr0.45_rr64",
-        "nq": 6980,
-        "recall": 0.6840114613180516,
-        "qps": 110755.15323474556,
-        "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -196,9 +20,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr32",
         "nq": 6980,
         "recall": 0.6917908309455587,
-        "qps": 106715.1779543632,
+        "qps": 151284.33489391167,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -207,9 +31,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr24",
         "nq": 6980,
         "recall": 0.7453438395415473,
-        "qps": 81150.4495169986,
+        "qps": 112506.16565277708,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -218,9 +42,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr48",
         "nq": 6980,
         "recall": 0.7534670487106018,
-        "qps": 82719.94213381555,
+        "qps": 117554.96809787868,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -229,9 +53,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr24",
         "nq": 6980,
         "recall": 0.7794842406876791,
-        "qps": 72028.95778334903,
+        "qps": 102913.23286756306,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -240,9 +64,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr32",
         "nq": 6980,
         "recall": 0.7886389684813754,
-        "qps": 69735.39053735061,
+        "qps": 96070.83482095978,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -251,9 +75,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr64",
         "nq": 6980,
         "recall": 0.7912464183381089,
-        "qps": 69361.01003352406,
+        "qps": 98770.08015977977,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -262,9 +86,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr32",
         "nq": 6980,
         "recall": 0.8231661891117479,
-        "qps": 63478.13305232848,
+        "qps": 90354.30941681893,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -273,20 +97,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr48",
         "nq": 6980,
         "recall": 0.8392263610315186,
-        "qps": 56721.62328365033,
+        "qps": 79240.62664429167,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs512_ikm0.85_qmr0.6_hr0.55_rr48",
-        "nq": 6980,
-        "recall": 0.8461461318051576,
-        "qps": 44137.78836470212,
-        "best_search_time": 0.0,
-        "build_time": 1.1484980583190918,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -295,9 +108,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr24",
         "nq": 6980,
         "recall": 0.8662320916905444,
-        "qps": 50759.13004882379,
+        "qps": 70133.65414974786,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -306,9 +119,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr64",
         "nq": 6980,
         "recall": 0.8693982808022923,
-        "qps": 49249.20964049181,
+        "qps": 68864.04877555389,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -317,20 +130,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr48",
         "nq": 6980,
         "recall": 0.8729369627507163,
-        "qps": 53572.88424905074,
+        "qps": 76492.19935464486,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs1024_ikm0.85_qmr0.6_hr0.55_rr48",
-        "nq": 6980,
-        "recall": 0.8846418338108882,
-        "qps": 43577.89793008184,
-        "best_search_time": 0.0,
-        "build_time": 1.1528167724609375,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -339,9 +141,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr24",
         "nq": 6980,
         "recall": 0.8988538681948424,
-        "qps": 41794.42429641304,
+        "qps": 62257.952666824036,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -350,9 +152,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr32",
         "nq": 6980,
         "recall": 0.9003295128939828,
-        "qps": 46331.011611143025,
+        "qps": 64616.76746675495,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -361,9 +163,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr64",
         "nq": 6980,
         "recall": 0.9020343839541547,
-        "qps": 47906.74318329463,
+        "qps": 68114.53906269994,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -372,9 +174,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr24",
         "nq": 6980,
         "recall": 0.9245558739255014,
-        "qps": 38203.47779790271,
+        "qps": 53863.05826162629,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -383,9 +185,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr32",
         "nq": 6980,
         "recall": 0.9276934097421203,
-        "qps": 38559.06750942039,
+        "qps": 57864.475229521,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -394,9 +196,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr48",
         "nq": 6980,
         "recall": 0.9353724928366762,
-        "qps": 40825.48618267567,
+        "qps": 57355.81217478528,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -405,9 +207,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr32",
         "nq": 6980,
         "recall": 0.9473352435530086,
-        "qps": 35784.99589910954,
+        "qps": 50755.34606656253,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -416,9 +218,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr24",
         "nq": 6980,
         "recall": 0.9498710601719198,
-        "qps": 34907.93985715478,
+        "qps": 46156.43477753621,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -427,20 +229,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr64",
         "nq": 6980,
         "recall": 0.9523209169054442,
-        "qps": 34996.822530901096,
+        "qps": 52880.805885551104,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs512_ikm0.85_qmr0.7_hr0.6_rr64",
-        "nq": 6980,
-        "recall": 0.9533667621776505,
-        "qps": 23905.315222405945,
-        "best_search_time": 0.0,
-        "build_time": 1.1484980583190918,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -449,9 +240,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr48",
         "nq": 6980,
         "recall": 0.954785100286533,
-        "qps": 35058.63845329406,
+        "qps": 52712.18463156151,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -460,9 +251,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr32",
         "nq": 6980,
         "recall": 0.9668481375358167,
-        "qps": 33087.041980052556,
+        "qps": 43687.40680166535,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -471,9 +262,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr48",
         "nq": 6980,
         "recall": 0.9675071633237823,
-        "qps": 32443.075395506145,
+        "qps": 46419.90020343025,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -482,20 +273,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr64",
         "nq": 6980,
         "recall": 0.9677363896848138,
-        "qps": 32740.95529078103,
+        "qps": 49128.877358379745,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs1024_ikm0.85_qmr0.7_hr0.6_rr64",
-        "nq": 6980,
-        "recall": 0.9701289398280802,
-        "qps": 24961.45477116582,
-        "best_search_time": 0.0,
-        "build_time": 1.1528167724609375,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -504,9 +284,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr64",
         "nq": 6980,
         "recall": 0.9768481375358167,
-        "qps": 30339.992393301545,
+        "qps": 43515.32732839858,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -515,9 +295,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr48",
         "nq": 6980,
         "recall": 0.9814756446991404,
-        "qps": 30675.40865979036,
+        "qps": 41259.13147399129,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -526,9 +306,9 @@
         "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr64",
         "nq": 6980,
         "recall": 0.9876361031518625,
-        "qps": 28863.92081121184,
+        "qps": 39430.76899869625,
         "best_search_time": 0.0,
-        "build_time": 1.1515426635742188,
+        "build_time": 0.6493990421295166,
         "index_size": 0.0
       },
       {
@@ -537,9 +317,9 @@
         "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.7_hr0.6_rr64",
         "nq": 6980,
         "recall": 0.9885959885386819,
-        "qps": 23580.435005332052,
+        "qps": 28135.62373383051,
         "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
+        "build_time": 0.49310994148254395,
         "index_size": 0.0
       },
       {
@@ -548,9 +328,9 @@
         "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.7_hr0.6_rr128",
         "nq": 6980,
         "recall": 0.9954441260744986,
-        "qps": 20924.245594123306,
+        "qps": 25571.22686022238,
         "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
+        "build_time": 0.49310994148254395,
         "index_size": 0.0
       },
       {
@@ -559,9 +339,9 @@
         "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.85_hr0.75_rr64",
         "nq": 6980,
         "recall": 0.9999140401146132,
-        "qps": 13924.72923198685,
+        "qps": 15667.801008369543,
         "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
+        "build_time": 0.49310994148254395,
         "index_size": 0.0
       },
       {
@@ -570,64 +350,9 @@
         "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.85_hr0.75_rr128",
         "nq": 6980,
         "recall": 0.9999570200573066,
-        "qps": 13075.833454669539,
+        "qps": 15132.843892534745,
         "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.9_hr0.85_rr64",
-        "nq": 6980,
-        "recall": 0.9999856733524355,
-        "qps": 11090.636649409826,
-        "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.9_hr0.85_rr128",
-        "nq": 6980,
-        "recall": 0.9999856733524355,
-        "qps": 10544.122777004235,
-        "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.95_hr0.92_rr128",
-        "nq": 6980,
-        "recall": 0.9999856733524355,
-        "qps": 8554.924057997441,
-        "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.95_hr0.92_rr256",
-        "nq": 6980,
-        "recall": 0.9999856733524355,
-        "qps": 7898.771033042577,
-        "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
-        "index_size": 0.0
-      },
-      {
-        "file": "",
-        "algo": "arcflare",
-        "name": "arcflare_sparse_bs4096_ikm1.0_qmr1.0_hr1.0_rr128",
-        "nq": 6980,
-        "recall": 0.9999856733524355,
-        "qps": 5573.971299882547,
-        "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
+        "build_time": 0.49310994148254395,
         "index_size": 0.0
       },
       {
@@ -636,9 +361,64 @@
         "name": "arcflare_sparse_bs4096_ikm1.0_qmr1.0_hr1.0_rr256",
         "nq": 6980,
         "recall": 0.9999856733524355,
-        "qps": 5317.5137432146685,
+        "qps": 6371.328544647898,
         "best_search_time": 0.0,
-        "build_time": 0.8652575016021729,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr1.0_hr1.0_rr128",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 6584.507624547622,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.95_hr0.92_rr256",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 9131.316300992847,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.95_hr0.92_rr128",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 9756.929265513527,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.9_hr0.85_rr128",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 11887.7478434449,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.9_hr0.85_rr64",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 12577.969110419788,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
         "index_size": 0.0
       }
     ],

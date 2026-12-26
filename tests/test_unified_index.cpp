@@ -513,6 +513,216 @@ static void test_paley12_srht_orthogonality() {
     }
 }
 
+static void test_rerank_skip_and_skip_global_graph() {
+    constexpr int N = 300;
+    constexpr int D = 64;
+    std::mt19937 rng(31415);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> data(static_cast<size_t>(N) * D);
+    for (auto& v : data) v = nd(rng);
+
+    // 1. rerank_n = -1 pass-through across SQ4U and PerDimSQ8 (0 still resolves to auto).
+    {
+        ArcFlare::Config cfg;
+        cfg.dimension = D;
+        cfg.metric = ArcFlare::Metric::L2;
+        cfg.m = 16;
+        cfg.ef_construction = 80;
+        cfg.advanced.n_threads = 2;
+        ArcFlare::Index idx(cfg);
+        idx.build(data.data(), N);
+
+        ArcFlare::SearchConfig sc;
+        sc.k = 10;
+        sc.ef = 64;
+        sc.advanced.rerank_n = -1;
+        auto sp_skip = idx.resolveSearchParameters(sc);
+        assert(sp_skip.rerank_n == -1);
+        auto res = idx.search(data.data(), sc);
+        assert(res.size() == 10);
+
+        sc.advanced.rerank_n = 0;
+        auto sp_auto = idx.resolveSearchParameters(sc);
+        assert(sp_auto.rerank_n == 64);
+    }
+    {
+        ArcFlare::Config cfg;
+        cfg.dimension = D;
+        cfg.metric = ArcFlare::Metric::Cosine;
+        cfg.m = 16;
+        cfg.quantization = ArcFlare::Quantization::PerDimSQ8;
+        cfg.advanced.n_threads = 1;
+        ArcFlare::Index idx(cfg);
+        idx.build(data.data(), N);
+
+        ArcFlare::SearchConfig sc;
+        sc.k = 10;
+        sc.ef = 64;
+        sc.advanced.rerank_n = -1;
+        auto sp_skip = idx.resolveSearchParameters(sc);
+        assert(sp_skip.rerank_n == -1);
+    }
+
+    // 2. skip_global_graph skips HNSW build while keeping raw/SRHT/SQ4U and save/load roundtrip.
+    {
+        ArcFlare::Config cfg;
+        cfg.dimension = D;
+        cfg.metric = ArcFlare::Metric::L2;
+        cfg.m = 16;
+        cfg.ef_construction = 80;
+        cfg.advanced.n_threads = 2;
+        cfg.advanced.skip_global_graph = true;
+        ArcFlare::Index idx(cfg);
+        idx.build(data.data(), N);
+        assert(idx.size() == N);
+        assert(idx.rawDense()->hasSQ4U());
+        assert(!idx.rawDense()->hasHnswUpper());
+
+        const std::string dir = "/tmp/af_test_skip_global_graph";
+        fs::remove_all(dir);
+        idx.save(dir);
+        auto loaded = ArcFlare::Index::load(dir);
+        assert(loaded.config().advanced.skip_global_graph == true);
+        assert(loaded.rawDense()->hasSQ4U());
+        assert(!loaded.rawDense()->hasHnswUpper());
+
+        // rebalance() builds the HNSW graph and re-calibrates SQ4U on live vectors.
+        loaded.rebalance();
+        assert(loaded.rawDense()->hasHnswUpper());
+        assert(loaded.rawDense()->hasSQ4U());
+        ArcFlare::SearchConfig sc;
+        sc.k = 10;
+        sc.ef = 64;
+        auto res = loaded.search(data.data(), sc);
+        assert(res.size() == 10 && res[0].id == 0);
+        fs::remove_all(dir);
+    }
+}
+
+static void test_clustered_insert_batch_and_rebalance() {
+    constexpr int D = 64;
+    constexpr int N0 = 1000;
+    constexpr int N1 = 5000; // > kInsertWave (4096) to exercise micro-waves
+    constexpr int NQ = 20;
+
+    auto compute_gt = [&](const std::vector<float>& c0, const std::vector<float>& c1) {
+        std::vector<std::vector<uint32_t>> gt(NQ);
+        for (int q = 0; q < NQ; ++q) {
+            const float* qp = c1.data() + static_cast<size_t>(q) * D;
+            std::vector<std::pair<float, uint32_t>> ds;
+            ds.reserve(N0 + N1);
+            for (int i = 0; i < N0; ++i) {
+                const float* xp = c0.data() + static_cast<size_t>(i) * D;
+                float s = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    const float df = qp[d] - xp[d];
+                    s += df * df;
+                }
+                ds.emplace_back(s, static_cast<uint32_t>(i));
+            }
+            for (int i = 0; i < N1; ++i) {
+                const float* xp = c1.data() + static_cast<size_t>(i) * D;
+                float s = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    const float df = qp[d] - xp[d];
+                    s += df * df;
+                }
+                ds.emplace_back(s, static_cast<uint32_t>(N0 + i));
+            }
+            std::partial_sort(ds.begin(), ds.begin() + 10, ds.end());
+            for (int r = 0; r < 10; ++r) gt[static_cast<size_t>(q)].push_back(ds[static_cast<size_t>(r)].second);
+        }
+        return gt;
+    };
+
+    auto eval_recall = [&](ArcFlare::Index& idx, const std::vector<float>& c1,
+                           const std::vector<std::vector<uint32_t>>& gt) {
+        ArcFlare::SearchConfig sc;
+        sc.k = 10;
+        sc.ef = 128;
+        size_t hits = 0;
+        for (int q = 0; q < NQ; ++q) {
+            auto res = idx.search(c1.data() + static_cast<size_t>(q) * D, sc);
+            for (const auto& r : res) {
+                for (uint32_t g : gt[static_cast<size_t>(q)]) {
+                    if (r.id == g) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+        }
+        return static_cast<double>(hits) / static_cast<double>(NQ * 10);
+    };
+
+    ArcFlare::Config cfg;
+    cfg.dimension = D;
+    cfg.metric = ArcFlare::Metric::L2;
+    cfg.m = 16;
+    cfg.ef_construction = 100;
+    cfg.advanced.n_threads = 2;
+    cfg.advanced.reorder = false;
+
+    // 1. Moderately shifted cluster (> 1 micro-wave): streaming insertBatch preserves high recall.
+    {
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> c0(static_cast<size_t>(N0) * D);
+        std::vector<float> c1(static_cast<size_t>(N1) * D);
+        for (auto& v : c0) v = nd(rng);
+        for (auto& v : c1) v = nd(rng) + 0.5f;
+
+        ArcFlare::Index idx(cfg);
+        idx.build(c0.data(), N0);
+        idx.insertBatch(c1.data(), N1, 2);
+        assert(idx.size() == N0 + N1);
+
+        auto gt = compute_gt(c0, c1);
+        const double r_stream = eval_recall(idx, c1, gt);
+        assert(r_stream >= 0.80);
+
+        // Delete a few nodes and rebalance(); verify tombstones compacted and recall stays high.
+        assert(idx.remove(0));
+        assert(idx.remove(1));
+        assert(idx.size() == N0 + N1 - 2);
+        assert(idx.rawDense()->nodeCount() == N0 + N1);
+        idx.rebalance();
+        assert(idx.size() == N0 + N1 - 2);
+        assert(idx.rawDense()->nodeCount() == idx.size());
+        assert(idx.rawDense()->hasHnswUpper());
+        auto gt_after = compute_gt(c0, c1);
+        for (auto& row : gt_after) {
+            row.erase(std::remove_if(row.begin(), row.end(), [](uint32_t id) { return id < 2; }), row.end());
+            // With reorder=false, id_to_external_ is empty so rebuild() shifts surviving IDs down by 2.
+            for (uint32_t& id : row) id -= 2;
+        }
+        const double r_rebal = eval_recall(idx, c1, gt_after);
+        assert(r_rebal >= 0.90);
+    }
+
+    // 2. Strongly shifted OOD cluster (causes single-cluster SQ4U clamping): rebalance() restores recall.
+    {
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> c0(static_cast<size_t>(N0) * D);
+        std::vector<float> c1(static_cast<size_t>(N1) * D);
+        for (auto& v : c0) v = nd(rng);
+        for (auto& v : c1) v = nd(rng) + 2.0f;
+
+        ArcFlare::Index idx(cfg);
+        idx.build(c0.data(), N0);
+        idx.insertBatch(c1.data(), N1, 2);
+        assert(idx.size() == N0 + N1);
+
+        auto gt = compute_gt(c0, c1);
+        idx.rebalance();
+        assert(idx.size() == N0 + N1);
+        assert(idx.rawDense()->hasHnswUpper());
+        const double r_rebal = eval_recall(idx, c1, gt);
+        assert(r_rebal >= 0.95);
+    }
+}
+
 int main() {
     test_dense_l2_and_save_load();
     test_cosine_ip_uint8_ood();
@@ -520,6 +730,8 @@ int main() {
     test_code_review_regressions();
     test_ood_bridge_edges();
     test_paley12_srht_orthogonality();
+    test_rerank_skip_and_skip_global_graph();
+    test_clustered_insert_batch_and_rebalance();
     std::cout << "test_unified_index: ALL PASSED\n";
     return 0;
 }

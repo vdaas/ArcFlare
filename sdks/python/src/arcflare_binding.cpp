@@ -334,7 +334,7 @@ public:
     PyUnifiedIndex(int dimension, int metric, int m, int ef_construction, int quantization, float alpha, int m0,
                    int upper_m, bool keep_pruned, int pca_dim, bool reorder, int reorder_mode, uint64_t seed,
                    int n_threads, int batch_size, int k_clusters, int n_entry_points, int n_cluster_seeds,
-                   int ood_k_use, int ood_max_extra_deg, int ood_max_total_deg) {
+                   int ood_k_use, int ood_max_extra_deg, int ood_max_total_deg, bool skip_global_graph) {
         ArcFlare::Config cfg;
         cfg.dimension = dimension;
         cfg.metric = static_cast<ArcFlare::Metric>(metric);
@@ -357,6 +357,7 @@ public:
         cfg.advanced.ood_k_use = ood_k_use;
         cfg.advanced.ood_max_extra_deg = ood_max_extra_deg;
         cfg.advanced.ood_max_total_deg = ood_max_total_deg;
+        cfg.advanced.skip_global_graph = skip_global_graph;
         idx_ = std::make_shared<ArcFlare::Index>(cfg);
         refresh_raw_ptrs();
     }
@@ -444,6 +445,14 @@ public:
     }
 
     bool remove(uint32_t id) { return idx_->remove(id); }
+
+    void rebalance() {
+        {
+            nb::gil_scoped_release release;
+            idx_->rebalance();
+        }
+        refresh_raw_ptrs();
+    }
 
     void set_search_config(int k, int ef, int n_threads, int rerank_n, float term_eps, bool hnsw_seed, bool pf2hop,
                            int n_probe, int max_visits, int rerank_factor, int n_cluster_probe, int n_cluster_seeds,
@@ -1206,13 +1215,14 @@ NB_MODULE(arcflare_ext, m) {
 
     nb::class_<PyUnifiedIndex>(m, "UnifiedIndex")
         .def(nb::init<int, int, int, int, int, float, int, int, bool, int, bool, int, uint64_t, int, int, int, int, int,
-                      int, int, int>(),
+                      int, int, int, bool>(),
              nb::arg("dimension"), nb::arg("metric") = 0, nb::arg("m") = 24, nb::arg("ef_construction") = 200,
              nb::arg("quantization") = 0, nb::arg("alpha") = 1.0f, nb::arg("m0") = 0, nb::arg("upper_m") = 16,
              nb::arg("keep_pruned") = false, nb::arg("pca_dim") = -1, nb::arg("reorder") = true,
              nb::arg("reorder_mode") = 0, nb::arg("seed") = 42, nb::arg("n_threads") = 0, nb::arg("batch_size") = 50000,
              nb::arg("k_clusters") = 32, nb::arg("n_entry_points") = 8, nb::arg("n_cluster_seeds") = 32,
-             nb::arg("ood_k_use") = 0, nb::arg("ood_max_extra_deg") = 0, nb::arg("ood_max_total_deg") = 0)
+             nb::arg("ood_k_use") = 0, nb::arg("ood_max_extra_deg") = 0, nb::arg("ood_max_total_deg") = 0,
+             nb::arg("skip_global_graph") = false)
         .def("build", &PyUnifiedIndex::build, nb::arg("data").noconvert())
         .def("build_u8", &PyUnifiedIndex::build_u8, nb::arg("data").noconvert())
         .def("build_binary", &PyUnifiedIndex::build_binary, nb::arg("data").noconvert())
@@ -1224,6 +1234,7 @@ NB_MODULE(arcflare_ext, m) {
         .def("insert_batch", &PyUnifiedIndex::insert_batch, nb::arg("data").noconvert(), nb::arg("n_threads") = 0)
         .def("insert_binary", &PyUnifiedIndex::insert_binary, nb::arg("vec").noconvert())
         .def("remove", &PyUnifiedIndex::remove, nb::arg("id"))
+        .def("rebalance", &PyUnifiedIndex::rebalance)
         .def("set_search_config", &PyUnifiedIndex::set_search_config, nb::arg("k") = 10, nb::arg("ef") = 0,
              nb::arg("n_threads") = 0, nb::arg("rerank_n") = 0, nb::arg("term_eps") = -1.0f,
              nb::arg("hnsw_seed") = true, nb::arg("pf2hop") = true, nb::arg("n_probe") = 1, nb::arg("max_visits") = 0,

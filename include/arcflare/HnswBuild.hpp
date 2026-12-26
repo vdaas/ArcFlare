@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -237,8 +238,10 @@ private:
         std::vector<uint64_t> vis;
         std::vector<uint32_t> vis_list, nbrs, unvis, kept_ids, sel;
         std::vector<float> q_f32, sel_q_f32, nb_q_f32;
+        std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> q_u8, sel_q_u8, nb_q_u8;
         Scratch(size_t n, size_t m0, size_t efc, size_t dim)
-            : vis((n + 63) / 64, 0), nbrs(m0 + 1), q_f32(dim), sel_q_f32(dim), nb_q_f32(dim) {
+            : vis((n + 63) / 64, 0), nbrs(m0 + 1), q_f32(dim), sel_q_f32(dim), nb_q_f32(dim), q_u8((dim + 63) & ~63),
+              sel_q_u8((dim + 63) & ~63), nb_q_u8((dim + 63) & ~63) {
             top.reserve(efc + 2);
             cand.reserve(efc * 4);
             asc.reserve(efc + 2);
@@ -330,7 +333,6 @@ private:
         if (use_u8_s8_) {
             d_pad_ = (D_ + 63) & ~63;
             x_s8_.assign(N_ * static_cast<size_t>(d_pad_), int8_t{0});
-            x_u8_.assign(N_ * static_cast<size_t>(d_pad_), uint8_t{0});
             x_nsq_.assign(N_, 0);
             x_sum128_.assign(N_, 0);
             x_le127_.assign(N_, uint8_t{0});
@@ -348,13 +350,11 @@ private:
                         data_ ? vec(static_cast<uint32_t>(i))
                               : (decode_fp16_row(raw_fp16_ + i * static_cast<size_t>(D_), tmp.data(), D_), tmp.data());
                     int8_t* s8 = x_s8_.data() + i * static_cast<size_t>(d_pad_);
-                    uint8_t* u8 = x_u8_.data() + i * static_cast<size_t>(d_pad_);
                     int32_t nsq = 0, sum = 0;
                     uint8_t or_u8 = 0;
                     for (int d = 0; d < D_; ++d) {
                         const int iv = static_cast<int>(src[d]);
                         const uint8_t uv = static_cast<uint8_t>(iv);
-                        u8[d] = uv;
                         s8[d] = static_cast<int8_t>(iv - 128);
                         or_u8 |= uv;
                         nsq += iv * iv;
@@ -392,10 +392,29 @@ private:
 
     const float* vec(uint32_t i) const { return data_ + static_cast<size_t>(i) * D_; }
 
-    QueryRef makeQuery(uint32_t id, std::vector<float>& f32_buf) const {
+    QueryRef makeQuery(uint32_t id, std::vector<float>& f32_buf,
+                       std::vector<uint8_t, AlignedAlloc<uint8_t, 64>>& u8_buf) const {
         if (use_u8_s8_) {
-            return {nullptr, x_u8_.data() + static_cast<size_t>(id) * d_pad_, x_nsq_[id], x_sum128_[id],
-                    x_le127_[id] != 0};
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(x_s8_.data() + static_cast<size_t>(id) * d_pad_);
+            uint8_t* dst = u8_buf.data();
+            int d = 0;
+#if defined(__AVX512BW__)
+            const __m512i x80 = _mm512_set1_epi8(static_cast<char>(0x80));
+            for (; d + 64 <= D_; d += 64) {
+                _mm512_storeu_si512(reinterpret_cast<void*>(dst + d),
+                                    _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const void*>(src + d)), x80));
+            }
+#elif defined(__AVX2__)
+            const __m256i x80 = _mm256_set1_epi8(static_cast<char>(0x80));
+            for (; d + 32 <= D_; d += 32) {
+                _mm256_storeu_si256(
+                    reinterpret_cast<__m256i*>(dst + d),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + d)), x80));
+            }
+#endif
+            for (; d < D_; ++d) dst[d] = static_cast<uint8_t>(src[d] ^ 0x80u);
+            if (D_ < d_pad_) std::memset(dst + D_, 0, static_cast<size_t>(d_pad_ - D_));
+            return {nullptr, dst, x_nsq_[id], x_sum128_[id], x_le127_[id] != 0};
         }
         if (data_) {
             return {vec(id), nullptr, 0, 0, false};
@@ -547,7 +566,7 @@ private:
 
         for (const Cand& c : asc) {
             const float thresh = (alpha_sq_ > 1.0f) ? (c.first / alpha_sq_) : c.first;
-            const QueryRef qc = makeQuery(c.second, sc.sel_q_f32);
+            const QueryRef qc = makeQuery(c.second, sc.sel_q_f32, sc.sel_q_u8);
             bool good = true;
             const size_t ksz = kept_ids.size();
             size_t j = 0;
@@ -723,7 +742,7 @@ private:
                     for (size_t k = 0; k < pos; ++k) ld_w[k] = tmp_dists[k];
                     pruned_len_[nb] = static_cast<uint16_t>(pos);
                 } else {
-                    const QueryRef qnb = makeQuery(nb, sc.nb_q_f32);
+                    const QueryRef qnb = makeQuery(nb, sc.nb_q_f32, sc.nb_q_u8);
                     for (size_t j = 0; j < sz; ++j) pushMax(cand, {dist1(qnb, l[1 + j]), l[1 + j]});
                     selectNeighbors(cand, Mcur, sc);
                     const size_t pos = cand.size();
@@ -840,7 +859,7 @@ private:
                 }
                 continue;
             }
-            const QueryRef qnb = makeQuery(nb, sc.nb_q_f32);
+            const QueryRef qnb = makeQuery(nb, sc.nb_q_f32, sc.nb_q_u8);
             Heap& cand = sc.over;
             cand.clear();
             pushMax(cand, {d_id_nb, id});
@@ -928,7 +947,7 @@ private:
             if (level <= maxl) global.unlock(); // a taller node keeps the lock until it publishes itself
         }
 
-        const QueryRef q = makeQuery(id, sc.q_f32);
+        const QueryRef q = makeQuery(id, sc.q_f32, sc.q_u8);
         float curd = dist1(q, cur);
         for (int lev = maxl; lev > level; --lev) {
             for (bool changed = true; changed;) {
@@ -992,7 +1011,6 @@ private:
     std::vector<PaddedMutex> writer_locks_;
     std::vector<uint16_t, AlignedAlloc<uint16_t, 64>> x_fp16_;
     std::vector<int8_t, AlignedAlloc<int8_t, 64>> x_s8_;
-    std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> x_u8_;
     std::vector<int32_t> x_nsq_, x_sum128_;
     std::vector<uint8_t> x_le127_;
     std::mutex global_mu_;
@@ -1005,13 +1023,14 @@ private:
 // Build an HNSW graph (level 0 + upper layers) over `idx`'s vectors and install it: the level-0 lists
 // replace the graph edges (RoutingPQ neighbor blocks / SQ4U colocation are rebuilt) and the upper layers
 // become the hnsw_seed hierarchy. Requires buildMultiTier() to have run and no reorder yet applied.
-inline void buildHnswGraph(ArcFlareIndex& idx, const HnswBuildParams& params = {}) {
+inline void buildHnswGraph(ArcFlareIndex& idx, const HnswBuildParams& params = {}, bool allow_reordered = false) {
     using Clock = std::chrono::steady_clock;
     const MetricType metric = idx.prop().metric;
     if (metric != MetricType::L2 && metric != MetricType::Angular && metric != MetricType::Cosine)
         throw std::invalid_argument("buildHnswGraph: only L2, Angular and Cosine are supported");
     if (!idx.hasMultiTier()) throw std::runtime_error("buildHnswGraph: call buildMultiTier() first");
-    if (!idx.idToExternal().empty()) throw std::runtime_error("buildHnswGraph: must run before reorderForLocality()");
+    if (!allow_reordered && !idx.idToExternal().empty())
+        throw std::runtime_error("buildHnswGraph: must run before reorderForLocality()");
     const size_t N = idx.nodeCount();
     const int D = idx.dim();
     const uint16_t* raw = idx.rawFlat();

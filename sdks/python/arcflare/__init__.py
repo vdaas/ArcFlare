@@ -119,6 +119,7 @@ class AdvancedConfig:
     ood_k_use: int = 0
     ood_max_extra_deg: int = 0
     ood_max_total_deg: int = 0
+    skip_global_graph: bool = False
 
 
 @dataclass
@@ -231,6 +232,7 @@ class Index:
             ood_k_use=int(adv.ood_k_use),
             ood_max_extra_deg=int(adv.ood_max_extra_deg),
             ood_max_total_deg=int(adv.ood_max_total_deg),
+            skip_global_graph=bool(adv.skip_global_graph),
         )
         self._bind_hot_paths()
 
@@ -561,6 +563,10 @@ class Index:
 
     def remove(self, node_id: int) -> bool:
         return bool(self._impl.remove(int(node_id)))
+
+    def rebalance(self) -> Index:
+        self._impl.rebalance()
+        return self
 
     def save(self, directory: os.PathLike[str] | str) -> None:
         self._impl.save(os.fspath(directory))

@@ -547,8 +547,24 @@ bool ArcFlareIndex::sq4uInsertCandidatesRow(const uint16_t* h, uint32_t limit, i
 // the pairs are binned by owner thread (chunks of i in thread order, so each owner sees its rows' ids in increasing
 // order) and every thread appends to the rows it owns. Exclusive lock held by the caller.
 // ---------------------------------------------------------------------------
+void ArcFlareIndex::reserveRaw(size_t n_vectors) {
+    if (!graph_ || n_vectors == 0) return;
+    std::unique_lock<std::shared_mutex> lock = graph_->lockExclusive();
+    const size_t D = static_cast<size_t>(prop_.dimension);
+    if (D == 0 || n_vectors > raw_flat_.max_size() / D) return;
+    const size_t need = n_vectors * D;
+    if (raw_flat_.capacity() < need) {
+        raw_flat_.reserve(need);
+    }
+}
+
 void ArcFlareIndex::addBatchBacklinks(uint32_t base_id, const std::vector<std::vector<uint32_t>>& adj, int n_threads) {
     const int n = static_cast<int>(adj.size());
+    // Cap overflow backlinks per node to prevent runaway hub fan-out on clustered batches.
+    // SQ4U fast-dynamic paths use a tighter bound; non-SQ4U keeps extra headroom for full backlink coverage.
+    const size_t max_ov = (prop_.max_edges > 0) ? (hasSQ4U() ? static_cast<size_t>(std::max(prop_.max_edges * 4, 128))
+                                                             : static_cast<size_t>(std::max(prop_.max_edges * 16, 512)))
+                                                : 512u;
     size_t total = 0;
     for (const auto& a : adj) total += a.size();
     int P = n_threads;
@@ -557,8 +573,10 @@ void ArcFlareIndex::addBatchBacklinks(uint32_t base_id, const std::vector<std::v
 #endif
     if (P <= 1 || total < 4096) {
         for (int i = 0; i < n; ++i)
-            for (uint32_t nbr : adj[static_cast<size_t>(i)])
-                graph_->addOverflowEdge(nbr, base_id + static_cast<uint32_t>(i));
+            for (uint32_t nbr : adj[static_cast<size_t>(i)]) {
+                if (graph_->getOverflow(nbr).size() < max_ov)
+                    graph_->addOverflowEdge(nbr, base_id + static_cast<uint32_t>(i));
+            }
         return;
     }
     graph_->reserveOverflowRows();
@@ -584,6 +602,7 @@ void ArcFlareIndex::addBatchBacklinks(uint32_t base_id, const std::vector<std::v
         for (int t = 0; t < P; ++t)
             for (const Pair& pr : bins[static_cast<size_t>(t)][static_cast<size_t>(o)]) {
                 auto& row = graph_->overflowRowRaw(pr.first);
+                if (row.size() >= max_ov) continue;
                 if (row.empty()) ++newly_nonempty;
                 row.push_back(pr.second);
             }
@@ -826,99 +845,107 @@ void ArcFlareIndex::insertBatch(const float* flat, int n, int n_threads) {
         return;
     } // vector-only ingest (for HNSW graft or ScanTier-only)
 
-    // Parallel beam search per new node under shared lock.
-    // std::shared_mutex allows multiple concurrent readers; all OMP threads run
-    // their route() calls simultaneously while holding only a shared lock.
-    std::vector<std::vector<uint32_t>> new_adj(n);
+    // Process large inserts in internal micro-waves so later waves of a clustered batch
+    // can link against earlier waves of the same cluster instead of only pre-existing clusters.
+    constexpr int kInsertWave = 4096;
     constexpr int kPhase3Chunk = 32;
-    const int n_chunks = (n + kPhase3Chunk - 1) / kPhase3Chunk;
+    for (int w_off = 0; w_off < n; w_off += kInsertWave) {
+        const int wave_n = std::min(kInsertWave, n - w_off);
+        const uint32_t wave_base = base_id + static_cast<uint32_t>(w_off);
+        std::vector<std::vector<uint32_t>> wave_adj(static_cast<size_t>(wave_n));
+        const int n_chunks = (wave_n + kPhase3Chunk - 1) / kPhase3Chunk;
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
 #endif
-    for (int ch = 0; ch < n_chunks; ++ch) {
-        const int i_begin = ch * kPhase3Chunk;
-        const int i_end = std::min(n, i_begin + kPhase3Chunk);
-        graph_->yieldToWriters();
-        std::shared_lock<std::shared_mutex> lock(graph_->mutex());
-        thread_local std::vector<uint32_t> cand_ids;
-        thread_local std::vector<float> cand_dists;
-        thread_local std::vector<std::pair<uint32_t, float>> cands;
-        for (int i = i_begin; i < i_end; ++i) {
-            uint32_t new_id = base_id + static_cast<uint32_t>(i);
-            if (new_id == 0) continue; // very first node ever has no neighbors
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            const int i_begin = ch * kPhase3Chunk;
+            const int i_end = std::min(wave_n, i_begin + kPhase3Chunk);
+            graph_->yieldToWriters();
+            std::shared_lock<std::shared_mutex> lock(graph_->mutex());
+            thread_local std::vector<uint32_t> cand_ids;
+            thread_local std::vector<float> cand_dists;
+            thread_local std::vector<std::pair<uint32_t, float>> cands;
+            for (int i = i_begin; i < i_end; ++i) {
+                const uint32_t new_id = wave_base + static_cast<uint32_t>(i);
+                if (new_id == 0) continue; // very first node ever has no neighbors
 
-            // Limit k to existing nodes (0..base_id-1); batch-mates lack edges.
-            int k = std::min(prop_.max_edges * 2, static_cast<int>(std::max<uint32_t>(1u, base_id)));
-            const bool has_bq = (graph_->words() > 0);
-            const bool use_fast_sq4u = (fast_dynamic_ || !has_bq) && hasSQ4U() &&
-                                       sq4u_rec_.size() >= (static_cast<size_t>(base_id) + static_cast<size_t>(n)) *
-                                                               static_cast<size_t>(sq4u_stride_) &&
-                                       !is_inner_product_;
-            const bool use_sq4u_cands = hasSQ4U() && (use_fast_sq4u || insert_sq4u_cand_);
-            const int ef_cand = insert_sq4u_ef_ > 0 ? insert_sq4u_ef_
-                                                    : (use_fast_sq4u ? std::max(prop_.max_edges, 48) : prop_.max_edges);
-            const uint16_t* row_ptr = batch_rows.data() + static_cast<size_t>(i) * D;
-            cand_ids.clear();
-            cand_dists.clear();
-            const bool got_sq4u = use_sq4u_cands && sq4uInsertCandidatesRow(row_ptr, base_id, ef_cand, cand_ids,
-                                                                            use_fast_sq4u ? &cand_dists : nullptr);
-            if (!got_sq4u) {
-                if (has_bq) {
-                    cand_ids =
-                        searcher_.route(bq_bufs.data() + static_cast<size_t>(i) * bq_stride, k, *graph_, entry_points_);
-                } else {
-                    const uint32_t lim = std::min<uint32_t>(base_id, static_cast<uint32_t>(k));
-                    for (uint32_t ep : entry_points_)
-                        if (ep < base_id) cand_ids.push_back(ep);
-                    for (uint32_t u = 0; u < lim && cand_ids.size() < lim; ++u)
-                        if (!graph_->isTombstone(u)) cand_ids.push_back(u);
+                const int g_idx = w_off + i;
+                // Limit k to already-committed nodes (0..wave_base-1); intra-wave mates lack edges.
+                int k = std::min(prop_.max_edges * 2, static_cast<int>(std::max<uint32_t>(1u, wave_base)));
+                const bool has_bq = (graph_->words() > 0);
+                const bool use_fast_sq4u = (fast_dynamic_ || !has_bq) && hasSQ4U() &&
+                                           sq4u_rec_.size() >= (static_cast<size_t>(base_id) + static_cast<size_t>(n)) *
+                                                                   static_cast<size_t>(sq4u_stride_) &&
+                                           !is_inner_product_;
+                const bool use_sq4u_cands = hasSQ4U() && (use_fast_sq4u || insert_sq4u_cand_);
+                const int ef_cand = insert_sq4u_ef_ > 0
+                                        ? insert_sq4u_ef_
+                                        : (use_fast_sq4u ? std::max(prop_.max_edges, 48) : prop_.max_edges);
+                const uint16_t* row_ptr = batch_rows.data() + static_cast<size_t>(g_idx) * D;
+                cand_ids.clear();
+                cand_dists.clear();
+                const bool got_sq4u = use_sq4u_cands && sq4uInsertCandidatesRow(row_ptr, wave_base, ef_cand, cand_ids,
+                                                                                use_fast_sq4u ? &cand_dists : nullptr);
+                if (!got_sq4u) {
+                    if (has_bq) {
+                        cand_ids = searcher_.route(bq_bufs.data() + static_cast<size_t>(g_idx) * bq_stride, k, *graph_,
+                                                   entry_points_);
+                    } else {
+                        const uint32_t lim = std::min<uint32_t>(wave_base, static_cast<uint32_t>(k));
+                        for (uint32_t ep : entry_points_)
+                            if (ep < wave_base) cand_ids.push_back(ep);
+                        for (uint32_t u = 0; u < lim && cand_ids.size() < lim; ++u)
+                            if (!graph_->isTombstone(u)) cand_ids.push_back(u);
+                    }
+                }
+
+                cands.clear();
+                cands.reserve(cand_ids.size());
+                const bool use_pre_dists = got_sq4u && use_fast_sq4u && cand_dists.size() == cand_ids.size();
+                for (size_t ci = 0; ci < cand_ids.size(); ++ci) {
+                    const uint32_t cid = cand_ids[ci];
+                    if (cid == new_id || cid >= wave_base) continue; // skip self + intra-wave mates
+                    float d = use_pre_dists
+                                  ? cand_dists[ci]
+                                  : (use_fast_sq4u
+                                         ? sq4u::rec_l2_sq(sq4uAt(new_id), sq4uAt(cid), sq4u_stride_, sq4u_step_)
+                                         : (has_bq ? signDist(bq_bufs.data() + static_cast<size_t>(g_idx) * bq_stride,
+                                                              graph_->getNodeSign(cid), bq_words, D)
+                                                   : rawDistRowNode(row_ptr, cid)));
+                    cands.push_back({cid, d});
+                }
+                std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+
+                auto dist_fn = [&](uint32_t v, uint32_t u) -> float {
+                    if (use_fast_sq4u) return sq4u::rec_l2_sq(sq4uAt(v), sq4uAt(u), sq4u_stride_, sq4u_step_);
+                    return has_bq ? signDist(graph_->getNodeSign(v), graph_->getNodeSign(u), bq_words, D)
+                                  : rawDistNodes(v, u);
+                };
+                {
+                    auto pruned = pruner_.prune(cands, bq_.tau(), dist_fn);
+                    if (static_cast<int>(pruned.size()) > prop_.max_edges)
+                        pruned.resize(static_cast<size_t>(prop_.max_edges));
+                    wave_adj[static_cast<size_t>(i)] = std::move(pruned);
                 }
             }
-
-            cands.clear();
-            cands.reserve(cand_ids.size());
-            const bool use_pre_dists = got_sq4u && use_fast_sq4u && cand_dists.size() == cand_ids.size();
-            for (size_t ci = 0; ci < cand_ids.size(); ++ci) {
-                const uint32_t cid = cand_ids[ci];
-                if (cid == new_id || cid >= base_id) continue; // skip self + batch-mates
-                float d = use_pre_dists
-                              ? cand_dists[ci]
-                              : (use_fast_sq4u ? sq4u::rec_l2_sq(sq4uAt(new_id), sq4uAt(cid), sq4u_stride_, sq4u_step_)
-                                               : (has_bq ? signDist(bq_bufs.data() + static_cast<size_t>(i) * bq_stride,
-                                                                    graph_->getNodeSign(cid), bq_words, D)
-                                                         : rawDistRowNode(row_ptr, cid)));
-                cands.push_back({cid, d});
-            }
-            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-
-            auto dist_fn = [&](uint32_t v, uint32_t u) -> float {
-                if (use_fast_sq4u) return sq4u::rec_l2_sq(sq4uAt(v), sq4uAt(u), sq4u_stride_, sq4u_step_);
-                return has_bq ? signDist(graph_->getNodeSign(v), graph_->getNodeSign(u), bq_words, D)
-                              : rawDistNodes(v, u);
-            };
-            {
-                auto pruned = pruner_.prune(cands, bq_.tau(), dist_fn);
-                if (static_cast<int>(pruned.size()) > prop_.max_edges)
-                    pruned.resize(static_cast<size_t>(prop_.max_edges));
-                new_adj[i] = std::move(pruned);
-            }
         }
-    }
 
-    // Commit new forward edges and overflow backlinks under exclusive lock.
-    // appendBatchEdges adds forward edges (new->existing); addBatchBacklinks adds reverse
-    // overflow edges (existing->new) so new nodes are reachable without rebuilding CSR.
-    // Overflow edges are folded into CSR by consolidateOverflow().
-    {
-        std::unique_lock<std::shared_mutex> lock = graph_->lockExclusive();
-        graph_->appendBatchEdges(base_id, new_adj);
-        addBatchBacklinks(base_id, new_adj, n_threads);
-        if (hasSQ4U()) {
-            sq4u_nbr_once_ = std::make_unique<std::once_flag>();
-            freeVecMem(sq4u_nbr_blocks_);
+        // Commit wave forward edges and capped reverse overflow backlinks under exclusive lock.
+        {
+            std::unique_lock<std::shared_mutex> lock = graph_->lockExclusive();
+            graph_->appendBatchEdges(wave_base, wave_adj);
+            addBatchBacklinks(wave_base, wave_adj, n_threads);
+            if (w_off + wave_n >= n) {
+                if (hasSQ4U()) {
+                    sq4u_nbr_once_ = std::make_unique<std::once_flag>();
+                    freeVecMem(sq4u_nbr_blocks_);
+                }
+                entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
+            } else if (entry_points_.empty() || (wave_base % 65536u) < static_cast<uint32_t>(wave_n)) {
+                entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
+            }
+            maintainUpperInsert(wave_base, static_cast<uint32_t>(wave_n));
         }
-        entry_points_ = selectEntryPoints(*graph_, prop_.n_entry_points);
-        maintainUpperInsert(base_id, static_cast<uint32_t>(n));
     }
 }
 

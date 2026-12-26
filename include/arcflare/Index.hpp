@@ -237,6 +237,7 @@ public:
     void insertPlan(const std::vector<float>& vec, InsertPlan& plan) const;
     uint32_t insertCommit(InsertPlan& plan);
     void enableFastDynamic(bool on = true) noexcept { fast_dynamic_ = on; }
+    void reserveRaw(size_t n_vectors);
     void setMaxEdges(int max_edges) noexcept { prop_.max_edges = max_edges; }
     void enablePagedDynamic(int max_deg = 0);
     void enableSlotReuse(bool on = true);

@@ -94,19 +94,17 @@ ArcFlareIndex::ReorderMode toDenseReorderMode(ReorderMode mode) noexcept {
     }
 }
 
-std::vector<float> transformSphericalIP(const float* data, size_t n, int dim, float max_norm, int n_threads) {
+void transformSphericalIPChunk(const float* src_base, float* dst_base, size_t cnt, int dim, float inv, int n_threads) {
     const int ext_dim = dim + 1;
-    std::vector<float> out(n * static_cast<size_t>(ext_dim));
-    const float inv = 1.0f / max_norm;
 #ifdef _OPENMP
     const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-#pragma omp parallel for schedule(static) num_threads(nt) if (n >= 4096)
+#pragma omp parallel for schedule(static) num_threads(nt) if (cnt >= 4096)
 #else
     (void)n_threads;
 #endif
-    for (size_t i = 0; i < n; ++i) {
-        const float* src = data + i * static_cast<size_t>(dim);
-        float* dst = out.data() + i * static_cast<size_t>(ext_dim);
+    for (size_t i = 0; i < cnt; ++i) {
+        const float* src = src_base + i * static_cast<size_t>(dim);
+        float* dst = dst_base + i * static_cast<size_t>(ext_dim);
         float s2 = 0.0f;
         for (int d = 0; d < dim; ++d) {
             const float v = src[d] * inv;
@@ -116,7 +114,6 @@ std::vector<float> transformSphericalIP(const float* data, size_t n, int dim, fl
         const float rem = 1.0f - s2;
         dst[dim] = (rem > 0.0f) ? std::sqrt(rem) : 0.0f;
     }
-    return out;
 }
 
 } // namespace
@@ -147,6 +144,9 @@ int Index::resolvePcaDim(int dim) const noexcept {
     }
     if (cfg_.advanced.pca_dim >= 0) {
         return (cfg_.advanced.pca_dim >= dim) ? 0 : cfg_.advanced.pca_dim;
+    }
+    if (cfg_.metric == Metric::InnerProduct && dim > 256) {
+        return 0;
     }
     return (dim <= 256) ? 0 : 256;
 }
@@ -201,13 +201,18 @@ void Index::finalizeDenseBuild(const float* pca_learn_data, size_t n_learn) {
 void Index::ingestFloat32(const float* data, size_t n) {
     const int nt = cfg_.advanced.n_threads;
     const size_t bs = static_cast<size_t>(std::max(1, cfg_.advanced.batch_size));
+    dense_->reserveRaw(n);
 
     if (cfg_.metric == Metric::InnerProduct) {
         ip_max_norm_ = computeMaxNormParallel(data, n, cfg_.dimension, nt);
-        auto x_sph = transformSphericalIP(data, n, cfg_.dimension, ip_max_norm_, nt);
-        for (size_t off = 0; off < n; off += bs) {
-            const int cnt = static_cast<int>(std::min(bs, n - off));
-            dense_->insertBatch(x_sph.data() + off * static_cast<size_t>(internal_dim_), cnt, nt);
+        const size_t ip_bs = std::min<size_t>(bs, 65536u);
+        const float inv = 1.0f / ip_max_norm_;
+        std::vector<float> sph_buf(std::min(ip_bs, n) * static_cast<size_t>(internal_dim_));
+        for (size_t off = 0; off < n; off += ip_bs) {
+            const size_t cnt = std::min(ip_bs, n - off);
+            transformSphericalIPChunk(data + off * static_cast<size_t>(cfg_.dimension), sph_buf.data(), cnt,
+                                      cfg_.dimension, inv, nt);
+            dense_->insertBatch(sph_buf.data(), static_cast<int>(cnt), nt);
         }
     } else {
         for (size_t off = 0; off < n; off += bs) {
@@ -222,6 +227,7 @@ void Index::ingestUint8(const uint8_t* data, size_t n) {
     const size_t bs = static_cast<size_t>(std::max(1, cfg_.advanced.batch_size));
     const int dim = cfg_.dimension;
     const size_t chunk = std::min(bs, n);
+    dense_->reserveRaw(n);
 
     if (cfg_.metric == Metric::InnerProduct) {
         ip_max_norm_ = computeMaxNormParallelUint8(data, n, dim, nt);
@@ -264,6 +270,25 @@ void Index::ingestUint8(const uint8_t* data, size_t n) {
 
 void Index::buildGraphAndFinalize(const float* learn_data, size_t n_learn, const int32_t* learn_nbrs, int k_nbrs) {
     dense_->buildMultiTierLight();
+    if (cfg_.advanced.skip_global_graph) {
+        resolved_pca_dim_ = resolvePcaDim(internal_dim_);
+        if (resolved_quant_ == Quantization::SQ4U) {
+            dense_->buildSQ4U(resolved_pca_dim_, nullptr, 0);
+        } else if (resolved_quant_ == Quantization::RaBitQ1) {
+            dense_->buildRaBitQ(1);
+            dense_->enableErrorBoundPruning(true);
+        } else if (resolved_quant_ == Quantization::RaBitQ4) {
+            dense_->buildRaBitQ(4);
+            dense_->enableErrorBoundPruning(true);
+        } else if (resolved_quant_ == Quantization::Uint7) {
+            dense_->buildUint7();
+        }
+        SearchConfig warm_cfg;
+        warm_cfg.k = 10;
+        warm_cfg.ef = 64;
+        dense_->warmupSearchCaches(resolveSearchParameters(warm_cfg));
+        return;
+    }
     HnswBuildParams hp;
     hp.M = cfg_.m;
     hp.M0 = (cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m);
@@ -395,7 +420,10 @@ uint32_t Index::insert(const float* vec) {
     if (dense_->prop().max_edges <= 0) {
         dense_->setMaxEdges((cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m));
     }
-    if (dense_->hasSQ4U()) dense_->enableFastDynamic(true);
+    if (dense_->hasSQ4U()) {
+        dense_->enableFastDynamic(true);
+        dense_->setInsertSq4uCandidates(true, cfg_.ef_construction);
+    }
 
     std::vector<float> v(static_cast<size_t>(internal_dim_));
     if (cfg_.metric == Metric::InnerProduct) {
@@ -435,17 +463,24 @@ void Index::insertBatch(const float* data, size_t n, int n_threads) {
     if (dense_->prop().max_edges <= 0) {
         dense_->setMaxEdges((cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m));
     }
-    if (dense_->hasSQ4U()) dense_->enableFastDynamic(true);
+    if (dense_->hasSQ4U()) {
+        dense_->enableFastDynamic(true);
+        dense_->setInsertSq4uCandidates(true, cfg_.ef_construction);
+    }
 
     const int nt = (n_threads > 0) ? n_threads : cfg_.advanced.n_threads;
     const size_t bs = static_cast<size_t>(std::max(1, cfg_.advanced.batch_size));
 
     if (cfg_.metric == Metric::InnerProduct) {
         ip_max_norm_ = std::max(ip_max_norm_, computeMaxNormParallel(data, n, cfg_.dimension, nt));
-        auto x_sph = transformSphericalIP(data, n, cfg_.dimension, ip_max_norm_, nt);
-        for (size_t off = 0; off < n; off += bs) {
-            const int cnt = static_cast<int>(std::min(bs, n - off));
-            dense_->insertBatch(x_sph.data() + off * static_cast<size_t>(internal_dim_), cnt, nt);
+        const size_t ip_bs = std::min<size_t>(bs, 65536u);
+        const float inv = 1.0f / ip_max_norm_;
+        std::vector<float> sph_buf(std::min(ip_bs, n) * static_cast<size_t>(internal_dim_));
+        for (size_t off = 0; off < n; off += ip_bs) {
+            const size_t cnt = std::min(ip_bs, n - off);
+            transformSphericalIPChunk(data + off * static_cast<size_t>(cfg_.dimension), sph_buf.data(), cnt,
+                                      cfg_.dimension, inv, nt);
+            dense_->insertBatch(sph_buf.data(), static_cast<int>(cnt), nt);
         }
     } else {
         for (size_t off = 0; off < n; off += bs) {
@@ -473,6 +508,25 @@ bool Index::remove(uint32_t id) {
     const bool ok = dense_->removeByExternalId(id);
     if (ok && metadata_) metadata_->removeId(id);
     return ok;
+}
+
+void Index::rebalance() {
+    if (cfg_.metric == Metric::Hamming || !dense_) return;
+    dense_->rebuild();
+    if (dense_->size() == 0) return;
+    dense_->buildMultiTierLight();
+    HnswBuildParams hp;
+    hp.M = cfg_.m;
+    hp.M0 = (cfg_.advanced.m0 > 0) ? cfg_.advanced.m0 : (2 * cfg_.m);
+    hp.M_upper = cfg_.advanced.upper_m;
+    hp.ef_construction = cfg_.ef_construction;
+    hp.alpha = cfg_.advanced.alpha;
+    hp.keep_pruned = cfg_.advanced.keep_pruned;
+    hp.seed = cfg_.advanced.seed;
+    hp.n_threads = cfg_.advanced.n_threads;
+    buildHnswGraph(*dense_, hp, /*allow_reordered=*/true);
+    dense_->setMaxEdges(hp.M0);
+    finalizeDenseBuild(nullptr, 0);
 }
 
 MetadataStore& Index::metadata() {
@@ -516,27 +570,28 @@ SearchParameters Index::resolveSearchParameters(const SearchConfig& cfg) const n
         sp.sq4u = true;
         sp.perdim_sq8 = false;
         sp.pf2hop = adv.pf2hop;
-        sp.rerank_n = (adv.rerank_n > 0) ? adv.rerank_n : sp.ef;
+        sp.rerank_n = (adv.rerank_n != 0) ? adv.rerank_n : sp.ef;
     } else if (resolved_quant_ == Quantization::PerDimSQ8) {
         sp.beam_mode = BeamMode::FP16;
         sp.sq4u = false;
         sp.perdim_sq8 = true;
         sp.pf2hop = false;
-        sp.rerank_n = (adv.rerank_n > 0) ? adv.rerank_n
-                                         : std::min(sp.ef, (sp.k <= 32) ? std::max(sp.k * 2, 24) : std::max(sp.k, 128));
+        sp.rerank_n = (adv.rerank_n != 0)
+                          ? adv.rerank_n
+                          : std::min(sp.ef, (sp.k <= 32) ? std::max(sp.k * 2, 24) : std::max(sp.k, 128));
     } else if ((resolved_quant_ == Quantization::RaBitQ1 || resolved_quant_ == Quantization::RaBitQ4) && dense_ &&
                dense_->hasRaBitQ()) {
         sp.beam_mode = BeamMode::RaBitQ;
         sp.sq4u = false;
         sp.perdim_sq8 = false;
         sp.pf2hop = false;
-        sp.rerank_n = (adv.rerank_n > 0) ? adv.rerank_n : sp.ef;
+        sp.rerank_n = (adv.rerank_n != 0) ? adv.rerank_n : sp.ef;
     } else {
         sp.beam_mode = BeamMode::FP16;
         sp.sq4u = false;
         sp.perdim_sq8 = false;
         sp.pf2hop = false;
-        sp.rerank_n = (adv.rerank_n > 0) ? adv.rerank_n : sp.ef;
+        sp.rerank_n = (adv.rerank_n != 0) ? adv.rerank_n : sp.ef;
     }
     return sp;
 }
@@ -1046,7 +1101,7 @@ void Index::save(const std::string& dir) const {
     meta.ood_k_use = cfg_.advanced.ood_k_use;
     meta.ood_max_extra_deg = cfg_.advanced.ood_max_extra_deg;
     meta.ood_max_total_deg = cfg_.advanced.ood_max_total_deg;
-    meta.reserved[0] = (metadata_ && !metadata_->empty()) ? 1u : 0u;
+    meta.reserved[0] = ((metadata_ && !metadata_->empty()) ? 1u : 0u) | (cfg_.advanced.skip_global_graph ? 2u : 0u);
 
     {
         const std::string meta_path = (fs::path(dir) / "arcflare_unified.meta").string();
@@ -1103,6 +1158,7 @@ Index Index::load(const std::string& dir) {
     cfg.advanced.ood_k_use = meta.ood_k_use;
     cfg.advanced.ood_max_extra_deg = meta.ood_max_extra_deg;
     cfg.advanced.ood_max_total_deg = meta.ood_max_total_deg;
+    cfg.advanced.skip_global_graph = ((meta.reserved[0] & 2u) != 0u);
 
     Index idx(cfg);
     idx.resolved_quant_ = static_cast<Quantization>(meta.resolved_quant);

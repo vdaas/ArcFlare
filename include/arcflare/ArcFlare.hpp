@@ -67,6 +67,7 @@ struct AdvancedConfig {
     int ood_k_use = 0;                            // OOD co-occurrence neighbors per learn query (0 = m)
     int ood_max_extra_deg = 0;                    // Max extra OOD degree per node (0 = m)
     int ood_max_total_deg = 0;                    // Max total degree after OOD injection (0 = max(64, 3*m))
+    bool skip_global_graph = false;               // Skip HNSW build (keep raw, SRHT, quantizer) for tag-only workloads
 };
 
 // Primary user configuration for index construction.
@@ -82,7 +83,7 @@ struct Config {
 // Rarely tuned per-query parameters.
 struct AdvancedSearchConfig {
     int rerank_n = 0; // Rerank pool size (0 = auto: ef for SQ4U/FP16/RaBitQ; min(ef, k<=32 ? max(k*2,24) : max(k,128))
-                      // for PerDimSQ8)
+                      // for PerDimSQ8; < 0 = explicit skip-rerank)
     float term_eps = -1.0f;            // Early termination epsilon (-1.0 = disabled)
     bool hnsw_seed = true;             // Descend HNSW upper layers to seed beam
     bool pf2hop = true;                // 2-hop prefetching (auto-applied on SQ4U)
@@ -140,6 +141,8 @@ public:
     void insertBatch(const float* data, size_t n, int n_threads = 0);
     uint32_t insertBinary(const uint8_t* vec);
     bool remove(uint32_t id);
+    // Rebuild HNSW graph and re-calibrate quantizer cleanly over all current live vectors.
+    void rebalance();
 
     // ── Optional Out-of-Line Metadata Store (0 B overhead when unused) ────────
     MetadataStore& metadata();

@@ -10,6 +10,7 @@
 #include <random>
 #include <unistd.h>
 #include <vector>
+#include "arcflare/ArcFlare.hpp"
 #include "arcflare/SIMDUtils.hpp"
 #include "arcflare/SoAGraph.hpp"
 #include "arcflare/SignQuantizer.hpp"
@@ -252,6 +253,63 @@ int main() {
         runSearchCheck(loaded, ds, qs, gt_mips, p, "MT-FP16-loaded", 0.95);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // Unified Index InnerProduct with D > 256: auto pca_dim resolves to 0 (full-dim) and chunked spherical transform
+    // builds and inserts cleanly with high recall.
+    {
+        constexpr int D_HI = 320;
+        constexpr int N_HI = 600;
+        constexpr int N_ADD = 100;
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> base(static_cast<size_t>(N_HI) * D_HI);
+        std::vector<float> extra(static_cast<size_t>(N_ADD) * D_HI);
+        for (auto& v : base) v = nd(rng);
+        for (auto& v : extra) v = nd(rng);
+
+        ArcFlare::Config cfg;
+        cfg.dimension = D_HI;
+        cfg.metric = ArcFlare::Metric::InnerProduct;
+        cfg.m = 16;
+        cfg.ef_construction = 80;
+        cfg.advanced.pca_dim = -1;
+        cfg.advanced.batch_size = 128; // force multiple spherical transform chunks
+        cfg.advanced.n_threads = 2;
+
+        ArcFlare::Index idx(cfg);
+        idx.build(base.data(), N_HI);
+        CHECK(idx.resolvedPcaDim() == 0, "expected full-dim (pca_dim=0) for IP D=%d, got %d", D_HI,
+              idx.resolvedPcaDim());
+        idx.insertBatch(extra.data(), N_ADD, 2);
+        CHECK(idx.size() == N_HI + N_ADD, "unexpected size after IP insertBatch: %zu", idx.size());
+
+        std::vector<std::vector<float>> all_vecs(N_HI + N_ADD, std::vector<float>(D_HI));
+        for (int i = 0; i < N_HI; ++i)
+            std::copy_n(base.data() + static_cast<size_t>(i) * D_HI, D_HI, all_vecs[static_cast<size_t>(i)].data());
+        for (int i = 0; i < N_ADD; ++i)
+            std::copy_n(extra.data() + static_cast<size_t>(i) * D_HI, D_HI,
+                        all_vecs[static_cast<size_t>(N_HI + i)].data());
+
+        ArcFlare::SearchConfig sc;
+        sc.k = 10;
+        sc.ef = 128;
+        int hits = 0;
+        for (int q = 0; q < 20; ++q) {
+            const auto& qv = all_vecs[static_cast<size_t>(q)];
+            auto gt = bruteMIPS(qv, all_vecs, 10);
+            auto res = idx.search(qv.data(), sc);
+            for (const auto& r : res) {
+                for (uint32_t g : gt) {
+                    if (r.id == g) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+        }
+        const double recall = static_cast<double>(hits) / 200.0;
+        CHECK(recall >= 0.85, "Unified IP D=320 recall too low: %.3f", recall);
     }
 
     if (g_fail) {

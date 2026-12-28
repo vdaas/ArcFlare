@@ -336,7 +336,9 @@ public:
                    int n_threads, int batch_size, int k_clusters, int n_entry_points, int n_cluster_seeds,
                    int ood_k_use, int ood_max_extra_deg, int ood_max_total_deg, bool skip_global_graph,
                    bool defer_build, bool build_scan_tier, int routing_pq_m, float avq_threshold,
-                   size_t coloc_ram_cap_bytes, int emeans_clusters) {
+                   size_t coloc_ram_cap_bytes, int emeans_clusters, int sq4u_layout, int rabitq_fs_bits,
+                   int rabitq_fs_dim, bool quantized_build, bool shuffle_order, int refine_passes, float refine_alpha,
+                   int refine_efc) {
         ArcFlare::Config cfg;
         cfg.dimension = dimension;
         cfg.metric = static_cast<ArcFlare::Metric>(metric);
@@ -366,6 +368,14 @@ public:
         cfg.advanced.avq_threshold = avq_threshold;
         cfg.advanced.coloc_ram_cap_bytes = coloc_ram_cap_bytes;
         cfg.advanced.emeans_clusters = emeans_clusters;
+        cfg.advanced.sq4u_layout = static_cast<ArcFlare::sq42u::Sq4uLayout>(sq4u_layout);
+        cfg.advanced.rabitq_fs_bits = rabitq_fs_bits;
+        cfg.advanced.rabitq_fs_dim = rabitq_fs_dim;
+        cfg.advanced.quantized_build = quantized_build;
+        cfg.advanced.shuffle_order = shuffle_order;
+        cfg.advanced.refine_passes = refine_passes;
+        cfg.advanced.refine_alpha = refine_alpha;
+        cfg.advanced.refine_efc = refine_efc;
         idx_ = std::make_shared<ArcFlare::Index>(cfg);
         refresh_raw_ptrs();
     }
@@ -490,8 +500,8 @@ public:
 
     void set_search_config(int k, int ef, int n_threads, int rerank_n, float term_eps, bool hnsw_seed, bool pf2hop,
                            int n_probe, int max_visits, int rerank_factor, int n_cluster_probe, int n_cluster_seeds,
-                           int cap_cluster_members, float adaptive_probe_ratio, int presort_seed_mult,
-                           int scan_reorder) {
+                           int cap_cluster_members, float adaptive_probe_ratio, int presort_seed_mult, int scan_reorder,
+                           float adaptive_stop) {
         ArcFlare::SearchConfig sc;
         sc.k = k;
         sc.ef = ef;
@@ -509,6 +519,7 @@ public:
         sc.advanced.adaptive_probe_ratio = adaptive_probe_ratio;
         sc.advanced.presort_seed_mult = presort_seed_mult;
         sc.advanced.scan_reorder = scan_reorder;
+        sc.advanced.adaptive_stop = adaptive_stop;
         cached_sc_ = sc;
         cached_sp_ = idx_->resolveSearchParameters(sc);
         prep_ids_buf_.resize(static_cast<size_t>(std::max(1, cached_sp_.k)));
@@ -1249,7 +1260,8 @@ NB_MODULE(arcflare_ext, m) {
 
     nb::class_<PyUnifiedIndex>(m, "UnifiedIndex")
         .def(nb::init<int, int, int, int, int, float, int, int, bool, int, bool, int, uint64_t, int, int, int, int, int,
-                      int, int, int, bool, bool, bool, int, float, size_t, int>(),
+                      int, int, int, bool, bool, bool, int, float, size_t, int, int, int, int, bool, bool, int, float,
+                      int>(),
              nb::arg("dimension"), nb::arg("metric") = 0, nb::arg("m") = 24, nb::arg("ef_construction") = 200,
              nb::arg("quantization") = 0, nb::arg("alpha") = 1.0f, nb::arg("m0") = 0, nb::arg("upper_m") = 16,
              nb::arg("keep_pruned") = false, nb::arg("pca_dim") = -1, nb::arg("reorder") = true,
@@ -1258,7 +1270,9 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("ood_k_use") = 0, nb::arg("ood_max_extra_deg") = 0, nb::arg("ood_max_total_deg") = 0,
              nb::arg("skip_global_graph") = false, nb::arg("defer_build") = false, nb::arg("build_scan_tier") = false,
              nb::arg("routing_pq_m") = 0, nb::arg("avq_threshold") = -1.0f, nb::arg("coloc_ram_cap_bytes") = 0,
-             nb::arg("emeans_clusters") = 0)
+             nb::arg("emeans_clusters") = 0, nb::arg("sq4u_layout") = 0, nb::arg("rabitq_fs_bits") = 0,
+             nb::arg("rabitq_fs_dim") = 0, nb::arg("quantized_build") = false, nb::arg("shuffle_order") = false,
+             nb::arg("refine_passes") = 0, nb::arg("refine_alpha") = 1.15f, nb::arg("refine_efc") = 0)
         .def("build", &PyUnifiedIndex::build, nb::arg("data").noconvert())
         .def("build_u8", &PyUnifiedIndex::build_u8, nb::arg("data").noconvert())
         .def("build_binary", &PyUnifiedIndex::build_binary, nb::arg("data").noconvert())
@@ -1279,7 +1293,7 @@ NB_MODULE(arcflare_ext, m) {
              nb::arg("hnsw_seed") = true, nb::arg("pf2hop") = true, nb::arg("n_probe") = 1, nb::arg("max_visits") = 0,
              nb::arg("rerank_factor") = 0, nb::arg("n_cluster_probe") = 0, nb::arg("n_cluster_seeds") = 0,
              nb::arg("cap_cluster_members") = 0, nb::arg("adaptive_probe_ratio") = 0.0f,
-             nb::arg("presort_seed_mult") = 0, nb::arg("scan_reorder") = -1)
+             nb::arg("presort_seed_mult") = 0, nb::arg("scan_reorder") = -1, nb::arg("adaptive_stop") = 0.0f)
         .def("prepare_query", &PyUnifiedIndex::prepare_query_f32, nb::arg("query").noconvert(),
              nb::arg("out").noconvert())
         .def("prepare_query", &PyUnifiedIndex::prepare_query_u8, nb::arg("query").noconvert(),

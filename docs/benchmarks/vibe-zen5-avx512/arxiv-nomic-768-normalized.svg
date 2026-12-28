@@ -123,23 +123,27 @@
 <polygon points="643.89,270.44 647.60,273.14 646.18,277.51 641.59,277.51 640.17,273.14" fill="#7c3aed" stroke="#ffffff" stroke-width="0.8"/>
 <polygon points="643.97,276.00 647.69,278.71 646.27,283.08 641.67,283.08 640.25,278.71" fill="#7c3aed" stroke="#ffffff" stroke-width="0.8"/>
 <polygon points="644.00,317.68 647.72,320.39 646.30,324.76 641.70,324.76 640.28,320.39" fill="#7c3aed" stroke="#ffffff" stroke-width="0.8"/>
-<path d="M172.55,159.22 L245.09,163.00 L334.20,167.88 L384.91,171.83 L414.77,175.08 L449.34,179.17 L459.98,181.13 L460.52,184.41 L485.97,185.25 L501.76,188.04 L566.34,189.19 L585.49,193.19 L593.75,196.09 L609.89,198.02 L624.31,202.28 L629.55,205.09 L637.22,211.15 L640.47,213.91 L642.23,222.25 L643.40,224.90 L643.63,234.91 L643.91,237.16 L643.94,247.62 L644.00,253.83" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="172.55" cy="159.22" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="245.09" cy="163.00" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="334.20" cy="167.88" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="384.91" cy="171.83" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="414.77" cy="175.08" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="449.34" cy="179.17" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="459.98" cy="181.13" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="460.52" cy="184.41" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="485.97" cy="185.25" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="501.76" cy="188.04" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="566.34" cy="189.19" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<path d="M74.00,148.73 L122.16,149.83 L227.39,153.91 L290.69,157.02 L336.88,159.88 L372.34,162.91 L423.15,167.96 L467.90,174.43 L472.46,183.67 L511.76,184.29 L569.53,185.29 L585.49,193.19 L586.57,193.90 L589.45,194.55 L606.18,195.86 L609.89,198.02 L610.85,199.65 L611.99,201.05 L624.31,202.28 L629.55,205.09 L632.88,210.34 L637.22,211.15 L640.47,213.91 L642.23,222.25 L643.40,224.90 L643.63,234.91 L643.91,237.16 L643.94,247.62 L644.00,253.83" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="122.16" cy="149.83" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="227.39" cy="153.91" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="290.69" cy="157.02" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="336.88" cy="159.88" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="372.34" cy="162.91" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="423.15" cy="167.96" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="467.90" cy="174.43" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="472.46" cy="183.67" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="511.76" cy="184.29" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="569.53" cy="185.29" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="585.49" cy="193.19" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="593.75" cy="196.09" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="586.57" cy="193.90" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="589.45" cy="194.55" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="606.18" cy="195.86" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="609.89" cy="198.02" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="610.85" cy="199.65" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="611.99" cy="201.05" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="624.31" cy="202.28" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="629.55" cy="205.09" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="632.88" cy="210.34" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="637.22" cy="211.15" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="640.47" cy="213.91" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 <circle cx="642.23" cy="222.25" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>

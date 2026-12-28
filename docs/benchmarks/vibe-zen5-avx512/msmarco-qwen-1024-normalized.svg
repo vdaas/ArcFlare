@@ -8,12 +8,18 @@
 <text x="20" y="252.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155" transform="rotate(-90 20 252.0)">Queries / Second (QPS, log scale)</text>
 <rect x="74.0" y="112.0" width="570.0" height="280.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
 <text x="359.0" y="102.0" text-anchor="middle" font-size="13" font-weight="600" fill="#1e293b">Single-Query (1T, core 2)</text>
-<line x1="74.0" y1="304.44" x2="644.0" y2="304.44" stroke="#e2e8f0" stroke-width="1"/>
-<text x="66.0" y="307.94" text-anchor="end" font-size="10.5" fill="#475569">5k</text>
-<line x1="74.0" y1="221.80" x2="644.0" y2="221.80" stroke="#e2e8f0" stroke-width="1"/>
-<text x="66.0" y="225.30" text-anchor="end" font-size="10.5" fill="#475569">10k</text>
-<line x1="74.0" y1="139.17" x2="644.0" y2="139.17" stroke="#e2e8f0" stroke-width="1"/>
-<text x="66.0" y="142.67" text-anchor="end" font-size="10.5" fill="#475569">20k</text>
+<line x1="74.0" y1="381.09" x2="644.0" y2="381.09" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="384.59" text-anchor="end" font-size="10.5" fill="#475569">500</text>
+<line x1="74.0" y1="333.47" x2="644.0" y2="333.47" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="336.97" text-anchor="end" font-size="10.5" fill="#475569">1k</text>
+<line x1="74.0" y1="285.85" x2="644.0" y2="285.85" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="289.35" text-anchor="end" font-size="10.5" fill="#475569">2k</text>
+<line x1="74.0" y1="222.90" x2="644.0" y2="222.90" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="226.40" text-anchor="end" font-size="10.5" fill="#475569">5k</text>
+<line x1="74.0" y1="175.28" x2="644.0" y2="175.28" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="178.78" text-anchor="end" font-size="10.5" fill="#475569">10k</text>
+<line x1="74.0" y1="127.66" x2="644.0" y2="127.66" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.0" y="131.16" text-anchor="end" font-size="10.5" fill="#475569">20k</text>
 <line x1="74.00" y1="112.0" x2="74.00" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
 <text x="74.00" y="408.0" text-anchor="middle" font-size="10.5" fill="#475569">0.80</text>
 <line x1="216.50" y1="112.0" x2="216.50" y2="392.0" stroke="#e2e8f0" stroke-width="1"/>
@@ -29,12 +35,22 @@
 <text x="359.0" y="426.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#334155">Recall@100 (epsilon = 1e-3)</text>
 <defs><clipPath id="clip-msmarco-qwen-1024-normalized-0"><rect x="74.0" y="112.0" width="570.0" height="280.0"/></clipPath></defs>
 <g clip-path="url(#clip-msmarco-qwen-1024-normalized-0)">
-<path d="M269.82,156.91 L417.51,183.84 L492.21,227.34 L519.94,271.31 L592.59,285.73 L614.10,320.68" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="269.82" cy="156.91" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="417.51" cy="183.84" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="492.21" cy="227.34" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="519.94" cy="271.31" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="592.59" cy="285.73" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
-<circle cx="614.10" cy="320.68" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<path d="M269.82,137.88 L323.66,143.71 L417.51,153.40 L446.12,163.57 L492.21,178.46 L505.35,188.68 L519.94,203.81 L592.59,212.11 L602.96,213.52 L614.10,232.26 L623.14,239.44 L634.71,262.16 L638.81,278.56 L641.86,297.97 L643.00,319.74 L643.43,340.66" fill="none" stroke="#e11d48" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="269.82" cy="137.88" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="323.66" cy="143.71" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="417.51" cy="153.40" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="446.12" cy="163.57" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="492.21" cy="178.46" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="505.35" cy="188.68" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="519.94" cy="203.81" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="592.59" cy="212.11" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="602.96" cy="213.52" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="614.10" cy="232.26" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="623.14" cy="239.44" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="634.71" cy="262.16" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="638.81" cy="278.56" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="641.86" cy="297.97" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="643.00" cy="319.74" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
+<circle cx="643.43" cy="340.66" r="3.80" fill="#e11d48" stroke="#ffffff" stroke-width="0.9"/>
 </g>
 </svg>

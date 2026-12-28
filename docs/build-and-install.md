@@ -8,7 +8,7 @@
 | ------------ | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | **OS**       | Linux                           | Uses `sched_getaffinity` for thread pinning and huge-page hints in the CLI.                                                                  |
 | **CPU**      | x86-64 (or AArch64)             | AVX2 is the baseline; AVX-512 (`F`, `BW`, `VL`, `VNNI`, `VBMI`, `VPOPCNTDQ`) is enabled when targeted. Scalar fallback exists (`-mno-avx2`). |
-| **Compiler** | C++23 (`CMAKE_CXX_STANDARD 23`) | Tested with Clang 22/23 and GCC 15.                                                                                                          |
+| **Compiler** | C++23 (`CMAKE_CXX_STANDARD 23`) | Tested with Clang 22/23 and GCC 15/16.                                                                                                       |
 | **CMake**    | `>= 3.20`                       |                                                                                                                                              |
 | **OpenMP**   | Optional (recommended)          | Enables parallel `build` and `searchBatch`.                                                                                                  |
 | **HDF5 (C)** | Optional                        | Required for the `arcflare` CLI, `build_index`, `bench_set_index`, and `test_recall_annb`.                                                   |

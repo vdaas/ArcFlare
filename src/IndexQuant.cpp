@@ -1440,7 +1440,9 @@ void ArcFlareIndex::ensureUpperPdsq8Codes() const {
 
 void ArcFlareIndex::ensureSq4uNbrBlocks() const {
     std::call_once(*sq4u_nbr_once_, [this]() {
-        if (!hasSQ4U() || sq4u_stride_ <= 0 || sq4u_stride_ > 128 || !graph_) return;
+        const char* env_cap = std::getenv("ARCFLARE_COLOC_RAM_CAP_GB");
+        const bool explicit_cap = (coloc_ram_cap_bytes_ > 0) || (env_cap != nullptr);
+        if (!hasSQ4U() || sq4u_stride_ <= 0 || sq4u_stride_ > (explicit_cap ? 128 : 64) || !graph_) return;
         if (graph_->hasAnyOverflow() || graph_->hasTombstones()) return;
         const size_t n_edges = graph_->edgeCount();
         if (n_edges == 0) return;
@@ -1448,10 +1450,10 @@ void ArcFlareIndex::ensureSq4uNbrBlocks() const {
         auto coloc_ram_cap = [&](size_t hard_cap) -> size_t {
             size_t cap = hard_cap;
             bool env_override = false;
-            if (const char* env = std::getenv("ARCFLARE_COLOC_RAM_CAP_GB")) {
+            if (env_cap) {
                 char* end = nullptr;
-                const double gb = std::strtod(env, &end);
-                if (end != env && std::isfinite(gb) && gb >= 0.0) {
+                const double gb = std::strtod(env_cap, &end);
+                if (end != env_cap && std::isfinite(gb) && gb >= 0.0) {
                     if (gb == 0.0) return 0;
                     const double clamped_gb = std::min(gb, 1024.0);
                     cap = static_cast<size_t>(clamped_gb * static_cast<double>(1ULL << 30));
@@ -1470,9 +1472,10 @@ void ArcFlareIndex::ensureSq4uNbrBlocks() const {
         const uint32_t* eids = graph_->edgeIdsData();
         const size_t stride = static_cast<size_t>(sq4u_stride_);
 
-        // Full co-located SQ4U neighbor blocks for stride <= 128 (keep default 6 GiB cap so
-        // glove-200 st=128 stays non-coloc with kMultiPop & lower DRAM BW; override via
-        // coloc_ram_cap_bytes or ARCFLARE_COLOC_RAM_CAP_GB).
+        // Default co-located SQ4U neighbor blocks only for stride <= 64. For stride == 128,
+        // 2 cache lines per neighbor stream visited edges from multi-GB DRAM, causing >2x 32T
+        // batch BW regression and 5-13% 1T regression vs compact sq4u_rec_ + kMultiPop; opt in
+        // explicitly via coloc_ram_cap_bytes or ARCFLARE_COLOC_RAM_CAP_GB.
         const bool tiny_l3_skip = (sq4u_rec_.size() <= (8ULL << 20) && n_edges * stride > (8ULL << 20));
         const size_t default_cap = (sq4u_stride_ == 128) ? (6ULL << 30) : (12ULL << 30);
         const size_t max_bytes =
@@ -1665,6 +1668,7 @@ void ArcFlareIndex::searchUint7(const float* query, int dim, const SearchParamet
     detail::Uint7IndexView view;
     view.graph = graph_.get();
     view.hnsw_upper = hasHnswUpper() ? &hnsw_upper_ : nullptr;
+    view.medoid_router = medoid_router_.empty() ? nullptr : &medoid_router_;
     view.uint7_codes = uint7_codes_.data();
     view.uint7_min = uint7_min_.data();
     view.uint7_inv_scale = uint7_inv_scale_.data();
@@ -1696,6 +1700,7 @@ void ArcFlareIndex::searchBatchUint7(const float* queries, int nq, int dim, cons
     detail::Uint7IndexView view;
     view.graph = graph_.get();
     view.hnsw_upper = hasHnswUpper() ? &hnsw_upper_ : nullptr;
+    view.medoid_router = medoid_router_.empty() ? nullptr : &medoid_router_;
     view.uint7_codes = uint7_codes_.data();
     view.uint7_min = uint7_min_.data();
     view.uint7_inv_scale = uint7_inv_scale_.data();
@@ -1743,6 +1748,26 @@ void ArcFlareIndex::buildMedoidRouter(int k_clusters) {
                     ? QuantizedMedoidRouter::Metric::InnerProduct
                     : (is_angular_ ? QuantizedMedoidRouter::Metric::Angular : QuantizedMedoidRouter::Metric::L2);
     medoid_router_.buildFromFp16(raw_flat_.data(), N, D, bp, alive.empty() ? nullptr : &alive);
+}
+
+void ArcFlareIndex::buildOodQueryRouter(const float* learn_data, size_t n_learn, const int32_t* learn_nbrs, int k_nbrs,
+                                        int k_clusters, int seeds_per_cluster) {
+    if (!learn_data || !learn_nbrs || n_learn == 0 || k_nbrs <= 0 || k_clusters <= 0 || !graph_ ||
+        graph_->size() == 0) {
+        return;
+    }
+    const size_t N = graph_->size();
+    const int D = prop_.dimension;
+    std::vector<char> alive;
+    if (graph_->hasTombstones()) {
+        alive.assign(N, 1);
+        for (size_t i = 0; i < N; ++i) {
+            if (graph_->isTombstone(static_cast<uint32_t>(i))) alive[i] = 0;
+        }
+    }
+    const bool norm_unit = is_angular_ || is_inner_product_;
+    medoid_router_.buildFromOodQueries(learn_data, n_learn, learn_nbrs, k_nbrs, D, N, k_clusters, norm_unit,
+                                       seeds_per_cluster, alive.empty() ? nullptr : &alive);
 }
 
 } // namespace ArcFlare

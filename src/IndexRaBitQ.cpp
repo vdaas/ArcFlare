@@ -31,100 +31,7 @@ inline bool mark_vis_dirty_rbq(uint32_t id, std::vector<uint64_t, AlignedAlloc<u
     return false;
 }
 
-// SoA ef-bounded sorted beam frontier carrying (id, est, lb) for RaBitQ + statistical lower-bound pruning.
-struct RbqPool {
-    static constexpr uint32_t kMask = 0x7fffffffu;
-    std::vector<uint32_t, AlignedAlloc<uint32_t, 64>> ids_;
-    std::vector<float, AlignedAlloc<float, 64>> dists_;
-    std::vector<float, AlignedAlloc<float, 64>> lbs_;
-    int size_ = 0;
-    int cur_ = 0;
-    int ef_ = 0;
-    int capacity_ = 0;
-
-    static inline uint32_t rawid(uint32_t id) noexcept { return id & kMask; }
-    static inline bool checked(uint32_t id) noexcept { return (id >> 31) & 1u; }
-
-    inline void reset(int ef, int cap) {
-        if (ef < 1) ef = 1;
-        ef_ = ef;
-        capacity_ = std::max(ef_, cap);
-        size_ = 0;
-        cur_ = 0;
-        const size_t need = static_cast<size_t>(capacity_) + 17u;
-        if (ids_.size() < need) ids_.resize(need);
-        if (dists_.size() < need) dists_.resize(need, std::numeric_limits<float>::infinity());
-        if (lbs_.size() < need) lbs_.resize(need, std::numeric_limits<float>::infinity());
-    }
-
-    inline int find_pos(float est) const noexcept {
-        const int sz = size_;
-        const float* __restrict__ dp = AF_ASSUME_ALIGNED(dists_.data(), 64);
-#if defined(__AVX512F__)
-        if (sz <= 64) {
-            const __m512 vd = _mm512_set1_ps(est);
-            auto cnt16 = [&](int off) __attribute__((always_inline)) -> uint64_t {
-                return static_cast<uint64_t>(_mm512_cmp_ps_mask(_mm512_loadu_ps(dp + off), vd, _CMP_LE_OQ));
-            };
-            if (sz <= 16) return std::min(std::popcount(static_cast<unsigned>(cnt16(0))), sz);
-            if (sz <= 32) return std::min(std::popcount(static_cast<unsigned>(cnt16(0) | (cnt16(16) << 16))), sz);
-            return std::min(std::popcount(cnt16(0) | (cnt16(16) << 16) | (cnt16(32) << 32) | (cnt16(48) << 48)), sz);
-        }
-#elif defined(__AVX2__)
-        if (sz <= 32) {
-            const __m256 vd = _mm256_set1_ps(est);
-            auto m8 = [&](int off) __attribute__((always_inline)) -> uint32_t {
-                return static_cast<uint32_t>(
-                    _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(dp + off), vd, _CMP_LE_OQ)));
-            };
-            const uint32_t m32 = m8(0) | ((sz > 8) ? (m8(8) << 8) : 0u) | ((sz > 16) ? (m8(16) << 16) : 0u) |
-                                 ((sz > 24) ? (m8(24) << 24) : 0u);
-            return std::min(std::popcount(m32), sz);
-        }
-#endif
-        int lo = 0, hi = sz;
-        while (lo < hi) {
-            const int mid = (lo + hi) >> 1;
-            const int m = -static_cast<int>(dp[mid] > est);
-            hi = (mid & m) | (hi & ~m);
-            lo = (lo & m) | ((mid + 1) & ~m);
-        }
-        return lo;
-    }
-
-    inline bool insert(uint32_t u, float est, float lb) noexcept {
-        if (size_ == capacity_ && est >= dists_[size_ - 1]) return false;
-        const int lo = find_pos(est);
-        const int n = (size_ == capacity_ ? size_ - 1 : size_) - lo;
-        if (n > 0) {
-            std::memmove(&ids_[lo + 1], &ids_[lo], static_cast<size_t>(n) * sizeof(uint32_t));
-            std::memmove(&dists_[lo + 1], &dists_[lo], static_cast<size_t>(n) * sizeof(float));
-            std::memmove(&lbs_[lo + 1], &lbs_[lo], static_cast<size_t>(n) * sizeof(float));
-        }
-        ids_[lo] = u;
-        dists_[lo] = est;
-        lbs_[lo] = lb;
-        if (size_ < capacity_) ++size_;
-        if (lo < cur_) cur_ = lo;
-        return true;
-    }
-
-    inline bool has_next() const noexcept { return cur_ < size_ && cur_ < ef_; }
-    inline float next_dist() const noexcept { return dists_[cur_]; }
-    inline float d_k(int k_out) const noexcept {
-        return (size_ >= k_out && k_out > 0) ? dists_[k_out - 1] : std::numeric_limits<float>::infinity();
-    }
-    inline float worst_dist() const noexcept {
-        return (size_ == capacity_ && size_ > 0) ? dists_[size_ - 1] : std::numeric_limits<float>::infinity();
-    }
-
-    inline uint32_t pop() noexcept {
-        ids_[cur_] |= (1u << 31);
-        const int pre = cur_;
-        while (cur_ < size_ && checked(ids_[cur_])) ++cur_;
-        return rawid(ids_[pre]);
-    }
-};
+using rabitq::RbqPool;
 
 struct RbqTlsScratch {
     std::vector<float, AlignedAlloc<float, 64>> q_work;
@@ -198,6 +105,7 @@ struct ArcFlareIndex::Phase3State {
     std::vector<uint8_t, AlignedAlloc<uint8_t, 64>> rbq1b_coloc;
     rabitq::QuantizerRing qring;
     SymArena sym_arena;
+    rabitq::RaBitQFSStore fs;
 };
 
 namespace {
@@ -290,6 +198,42 @@ void buildColoc1bLocked(const SoAGraph& graph, const rabitq::Inline1bStore& inli
 
 bool ArcFlareIndex::hasRaBitQ() const noexcept {
     return p3_state_ && p3_state_->has_rabitq;
+}
+
+bool ArcFlareIndex::hasRaBitQFS() const noexcept {
+    return p3_state_ && p3_state_->fs.ready();
+}
+
+void ArcFlareIndex::buildRaBitQFS(int bits, int d_fs, size_t ram_cap_bytes, bool use_int8_proj) {
+    if (!graph_) throw std::runtime_error("buildRaBitQFS: no graph");
+    if (bits != 0 && bits != 1 && bits != 2 && bits != 4) {
+        throw std::invalid_argument("buildRaBitQFS: bits must be 0 (auto), 1, 2, or 4");
+    }
+    std::unique_lock<std::shared_mutex> lock = graph_->lockExclusive();
+    ensureRawFp16();
+    if (!p3_state_) p3_state_ = std::make_shared<Phase3State>();
+    const size_t N = graph_->size();
+    const int D = prop_.dimension;
+    const uint16_t* raw = raw_flat_.data();
+    const SoAGraph& g = *graph_;
+    const HnswUpper& u = hnsw_upper_;
+    p3_state_->qring.target_gen.store(0, std::memory_order_relaxed);
+    for (auto& gen : p3_state_->qring.page_gen) gen.store(0, std::memory_order_relaxed);
+    p3_state_->fs.build(
+        N, D,
+        [&](uint32_t id, float* dst) {
+            decode_fp16_row(raw + static_cast<size_t>(id) * static_cast<size_t>(D), dst, D);
+        },
+        [&](uint32_t id) -> size_t { return g.getNeighbors(id).size(); },
+        [&](uint32_t id, const uint32_t*& data, size_t& len) {
+            const auto nb = g.getNeighbors(id);
+            data = nb.data;
+            len = nb.size();
+        },
+        [&](uint32_t id) -> bool { return id < u.off.size() && u.off[id] != HnswUpper::kNone; }, ram_cap_bytes, bits,
+        d_fs, use_int8_proj);
+    p3_state_->bits = p3_state_->fs.cfg.bits;
+    p3_state_->has_rabitq = p3_state_->fs.ready();
 }
 
 uint32_t ArcFlareIndex::quantizerPageGen(uint32_t page_id) const noexcept {
@@ -513,6 +457,122 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
     const bool has_gen1 = ring.target_gen.load(std::memory_order_acquire) > 0;
     const bool use_sym = p3_state_->symphony_dynamic && p3_state_->sym_arena.N == N && !has_gen1;
 
+    // Transposed FastScan co-located path (RaBitQFS) reusing ctx.lp, medoid_router_, upper_fs_codes_, pf2hop,
+    // no_improve_cnt, and FP16 early-exit rerank.
+    if (p3_state_->fs.ready() && p3_state_->fs.arena.N == N && !has_gen1) {
+        thread_local std::vector<float, AlignedAlloc<float, 64>> tl_q_work;
+        if (static_cast<int>(tl_q_work.size()) < D) tl_q_work.resize(static_cast<size_t>(D));
+        normalize_and_pad_query(query, std::min(D, qdim), D, static_cast<size_t>(D), is_angular_, tl_q_work.data());
+
+        const int ef = std::max(k, params.ef > 0 ? params.ef : k * 2);
+        const size_t vis_words = (N + 63u) >> 6;
+        bool use_ht = (vis_words >= 512u && ef <= 256);
+        const size_t ht_cap = (ef <= 64) ? 2048u : 4096u;
+        if (use_ht) {
+            ctx.vis_ht.reset(ht_cap, N);
+        } else {
+            clear_dirty_vis_bitset(vis_words, ctx.vis, ctx.vis_dirty);
+        }
+        auto mark_vis = [&](uint32_t id) __attribute__((always_inline)) -> bool {
+            if (use_ht) {
+                if (!ctx.vis_ht.can_fit(1)) [[unlikely]] {
+                    ctx.vis_ht.spill_to_bitset_dirty(vis_words, ctx.vis, ctx.vis_dirty);
+                    use_ht = false;
+                    return mark_vis_dirty_rbq(id, ctx.vis, ctx.vis_dirty);
+                }
+                return ctx.vis_ht.check_and_mark(id);
+            }
+            return mark_vis_dirty_rbq(id, ctx.vis, ctx.vis_dirty);
+        };
+        auto alive = [&](uint32_t id)
+                         __attribute__((always_inline)) -> bool { return id < N && !graph_->isTombstone(id); };
+
+        rabitq::FsSearchOptions opt;
+        opt.k = k;
+        opt.ef = ef;
+        opt.rerank_n =
+            params.rerank_n != 0 ? params.rerank_n : (params.rerank_factor > 0 ? k * params.rerank_factor : ef);
+        opt.max_visits = params.max_visits;
+        opt.term_eps = params.term_eps;
+        opt.pf2hop = params.pf2hop;
+        opt.is_angular = is_angular_;
+        opt.is_inner_product = is_inner_product_;
+
+        const auto& fs = p3_state_->fs;
+        rabitq::FsSearchStats fstats;
+        rabitq::search_rabitq_fs_single(
+            fs, tl_q_work.data(), D, opt, ctx.lp, mark_vis,
+            [&](const rabitq::QueryPrepFS& qp, BeamPool& lp) {
+                bool seeded = false;
+                if (!medoid_router_.empty()) [[unlikely]] {
+                    uint32_t seeds[8];
+                    const int n_seeds = medoid_router_.select(tl_q_work.data(), 8, seeds);
+                    for (int si = 0; si < n_seeds; ++si) {
+                        const uint32_t sid = seeds[si];
+                        if (!alive(sid) || mark_vis(sid)) continue;
+                        const float d = fs.upper_fs_codes.hasNode(sid) ? fs.upper_fs_codes.scoreNode(sid, qp) : 0.0f;
+                        lp.insert(sid, d);
+                        seeded = true;
+                    }
+                }
+                if (!seeded && params.hnsw_seed && !hnsw_upper_.empty() && !fs.upper_fs_codes.empty() &&
+                    !is_inner_product_) {
+                    auto sc1 = [&](uint32_t id) { return fs.upper_fs_codes.scoreNode(id, qp); };
+                    auto scN = [&](const uint32_t* ids, int cnt, float* ds) {
+                        for (int i = 0; i < cnt; ++i) ds[i] = fs.upper_fs_codes.scoreNode(ids[i], qp);
+                    };
+                    auto pf_u = [&](uint32_t id) { fs.upper_fs_codes.prefetchNode(id); };
+                    const auto r = hnsw_upper_.descendBatch(sc1, scN, pf_u, alive);
+                    ctx.stats.hnsw_seed_evals = r.evals;
+                    if (r.id != HnswUpper::kNone && alive(r.id) && !mark_vis(r.id)) {
+                        lp.insert(r.id, r.dist);
+                        seeded = true;
+                    }
+                }
+                if (!seeded) {
+                    for (uint32_t ep : entry_points_) {
+                        if (!alive(ep) || mark_vis(ep)) continue;
+                        const float d = fs.upper_fs_codes.hasNode(ep) ? fs.upper_fs_codes.scoreNode(ep, qp) : 0.0f;
+                        lp.insert(ep, d);
+                    }
+                    if (lp.size_ == 0) {
+                        for (uint32_t i = 0; i < N; ++i) {
+                            if (alive(i) && !mark_vis(i)) {
+                                lp.insert(i, 0.0f);
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+            [&](const BeamPool& lp, int rr_n, bool skip_rr, rabitq::FsSearchStats& st) {
+                auto& exact = ctx.final_results;
+                exact.clear();
+                if (skip_rr || raw_flat_.empty()) {
+                    const int got = std::min(k, lp.size_);
+                    exact.reserve(static_cast<size_t>(got));
+                    for (int r = 0; r < got; ++r) {
+                        const uint32_t rid = BeamPool::rawid(lp.ids_[r]);
+                        exact.push_back(SearchResult{rid, lp.dists_[r], lp.dists_[r]});
+                    }
+                } else {
+                    rabitq::rerank_fs_fp16_early_exit(tl_q_work.data(), raw_flat_.data(), static_cast<size_t>(D),
+                                                      is_angular_, is_inner_product_, lp, k, rr_n, exact,
+                                                      st.rerank_early_exits);
+                }
+                const size_t ext_n = id_to_external_.size();
+                for (auto& r : exact) {
+                    if (!is_inner_product_) r.distance = std::sqrt(std::max(0.0f, r.distance));
+                    if (r.id < ext_n) r.id = id_to_external_[r.id];
+                }
+                if (flat_ids || flat_dists) write_flat_topk(exact, k, flat_ids, flat_dists);
+            },
+            fstats);
+        ctx.stats.visits = fstats.visits;
+        ctx.stats.pool = fstats.pool_size;
+        return;
+    }
+
     // Fast production path for inline 1-bit (`bits == 1`) & ExRaBitQ 1+3 (`bits == 4`)
     if ((p3_state_->bits == 1 || p3_state_->bits == 4) && !has_gen1 && !use_sym &&
         p3_state_->inline_1b.records.size() >= N * p3_state_->inline_1b.rec_bytes) {
@@ -591,12 +651,32 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
             }
             for (; i < cnt; ++i) dists[i] = score1_1b(ids[i]);
         };
+        const int rb1_pf_cl = std::min(8, std::max(1, static_cast<int>((rb1 + 63) / 64)));
         auto pf_1b = [&](uint32_t id) __attribute__((always_inline)) {
-            if (id < N) __builtin_prefetch(rec1_base + static_cast<size_t>(id) * rb1, 0, 1);
+            if (id < N) {
+                const uint8_t* rp = rec1_base + static_cast<size_t>(id) * rb1;
+                for (int cl = 0; cl < rb1_pf_cl; ++cl) __builtin_prefetch(rp + 64 * cl, 0, 1);
+            }
         };
 
         bool seeded = false;
-        if (params.hnsw_seed && !hnsw_upper_.empty() && !is_inner_product_) {
+        if (!medoid_router_.empty()) [[unlikely]] {
+            uint32_t seeds[8];
+            const int n_seeds = medoid_router_.select(tls.q_work.data(), 8, seeds);
+            for (int si = 0; si < n_seeds; ++si) {
+                const uint32_t sid = seeds[si];
+                if (!alive(sid) || vis_mark(sid)) continue;
+                float est = 0.f, lb = 0.f;
+                if (is_ex4b) {
+                    rabitq::score1x_ex4b(rec4_base + static_cast<size_t>(sid) * rb4, tls.qp4, c_err, est, lb);
+                } else {
+                    rabitq::score1x_inline_1b(rec1_base + static_cast<size_t>(sid) * rb1, tls.qp1, c_err, est, lb);
+                }
+                tls.pool.insert(sid, est, lb);
+                seeded = true;
+            }
+        }
+        if (!seeded && params.hnsw_seed && !hnsw_upper_.empty() && !is_inner_product_) {
             const auto r = hnsw_upper_.descendBatch(score1_1b, scoreN_1b, pf_1b, alive);
             ctx.stats.hnsw_seed_evals = r.evals;
             if (r.id != HnswUpper::kNone && alive(r.id)) {
@@ -633,8 +713,11 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
             }
         }
 
-        const bool has_term_eps = (params.term_eps > 0.0f);
+        const bool has_term_eps = (params.term_eps >= 0.0f);
         const float term_coeff = 1.0f + params.term_eps;
+        const int no_improve_limit = has_term_eps ? std::max(ef / 2, 16) : 0;
+        float best_dk = (tls.pool.size_ >= k) ? tls.pool.d_k(k) : std::numeric_limits<float>::infinity();
+        int no_improve_cnt = 0;
         const int k_mp = (ef >= 64 && !use_coloc) ? 4 : ((ef >= 32) ? 3 : 1);
         constexpr int kTodoCap = 256;
         uint64_t visits = 0;
@@ -714,8 +797,7 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
                                 if (ht_epoch ? ctx.vis_ht.check_and_mark_epoch(u) : ctx.vis_ht.check_and_mark_large(u))
                                     continue;
                                 const uint8_t* rp = rec1_base + static_cast<size_t>(u) * rb1;
-                                __builtin_prefetch(rp, 0, 1);
-                                if (rb1 > 64) __builtin_prefetch(rp + 64, 0, 1);
+                                for (int cl = 0; cl < rb1_pf_cl; ++cl) __builtin_prefetch(rp + 64 * cl, 0, 1);
                                 todo_ids[nt] = u;
                                 todo_recs[nt] = rp;
                                 ++nt;
@@ -733,8 +815,7 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
                                 vis_p[w] |= m;
                                 ctx.vis_dirty[w >> 9] |= 1ULL << ((w >> 3) & 63);
                                 const uint8_t* rp = rec1_base + static_cast<size_t>(u) * rb1;
-                                __builtin_prefetch(rp, 0, 1);
-                                if (rb1 > 64) __builtin_prefetch(rp + 64, 0, 1);
+                                for (int cl = 0; cl < rb1_pf_cl; ++cl) __builtin_prefetch(rp + 64 * cl, 0, 1);
                                 todo_ids[nt] = u;
                                 todo_recs[nt] = rp;
                                 ++nt;
@@ -760,8 +841,8 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
                 for (; i + 4 <= nt; i += 4) {
                     if (i + 7 < nt) {
                         for (int pf = 4; pf < 8; ++pf) {
-                            __builtin_prefetch(todo_recs[i + pf], 0, 1);
-                            if (rb1 > 64) __builtin_prefetch(todo_recs[i + pf] + 64, 0, 1);
+                            const uint8_t* pr = todo_recs[i + pf];
+                            for (int cl = 0; cl < rb1_pf_cl; ++cl) __builtin_prefetch(pr + 64 * cl, 0, 1);
                         }
                     }
                     float est4[4], lb4[4];
@@ -804,6 +885,16 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
                 }
             }
             if (stop) break;
+            if (no_improve_limit > 0 && tls.pool.size_ >= k) {
+                const float cur_dk = tls.pool.d_k(k);
+                if (cur_dk < best_dk) {
+                    best_dk = cur_dk;
+                    no_improve_cnt = 0;
+                } else {
+                    no_improve_cnt += n_mp;
+                    if (no_improve_cnt >= no_improve_limit) break;
+                }
+            }
         }
 
         ctx.stats.visits = visits;
@@ -915,7 +1006,7 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
             flush_surv();
             std::sort(exact.begin(), exact.end(), max_cmp);
         } else if (!raw_flat_.empty()) {
-            if (is_ex4b && n_rr <= 1024) {
+            if (!has_dyn && n_rr <= 1024) {
                 uint32_t ids_buf[1024];
                 for (int r = 0; r < n_rr; ++r) ids_buf[r] = RbqPool::rawid(tls.pool.ids_[r]);
                 DirectCand cands[1024];
@@ -1094,8 +1185,11 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
         }
     }
 
-    const bool has_term_eps = (params.term_eps > 0.0f);
+    const bool has_term_eps = (params.term_eps >= 0.0f);
     const float term_coeff = 1.0f + params.term_eps;
+    const int no_improve_limit = has_term_eps ? std::max(ef / 2, 16) : 0;
+    float best_dk = (tls.pool.size_ >= k) ? tls.pool.d_k(k) : std::numeric_limits<float>::infinity();
+    int no_improve_cnt = 0;
     const int k_mp = (ef >= 64 && !use_sym) ? 4 : ((ef >= 32) ? 3 : 1);
     const bool has_dyn = graph_->hasTombstones() || graph_->hasAnyOverflow();
     uint64_t visits = 0;
@@ -1209,6 +1303,16 @@ void ArcFlareIndex::searchRaBitQImpl(const float* query, int qdim, const SearchP
             }
         }
         if (stop) break;
+        if (no_improve_limit > 0 && tls.pool.size_ >= k) {
+            const float cur_dk = tls.pool.d_k(k);
+            if (cur_dk < best_dk) {
+                best_dk = cur_dk;
+                no_improve_cnt = 0;
+            } else {
+                no_improve_cnt += n_mp;
+                if (no_improve_cnt >= no_improve_limit) break;
+            }
+        }
     }
 
     ctx.stats.visits = visits;
@@ -1325,30 +1429,186 @@ void ArcFlareIndex::searchBatchRaBitQ(const float* queries, int nq, int dim, con
     batch_lock = std::shared_lock<std::shared_mutex>(graph_->mutex());
 
     const int k_out = params.k;
+    const int D = prop_.dimension;
+    const size_t N = graph_->size();
+    const bool use_fs_g4 = p3_state_->fs.ready() && p3_state_->fs.arena.N == N &&
+                           p3_state_->qring.target_gen.load(std::memory_order_acquire) == 0 && nq >= 4;
+
+    auto run_fs_g4_chunk = [&](int q_base, SearchContext ctx4[4], std::vector<float, AlignedAlloc<float, 64>> qw4[4]) {
+        const auto& fs = p3_state_->fs;
+        const int ef = std::max(k_out, params.ef > 0 ? params.ef : k_out * 2);
+        const size_t vis_words = (N + 63u) >> 6;
+        bool use_ht[4];
+        const size_t ht_cap = (ef <= 64) ? 2048u : 4096u;
+        const float* qptrs[4];
+        BeamPool* lps[4];
+        for (int g = 0; g < 4; ++g) {
+            if (static_cast<int>(qw4[g].size()) < D) qw4[g].resize(static_cast<size_t>(D));
+            normalize_and_pad_query(queries + static_cast<size_t>(q_base + g) * dim, D, D, static_cast<size_t>(D),
+                                    is_angular_, qw4[g].data());
+            qptrs[g] = qw4[g].data();
+            lps[g] = &ctx4[g].lp;
+            use_ht[g] = (vis_words >= 512u && ef <= 256);
+            if (use_ht[g]) {
+                ctx4[g].vis_ht.reset(ht_cap, N);
+            } else {
+                clear_dirty_vis_bitset(vis_words, ctx4[g].vis, ctx4[g].vis_dirty);
+            }
+        }
+        auto alive = [&](uint32_t id)
+                         __attribute__((always_inline)) -> bool { return id < N && !graph_->isTombstone(id); };
+        auto mark_vis_q = [&](int g, uint32_t id) __attribute__((always_inline)) -> bool {
+            if (use_ht[g]) {
+                if (!ctx4[g].vis_ht.can_fit(1)) [[unlikely]] {
+                    ctx4[g].vis_ht.spill_to_bitset_dirty(vis_words, ctx4[g].vis, ctx4[g].vis_dirty);
+                    use_ht[g] = false;
+                    return mark_vis_dirty_rbq(id, ctx4[g].vis, ctx4[g].vis_dirty);
+                }
+                return ctx4[g].vis_ht.check_and_mark(id);
+            }
+            return mark_vis_dirty_rbq(id, ctx4[g].vis, ctx4[g].vis_dirty);
+        };
+        rabitq::FsSearchOptions opt;
+        opt.k = k_out;
+        opt.ef = ef;
+        opt.rerank_n =
+            params.rerank_n != 0 ? params.rerank_n : (params.rerank_factor > 0 ? k_out * params.rerank_factor : ef);
+        opt.max_visits = params.max_visits;
+        opt.term_eps = params.term_eps;
+        opt.pf2hop = params.pf2hop;
+        opt.is_angular = is_angular_;
+        opt.is_inner_product = is_inner_product_;
+        rabitq::FsSearchStats st4[4];
+        rabitq::search_rabitq_fs_batch4(
+            fs, qptrs, D, opt, lps, mark_vis_q,
+            [&](int g, const rabitq::QueryPrepFS& qp, BeamPool& lp) {
+                bool seeded = false;
+                if (!medoid_router_.empty()) [[unlikely]] {
+                    uint32_t seeds[8];
+                    const int n_seeds = medoid_router_.select(qw4[g].data(), 8, seeds);
+                    for (int si = 0; si < n_seeds; ++si) {
+                        const uint32_t sid = seeds[si];
+                        if (!alive(sid) || mark_vis_q(g, sid)) continue;
+                        const float d = fs.upper_fs_codes.hasNode(sid) ? fs.upper_fs_codes.scoreNode(sid, qp) : 0.0f;
+                        lp.insert(sid, d);
+                        seeded = true;
+                    }
+                }
+                if (!seeded && params.hnsw_seed && !hnsw_upper_.empty() && !fs.upper_fs_codes.empty() &&
+                    !is_inner_product_) {
+                    auto sc1 = [&](uint32_t id) { return fs.upper_fs_codes.scoreNode(id, qp); };
+                    auto scN = [&](const uint32_t* ids, int cnt, float* ds) {
+                        for (int i = 0; i < cnt; ++i) ds[i] = fs.upper_fs_codes.scoreNode(ids[i], qp);
+                    };
+                    auto pf_u = [&](uint32_t id) { fs.upper_fs_codes.prefetchNode(id); };
+                    const auto r = hnsw_upper_.descendBatch(sc1, scN, pf_u, alive);
+                    if (r.id != HnswUpper::kNone && alive(r.id) && !mark_vis_q(g, r.id)) {
+                        lp.insert(r.id, r.dist);
+                        seeded = true;
+                    }
+                }
+                if (!seeded) {
+                    for (uint32_t ep : entry_points_) {
+                        if (!alive(ep) || mark_vis_q(g, ep)) continue;
+                        const float d = fs.upper_fs_codes.hasNode(ep) ? fs.upper_fs_codes.scoreNode(ep, qp) : 0.0f;
+                        lp.insert(ep, d);
+                    }
+                    if (lp.size_ == 0) {
+                        for (uint32_t i = 0; i < N; ++i) {
+                            if (alive(i) && !mark_vis_q(g, i)) {
+                                lp.insert(i, 0.0f);
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+            [&](int g, const BeamPool& lp, int rr_n, bool skip_rr, rabitq::FsSearchStats& st) {
+                auto& exact = ctx4[g].final_results;
+                exact.clear();
+                if (skip_rr || raw_flat_.empty()) {
+                    const int got = std::min(k_out, lp.size_);
+                    exact.reserve(static_cast<size_t>(got));
+                    for (int r = 0; r < got; ++r) {
+                        exact.push_back(SearchResult{BeamPool::rawid(lp.ids_[r]), lp.dists_[r], lp.dists_[r]});
+                    }
+                } else {
+                    rabitq::rerank_fs_fp16_early_exit(qw4[g].data(), raw_flat_.data(), static_cast<size_t>(D),
+                                                      is_angular_, is_inner_product_, lp, k_out, rr_n, exact,
+                                                      st.rerank_early_exits);
+                }
+                const size_t ext_n = id_to_external_.size();
+                for (auto& r : exact) {
+                    if (!is_inner_product_) r.distance = std::sqrt(std::max(0.0f, r.distance));
+                    if (r.id < ext_n) r.id = id_to_external_[r.id];
+                }
+                const int qi = q_base + g;
+                if (out_ids || out_dists) {
+                    write_flat_topk(exact, k_out, out_ids ? (out_ids + static_cast<size_t>(qi) * k_out) : nullptr,
+                                    out_dists ? (out_dists + static_cast<size_t>(qi) * k_out) : nullptr);
+                }
+            },
+            st4);
+    };
+
 #ifdef _OPENMP
     const int nt = resolveSearchThreads(n_threads);
 #pragma omp parallel num_threads(nt)
     {
         thread_local SearchContext ctx;
+        thread_local SearchContext ctx4[4];
+        thread_local std::vector<float, AlignedAlloc<float, 64>> qw4[4];
+        if (use_fs_g4) {
+            const int n4 = nq & ~3;
+#pragma omp for schedule(dynamic, 4)
+            for (int q = 0; q < n4; q += 4) run_fs_g4_chunk(q, ctx4, qw4);
+#pragma omp for schedule(dynamic, 1)
+            for (int q = n4; q < nq; ++q) {
+                searchRaBitQImpl(queries + static_cast<size_t>(q) * dim, dim, params, ctx, false,
+                                 out_ids ? (out_ids + static_cast<size_t>(q) * k_out) : nullptr,
+                                 out_dists ? (out_dists + static_cast<size_t>(q) * k_out) : nullptr);
+            }
+        } else {
 #pragma omp for schedule(dynamic, 16)
+            for (int q = 0; q < nq; ++q) {
+                searchRaBitQImpl(queries + static_cast<size_t>(q) * dim, dim, params, ctx, false,
+                                 out_ids ? (out_ids + static_cast<size_t>(q) * k_out) : nullptr,
+                                 out_dists ? (out_dists + static_cast<size_t>(q) * k_out) : nullptr);
+            }
+        }
+    }
+#else
+    thread_local SearchContext ctx;
+    if (use_fs_g4) {
+        thread_local SearchContext ctx4[4];
+        thread_local std::vector<float, AlignedAlloc<float, 64>> qw4[4];
+        const int n4 = nq & ~3;
+        for (int q = 0; q < n4; q += 4) run_fs_g4_chunk(q, ctx4, qw4);
+        for (int q = n4; q < nq; ++q) {
+            searchRaBitQImpl(queries + static_cast<size_t>(q) * dim, dim, params, ctx, false,
+                             out_ids ? (out_ids + static_cast<size_t>(q) * k_out) : nullptr,
+                             out_dists ? (out_dists + static_cast<size_t>(q) * k_out) : nullptr);
+        }
+    } else {
         for (int q = 0; q < nq; ++q) {
             searchRaBitQImpl(queries + static_cast<size_t>(q) * dim, dim, params, ctx, false,
                              out_ids ? (out_ids + static_cast<size_t>(q) * k_out) : nullptr,
                              out_dists ? (out_dists + static_cast<size_t>(q) * k_out) : nullptr);
         }
     }
-#else
-    thread_local SearchContext ctx;
-    for (int q = 0; q < nq; ++q) {
-        searchRaBitQImpl(queries + static_cast<size_t>(q) * dim, dim, params, ctx, false,
-                         out_ids ? (out_ids + static_cast<size_t>(q) * k_out) : nullptr,
-                         out_dists ? (out_dists + static_cast<size_t>(q) * k_out) : nullptr);
-    }
 #endif
 }
 
 void ArcFlareIndex::syncRaBitQAfterReorder() {
     if (!p3_state_ || !p3_state_->has_rabitq) return;
+    if (p3_state_->fs.ready()) {
+        const int bits = p3_state_->fs.cfg.bits;
+        const int d_fs = p3_state_->fs.cfg.d_fs;
+        const bool use_i8 = p3_state_->fs.use_int8_proj;
+        p3_state_->has_rabitq = false;
+        buildRaBitQFS(bits, d_fs, coloc_ram_cap_bytes_, use_i8);
+        return;
+    }
     const int bits = p3_state_->bits;
     p3_state_->has_rabitq = false;
     buildRaBitQ(bits);

@@ -473,6 +473,7 @@ public:
     }
 
     const std::vector<float>& components() const { return components_; }
+    const std::vector<float>& eigenvalues() const { return eigenvalues_; }
 
 private:
     int D_, top_k_;

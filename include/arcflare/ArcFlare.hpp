@@ -15,6 +15,7 @@
 #include "arcflare/BinaryIndex.hpp"
 #include "arcflare/Filter.hpp"
 #include "arcflare/Index.hpp"
+#include "arcflare/Sq42u.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,7 @@ enum class Quantization : int {
     RaBitQ1 = 4,   // Opt-in 1-bit inline RaBitQ + statistical error-bound pruning (~4x lower quantizer RAM)
     RaBitQ4 = 5,   // Opt-in ExRaBitQ (1+3 bit) 2-stage full-dim quantization (high-intrinsic-D / max recall)
     Uint7 = 6,     // Opt-in per-dim 7-bit unsigned affine quantization ([0, 127] in uint8_t) + FP16 rerank
+    RaBitQFS = 7,  // Opt-in transposed FastScan co-located RaBitQ (auto 4b/2b/1b + FP16/FP32 header)
 };
 
 enum class ReorderMode : int {
@@ -74,6 +76,14 @@ struct AdvancedConfig {
     float avq_threshold = -1.0f;    // AVQ threshold for rebuildRoutingPQ when >= 0 (< 0 = disabled)
     size_t coloc_ram_cap_bytes = 0; // Optional co-located neighbor block RAM cap (0 = auto)
     int emeans_clusters = 0;        // Opt-in e-means medoid entry router cluster count (0 = off)
+    sq42u::Sq4uLayout sq4u_layout = sq42u::Sq4uLayout::Uniform4b; // SQ4U bit layout (Uniform4b / Compact2b / Mixed42b)
+    int rabitq_fs_bits = 0;       // RaBitQFS code bits (0 = auto: 4b<=128, 2b<=256/PCA-256, 1b fallback)
+    int rabitq_fs_dim = 0;        // RaBitQFS projected dim (0 = auto)
+    bool quantized_build = false; // Opt-in temporary PerDim-SQ8 build store (freed after HNSW build)
+    bool shuffle_order = false;   // Opt-in deterministic Fisher-Yates HNSW insertion order
+    int refine_passes = 0;        // Opt-in Vamana-style global level-0 refinement passes (0 = off)
+    float refine_alpha = 1.15f;   // RNG alpha relaxation during refinement passes
+    int refine_efc = 0;           // Beam width during refinement passes (0 = reuse ef_construction)
 };
 
 // Primary user configuration for index construction.
@@ -102,6 +112,7 @@ struct AdvancedSearchConfig {
     float adaptive_probe_ratio = 0.0f; // Drop probed clusters exceeding (1 + ratio) * min_centroid_dist (0 = off)
     int presort_seed_mult = 0;         // Pre-filter to top ef * mult RoutingPQ seeds in legacy FP16 beam (0 = off)
     int scan_reorder = -1;             // > 0 activates ScanTier partition scan with this candidate cap
+    float adaptive_stop = 0.0f;        // Affine-invariant query-adaptive early stopping (0.0 = off)
 };
 
 // Primary per-query configuration.

@@ -2393,11 +2393,271 @@ public:
     uint32_t numMedoids() const noexcept { return K_; }
     int dim() const noexcept { return D_; }
     int numLevels() const noexcept { return (S_ > 0) ? 2 : (K_ > 0 ? 1 : 0); }
+    int seedsPerCluster() const noexcept { return seeds_per_cluster_; }
 
     size_t memoryBytes() const noexcept {
         return centroids_sq8_.size() + super_sq8_.size() +
                (c_nsq_.size() + super_nsq_.size() + mean_.size()) * sizeof(float) +
-               (medoid_ids_.size() + super_off_.size()) * sizeof(uint32_t);
+               (medoid_ids_.size() + cluster_seeds_.size() + super_off_.size()) * sizeof(uint32_t);
+    }
+
+    // Build an OOD query-space router: clusters sample learn queries into K centroids
+    // and maps each centroid to the top `seeds_per_cluster` most frequent valid GT base IDs
+    // observed in `learn_nbrs` for queries assigned to that centroid.
+    void buildFromOodQueries(const float* learn_data, size_t n_learn, const int32_t* learn_nbrs, int k_nbrs, int D,
+                             size_t N, int k_clusters, bool normalize_unit, int seeds_per_cluster = 4,
+                             const std::vector<char>* alive = nullptr, uint64_t seed = 42, size_t max_train = 65536) {
+        clear();
+        if (!learn_data || !learn_nbrs || n_learn == 0 || k_nbrs <= 0 || D <= 0 || N == 0 || k_clusters <= 0) return;
+
+        const int spc = std::clamp(seeds_per_cluster, 1, 8);
+        const uint32_t K = static_cast<uint32_t>(
+            std::min<size_t>(std::min(n_learn, static_cast<size_t>(512)), static_cast<size_t>(k_clusters)));
+        if (K == 0) return;
+
+        const size_t M = std::min(n_learn, std::max<size_t>(max_train, K));
+        const int d_pad = ((D + 63) / 64) * 64;
+        D_ = D;
+        d_pad_ = d_pad;
+        K_ = K;
+        seeds_per_cluster_ = spc;
+        metric_ = normalize_unit ? Metric::Angular : Metric::L2;
+        const bool is_ang = normalize_unit;
+        const bool is_l2 = !is_ang;
+
+        std::vector<float> train_q(M * static_cast<size_t>(D));
+        std::vector<size_t> train_idx(M);
+        for (size_t i = 0; i < M; ++i) {
+            const size_t src_i = (M == n_learn) ? i : static_cast<size_t>((static_cast<__uint128_t>(i) * n_learn) / M);
+            train_idx[i] = src_i;
+            float* dst = train_q.data() + i * static_cast<size_t>(D);
+            std::memcpy(dst, learn_data + src_i * static_cast<size_t>(D), static_cast<size_t>(D) * sizeof(float));
+            if (is_ang) normalize_row(dst, D);
+        }
+
+        if (is_l2) {
+            mean_.assign(static_cast<size_t>(D), 0.0f);
+            for (size_t i = 0; i < M; ++i) {
+                KMeansCentering::accum_vec(mean_.data(), train_q.data() + i * static_cast<size_t>(D), D);
+            }
+            KMeansCentering::scale_vec(mean_.data(), 1.0f / static_cast<float>(M), D);
+            for (size_t i = 0; i < M; ++i) {
+                float* row = train_q.data() + i * static_cast<size_t>(D);
+                for (int d = 0; d < D; ++d) row[d] -= mean_[static_cast<size_t>(d)];
+            }
+        }
+
+        std::vector<float> cent(static_cast<size_t>(K) * static_cast<size_t>(D), 0.0f);
+        std::mt19937_64 rng(seed);
+        for (uint32_t k = 0; k < K; ++k) {
+            const size_t lo = (static_cast<size_t>(k) * M) / K;
+            const size_t hi = std::max(lo + 1, (static_cast<size_t>(k + 1) * M) / K);
+            const size_t pick = lo + (rng() % (hi - lo));
+            std::memcpy(cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D),
+                        train_q.data() + pick * static_cast<size_t>(D), static_cast<size_t>(D) * sizeof(float));
+        }
+
+        std::vector<uint32_t> assign(M, 0);
+        std::vector<float> new_cent(static_cast<size_t>(K) * static_cast<size_t>(D), 0.0f);
+        std::vector<uint32_t> cnt(K, 0);
+        constexpr int n_iter = 5;
+        for (int iter = 0; iter < n_iter; ++iter) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (M >= 1024 && K >= 32)
+#endif
+            for (size_t i = 0; i < M; ++i) {
+                const float* x = train_q.data() + i * static_cast<size_t>(D);
+                float bd = std::numeric_limits<float>::max();
+                uint32_t bk = 0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float d =
+                        row_dist_f32(x, cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D), D, metric_);
+                    if (d < bd) {
+                        bd = d;
+                        bk = k;
+                    }
+                }
+                assign[i] = bk;
+            }
+            if (iter + 1 == n_iter) break;
+            std::fill(new_cent.begin(), new_cent.end(), 0.0f);
+            std::fill(cnt.begin(), cnt.end(), 0u);
+            for (size_t i = 0; i < M; ++i) {
+                const uint32_t k = assign[i];
+                KMeansCentering::accum_vec(new_cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D),
+                                           train_q.data() + i * static_cast<size_t>(D), D);
+                ++cnt[k];
+            }
+            for (uint32_t k = 0; k < K; ++k) {
+                float* dst = new_cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D);
+                if (cnt[k] == 0) {
+                    const size_t pick = rng() % M;
+                    std::memcpy(dst, train_q.data() + pick * static_cast<size_t>(D),
+                                static_cast<size_t>(D) * sizeof(float));
+                } else {
+                    KMeansCentering::scale_vec(dst, 1.0f / static_cast<float>(cnt[k]), D);
+                    if (is_ang) normalize_row(dst, D);
+                }
+            }
+            cent.swap(new_cent);
+        }
+
+        // Map each query centroid to top-spc GT base IDs using rank-weighted 1/(r+1) voting.
+        const int k_vote = std::min(k_nbrs, 10);
+        std::vector<std::vector<std::pair<uint32_t, float>>> c_votes(K);
+        for (size_t i = 0; i < M; ++i) {
+            const uint32_t k = assign[i];
+            const int32_t* row = learn_nbrs + train_idx[i] * static_cast<size_t>(k_nbrs);
+            auto& cv = c_votes[k];
+            for (int r = 0; r < k_vote; ++r) {
+                const int32_t gid = row[r];
+                if (gid < 0 || static_cast<size_t>(gid) >= N) continue;
+                if (alive && static_cast<size_t>(gid) < alive->size() && !(*alive)[static_cast<size_t>(gid)]) continue;
+                cv.emplace_back(static_cast<uint32_t>(gid), 1.0f / static_cast<float>(r + 1));
+            }
+        }
+        medoid_ids_.assign(K, UINT32_MAX);
+        cluster_seeds_.assign(static_cast<size_t>(K) * static_cast<size_t>(spc), UINT32_MAX);
+        for (uint32_t k = 0; k < K; ++k) {
+            auto& cv = c_votes[k];
+            if (cv.empty()) continue;
+            std::sort(cv.begin(), cv.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<std::pair<float, uint32_t>> weighted;
+            weighted.reserve(cv.size());
+            for (size_t a = 0; a < cv.size();) {
+                float wsum = cv[a].second;
+                size_t b = a + 1;
+                while (b < cv.size() && cv[b].first == cv[a].first) {
+                    wsum += cv[b].second;
+                    ++b;
+                }
+                weighted.emplace_back(wsum, cv[a].first);
+                a = b;
+            }
+            std::sort(weighted.begin(), weighted.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            medoid_ids_[k] = weighted[0].second;
+            const size_t n_take = std::min<size_t>(weighted.size(), static_cast<size_t>(spc));
+            for (size_t s = 0; s < n_take; ++s) {
+                cluster_seeds_[static_cast<size_t>(k) * static_cast<size_t>(spc) + s] = weighted[s].second;
+            }
+        }
+
+        // Quantize query centroids (2-level super-centroid CSR when K * d_pad > 128 KiB).
+        float lo = std::numeric_limits<float>::max();
+        float hi = std::numeric_limits<float>::lowest();
+        for (float v : cent) {
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        if (!(hi > lo)) hi = lo + 1e-6f;
+        lo_ = lo;
+        step_ = std::max((hi - lo) / 255.0f, 1e-12f);
+        const float inv_step = 1.0f / step_;
+        auto encode_sq8 = [&](const float* src, uint8_t* dst) {
+            for (int d = 0; d < D; ++d) {
+                dst[d] = static_cast<uint8_t>(std::lround(std::clamp((src[d] - lo_) * inv_step, 0.0f, 255.0f)));
+            }
+            for (int d = D; d < d_pad_; ++d) dst[d] = 0;
+        };
+
+        const bool want_2level = (K >= 16u && (static_cast<size_t>(K) * static_cast<size_t>(d_pad_)) > (128u << 10));
+        if (!want_2level) {
+            S_ = 0;
+            super_probe_ = 0;
+            centroids_sq8_.assign(static_cast<size_t>(K) * static_cast<size_t>(d_pad_), uint8_t{0});
+            c_nsq_.assign(K, 0.0f);
+            for (uint32_t k = 0; k < K; ++k) {
+                const float* ck = cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D);
+                encode_sq8(ck, centroids_sq8_.data() + static_cast<size_t>(k) * static_cast<size_t>(d_pad_));
+                if (is_l2) c_nsq_[k] = ip_f32(ck, ck, D);
+            }
+            return;
+        }
+
+        uint32_t S = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(K))));
+        S = std::clamp(S, 8u, std::min(32u, K));
+        std::vector<float> sup(static_cast<size_t>(S) * static_cast<size_t>(D), 0.0f);
+        for (uint32_t s = 0; s < S; ++s) {
+            const uint32_t src = static_cast<uint32_t>((static_cast<uint64_t>(s) * K) / S);
+            std::memcpy(sup.data() + static_cast<size_t>(s) * static_cast<size_t>(D),
+                        cent.data() + static_cast<size_t>(src) * static_cast<size_t>(D),
+                        static_cast<size_t>(D) * sizeof(float));
+        }
+        std::vector<uint32_t> c_assign(K, 0);
+        std::vector<float> new_sup(static_cast<size_t>(S) * static_cast<size_t>(D), 0.0f);
+        std::vector<uint32_t> s_cnt(S, 0);
+        for (int iter = 0; iter < 5; ++iter) {
+            bool changed = false;
+            for (uint32_t k = 0; k < K; ++k) {
+                const float* ck = cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D);
+                float bd = std::numeric_limits<float>::max();
+                uint32_t bs = 0;
+                for (uint32_t s = 0; s < S; ++s) {
+                    const float d =
+                        row_dist_f32(ck, sup.data() + static_cast<size_t>(s) * static_cast<size_t>(D), D, metric_);
+                    if (d < bd) {
+                        bd = d;
+                        bs = s;
+                    }
+                }
+                if (c_assign[k] != bs) {
+                    c_assign[k] = bs;
+                    changed = true;
+                }
+            }
+            if (!changed && iter > 0) break;
+            std::fill(new_sup.begin(), new_sup.end(), 0.0f);
+            std::fill(s_cnt.begin(), s_cnt.end(), 0u);
+            for (uint32_t k = 0; k < K; ++k) {
+                KMeansCentering::accum_vec(new_sup.data() + static_cast<size_t>(c_assign[k]) * static_cast<size_t>(D),
+                                           cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D), D);
+                ++s_cnt[c_assign[k]];
+            }
+            for (uint32_t s = 0; s < S; ++s) {
+                float* dst = new_sup.data() + static_cast<size_t>(s) * static_cast<size_t>(D);
+                if (s_cnt[s] == 0) {
+                    std::memcpy(dst, cent.data() + static_cast<size_t>(s % K) * static_cast<size_t>(D),
+                                static_cast<size_t>(D) * sizeof(float));
+                } else {
+                    KMeansCentering::scale_vec(dst, 1.0f / static_cast<float>(s_cnt[s]), D);
+                    if (is_ang) normalize_row(dst, D);
+                }
+            }
+            sup.swap(new_sup);
+        }
+
+        super_off_.assign(S + 1, 0u);
+        for (uint32_t k = 0; k < K; ++k) ++super_off_[c_assign[k] + 1];
+        for (uint32_t s = 0; s < S; ++s) super_off_[s + 1] += super_off_[s];
+        std::vector<uint32_t> cur(super_off_.begin(), super_off_.end() - 1);
+        std::vector<uint32_t> new_medoids(K, UINT32_MAX);
+        std::vector<uint32_t> new_seeds(static_cast<size_t>(K) * static_cast<size_t>(spc), UINT32_MAX);
+        centroids_sq8_.assign(static_cast<size_t>(K) * static_cast<size_t>(d_pad_), uint8_t{0});
+        c_nsq_.assign(K, 0.0f);
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t pos = cur[c_assign[k]]++;
+            const float* ck = cent.data() + static_cast<size_t>(k) * static_cast<size_t>(D);
+            new_medoids[pos] = medoid_ids_[k];
+            std::memcpy(new_seeds.data() + static_cast<size_t>(pos) * static_cast<size_t>(spc),
+                        cluster_seeds_.data() + static_cast<size_t>(k) * static_cast<size_t>(spc),
+                        static_cast<size_t>(spc) * sizeof(uint32_t));
+            encode_sq8(ck, centroids_sq8_.data() + static_cast<size_t>(pos) * static_cast<size_t>(d_pad_));
+            if (is_l2) c_nsq_[pos] = ip_f32(ck, ck, D);
+        }
+        medoid_ids_.swap(new_medoids);
+        cluster_seeds_.swap(new_seeds);
+
+        super_sq8_.assign(static_cast<size_t>(S) * static_cast<size_t>(d_pad_), uint8_t{0});
+        super_nsq_.assign(S, 0.0f);
+        for (uint32_t s = 0; s < S; ++s) {
+            const float* sv = sup.data() + static_cast<size_t>(s) * static_cast<size_t>(D);
+            encode_sq8(sv, super_sq8_.data() + static_cast<size_t>(s) * static_cast<size_t>(d_pad_));
+            if (is_l2) super_nsq_[s] = ip_f32(sv, sv, D);
+        }
+        S_ = S;
+        super_probe_ = std::max<uint32_t>(4u, S / 4u);
     }
 
     // Returns count of valid vertex IDs written to out_ids (<= min(max_results, K_)).
@@ -2548,14 +2808,14 @@ public:
                     const uint32_t kk = k + static_cast<uint32_t>(b);
                     const float sc = is_l2 ? (c_nsq_[kk] - two_step_qscale * static_cast<float>(dots[b]))
                                            : -static_cast<float>(dots[b]);
-                    push_top(sc, medoid_ids_[kk]);
+                    push_top(sc, (seeds_per_cluster_ > 1) ? kk : medoid_ids_[kk]);
                 }
             }
             for (; k < end; ++k) {
                 const int32_t dot = dot_u8_s8(base + static_cast<size_t>(k) * stride, q_s8, d_pad);
                 const float sc =
                     is_l2 ? (c_nsq_[k] - two_step_qscale * static_cast<float>(dot)) : -static_cast<float>(dot);
-                push_top(sc, medoid_ids_[k]);
+                push_top(sc, (seeds_per_cluster_ > 1) ? k : medoid_ids_[k]);
             }
         };
 
@@ -2589,30 +2849,59 @@ public:
             // Guarantee we fill up to `want` if probed super-buckets had fewer live medoids.
             if (top_n < want) {
                 for (uint32_t k = 0; k < K_ && top_n < want; ++k) {
-                    const uint32_t vid = medoid_ids_[k];
-                    if (vid == UINT32_MAX) continue;
+                    if (medoid_ids_[k] == UINT32_MAX) continue;
+                    const uint32_t entry = (seeds_per_cluster_ > 1) ? k : medoid_ids_[k];
                     bool dup = false;
                     for (int t = 0; t < top_n; ++t) {
-                        if (top_i[t] == vid) {
+                        if (top_i[t] == entry) {
                             dup = true;
                             break;
                         }
                     }
                     if (!dup) {
                         top_s[top_n] = std::numeric_limits<float>::infinity();
-                        top_i[top_n] = vid;
+                        top_i[top_n] = entry;
                         ++top_n;
                     }
                 }
             }
         }
 
+        if (seeds_per_cluster_ > 1 && !cluster_seeds_.empty()) {
+            int n_out = 0;
+            for (int i = 0; i < top_n && n_out < want; ++i) {
+                const uint32_t ck = top_i[i];
+                if (ck >= K_) continue;
+                const size_t base_off = static_cast<size_t>(ck) * static_cast<size_t>(seeds_per_cluster_);
+                for (int s = 0; s < seeds_per_cluster_ && n_out < want; ++s) {
+                    const uint32_t vid = cluster_seeds_[base_off + static_cast<size_t>(s)];
+                    if (vid == UINT32_MAX) continue;
+                    bool dup = false;
+                    for (int t = 0; t < n_out; ++t) {
+                        if (out_ids[t] == vid) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) out_ids[n_out++] = vid;
+                }
+            }
+            return n_out;
+        }
         for (int i = 0; i < top_n; ++i) out_ids[i] = top_i[i];
         return top_n;
     }
 
     void remap(const std::vector<uint32_t>& old_to_new, size_t new_n) {
         for (uint32_t& id : medoid_ids_) {
+            if (id == UINT32_MAX || id >= old_to_new.size()) {
+                id = UINT32_MAX;
+                continue;
+            }
+            const uint32_t nid = old_to_new[id];
+            id = (nid < new_n) ? nid : UINT32_MAX;
+        }
+        for (uint32_t& id : cluster_seeds_) {
             if (id == UINT32_MAX || id >= old_to_new.size()) {
                 id = UINT32_MAX;
                 continue;
@@ -2627,6 +2916,7 @@ public:
         S_ = 0;
         D_ = 0;
         d_pad_ = 0;
+        seeds_per_cluster_ = 1;
         super_probe_ = 0;
         lo_ = 0.0f;
         step_ = 0.0f;
@@ -2637,6 +2927,7 @@ public:
         super_nsq_.clear();
         mean_.clear();
         medoid_ids_.clear();
+        cluster_seeds_.clear();
         super_off_.clear();
     }
 
@@ -3017,6 +3308,7 @@ private:
     uint32_t S_ = 0;
     int D_ = 0;
     int d_pad_ = 0;
+    int seeds_per_cluster_ = 1;
     uint32_t super_probe_ = 0;
     float lo_ = 0.0f;
     float step_ = 0.0f;
@@ -3027,6 +3319,7 @@ private:
     std::vector<float> super_nsq_;
     std::vector<float> mean_;
     std::vector<uint32_t> medoid_ids_;
+    std::vector<uint32_t> cluster_seeds_;
     std::vector<uint32_t> super_off_;
 };
 

@@ -250,8 +250,11 @@ public:
 
     // Opt-in RaBitQ quantization tier (1-bit inline / 2-bit FastScan / 4-bit ExRaBitQ 1+3),
     // SymphonyQG dynamic updates, statistical error-bound pruning, and QuantizerRing.
-    void buildRaBitQ(int bits = 2);               // Build RaBitQ store (bits in {1, 2, 4})
-    bool hasRaBitQ() const noexcept;              // True if a RaBitQ store is built and ready
+    void buildRaBitQ(int bits = 2);  // Build RaBitQ store (bits in {1, 2, 4})
+    bool hasRaBitQ() const noexcept; // True if a RaBitQ store is built and ready
+    // Build transposed FastScan co-located RaBitQFS store (0 = auto bits/dim).
+    void buildRaBitQFS(int bits = 0, int d_fs = 0, size_t ram_cap_bytes = 0, bool use_int8_proj = true);
+    bool hasRaBitQFS() const noexcept;
     void enableSymphonyDynamic(bool on = true);   // Enable SymphonyQG dynamic mutable blocks (2-bit)
     void enableErrorBoundPruning(bool on = true); // Toggle distance error-bound rerank pruning
     void setRaBitQErrorScale(
@@ -455,6 +458,8 @@ public:
     void setColocRamCapBytes(size_t bytes) noexcept { coloc_ram_cap_bytes_ = bytes; }
     size_t colocRamCapBytes() const noexcept { return coloc_ram_cap_bytes_; }
     void buildMedoidRouter(int k_clusters);
+    void buildOodQueryRouter(const float* learn_data, size_t n_learn, const int32_t* learn_nbrs, int k_nbrs,
+                             int k_clusters = 256, int seeds_per_cluster = 4);
     bool hasMedoidRouter() const noexcept { return !medoid_router_.empty(); }
     float evalUint7(const uint8_t* q_u7, uint32_t id) const noexcept;
     void searchUint7(const float* query, int dim, const SearchParameters& params, SearchContext& ctx, uint32_t* out_ids,

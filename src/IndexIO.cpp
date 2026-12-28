@@ -1,5 +1,6 @@
 // src/IndexIO.cpp — Index binary serialization, multi-tier persistence, and integrity checksums.
 #include "arcflare/Index.hpp"
+#include "arcflare/Sq42u.hpp"
 #include "IndexInternal.hpp"
 
 #include <algorithm>
@@ -396,37 +397,39 @@ uint64_t ArcFlareIndex::rawFingerprint() const {
 // nrec is N*stride with stride a multiple of 16 (sq4u::stride_for), so there is no partial tail word. Cost: one
 // dependent mul+xorshift per word (~12.6 ms per 64 MB of records, measured).
 static constexpr size_t kSq4uHashedHdr = 36;
+static constexpr size_t kSq4uV6HashedHdr = 52;
 static uint64_t sq4uFileHash(const uint8_t* hdr, const float* lo, size_t nlo, const float* proj, size_t nproj,
-                             const uint8_t* rec, size_t nrec) {
+                             const uint8_t* rec, size_t nrec, size_t hdr_len = kSq4uHashedHdr) {
     uint64_t h = 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)nlo << 32) ^ (uint64_t)nrec ^ ((uint64_t)nproj << 17);
     auto mix = [&h](uint64_t v) {
         h ^= v;
         h *= 0xFF51AFD7ED558CCDull;
         h ^= h >> 32;
     };
-    for (size_t i = 0; i + 8 <= kSq4uHashedHdr; i += 8) {
+    size_t i = 0;
+    for (; i + 8 <= hdr_len; i += 8) {
         uint64_t v;
         std::memcpy(&v, hdr + i, 8);
         mix(v);
     }
-    {
+    if (i + 4 <= hdr_len) {
         uint32_t v;
-        std::memcpy(&v, hdr + 32, 4);
+        std::memcpy(&v, hdr + i, 4);
         mix(v);
     }
-    for (size_t i = 0; i < nlo; ++i) {
+    for (size_t j = 0; j < nlo; ++j) {
         uint32_t v;
-        std::memcpy(&v, lo + i, 4);
+        std::memcpy(&v, lo + j, 4);
         mix(v);
     }
-    for (size_t i = 0; i < nproj; ++i) {
+    for (size_t j = 0; j < nproj; ++j) {
         uint32_t v;
-        std::memcpy(&v, proj + i, 4);
+        std::memcpy(&v, proj + j, 4);
         mix(v);
     }
-    for (size_t i = 0; i + 8 <= nrec; i += 8) {
+    for (size_t j = 0; j + 8 <= nrec; j += 8) {
         uint64_t v;
-        std::memcpy(&v, rec + i, 8);
+        std::memcpy(&v, rec + j, 8);
         mix(v);
     }
     return h;
@@ -449,9 +452,10 @@ void ArcFlareIndex::saveHnswUpper(const std::string& dir) const {
 }
 
 void ArcFlareIndex::saveSQ4U(const std::string& dir) const {
-    // SQ4U (opt-in): little-endian  u32 'SQ4U' | u32 ver (4=raw SRHT, 5=+PCA proj_mat) | u64 N |
-    // u32 udim | u32 stride | f32 step | u64 sq8 fingerprint | u64 file hash |
-    // f32 lo[udim] | [v5: f32 proj_mat[udim*D]] | N*stride record bytes.
+    // SQ4U (opt-in): little-endian  u32 'SQ4U' | u32 ver (4=raw SRHT, 5=+PCA proj_mat, 6=SQ2U/SQ42U) | u64 N |
+    // u32 udim | u32 stride | f32 step | u64 raw fingerprint |
+    // [v6: u32 layout_flags (bit 8 = has_proj) | u32 d_hi | u32 d_lo | f32 step_lo] | u64 file hash |
+    // f32 lo[udim] | [v5 or v6+proj: f32 proj_mat[udim*D]] | N*stride record bytes.
     if (!hasSQ4U()) {
         std::error_code ec;
         std::filesystem::remove(dir + "/mt_sq4u.bin", ec);
@@ -464,26 +468,41 @@ void ArcFlareIndex::saveSQ4U(const std::string& dir) const {
         std::ofstream& f = bio.stream;
         const bool is_proj = has_sq4u_proj_ && sq4u_dim_ > 0 &&
                              sq4u_proj_mat_.size() == static_cast<size_t>(sq4u_dim_) * prop_.dimension;
+        const sq42u::Sq42uMeta meta = sq42u::read_meta(sq4u_lo_, sq4u_dim_, sq4u_step_, sq4u_stride_);
+        const bool is_v6 = !meta.is_uniform4b();
         const uint32_t magic = 0x55345153u /* 'SQ4U' little-endian bytes S,Q,4,U */;
-        const uint32_t ver = is_proj ? 5u : 4u;
+        const uint32_t ver = is_v6 ? 6u : (is_proj ? 5u : 4u);
         const uint64_t fp = rawFingerprint();
         const uint64_t n = (uint64_t)sq4u_rec_.size() / (uint64_t)sq4u_stride_;
-        const uint32_t de = (uint32_t)(is_proj ? sq4u_dim_ : d_eff_), st = (uint32_t)sq4u_stride_;
-        uint8_t hdr[kSq4uHashedHdr];
+        const uint32_t de = (uint32_t)(is_v6 || is_proj ? sq4u_dim_ : d_eff_), st = (uint32_t)sq4u_stride_;
+        const float hdr_step = is_v6 ? ((meta.d_hi > 0) ? meta.step_hi : meta.step_lo) : sq4u_step_;
+        uint8_t hdr[kSq4uV6HashedHdr] = {};
         std::memcpy(hdr, &magic, 4);
         std::memcpy(hdr + 4, &ver, 4);
         std::memcpy(hdr + 8, &n, 8);
         std::memcpy(hdr + 16, &de, 4);
         std::memcpy(hdr + 20, &st, 4);
-        std::memcpy(hdr + 24, &sq4u_step_, 4);
+        std::memcpy(hdr + 24, &hdr_step, 4);
         std::memcpy(hdr + 28, &fp, 8);
+        size_t hdr_len = kSq4uHashedHdr;
+        if (is_v6) {
+            const uint32_t layout_flags = static_cast<uint32_t>(meta.layout) | (is_proj ? 0x100u : 0u);
+            const uint32_t d_hi_u = static_cast<uint32_t>(meta.d_hi);
+            const uint32_t d_lo_u = static_cast<uint32_t>(meta.d_lo);
+            std::memcpy(hdr + 36, &layout_flags, 4);
+            std::memcpy(hdr + 40, &d_hi_u, 4);
+            std::memcpy(hdr + 44, &d_lo_u, 4);
+            std::memcpy(hdr + 48, &meta.step_lo, 4);
+            hdr_len = kSq4uV6HashedHdr;
+        }
+        const size_t nlo_write = is_v6 ? static_cast<size_t>(de) : sq4u_lo_.size();
         const float* pdata = is_proj ? sq4u_proj_mat_.data() : nullptr;
         const size_t psize = is_proj ? sq4u_proj_mat_.size() : 0;
         const uint64_t ph =
-            sq4uFileHash(hdr, sq4u_lo_.data(), sq4u_lo_.size(), pdata, psize, sq4u_rec_.data(), sq4u_rec_.size());
-        f.write(reinterpret_cast<const char*>(hdr), (std::streamsize)sizeof hdr);
+            sq4uFileHash(hdr, sq4u_lo_.data(), nlo_write, pdata, psize, sq4u_rec_.data(), sq4u_rec_.size(), hdr_len);
+        f.write(reinterpret_cast<const char*>(hdr), (std::streamsize)hdr_len);
         f.write(reinterpret_cast<const char*>(&ph), 8);
-        f.write(reinterpret_cast<const char*>(sq4u_lo_.data()), (std::streamsize)(sq4u_lo_.size() * 4));
+        f.write(reinterpret_cast<const char*>(sq4u_lo_.data()), (std::streamsize)(nlo_write * 4));
         if (is_proj)
             f.write(reinterpret_cast<const char*>(sq4u_proj_mat_.data()), (std::streamsize)(sq4u_proj_mat_.size() * 4));
         f.write(reinterpret_cast<const char*>(sq4u_rec_.data()), (std::streamsize)sq4u_rec_.size());
@@ -872,11 +891,12 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir, bool lazy_rpq_store) {
                 fprintf(stderr, "[loadMultiTier] mt_sq4u.bin invalid (%s) — sq4u disabled\n", why);
             };
             uint32_t magic = 0, ver = 0, de = 0, st = 0;
+            uint32_t layout_flags = 0, d_hi_u = 0, d_lo_u = 0;
             uint64_t n = 0, fp = 0, ph = 0;
-            float step = 0.f;
-            uint8_t hdr[kSq4uHashedHdr];
-            f.read(reinterpret_cast<char*>(hdr), (std::streamsize)sizeof hdr);
-            f.read(reinterpret_cast<char*>(&ph), 8);
+            float step = 0.f, step_lo = 0.f;
+            uint8_t hdr[kSq4uV6HashedHdr] = {};
+            size_t hdr_len = kSq4uHashedHdr;
+            f.read(reinterpret_cast<char*>(hdr), (std::streamsize)kSq4uHashedHdr);
             if (f) {
                 std::memcpy(&magic, hdr, 4);
                 std::memcpy(&ver, hdr + 4, 4);
@@ -885,10 +905,34 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir, bool lazy_rpq_store) {
                 std::memcpy(&st, hdr + 20, 4);
                 std::memcpy(&step, hdr + 24, 4);
                 std::memcpy(&fp, hdr + 28, 8);
+                if (ver == 6) {
+                    f.read(reinterpret_cast<char*>(hdr + kSq4uHashedHdr),
+                           (std::streamsize)(kSq4uV6HashedHdr - kSq4uHashedHdr));
+                    hdr_len = kSq4uV6HashedHdr;
+                    if (f) {
+                        std::memcpy(&layout_flags, hdr + 36, 4);
+                        std::memcpy(&d_hi_u, hdr + 40, 4);
+                        std::memcpy(&d_lo_u, hdr + 44, 4);
+                        std::memcpy(&step_lo, hdr + 48, 4);
+                    }
+                }
             }
+            f.read(reinterpret_cast<char*>(&ph), 8);
+            const bool v6_proj = (ver == 6) && ((layout_flags & 0x100u) != 0);
+            const sq42u::Sq4uLayout v6_layout = static_cast<sq42u::Sq4uLayout>(layout_flags & 0xFFu);
+            const bool has_proj = (ver == 5) || v6_proj;
+            const sq42u::LayoutSpec v6_spec =
+                sq42u::make_spec(v6_layout, static_cast<int>(d_hi_u), static_cast<int>(d_lo_u));
+            const bool v6_valid =
+                (ver == 6) && (v6_layout == sq42u::Sq4uLayout::Compact2b || v6_layout == sq42u::Sq4uLayout::Mixed42b) &&
+                ((v6_layout == sq42u::Sq4uLayout::Compact2b && d_hi_u == 0 && d_lo_u >= 16) ||
+                 (v6_layout == sq42u::Sq4uLayout::Mixed42b && d_hi_u >= 16 && d_lo_u >= 16)) &&
+                static_cast<uint32_t>(v6_spec.udim()) == de && static_cast<uint32_t>(v6_spec.stride) == st &&
+                (!v6_proj || static_cast<int>(de) <= prop_.dimension) && (v6_proj || static_cast<int>(de) == d_eff_) &&
+                (step_lo > 0.f && std::isfinite(step_lo));
             if (!f)
                 bad("short header");
-            else if (magic != 0x55345153u || (ver != 4 && ver != 5))
+            else if (magic != 0x55345153u || (ver != 4 && ver != 5 && ver != 6))
                 bad("magic/version");
             else if (n != (uint64_t)graph_->size())
                 bad("N mismatch");
@@ -897,6 +941,8 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir, bool lazy_rpq_store) {
             else if (ver == 5 && (de < 16 || (de & (de - 1)) != 0 || (int)de > prop_.dimension ||
                                   (int)st != sq4u::stride_for((int)de)))
                 bad("pca_dim/stride mismatch");
+            else if (ver == 6 && !v6_valid)
+                bad("v6 layout/dims/stride mismatch");
             else if (!(step > 0.f) || !std::isfinite(step))
                 bad("step");
             else if (fp != rawFingerprint())
@@ -905,7 +951,7 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir, bool lazy_rpq_store) {
                 std::vector<float> lo((size_t)de);
                 f.read(reinterpret_cast<char*>(lo.data()), (std::streamsize)(lo.size() * 4));
                 std::vector<float, AlignedAlloc<float, 64>> proj;
-                if (ver == 5) {
+                if (has_proj) {
                     proj.resize(static_cast<size_t>(de) * prop_.dimension);
                     if (f) f.read(reinterpret_cast<char*>(proj.data()), (std::streamsize)(proj.size() * 4));
                 }
@@ -917,16 +963,27 @@ void ArcFlareIndex::loadMultiTier(const std::string& dir, bool lazy_rpq_store) {
                     bad("trailing bytes");
                 else if (!std::all_of(lo.begin(), lo.end(), [](float v) { return std::isfinite(v); }))
                     bad("non-finite lo[]");
-                else if (ver == 5 && !std::all_of(proj.begin(), proj.end(), [](float v) { return std::isfinite(v); }))
+                else if (has_proj && !std::all_of(proj.begin(), proj.end(), [](float v) { return std::isfinite(v); }))
                     bad("non-finite proj_mat[]");
-                else if (ph != sq4uFileHash(hdr, lo.data(), lo.size(), ver == 5 ? proj.data() : nullptr,
-                                            ver == 5 ? proj.size() : 0, rec.data(), rec.size()))
+                else if (ph != sq4uFileHash(hdr, lo.data(), lo.size(), has_proj ? proj.data() : nullptr,
+                                            has_proj ? proj.size() : 0, rec.data(), rec.size(), hdr_len))
                     bad("file hash mismatch: header/lo[]/records corrupted");
                 else {
+                    if (ver == 6) {
+                        sq42u::Sq42uMeta meta;
+                        meta.layout = v6_layout;
+                        meta.d_hi = static_cast<int>(d_hi_u);
+                        meta.d_lo = static_cast<int>(d_lo_u);
+                        meta.step_hi = (meta.d_hi > 0) ? step : 0.f;
+                        meta.step_lo = step_lo;
+                        sq42u::compute_q10_weights(meta.step_hi, meta.step_lo, meta.d_hi, meta.d_lo, meta.w_hi_q10,
+                                                   meta.w_lo_q10);
+                        sq42u::append_meta_footer(lo, meta);
+                    }
                     sq4u_lo_ = std::move(lo);
                     sq4u_proj_mat_ = std::move(proj);
                     resetSq4uProjI8();
-                    has_sq4u_proj_ = (ver == 5);
+                    has_sq4u_proj_ = has_proj;
                     sq4u_dim_ = (int)de;
                     sq4u_rec_ = std::move(rec);
                     sq4u_step_ = step;

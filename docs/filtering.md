@@ -74,9 +74,9 @@ auto r_ast = idx.search(data.data(), expr, sc);
 assert(r_ast.size() == 10);
 ```
 
-## Python, C, Go & Rust
+## Python, C, Go, Rust & TypeScript
 
-All 4 language bindings support both **zero-copy bitset/ID filters** and **string/numeric attribute `Filter` AST expressions** (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `in`, `and`, `or`, `not`):
+All 5 language bindings support both **zero-copy bitset/ID filters** and **string/numeric attribute `Filter` AST expressions** (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `in`, `and`, `or`, `not`):
 
 - **Python**: `idx.set_attrs(i, {"env": "prod", "score": 1.0})` + `idx.search(q, filter=arcflare.Filter.eq("env", "prod"))`, or `idx.search(q, bitset=words)` / `mask=bool_mask` / `ids=allow_ids` and `idx.search_batch(Q, filter=...)` / `bitset=words`.
 - **C ABI**: `arcflare_set_attr_str(...)` + `arcflare_filter_eq_str(...)` / `arcflare_query_filter(...)` / `arcflare_query_batch_filter(...)` (free AST handles with `arcflare_filter_free`), or `arcflare_filter_view_bitset(...)` + `arcflare_query_filtered_flat(...)`.
@@ -120,7 +120,7 @@ let hits = idx.query_with_filter(&query, &expr, &SearchConfig::new(10, 64))?;
 | :------------ | :-----------------------------------------------: | :----------------------------------------------: | :---------------------------------------------------: | :--------------------------------------------------: |
 | **C++ / C**   |                       Full                        |                       Full                       |                         Full                          |                         Full                         |
 | **Python**    |                       Full                        |            `bitset=` & `filter=` AST             |                         Full                          |              `bitset=` & `filter=` AST               |
-| **Go / Rust** |                       Full                        |                       Full                       |                         Full                          |                         Full                         |
+| **Go / Rust / TypeScript** |                       Full                        |                       Full                       |                         Full                          |                         Full                         |
 
 ## Verified Zen 5 AVX-512 Filtered Benchmarks (`proart`, `ef=128`, `k=10`)
 

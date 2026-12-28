@@ -92,7 +92,12 @@ void searchUint7BeamImpl(const Uint7IndexView& view, const uint8_t* q_u7, const 
         ctx.ilp.insert(id, static_cast<int32_t>(d));
     };
 
-    if (params.hnsw_seed && view.hnsw_upper && !view.hnsw_upper->empty()) {
+    if (view.medoid_router && !view.medoid_router->empty()) [[unlikely]] {
+        uint32_t seeds[8];
+        const int n_seeds = view.medoid_router->select(q_ptr, 8, seeds);
+        for (int si = 0; si < n_seeds; ++si) push_seed(seeds[si]);
+    }
+    if (!ctx.ilp.has_next() && params.hnsw_seed && view.hnsw_upper && !view.hnsw_upper->empty()) {
         auto dr = view.hnsw_upper->descend(
             [&](uint32_t id) { return static_cast<float>(eval_u7_1x<STRIDE>(q_u7, base, stride, id)); },
             [&](uint32_t id) { return !has_tomb || !graph.isTombstone(id); });
@@ -404,6 +409,9 @@ void dispatchStride(const Uint7IndexView& view, const uint8_t* q_u7, const float
         break;
     case 2048:
         searchUint7BeamImpl<2048, USE_TERM_EPS>(view, q_u7, q_ptr, params, ctx, out_ids, out_dists);
+        break;
+    case 5120:
+        searchUint7BeamImpl<5120, USE_TERM_EPS>(view, q_u7, q_ptr, params, ctx, out_ids, out_dists);
         break;
     default:
         searchUint7BeamImpl<0, USE_TERM_EPS>(view, q_u7, q_ptr, params, ctx, out_ids, out_dists);

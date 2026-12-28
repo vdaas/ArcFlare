@@ -145,6 +145,11 @@ int Index::resolvePcaDim(int dim) const noexcept {
     if (cfg_.advanced.pca_dim >= 0) {
         return (cfg_.advanced.pca_dim >= dim) ? 0 : cfg_.advanced.pca_dim;
     }
+    if (cfg_.advanced.sq4u_layout == sq42u::Sq4uLayout::Mixed42b) {
+        if (dim >= 384) return 384;
+        if (dim >= 192) return 192;
+        return 0;
+    }
     if (cfg_.metric == Metric::InnerProduct && dim > 256) {
         return 0;
     }
@@ -189,6 +194,7 @@ void Index::finalizeDenseBuild(const float* pca_learn_data, size_t n_learn) {
     }
     resolved_pca_dim_ = resolvePcaDim(internal_dim_);
     if (resolved_quant_ == Quantization::SQ4U) {
+        sq42u::ScopedBuildLayout layout_guard(cfg_.advanced.sq4u_layout);
         dense_->buildSQ4U(resolved_pca_dim_, pca_learn_data, n_learn);
     } else if (resolved_quant_ == Quantization::RaBitQ1) {
         dense_->buildRaBitQ(1);
@@ -196,10 +202,13 @@ void Index::finalizeDenseBuild(const float* pca_learn_data, size_t n_learn) {
     } else if (resolved_quant_ == Quantization::RaBitQ4) {
         dense_->buildRaBitQ(4);
         dense_->enableErrorBoundPruning(true);
+    } else if (resolved_quant_ == Quantization::RaBitQFS) {
+        dense_->buildRaBitQFS(cfg_.advanced.rabitq_fs_bits, cfg_.advanced.rabitq_fs_dim,
+                              cfg_.advanced.coloc_ram_cap_bytes);
     } else if (resolved_quant_ == Quantization::Uint7) {
         dense_->buildUint7();
     }
-    if (cfg_.advanced.emeans_clusters > 0) {
+    if (cfg_.advanced.emeans_clusters > 0 && !dense_->hasMedoidRouter()) {
         dense_->buildMedoidRouter(cfg_.advanced.emeans_clusters);
     }
     SearchConfig warm_cfg;
@@ -293,6 +302,7 @@ void Index::buildGraphAndFinalize(const float* learn_data, size_t n_learn, const
     if (cfg_.advanced.skip_global_graph) {
         resolved_pca_dim_ = resolvePcaDim(internal_dim_);
         if (resolved_quant_ == Quantization::SQ4U) {
+            sq42u::ScopedBuildLayout layout_guard(cfg_.advanced.sq4u_layout);
             dense_->buildSQ4U(resolved_pca_dim_, nullptr, 0);
         } else if (resolved_quant_ == Quantization::RaBitQ1) {
             dense_->buildRaBitQ(1);
@@ -300,6 +310,9 @@ void Index::buildGraphAndFinalize(const float* learn_data, size_t n_learn, const
         } else if (resolved_quant_ == Quantization::RaBitQ4) {
             dense_->buildRaBitQ(4);
             dense_->enableErrorBoundPruning(true);
+        } else if (resolved_quant_ == Quantization::RaBitQFS) {
+            dense_->buildRaBitQFS(cfg_.advanced.rabitq_fs_bits, cfg_.advanced.rabitq_fs_dim,
+                                  cfg_.advanced.coloc_ram_cap_bytes);
         } else if (resolved_quant_ == Quantization::Uint7) {
             dense_->buildUint7();
         }
@@ -318,6 +331,11 @@ void Index::buildGraphAndFinalize(const float* learn_data, size_t n_learn, const
     hp.keep_pruned = cfg_.advanced.keep_pruned;
     hp.seed = cfg_.advanced.seed;
     hp.n_threads = cfg_.advanced.n_threads;
+    hp.quantized_build = cfg_.advanced.quantized_build;
+    hp.shuffle_order = cfg_.advanced.shuffle_order;
+    hp.refine_passes = cfg_.advanced.refine_passes;
+    hp.refine_alpha = cfg_.advanced.refine_alpha;
+    hp.refine_efc = cfg_.advanced.refine_efc;
     buildHnswGraph(*dense_, hp);
     dense_->setMaxEdges(hp.M0);
 
@@ -345,6 +363,10 @@ void Index::buildGraphAndFinalize(const float* learn_data, size_t n_learn, const
         const int max_total =
             (cfg_.advanced.ood_max_total_deg > 0) ? cfg_.advanced.ood_max_total_deg : std::max(64, 3 * cfg_.m);
         dense_->injectOodBridgeEdges(pca_ptr, learn_nbrs, n_learn, k_nbrs, 24, std::max(1, cfg_.m / 2), max_total);
+        if (n_learn >= 1024) {
+            const int ood_k = (cfg_.advanced.emeans_clusters > 0) ? cfg_.advanced.emeans_clusters : 256;
+            dense_->buildOodQueryRouter(pca_ptr, n_learn, learn_nbrs, k_nbrs, ood_k, 4);
+        }
     }
     finalizeDenseBuild(pca_ptr, (learn_data && n_learn > 0) ? n_learn : 0);
 }
@@ -627,6 +649,11 @@ void Index::rebalance(size_t new_m, size_t new_ef_construction) {
     hp.keep_pruned = cfg_.advanced.keep_pruned;
     hp.seed = cfg_.advanced.seed;
     hp.n_threads = cfg_.advanced.n_threads;
+    hp.quantized_build = cfg_.advanced.quantized_build;
+    hp.shuffle_order = cfg_.advanced.shuffle_order;
+    hp.refine_passes = cfg_.advanced.refine_passes;
+    hp.refine_alpha = cfg_.advanced.refine_alpha;
+    hp.refine_efc = cfg_.advanced.refine_efc;
     buildHnswGraph(*dense_, hp, /*allow_reordered=*/true);
     dense_->setMaxEdges(hp.M0);
     finalizeDenseBuild(nullptr, 0);
@@ -667,6 +694,7 @@ SearchParameters Index::resolveSearchParameters(const SearchConfig& cfg) const n
     sp.adaptive_probe_ratio = adv.adaptive_probe_ratio;
     sp.presort_seed_mult = adv.presort_seed_mult;
     sp.scan_reorder = adv.scan_reorder;
+    sp.adaptive_stop = adv.adaptive_stop;
 
     if (resolved_quant_ == Quantization::SQ4U && dense_ && dense_->hasSQ4U()) {
         sp.beam_mode = BeamMode::SQ4U;
@@ -682,6 +710,12 @@ SearchParameters Index::resolveSearchParameters(const SearchConfig& cfg) const n
         sp.rerank_n = (adv.rerank_n != 0) ? adv.rerank_n
                                           : ((sp.k <= 32) ? std::min(sp.ef, std::max(sp.k * 2, 24))
                                                           : std::max(sp.k, std::min(sp.ef, 128)));
+    } else if (resolved_quant_ == Quantization::RaBitQFS && dense_ && dense_->hasRaBitQFS()) {
+        sp.beam_mode = BeamMode::RaBitQ;
+        sp.sq4u = false;
+        sp.perdim_sq8 = false;
+        sp.pf2hop = adv.pf2hop;
+        sp.rerank_n = (adv.rerank_n != 0) ? adv.rerank_n : std::max(sp.ef, sp.k);
     } else if ((resolved_quant_ == Quantization::RaBitQ1 || resolved_quant_ == Quantization::RaBitQ4) && dense_ &&
                dense_->hasRaBitQ()) {
         sp.beam_mode = BeamMode::RaBitQ;

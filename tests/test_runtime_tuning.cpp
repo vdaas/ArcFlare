@@ -1,4 +1,5 @@
 // tests/test_runtime_tuning.cpp
+#include "arcflare/KMeansCentering.hpp"
 #include "arcflare/RuntimeTuning.hpp"
 
 #include <algorithm>
@@ -193,6 +194,56 @@ void testCalibratePrefetch() {
     EXPECT_EQ(cal2.coloc_pf_bytes % 64, 0);
 }
 
+void testOodQueryRouter() {
+    constexpr size_t N = 2000;
+    constexpr size_t N_LEARN = 1200;
+    constexpr int D = 64;
+    constexpr int K_NBRS = 16;
+
+    auto base = makeClustered(N, D, 12, 0.25f, 808);
+    auto learn = makeClustered(N_LEARN, D, 12, 0.25f, 809);
+    std::vector<int32_t> learn_nbrs(N_LEARN * K_NBRS, 0);
+    for (size_t j = 0; j < N_LEARN; ++j) {
+        std::vector<std::pair<float, int32_t>> dists;
+        dists.reserve(N);
+        const float* q = learn.data() + j * D;
+        for (size_t i = 0; i < N; ++i) {
+            const float* x = base.data() + i * D;
+            float s = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                const float df = q[d] - x[d];
+                s += df * df;
+            }
+            dists.emplace_back(s, static_cast<int32_t>(i));
+        }
+        std::partial_sort(dists.begin(), dists.begin() + K_NBRS, dists.end());
+        for (int r = 0; r < K_NBRS; ++r) learn_nbrs[j * K_NBRS + r] = dists[r].second;
+    }
+
+    QuantizedMedoidRouter router;
+    router.buildFromOodQueries(learn.data(), N_LEARN, learn_nbrs.data(), K_NBRS, D, N, 32, false, 4, nullptr, 42);
+    EXPECT_TRUE(!router.empty());
+    EXPECT_EQ(router.seedsPerCluster(), 4);
+    EXPECT_EQ(router.numMedoids(), 32u);
+
+    uint32_t seeds[8];
+    const int ns = router.select(learn.data(), 8, seeds);
+    EXPECT_TRUE(ns >= 4 && ns <= 8);
+    for (int i = 0; i < ns; ++i) {
+        EXPECT_TRUE(seeds[i] < N);
+        for (int j = i + 1; j < ns; ++j) EXPECT_TRUE(seeds[i] != seeds[j]);
+    }
+
+    // Verify remap() transforms every cluster seed cleanly (reversed mapping).
+    std::vector<uint32_t> o2n(N);
+    for (size_t i = 0; i < N; ++i) o2n[i] = static_cast<uint32_t>(N - 1 - i);
+    router.remap(o2n, N);
+    uint32_t seeds_rm[8];
+    const int ns_rm = router.select(learn.data(), 8, seeds_rm);
+    EXPECT_EQ(ns_rm, ns);
+    for (int i = 0; i < ns; ++i) EXPECT_EQ(seeds_rm[i], static_cast<uint32_t>(N - 1 - seeds[i]));
+}
+
 int main(int argc, char** argv) {
     bool bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -202,6 +253,7 @@ int main(int argc, char** argv) {
     testProfileDataset();
     testMedoidEntrySelector(bench);
     testCalibratePrefetch();
+    testOodQueryRouter();
 
     if (failures > 0) {
         std::cerr << failures << " test(s) FAILED\n";

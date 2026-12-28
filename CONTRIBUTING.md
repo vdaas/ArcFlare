@@ -12,4 +12,4 @@ Thank you for your interest in contributing to ArcFlare.
 
 - Keep changes scoped to the issue or feature.
 - Add tests covering any new behavior or bug fix.
-- Verify C++ (`ctest`), SDK tests (`sdks/python`, `sdks/rust`, `sdks/go`, `sdks/c`), and `make doctest` pass before opening a PR.
+- Verify C++ (`ctest`), SDK tests (`sdks/python`, `sdks/rust`, `sdks/go`, `sdks/c`, `sdks/typescript`), and `make doctest` pass before opening a PR.

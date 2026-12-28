@@ -482,6 +482,7 @@ namespace ArcFlare {
 
 class SoAGraph;
 struct HnswUpper;
+class QuantizedMedoidRouter;
 struct SearchParameters;
 struct SearchContext;
 
@@ -490,6 +491,7 @@ namespace detail {
 struct Uint7IndexView {
     SoAGraph* graph = nullptr;
     const HnswUpper* hnsw_upper = nullptr;
+    const QuantizedMedoidRouter* medoid_router = nullptr;
     const uint8_t* uint7_codes = nullptr;
     const float* uint7_min = nullptr;
     const float* uint7_inv_scale = nullptr;

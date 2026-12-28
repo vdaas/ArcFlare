@@ -1,6 +1,6 @@
 # ArcFlare Examples
 
-Runnable, fastest-path examples for ArcFlare across C++, Python, C, Go, and Rust.
+Runnable, fastest-path examples for ArcFlare across C++, Python, C, Go, Rust, and TypeScript.
 
 ## Python
 

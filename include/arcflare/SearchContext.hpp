@@ -663,6 +663,14 @@ inline __attribute__((always_inline)) bool pdsq8_term_stop(float dx, const BeamP
     return (d_k > 0.0f) && (dx > (1.0f + term_eps) * d_k);
 }
 
+inline __attribute__((always_inline)) bool pdsq8_term_stop_i32(int32_t dx, const IntBeamPool& lp, int k_out,
+                                                               float term_eps, float bias_over_scale) noexcept {
+    if (lp.size_ < k_out) return false;
+    const float d_k = static_cast<float>(lp.dists_[k_out - 1]);
+    const float rhs = (1.0f + term_eps) * d_k + term_eps * bias_over_scale;
+    return static_cast<float>(dx) > rhs;
+}
+
 // Scored candidate from seeding: (approximate distance, node ID).
 struct SeedScore {
     float score;
@@ -688,6 +696,7 @@ struct SearchParameters {
     int n_probe = 0;                   // total probe count across 2-level centroid search; 0 = use n_cluster_probe
     int n_cluster_seeds = 0;           // coarse seed candidates to draw from probed clusters; 0 = auto
     float term_eps = -1.0f;            // early exit threshold for beam distance; -1 = disabled
+    float adaptive_stop = 0.0f;        // QAES affine-invariant early-stop sensitivity (>0 enables; 0 = off)
     int cap_cluster_members = 0;       // cap members scored per probed cluster (0 = score all)
     float adaptive_probe_ratio = 0.0f; // trim probe_clusters where centroid dist > dist[0] * (1 + ratio)
     int presort_seed_mult = 0;         // keep top (ef * presort_seed_mult) seeds before fp16 rescore; 0 = off
@@ -703,6 +712,134 @@ struct SearchParameters {
 // (1+eps)*d_k, coeff = 1+eps. For inner-product scores d_k can be <= 0, so guard with d_k > 0.
 inline bool pool_eps_stop(float dx, float coeff, float d_k, bool nonpos_guard) {
     return (!nonpos_guard || d_k > 0.0f) && dx > coeff * d_k;
+}
+
+// ---------------------------------------------------------------------------
+// QAES: Affine-Invariant Query-Adaptive Early Stopping.
+// Normalized frontier excess:
+//   gamma(t) = (d_x - d_k) / max(d_k - d_1, (d_worst - d_1) / 4, eps)
+// Identically invariant to additive shifts (qq2, pdsq8_bias) and positive scales
+// (h^2, pdsq8_scale), and naturally supports negative InnerProduct distances.
+// ---------------------------------------------------------------------------
+struct QaesState {
+    int32_t d_k_prev = std::numeric_limits<int32_t>::max();
+    uint32_t id_k_prev = UINT32_MAX;
+    float d_k_prev_f = std::numeric_limits<float>::max();
+    int stall_credits = 0;
+    int hard_guard = 0;
+    int32_t tau_q10 = 0; // round(adaptive_stop * 1024); 0 = disabled
+    float tau_f = 0.0f;
+    int no_improve_limit = 1;
+
+    inline void reset(float adaptive_stop, int limit) noexcept {
+        d_k_prev = std::numeric_limits<int32_t>::max();
+        id_k_prev = UINT32_MAX;
+        d_k_prev_f = std::numeric_limits<float>::max();
+        stall_credits = 0;
+        hard_guard = 0;
+        no_improve_limit = (limit > 0) ? limit : 1;
+        if (adaptive_stop > 0.0f) {
+            tau_f = adaptive_stop;
+            const float clamped = (adaptive_stop > 64.0f) ? 64.0f : adaptive_stop;
+            const int32_t q = static_cast<int32_t>(clamped * 1024.0f + 0.5f);
+            tau_q10 = (q > 0) ? q : 1;
+        } else {
+            tau_f = 0.0f;
+            tau_q10 = 0;
+        }
+    }
+};
+
+// Branchless integer cross-multiply stall multiplier in [1, 5] (no float ops in IntBeamPool hot loop).
+// Uses int64_t differences so full negative-to-positive int32_t ranges (including InnerProduct) never overflow.
+inline __attribute__((always_inline)) int qaes_stall_mult_i32(int32_t dx, int32_t d_1, int32_t d_k, int32_t d_worst,
+                                                              int32_t tau_q10) noexcept {
+    const int64_t num = static_cast<int64_t>(dx) - static_cast<int64_t>(d_k);
+    if (num <= 0) return 1;
+    const int64_t spread_k = static_cast<int64_t>(d_k) - static_cast<int64_t>(d_1);
+    const int64_t spread_w4 = (static_cast<int64_t>(d_worst) - static_cast<int64_t>(d_1)) >> 2;
+    int64_t denom = (spread_k > spread_w4) ? spread_k : spread_w4;
+    if (denom < 1) denom = 1;
+    const int64_t lhs = num << 10; // num * 1024
+    const int64_t thr = denom * static_cast<int64_t>(tau_q10);
+    return 1 + static_cast<int>(lhs > thr) + static_cast<int>(lhs > (thr << 1)) + static_cast<int>(lhs > (thr * 3)) +
+           static_cast<int>(lhs > (thr << 2));
+}
+
+inline __attribute__((always_inline)) float qaes_gamma_f32(float dx, float d_1, float d_k, float d_worst,
+                                                           float eps = 1e-6f) noexcept {
+    const float num = dx - d_k;
+    if (!(num > 0.0f)) return 0.0f;
+    const float spread_k = d_k - d_1;
+    const float spread_w4 = (d_worst - d_1) * 0.25f;
+    float denom = (spread_k > spread_w4) ? spread_k : spread_w4;
+    if (!(denom > eps)) denom = eps;
+    return num / denom;
+}
+
+inline __attribute__((always_inline)) int qaes_stall_mult_f32(float dx, float d_1, float d_k, float d_worst,
+                                                              float tau) noexcept {
+    const float num = dx - d_k;
+    if (!(num > 0.0f)) return 1;
+    const float spread_k = d_k - d_1;
+    const float spread_w4 = (d_worst - d_1) * 0.25f;
+    float denom = (spread_k > spread_w4) ? spread_k : spread_w4;
+    if (!(denom > 1e-6f)) denom = 1e-6f;
+    const float thr = denom * tau;
+    return 1 + static_cast<int>(num > thr) + static_cast<int>(num > thr * 2.0f) + static_cast<int>(num > thr * 3.0f) +
+           static_cast<int>(num > thr * 4.0f);
+}
+
+// Tie-aware id_k tracking + late-bridge hard_guard=1 for IntBeamPool.
+inline __attribute__((always_inline)) bool qaes_check_stop_i32(int32_t dx, const IntBeamPool& lp, int k_out, int step_n,
+                                                               QaesState& st) noexcept {
+    if (k_out <= 0 || lp.size_ < k_out) return false;
+    const int32_t d_k_cur = lp.dists_[k_out - 1];
+    const uint32_t id_k_cur = IntBeamPool::rawid(lp.ids_[k_out - 1]);
+    if (d_k_cur < st.d_k_prev) {
+        if (st.stall_credits >= (st.no_improve_limit >> 1)) st.hard_guard = 1;
+        st.d_k_prev = d_k_cur;
+        st.id_k_prev = id_k_cur;
+        st.stall_credits = 0;
+        return false;
+    }
+    if (id_k_cur != st.id_k_prev) {
+        st.id_k_prev = id_k_cur;
+        st.stall_credits = 0;
+        return false;
+    }
+    int mult = 1;
+    if (!st.hard_guard && st.tau_q10 > 0) {
+        mult = qaes_stall_mult_i32(dx, lp.dists_[0], d_k_cur, lp.dists_[lp.size_ - 1], st.tau_q10);
+    }
+    st.stall_credits += step_n * mult;
+    return st.stall_credits >= st.no_improve_limit;
+}
+
+// Tie-aware id_k tracking + late-bridge hard_guard=1 for BeamPool.
+inline __attribute__((always_inline)) bool qaes_check_stop_f32(float dx, const BeamPool& lp, int k_out, int step_n,
+                                                               QaesState& st) noexcept {
+    if (k_out <= 0 || lp.size_ < k_out) return false;
+    const float d_k_cur = lp.dists_[k_out - 1];
+    const uint32_t id_k_cur = BeamPool::rawid(lp.ids_[k_out - 1]);
+    if (d_k_cur < st.d_k_prev_f - 1e-8f) {
+        if (st.stall_credits >= (st.no_improve_limit >> 1)) st.hard_guard = 1;
+        st.d_k_prev_f = d_k_cur;
+        st.id_k_prev = id_k_cur;
+        st.stall_credits = 0;
+        return false;
+    }
+    if (id_k_cur != st.id_k_prev) {
+        st.id_k_prev = id_k_cur;
+        st.stall_credits = 0;
+        return false;
+    }
+    int mult = 1;
+    if (!st.hard_guard && st.tau_f > 0.0f) {
+        mult = qaes_stall_mult_f32(dx, lp.dists_[0], d_k_cur, lp.dists_[lp.size_ - 1], st.tau_f);
+    }
+    st.stall_credits += step_n * mult;
+    return st.stall_credits >= st.no_improve_limit;
 }
 
 // Per-query counters of the most recent search() on a SearchContext (overwritten every call; 0 on paths that

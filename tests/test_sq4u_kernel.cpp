@@ -28,6 +28,7 @@ int main() {
 }
 #else
 #include "arcflare/Sq4u.hpp"
+#include "arcflare/Sq42u.hpp"
 using namespace ArcFlare;
 
 static int g_fail = 0;
@@ -500,6 +501,126 @@ static void testPrepareQueryExact() {
     }
 }
 
+static void testSq42uKernelsAndOverflow() {
+    std::mt19937 rng(4242);
+    // 1. Canonical geometry invariants (cache-line alignment & exact colocation targets).
+    {
+        const auto sp_2u_256 = sq42u::resolve_layout(sq42u::Sq4uLayout::Compact2b, 256);
+        CHECK(sp_2u_256.d_hi == 0 && sp_2u_256.d_lo == 256 && sp_2u_256.stride == 64, "SQ2U 256D must be 64B");
+        const auto sp_42_192 = sq42u::resolve_layout(sq42u::Sq4uLayout::Mixed42b, 192);
+        CHECK(sp_42_192.d_hi == 64 && sp_42_192.d_lo == 128 && sp_42_192.stride == 64, "SQ42U 192D must be 64B");
+        const auto sp_42_384 = sq42u::resolve_layout(sq42u::Sq4uLayout::Mixed42b, 384);
+        CHECK(sp_42_384.d_hi == 128 && sp_42_384.d_lo == 256 && sp_42_384.stride == 128, "SQ42U 384D must be 128B");
+        // Worst-case Q10 combined score bound: 1024 * (128*15*127 + 256*3*127) = 349,569,024 << INT32_MAX.
+        const int64_t worst_384 = sq42u::max_abs_S_comb_q10(128, 256);
+        CHECK(worst_384 == 349569024LL, "max_abs_S_comb_q10(128,256)=%lld", static_cast<long long>(worst_384));
+        CHECK(sq42u::s_comb_fits_i32_exact(128, 256), "384D SQ42U Q10 must fit int32 exactly");
+        CHECK(sq42u::s_comb_fits_i32_exact(64, 128), "192D SQ42U Q10 must fit int32 exactly");
+        // Safe clamping on extreme inputs (no UB signed overflow).
+        CHECK(sq42u::combine_q10(1000000000, 1000000000, 1024, 1024) == std::numeric_limits<int32_t>::max(),
+              "combine_q10 +clamp");
+        CHECK(sq42u::combine_q10(-1000000000, -1000000000, 1024, 1024) == std::numeric_limits<int32_t>::min(),
+              "combine_q10 -clamp");
+    }
+
+    // 2. SQ2U & SQ42U scalar ref vs SIMD kernel bit-exact parity.
+    for (auto cfg : {sq42u::resolve_layout(sq42u::Sq4uLayout::Compact2b, 64),
+                     sq42u::resolve_layout(sq42u::Sq4uLayout::Compact2b, 128),
+                     sq42u::resolve_layout(sq42u::Sq4uLayout::Compact2b, 256),
+                     sq42u::resolve_layout(sq42u::Sq4uLayout::Mixed42b, 192),
+                     sq42u::resolve_layout(sq42u::Sq4uLayout::Mixed42b, 384)}) {
+        const int udim = cfg.udim();
+        std::vector<uint8_t> rec(static_cast<size_t>(cfg.stride), 0);
+        std::vector<int8_t> qq(static_cast<size_t>(udim), 0);
+        std::vector<int8_t> qp(static_cast<size_t>(cfg.qperm_bytes()), 0);
+        std::vector<float> lo(static_cast<size_t>(udim), 0.f);
+        std::vector<float> qf(static_cast<size_t>(udim), 0.f);
+        const float step_hi = 0.08f, step_lo = 0.17f;
+        int32_t w_hi = 0, w_lo = 0;
+        sq42u::compute_q10_weights(step_hi, step_lo, cfg.d_hi, cfg.d_lo, w_hi, w_lo);
+        for (int it = 0; it < 200; ++it) {
+            for (int j = 0; j < udim; ++j) {
+                lo[static_cast<size_t>(j)] = static_cast<float>(static_cast<int>(rng() % 100) - 50) * 0.05f;
+                const int kind = static_cast<int>(rng() % 6);
+                const float raw = (kind == 0)   ? -1000.f
+                                  : (kind == 1) ? 1000.f
+                                                : (static_cast<int>(rng() % 401) - 200) * 0.02f;
+                qf[static_cast<size_t>(j)] = lo[static_cast<size_t>(j)] + raw;
+            }
+            std::fill(rec.begin(), rec.end(), uint8_t(0));
+            for (int j = 0; j < cfg.d_hi; ++j) {
+                const int c = (it % 5 == 0) ? 15 : (it % 5 == 1) ? 0 : static_cast<int>(rng() % 16);
+                rec[j >> 1] |= static_cast<uint8_t>(c << ((j & 1) * 4));
+            }
+            for (int j = 0; j < cfg.d_lo; ++j) {
+                const int c = (it % 5 == 0) ? 3 : (it % 5 == 1) ? 0 : static_cast<int>(rng() % 4);
+                rec[cfg.hi_bytes + (j >> 2)] |= static_cast<uint8_t>(c << ((j & 3) * 2));
+            }
+            int32_t qq2_hi = 0, qq2_lo = 0;
+            sq42u::prepare_query_42(qf.data(), cfg, lo.data(), step_hi, step_lo, qq.data(), qp.data(), &qq2_hi,
+                                    &qq2_lo);
+            const int32_t ref_hi = (cfg.d_hi > 0) ? sq4u::S_ref(rec.data(), qq.data(), cfg.d_hi) : 0;
+            const int32_t ref_lo =
+                (cfg.d_lo > 0) ? sq42u::S2u_ref(rec.data() + cfg.hi_bytes, qq.data() + cfg.d_hi, cfg.d_lo) : 0;
+            const int32_t want = (cfg.d_hi == 0)   ? ref_lo
+                                 : (cfg.d_lo == 0) ? ref_hi
+                                                   : sq42u::combine_q10(ref_hi, ref_lo, w_hi, w_lo);
+            const int32_t got = sq42u::S42u_kernel_q10(rec.data(), qp.data(), cfg, w_hi, w_lo);
+            CHECK(got == want, "layout=%u d=%d it=%d got=%d want=%d", static_cast<unsigned>(cfg.layout), udim, it, got,
+                  want);
+            if (cfg.d_lo > 0) {
+                const int32_t got_lo =
+                    sq42u::S2u_kernel(rec.data() + cfg.hi_bytes, qp.data() + cfg.qperm_hi_bytes(), cfg.lo_bytes);
+                CHECK(got_lo == ref_lo, "S2u_kernel mismatch d_lo=%d it=%d got=%d ref=%d", cfg.d_lo, it, got_lo,
+                      ref_lo);
+            }
+        }
+    }
+
+    // 3. Encode -> decode error bound for 2-bit train/encode/decode.
+    {
+        constexpr int D = 256;
+        constexpr size_t N = 1024;
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> x(N * D);
+        for (size_t i = 0; i < N; ++i)
+            for (int j = 0; j < D; ++j) x[i * D + j] = 0.25f * static_cast<float>(j % 7) + nd(rng);
+        const auto cb = sq42u::train_2b(x.data(), N, D);
+        CHECK(cb.step > 0.f && std::isfinite(cb.step), "2b step invalid: %g", cb.step);
+        const int nb = sq42u::stride_2b_for(D);
+        std::vector<uint8_t> rec(static_cast<size_t>(nb));
+        std::vector<float> dec(D);
+        for (size_t i = 0; i < 64; ++i) {
+            sq42u::encode_2b(&x[i * D], cb.lo.data(), cb.step, D, rec.data(), nb);
+            sq42u::decode_2b(rec.data(), cb.lo.data(), cb.step, D, dec.data());
+            for (int j = 0; j < D; ++j) {
+                const float lo_j = cb.lo[j], hi_j = lo_j + 3.f * cb.step, v = x[i * D + j];
+                if (v < lo_j || v > hi_j) continue;
+                CHECK(std::fabs(dec[j] - v) <= 0.5f * cb.step * 1.0001f + 1e-6f, "2b err=%g step=%g", dec[j] - v,
+                      cb.step);
+            }
+        }
+    }
+
+    // 4. Meta footer round-trip integrity.
+    {
+        std::vector<float> lo(192, 1.25f);
+        sq42u::Sq42uMeta m;
+        m.layout = sq42u::Sq4uLayout::Mixed42b;
+        m.d_hi = 64;
+        m.d_lo = 128;
+        m.step_hi = 0.125f;
+        m.step_lo = 0.375f;
+        sq42u::compute_q10_weights(m.step_hi, m.step_lo, m.d_hi, m.d_lo, m.w_hi_q10, m.w_lo_q10);
+        sq42u::append_meta_footer(lo, m);
+        const auto r = sq42u::read_meta(lo, 192, 0.125f, 64);
+        CHECK(r.layout == sq42u::Sq4uLayout::Mixed42b && r.d_hi == 64 && r.d_lo == 128 && r.w_hi_q10 == m.w_hi_q10 &&
+                  r.w_lo_q10 == m.w_lo_q10,
+              "footer round-trip mismatch");
+        CHECK(bits(r.step_lo) == bits(m.step_lo), "footer step_lo bits differ");
+    }
+}
+
 int main() {
     testKernelExact();
     testS4xExact();
@@ -511,11 +632,12 @@ int main() {
     testQueryRounding();
     testMathEquivalence();
     testDispatcher();
+    testSq42uKernelsAndOverflow();
     if (g_fail) {
         std::printf("test_sq4u_kernel: %d failure(s)\n", g_fail);
         return 1;
     }
-    std::printf("test_sq4u_kernel: OK (isa=%s)\n", sq4u::kernel_isa());
+    std::printf("test_sq4u_kernel: OK (isa=%s, sq42u_isa=%s)\n", sq4u::kernel_isa(), sq42u::kernel_isa());
     return 0;
 }
 #endif

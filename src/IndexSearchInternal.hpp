@@ -4,6 +4,7 @@
 #include "arcflare/Index.hpp"
 #include "arcflare/QueryNorm.hpp"
 #include "arcflare/SearchContext.hpp"
+#include "arcflare/Sq42u.hpp"
 #include "IndexInternal.hpp"
 
 #include <algorithm>
@@ -174,13 +175,14 @@ inline __attribute__((always_inline)) size_t sq4u_ht_cap_for_graph(bool coloc, i
 
 inline __attribute__((always_inline)) bool sq4u_ht_eligible(bool coloc, size_t vis_words, int lp_ef, int ef_req,
                                                             size_t avg_deg) noexcept {
-    (void)avg_deg;
     if (coloc) {
         const bool ef_ok = (ef_req > 0 && ef_req <= 64);
         return (vis_words >= 4096ULL) && (lp_ef <= 64 || ef_ok);
     }
-    const bool ef_ok = (ef_req > 0 && ef_req <= 32);
-    return (vis_words >= 8192ULL) && (lp_ef <= 24 || ef_ok);
+    const size_t deg = (avg_deg > 0) ? avg_deg : 32ULL;
+    const int eff_ef = (ef_req > 0) ? std::min(ef_req, lp_ef) : lp_ef;
+    const bool fits_ht = static_cast<size_t>(eff_ef) * deg <= 768ULL;
+    return (vis_words >= 8192ULL) && (lp_ef <= 24 || (ef_req > 0 && ef_req <= 32 && fits_ht));
 }
 
 // Unified SQ4U L2 SIMD evaluator shared across beam search, coloc scan, and interleaved batch.
@@ -888,6 +890,103 @@ inline __attribute__((always_inline)) int32_t sq4u_s_thresh(float worst_d, int32
     return static_cast<int32_t>(std::floor(raw)) + 1;
 }
 
+// ---------------------------------------------------------------------------
+// SQ2U / SQ42U evaluator sharing IntBeamPool, COLOC, and HnswUpper descent.
+// Computes exact Q10 combined score S_comb = w_hi * S_hi + w_lo * S_lo
+// (safe int64 intermediate with saturation clamp to int32 range).
+// ---------------------------------------------------------------------------
+struct Sq42uEvalCtx {
+    const int8_t* uq = nullptr;
+    sq42u::LayoutSpec sp{};
+    int32_t w_hi = 1024;
+    int32_t w_lo = 0;
+    int32_t qq2_hi = 0;
+    int32_t qq2_lo = 0;
+    float step_hi = 0.f;
+    float step_lo = 0.f;
+
+    __attribute__((always_inline)) inline int32_t eval1_i32(const uint8_t* rec) const noexcept {
+        return sq42u::S42u_kernel_q10(rec, uq, sp, w_hi, w_lo);
+    }
+
+    __attribute__((always_inline)) inline void eval_n_ptrs_i32(const uint8_t* const* ptrs, int n,
+                                                               int32_t* out) const noexcept {
+        for (int i = 0; i < n; ++i) out[i] = eval1_i32(ptrs[i]);
+    }
+
+    __attribute__((always_inline)) inline float i32_to_dist1(int32_t s_comb) const noexcept {
+        if (sp.d_hi == 0) return sq42u::dist_from_S_2b(s_comb, qq2_lo, step_lo);
+        if (sp.d_lo == 0) return sq4u::dist_from_S(s_comb, qq2_hi, step_hi);
+        const int64_t qconst = static_cast<int64_t>(w_hi) * static_cast<int64_t>(qq2_hi) +
+                               static_cast<int64_t>(w_lo) * static_cast<int64_t>(qq2_lo);
+        return sq42u::dist_from_S_comb(s_comb, qconst, step_hi, step_lo);
+    }
+};
+
+inline __attribute__((always_inline)) void sq42u_score_n_ctx_i32(const Sq42uEvalCtx& ec, const uint8_t* __restrict base,
+                                                                 const uint32_t* __restrict ids, int n,
+                                                                 int32_t* __restrict out) {
+    const size_t st = static_cast<size_t>(ec.sp.stride);
+    for (int k = 0; k < n; ++k) {
+        out[k] = ec.eval1_i32(base + static_cast<size_t>(ids[k]) * st);
+    }
+}
+
+__attribute__((noinline)) inline HnswUpper::DescendResultI32 sq42u_descend_dense_i32(const HnswUpper& hnsw_upper,
+                                                                                     const uint8_t* up_base,
+                                                                                     const Sq42uEvalCtx& ec) {
+    const size_t st = static_cast<size_t>(ec.sp.stride);
+    const int rec_cl = std::min(4, (ec.sp.stride + 63) / 64);
+    auto pf_fn = [&](uint32_t uid) {
+        const uint8_t* p = up_base + static_cast<size_t>(uid) * st;
+        for (int cl = 0; cl < rec_cl; ++cl) __builtin_prefetch(p + 64 * cl, 0, 1);
+    };
+    auto s1 = [&](uint32_t uid) -> int32_t { return ec.eval1_i32(up_base + static_cast<size_t>(uid) * st); };
+    auto sN = [&](const uint32_t* uids, int cnt, int32_t* out)
+                  __attribute__((always_inline)) { sq42u_score_n_ctx_i32(ec, up_base, uids, cnt, out); };
+    return hnsw_upper.descendDenseBatchI32<false>(s1, sN, pf_fn);
+}
+
+inline __attribute__((always_inline)) void sq42u_score_unvis_ilp(
+    const Sq42uEvalCtx& ec, const uint32_t* u_ids, const uint8_t* const* u_ptrs, int u_cnt, IntBeamPool& lp,
+    int32_t ext_s_thr = std::numeric_limits<int32_t>::max()) {
+    const bool has_ext = (ext_s_thr < std::numeric_limits<int32_t>::max());
+    for (int i = 0; i < u_cnt; ++i) {
+        if (i + 4 < u_cnt) af_pf_l1(u_ptrs[i + 4]);
+        const int32_t sv = ec.eval1_i32(u_ptrs[i]);
+        if (has_ext && sv >= ext_s_thr) continue;
+        lp.insert(u_ids[i], sv);
+    }
+}
+
+inline __attribute__((always_inline)) uint64_t
+sq42u_score_coloc_sbv_ilp(const Sq42uEvalCtx& ec, const uint32_t* u_ids, const uint8_t* u_blk, size_t u_cnt, size_t N,
+                          IntBeamPool& lp, bool use_ht, VisitedHashTable& vis_ht,
+                          std::vector<uint64_t, AlignedAlloc<uint64_t, 64>>& vis, std::vector<uint64_t>& vis_dirty) {
+    const size_t st = static_cast<size_t>(ec.sp.stride);
+    const bool ht_epoch = vis_ht.epoch_mode_;
+    uint64_t scored = 0;
+    for (size_t ni = 0; ni < u_cnt; ++ni) {
+        if (ni + 4 < u_cnt) af_pf_l1(u_blk + (ni + 4) * st);
+        const uint32_t u = u_ids[ni];
+        if (u >= N) [[unlikely]]
+            continue;
+        if (use_ht) {
+            if (ht_epoch ? vis_ht.check_and_mark_epoch(u) : vis_ht.check_and_mark_large(u)) continue;
+        } else {
+            const uint64_t w = u >> 6;
+            const uint64_t bit = 1ULL << (u & 63);
+            if (vis[w] & bit) continue;
+            vis[w] |= bit;
+            vis_dirty[w >> 9] |= 1ULL << ((w >> 3) & 63);
+        }
+        const int32_t sv = ec.eval1_i32(u_blk + ni * st);
+        lp.insert(u, sv);
+        ++scored;
+    }
+    return scored;
+}
+
 #if defined(__AVX2__) && defined(_OPENMP)
 __attribute__((always_inline)) inline bool should_use_scan_global(int n_probe) {
     static const int env_global = []() -> int {
@@ -1487,7 +1586,7 @@ __attribute__((noinline, cold)) static uint64_t sq4u_score_coloc_sbv_lp_float(
 }
 
 inline __attribute__((always_inline)) int32_t pdsq8_dot_1x(const uint8_t* p, const int8_t* q_pd_i8, int pd_dmain) {
-    AF_ASSUME(pd_dmain > 0 && (pd_dmain & 63) == 0 && pd_dmain <= 256);
+    AF_ASSUME(pd_dmain > 0 && (pd_dmain & 63) == 0);
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
     if (pd_dmain == 64) {
         return _mm512_reduce_add_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(),
@@ -1531,7 +1630,7 @@ inline __attribute__((always_inline)) int32_t pdsq8_dot_1x(const uint8_t* p, con
 inline __attribute__((always_inline)) void pdsq8_dot_4x_ptrs(const uint8_t* p0, const uint8_t* p1, const uint8_t* p2,
                                                              const uint8_t* p3, const int8_t* q_pd_i8, int pd_dmain,
                                                              int32_t out[4]) {
-    AF_ASSUME(pd_dmain > 0 && (pd_dmain & 63) == 0 && pd_dmain <= 256);
+    AF_ASSUME(pd_dmain > 0 && (pd_dmain & 63) == 0);
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
     __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
     __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
@@ -1603,7 +1702,7 @@ inline __attribute__((always_inline)) void pdsq8_dot_8x_ptrs(const uint8_t* p0, 
                                                              const uint8_t* p3, const uint8_t* p4, const uint8_t* p5,
                                                              const uint8_t* p6, const uint8_t* p7,
                                                              const int8_t* q_pd_i8, int pd_dmain, int32_t out[8]) {
-    AF_ASSUME(pd_dmain > 0 && (pd_dmain & 63) == 0 && pd_dmain <= 256);
+    AF_ASSUME(pd_dmain > 0 && (pd_dmain & 63) == 0);
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
     __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
     __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
@@ -2456,6 +2555,247 @@ inline __attribute__((always_inline)) void pdsq8_score_unvis_fixed(const int8_t*
         lp.insert(unvis_ids[ui], d);
     }
 #endif
+}
+
+template <int PD_DMAIN, int PF_AHEAD = 0>
+inline __attribute__((always_inline)) void pdsq8_score_unvis_ilp_fixed(const int8_t* q_pd_i8, const uint32_t* unvis_ids,
+                                                                       const uint8_t* const* unvis_ptrs, int unvis_cnt,
+                                                                       IntBeamPool& lp) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    constexpr int n64 = PD_DMAIN / 64;
+    constexpr int pd_cl = (n64 < 8) ? n64 : 8;
+    __m512i vq_pinned[n64 <= 8 ? n64 : 1];
+    if constexpr (n64 <= 8) {
+        for (int b = 0; b < n64; ++b) vq_pinned[b] = _mm512_load_si512(reinterpret_cast<const void*>(q_pd_i8 + b * 64));
+    }
+    auto get_qv = [&](int b) __attribute__((always_inline)) -> __m512i {
+        if constexpr (n64 <= 8)
+            return vq_pinned[b];
+        else
+            return _mm512_load_si512(reinterpret_cast<const void*>(q_pd_i8 + b * 64));
+    };
+    auto eval4_i32 = [&](const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3)
+                         __attribute__((always_inline)) -> __m128i {
+        __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+        __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+        for (int b = 0; b < n64; ++b) {
+            const int off = b * 64;
+            const __m512i qv = get_qv(b);
+            a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512(reinterpret_cast<const void*>(p0 + off)), qv);
+            a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512(reinterpret_cast<const void*>(p1 + off)), qv);
+            a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512(reinterpret_cast<const void*>(p2 + off)), qv);
+            a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512(reinterpret_cast<const void*>(p3 + off)), qv);
+        }
+        return hsum4_i32_avx512_vec(a0, a1, a2, a3);
+    };
+    auto eval8_i32 = [&](const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3, const uint8_t* p4,
+                         const uint8_t* p5, const uint8_t* p6, const uint8_t* p7)
+                         __attribute__((always_inline)) -> __m256i {
+        __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+        __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+        __m512i a4 = _mm512_setzero_si512(), a5 = _mm512_setzero_si512();
+        __m512i a6 = _mm512_setzero_si512(), a7 = _mm512_setzero_si512();
+        for (int b = 0; b < n64; ++b) {
+            const int off = b * 64;
+            const __m512i qv = get_qv(b);
+            a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512(reinterpret_cast<const void*>(p0 + off)), qv);
+            a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512(reinterpret_cast<const void*>(p1 + off)), qv);
+            a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512(reinterpret_cast<const void*>(p2 + off)), qv);
+            a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512(reinterpret_cast<const void*>(p3 + off)), qv);
+            a4 = _mm512_dpbusd_epi32(a4, _mm512_load_si512(reinterpret_cast<const void*>(p4 + off)), qv);
+            a5 = _mm512_dpbusd_epi32(a5, _mm512_load_si512(reinterpret_cast<const void*>(p5 + off)), qv);
+            a6 = _mm512_dpbusd_epi32(a6, _mm512_load_si512(reinterpret_cast<const void*>(p6 + off)), qv);
+            a7 = _mm512_dpbusd_epi32(a7, _mm512_load_si512(reinterpret_cast<const void*>(p7 + off)), qv);
+        }
+        return _mm256_set_m128i(hsum4_i32_avx512_vec(a4, a5, a6, a7), hsum4_i32_avx512_vec(a0, a1, a2, a3));
+    };
+#elif defined(__AVX512BW__) || defined(__AVX2__)
+    constexpr int pd_cl = ((PD_DMAIN / 64) < 8) ? (PD_DMAIN / 64) : 8;
+    auto eval4_i32 = [&](const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3)
+                         __attribute__((always_inline)) -> __m128i {
+        alignas(16) int32_t s4[4];
+        pdsq8_dot_4x_ptrs(p0, p1, p2, p3, q_pd_i8, PD_DMAIN, s4);
+        return _mm_load_si128(reinterpret_cast<const __m128i*>(s4));
+    };
+    auto eval8_i32 = [&](const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3, const uint8_t* p4,
+                         const uint8_t* p5, const uint8_t* p6, const uint8_t* p7)
+                         __attribute__((always_inline)) -> __m256i {
+        alignas(32) int32_t s8[8];
+        pdsq8_dot_8x_ptrs(p0, p1, p2, p3, p4, p5, p6, p7, q_pd_i8, PD_DMAIN, s8);
+        return _mm256_load_si256(reinterpret_cast<const __m256i*>(s8));
+    };
+#endif
+    int ui = 0;
+#if defined(__AVX512BW__) || defined(__AVX2__)
+    auto pf_ahead_8 = [&](int ui_base) __attribute__((always_inline)) {
+        if constexpr (PF_AHEAD > 0) {
+            const int pf_end = std::min(unvis_cnt, ui_base + PF_AHEAD + 8);
+            for (int pi = ui_base + PF_AHEAD; pi < pf_end; ++pi) {
+                const uint8_t* vp = unvis_ptrs[pi];
+                for (int cl = 0; cl < pd_cl; ++cl) af_pf_l1(vp + 64 * cl);
+            }
+        }
+    };
+    if constexpr (PD_DMAIN == 64) {
+        while (ui + 8 <= unvis_cnt && lp.size_ < lp.capacity_) {
+            pf_ahead_8(ui);
+            const __m256i vs8 =
+                eval8_i32(unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
+                          unvis_ptrs[ui + 4], unvis_ptrs[ui + 5], unvis_ptrs[ui + 6], unvis_ptrs[ui + 7]);
+            const __m256i vd8 = _mm256_sub_epi32(_mm256_setzero_si256(), vs8);
+            alignas(32) int32_t d8[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(d8), vd8);
+            lp.insert8(unvis_ids + ui, d8);
+            ui += 8;
+        }
+        if (lp.size_ >= lp.capacity_) {
+            auto neg_thr = [](int32_t d) __attribute__((always_inline)) -> int32_t {
+                return (d == std::numeric_limits<int32_t>::min()) ? std::numeric_limits<int32_t>::max() : -d;
+            };
+            int32_t s_thr = neg_thr(lp.dists_[lp.size_ - 1]);
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            for (; ui + 16 <= unvis_cnt; ui += 16) {
+                if constexpr (PF_AHEAD > 0) {
+                    const int pf_end = std::min(unvis_cnt, ui + PF_AHEAD + 16);
+                    for (int pi = ui + PF_AHEAD; pi < pf_end; ++pi) af_pf_l1(unvis_ptrs[pi]);
+                }
+                __m512i a0 =
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                        _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui])), vq_pinned[0]);
+                __m512i a1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 1])),
+                                                 vq_pinned[0]);
+                __m512i a2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 2])),
+                                                 vq_pinned[0]);
+                __m512i a3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 3])),
+                                                 vq_pinned[0]);
+                __m512i a4 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 4])),
+                                                 vq_pinned[0]);
+                __m512i a5 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 5])),
+                                                 vq_pinned[0]);
+                __m512i a6 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 6])),
+                                                 vq_pinned[0]);
+                __m512i a7 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 7])),
+                                                 vq_pinned[0]);
+                __m512i a8 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 8])),
+                                                 vq_pinned[0]);
+                __m512i a9 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 9])),
+                                                 vq_pinned[0]);
+                __m512i a10 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                  _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 10])),
+                                                  vq_pinned[0]);
+                __m512i a11 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                  _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 11])),
+                                                  vq_pinned[0]);
+                __m512i a12 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                  _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 12])),
+                                                  vq_pinned[0]);
+                __m512i a13 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                  _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 13])),
+                                                  vq_pinned[0]);
+                __m512i a14 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                  _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 14])),
+                                                  vq_pinned[0]);
+                __m512i a15 = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                  _mm512_load_si512(reinterpret_cast<const void*>(unvis_ptrs[ui + 15])),
+                                                  vq_pinned[0]);
+                const __m256i lo8 =
+                    _mm256_set_m128i(hsum4_i32_avx512_vec(a4, a5, a6, a7), hsum4_i32_avx512_vec(a0, a1, a2, a3));
+                const __m256i hi8 =
+                    _mm256_set_m128i(hsum4_i32_avx512_vec(a12, a13, a14, a15), hsum4_i32_avx512_vec(a8, a9, a10, a11));
+                const __m512i vs16 = _mm512_inserti64x4(_mm512_castsi256_si512(lo8), hi8, 1);
+                uint32_t mask = static_cast<uint32_t>(_mm512_cmpgt_epi32_mask(vs16, _mm512_set1_epi32(s_thr)));
+                if (!mask) continue;
+                alignas(64) int32_t s16[16];
+                _mm512_store_si512(s16, vs16);
+                while (mask) {
+                    const int idx = std::countr_zero(static_cast<unsigned>(mask));
+                    mask &= mask - 1;
+                    const int32_t sv = s16[idx];
+                    if (sv > s_thr && lp.insert(unvis_ids[ui + idx], -sv)) {
+                        s_thr = neg_thr(lp.dists_[lp.size_ - 1]);
+                    }
+                }
+            }
+#endif
+            for (; ui + 8 <= unvis_cnt; ui += 8) {
+                pf_ahead_8(ui);
+                const __m256i vs8 =
+                    eval8_i32(unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3],
+                              unvis_ptrs[ui + 4], unvis_ptrs[ui + 5], unvis_ptrs[ui + 6], unvis_ptrs[ui + 7]);
+                int mask = af_cmpgt_i32_mask8(vs8, _mm256_set1_epi32(s_thr));
+                if (!mask) continue;
+                alignas(32) int32_t s8[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(s8), vs8);
+                while (mask) {
+                    const int idx = std::countr_zero(static_cast<unsigned>(mask));
+                    mask &= mask - 1;
+                    const int32_t sv = s8[idx];
+                    if (sv > s_thr && lp.insert(unvis_ids[ui + idx], -sv)) {
+                        s_thr = neg_thr(lp.dists_[lp.size_ - 1]);
+                    }
+                }
+            }
+            if (ui + 4 <= unvis_cnt) {
+                const __m128i vs4 =
+                    eval4_i32(unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2], unvis_ptrs[ui + 3]);
+                int m4 = af_cmpgt_i32_mask4(vs4, _mm_set1_epi32(s_thr));
+                if (m4) {
+                    alignas(16) int32_t s4[4];
+                    _mm_store_si128(reinterpret_cast<__m128i*>(s4), vs4);
+                    while (m4) {
+                        const int idx = std::countr_zero(static_cast<unsigned>(m4));
+                        m4 &= m4 - 1;
+                        const int32_t sv = s4[idx];
+                        if (sv > s_thr && lp.insert(unvis_ids[ui + idx], -sv)) {
+                            s_thr = neg_thr(lp.dists_[lp.size_ - 1]);
+                        }
+                    }
+                }
+                ui += 4;
+            }
+            for (; ui < unvis_cnt; ++ui) {
+                const int32_t sv = pdsq8_dot_1x(unvis_ptrs[ui], q_pd_i8, PD_DMAIN);
+                if (sv > s_thr && lp.insert(unvis_ids[ui], -sv)) {
+                    s_thr = neg_thr(lp.dists_[lp.size_ - 1]);
+                }
+            }
+            return;
+        }
+        if (ui + 4 <= unvis_cnt) {
+            const __m128i vd4 = _mm_sub_epi32(_mm_setzero_si128(), eval4_i32(unvis_ptrs[ui], unvis_ptrs[ui + 1],
+                                                                             unvis_ptrs[ui + 2], unvis_ptrs[ui + 3]));
+            insert4_filtered_ilp_vec(lp, unvis_ids + ui, vd4);
+            ui += 4;
+        }
+    } else {
+        for (; ui + 8 <= unvis_cnt; ui += 8) {
+            pf_ahead_8(ui);
+            const __m256i vd8 = _mm256_sub_epi32(_mm256_setzero_si256(),
+                                                 eval8_i32(unvis_ptrs[ui], unvis_ptrs[ui + 1], unvis_ptrs[ui + 2],
+                                                           unvis_ptrs[ui + 3], unvis_ptrs[ui + 4], unvis_ptrs[ui + 5],
+                                                           unvis_ptrs[ui + 6], unvis_ptrs[ui + 7]));
+            insert8_filtered_ilp_vec(lp, unvis_ids + ui, vd8);
+        }
+        if (ui + 4 <= unvis_cnt) {
+            const __m128i vd4 = _mm_sub_epi32(_mm_setzero_si128(), eval4_i32(unvis_ptrs[ui], unvis_ptrs[ui + 1],
+                                                                             unvis_ptrs[ui + 2], unvis_ptrs[ui + 3]));
+            insert4_filtered_ilp_vec(lp, unvis_ids + ui, vd4);
+            ui += 4;
+        }
+    }
+#endif
+    for (; ui < unvis_cnt; ++ui) {
+        lp.insert(unvis_ids[ui], -pdsq8_dot_1x(unvis_ptrs[ui], q_pd_i8, PD_DMAIN));
+    }
 }
 
 template <bool INT_SCORE = false>

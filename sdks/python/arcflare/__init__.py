@@ -29,6 +29,14 @@ class Quantization(IntEnum):
     RABITQ1 = 4  # Opt-in 1-bit inline RaBitQ (~4x lower quantizer RAM)
     RABITQ4 = 5  # Opt-in ExRaBitQ (1+3 bit) full-dim quantization (high-D / max recall)
     UINT7 = 6  # Opt-in 7-bit unsigned affine quantization (L2 / Cosine)
+    RABITQFS = 7  # Opt-in transposed FastScan co-located RaBitQ (auto 4b/2b/1b)
+
+
+class Sq4uLayout(IntEnum):
+    UNIFORM4B = 0
+    COMPACT2B = 1
+    MIXED42B = 2
+    AUTO = 3
 
 
 class ReorderMode(IntEnum):
@@ -59,7 +67,26 @@ _QUANT_MAP = {
     "rabitq1": Quantization.RABITQ1,
     "rabitq4": Quantization.RABITQ4,
     "uint7": Quantization.UINT7,
+    "rabitqfs": Quantization.RABITQFS,
 }
+
+_SQ4U_LAYOUT_MAP = {
+    "uniform4b": Sq4uLayout.UNIFORM4B,
+    "compact2b": Sq4uLayout.COMPACT2B,
+    "mixed42b": Sq4uLayout.MIXED42B,
+    "auto": Sq4uLayout.AUTO,
+}
+
+
+def _parse_sq4u_layout(v: Sq4uLayout | str) -> Sq4uLayout:
+    if isinstance(v, Sq4uLayout):
+        return v
+    key = str(v).lower()
+    if key not in _SQ4U_LAYOUT_MAP:
+        raise ValueError(
+            f"Unsupported sq4u_layout {v!r}; expected uniform4b, compact2b, mixed42b, or auto"
+        )
+    return _SQ4U_LAYOUT_MAP[key]
 
 _REORDER_MAP = {
     "auto": ReorderMode.AUTO,
@@ -96,7 +123,7 @@ def _parse_quant(q: Quantization | str) -> Quantization:
     key = str(q).lower()
     if key not in _QUANT_MAP:
         raise ValueError(
-            f"Unsupported quantization {q!r}; expected auto, sq4u, perdim_sq8, fp16, rabitq1, or rabitq4"
+            f"Unsupported quantization {q!r}; expected auto, sq4u, perdim_sq8, fp16, rabitq1, rabitq4, uint7, or rabitqfs"
         )
     return _QUANT_MAP[key]
 
@@ -126,6 +153,14 @@ class AdvancedConfig:
     avq_threshold: float = -1.0
     coloc_ram_cap_bytes: int = 0
     emeans_clusters: int = 0
+    sq4u_layout: Sq4uLayout | str = Sq4uLayout.UNIFORM4B
+    rabitq_fs_bits: int = 0
+    rabitq_fs_dim: int = 0
+    quantized_build: bool = False
+    shuffle_order: bool = False
+    refine_passes: int = 0
+    refine_alpha: float = 1.15
+    refine_efc: int = 0
 
 
 @dataclass
@@ -153,6 +188,7 @@ class AdvancedSearchConfig:
     adaptive_probe_ratio: float = 0.0
     presort_seed_mult: int = 0
     scan_reorder: int = -1
+    adaptive_stop: float = 0.0
 
 
 @dataclass
@@ -245,6 +281,14 @@ class Index:
             avq_threshold=float(adv.avq_threshold),
             coloc_ram_cap_bytes=int(adv.coloc_ram_cap_bytes),
             emeans_clusters=int(adv.emeans_clusters),
+            sq4u_layout=int(_parse_sq4u_layout(adv.sq4u_layout)),
+            rabitq_fs_bits=int(adv.rabitq_fs_bits),
+            rabitq_fs_dim=int(adv.rabitq_fs_dim),
+            quantized_build=bool(adv.quantized_build),
+            shuffle_order=bool(adv.shuffle_order),
+            refine_passes=int(adv.refine_passes),
+            refine_alpha=float(adv.refine_alpha),
+            refine_efc=int(adv.refine_efc),
         )
         self._bind_hot_paths()
 
@@ -278,6 +322,7 @@ class Index:
             adaptive_probe_ratio=float(adv.adaptive_probe_ratio),
             presort_seed_mult=int(adv.presort_seed_mult),
             scan_reorder=int(adv.scan_reorder),
+            adaptive_stop=float(adv.adaptive_stop),
         )
 
     def build(self, X: np.ndarray) -> "Index":

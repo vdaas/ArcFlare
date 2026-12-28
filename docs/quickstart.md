@@ -6,7 +6,7 @@
 
 # Quick Start
 
-All ArcFlare bindings share the same unified `Config` / `SearchConfig` model across dense (`L2`, `Cosine`, `InnerProduct`) and packed binary (`Hamming`) metrics, plus `SetIndex` for sparse Jaccard sets. For selectivity-adaptive filtered search (`FilterView`, string/numeric `Filter` AST, and bitsets), see [Filtered Search](filtering.md). Standalone runnable projects for all 5 languages live in [`examples/`](../examples/README.md).
+All ArcFlare bindings share the same unified `Config` / `SearchConfig` model across dense (`L2`, `Cosine`, `InnerProduct`) and packed binary (`Hamming`) metrics, plus `SetIndex` for sparse Jaccard sets. For selectivity-adaptive filtered search (`FilterView`, string/numeric `Filter` AST, and bitsets), see [Filtered Search](filtering.md). Standalone runnable projects for all 6 languages live in [`examples/`](../examples/README.md).
 
 ## Python
 
@@ -185,7 +185,7 @@ batch = idx.search_batch(offsets[:11].copy(), items[:int(offsets[10])], k=5, ef=
 
 ## Search Results and Distance Semantics
 
-Search returns `SearchResult{id, distance, routing_distance}` (C++), IDs (Python), or `{id, distance}` (C, Go, Rust), sorted by ascending distance. IDs are the external insertion index (preserved across `reorderForLocality`). Deleted vectors never appear.
+Search returns `SearchResult{id, distance, routing_distance}` (C++), IDs (Python), or `{id, distance}` (C, Go, Rust, TypeScript), sorted by ascending distance. IDs are the external insertion index (preserved across `reorderForLocality`). Deleted vectors never appear.
 
 | Metric                 | Returned `distance`                                                                                          | Notes                                                                                                                               |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -193,6 +193,6 @@ Search returns `SearchResult{id, distance, routing_distance}` (C++), IDs (Python
 | `Cosine` / `Angular`   | `sqrt(2 * (1 - cos(q, x)))` in `[0, 2]`                                                                      | Vectors are unit-normalized internally.                                                                                             |
 | `InnerProduct`         | `sqrt(2 * (1 - cos([q, 0], x_sph)))` (unified `ArcFlare::Index`) or `-dot(q, x)` (low-level `ArcFlareIndex`) | Unified `ArcFlare::Index` uses the Bachrach/Neyshabur spherical MIPS transform (`dim + 1`), preserving exact `-dot(q, x)` ordering. |
 | `Hamming`              | Integer bit distance (`popcount(q ^ x)`)                                                                     | Returned as `uint32` / `float` depending on binding.                                                                                |
-| `Jaccard` (`SetIndex`) | `1 -                                                                                                         | A ∩ B                                                                                                                               | /   | A ∪ B | `   | Empty sets return `1.0`. |
+| `Jaccard` (`SetIndex`) | `1 - \|A ∩ B\| / \|A ∪ B\|`                                                                                  | Empty sets return `1.0`.                                                                                                            |
 
 Missing results (when live vectors `< k`) are padded with `UINT32_MAX` in flat C++ APIs and `-1` in Python / `BinaryIndex`.

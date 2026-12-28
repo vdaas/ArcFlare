@@ -4,6 +4,7 @@
 #include "arcflare/DiskRawStore.hpp"
 #include "arcflare/PCAProjector.hpp"
 #include "arcflare/QueryNorm.hpp"
+#include "arcflare/Sq42u.hpp"
 #include "IndexInternal.hpp"
 
 #include <algorithm>
@@ -876,12 +877,44 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
                     }
                 }
             }
+            // RoarGraph multi-hub projection: link rank-1 and rank-2 GT hubs to their top co-occurring neighbors.
+            if (eff_k > 2 && valid_id(row[1])) {
+                const uint32_t u1 = static_cast<uint32_t>(row[1]);
+                const size_t b1 = bucket_of(u1);
+                const int k1 = std::min(eff_k, 16);
+                for (int r = 2; r < k1; ++r) {
+                    const int32_t nb = row[r];
+                    if (!valid_id(nb)) continue;
+                    const uint32_t ur = static_cast<uint32_t>(nb);
+                    if (ur != u1) {
+                        local[b1].emplace_back(u1, ur);
+                        local[bucket_of(ur)].emplace_back(ur, u1);
+                    }
+                }
+            }
+            if (eff_k > 3 && valid_id(row[2])) {
+                const uint32_t u2 = static_cast<uint32_t>(row[2]);
+                const size_t b2 = bucket_of(u2);
+                const int k2 = std::min(eff_k, 12);
+                for (int r = 3; r < k2; ++r) {
+                    const int32_t nb = row[r];
+                    if (!valid_id(nb)) continue;
+                    const uint32_t ur = static_cast<uint32_t>(nb);
+                    if (ur != u2) {
+                        local[b2].emplace_back(u2, ur);
+                        local[bucket_of(ur)].emplace_back(ur, u2);
+                    }
+                }
+            }
         }
     }
 
     std::vector<std::vector<uint32_t>> adj(N);
     const bool has_raw = (raw_flat_.size() >= N * static_cast<size_t>(prop_.dimension));
     const float alpha_ood = (prop_.alpha > 1.0f) ? prop_.alpha : 1.2f;
+    const float alpha_ood_sq = alpha_ood * alpha_ood;
+    const int D_ood = prop_.dimension;
+    const bool prioritize_ood = (n_learn >= N / 4);
     size_t max_deg = 0;
 
 #ifdef _OPENMP
@@ -904,6 +937,7 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
         std::vector<std::pair<uint32_t, uint32_t>> ranked;
         std::vector<std::pair<uint32_t, float>> unique_cands;
         std::vector<std::pair<uint32_t, float>> added_ood;
+        std::vector<float> added_vecs;
         std::vector<uint32_t> occluded_keep;
 
         size_t p_idx = 0;
@@ -917,6 +951,7 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
             const int room = max_total_deg - static_cast<int>(adj[u].size());
             const int budget = std::min(max_extra_deg, room);
             if (p_start < p_idx && budget > 0) {
+                std::vector<uint32_t> ood_first;
                 ranked.clear();
                 for (size_t i = p_start; i < p_idx;) {
                     const uint32_t cand = pairs[i].second;
@@ -936,10 +971,12 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
                     for (size_t ri = 0; ri < ranked.size() && unique_cands.size() < cand_lim; ++ri) {
                         const uint32_t cand = ranked[ri].second;
                         bool dup = false;
-                        for (uint32_t x : adj[u]) {
-                            if (x == cand) {
-                                dup = true;
-                                break;
+                        if (!prioritize_ood) {
+                            for (uint32_t x : adj[u]) {
+                                if (x == cand) {
+                                    dup = true;
+                                    break;
+                                }
                             }
                         }
                         if (!dup) {
@@ -947,30 +984,44 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
                         }
                     }
                     added_ood.clear();
+                    added_vecs.clear();
                     occluded_keep.clear();
+                    added_vecs.reserve(static_cast<size_t>(budget) * static_cast<size_t>(D_ood));
                     for (const auto& [cand, d_uc] : unique_cands) {
                         if (static_cast<int>(added_ood.size()) >= budget) break;
+                        const uint16_t* cand_row =
+                            raw_flat_.data() + static_cast<size_t>(cand) * static_cast<size_t>(D_ood);
                         bool occluded = false;
-                        for (const auto& [prev_id, prev_d] : added_ood) {
-                            (void)prev_d;
-                            if (alpha_ood * rawDistNodes(prev_id, cand) < d_uc) {
+                        for (size_t pi = 0; pi < added_ood.size(); ++pi) {
+                            const float d_pc = eval_fp16_metric(added_vecs.data() + pi * static_cast<size_t>(D_ood),
+                                                                cand_row, D_ood, is_angular_, is_inner_product_);
+                            if (((d_uc > 0.0f) ? (alpha_ood_sq * d_pc) : d_pc) < d_uc) {
                                 occluded = true;
                                 break;
                             }
                         }
                         if (!occluded) {
                             added_ood.emplace_back(cand, d_uc);
+                            const size_t off = added_vecs.size();
+                            added_vecs.resize(off + static_cast<size_t>(D_ood));
+                            decode_fp16_row(cand_row, added_vecs.data() + off, D_ood);
                         } else {
                             occluded_keep.push_back(cand);
                         }
                     }
                     for (const auto& [cand, d_uc] : added_ood) {
                         (void)d_uc;
-                        adj[u].push_back(cand);
+                        if (prioritize_ood)
+                            ood_first.push_back(cand);
+                        else
+                            adj[u].push_back(cand);
                     }
                     for (size_t ki = 0; ki < occluded_keep.size() && static_cast<int>(added_ood.size()) < budget;
                          ++ki) {
-                        adj[u].push_back(occluded_keep[ki]);
+                        if (prioritize_ood)
+                            ood_first.push_back(occluded_keep[ki]);
+                        else
+                            adj[u].push_back(occluded_keep[ki]);
                         added_ood.emplace_back(occluded_keep[ki], 0.0f);
                     }
                 } else {
@@ -979,17 +1030,37 @@ void ArcFlareIndex::injectOodEdges(const int32_t* learn_nbrs, size_t n_learn, in
                         (void)cnt;
                         if (added >= budget) break;
                         bool dup = false;
-                        for (uint32_t x : adj[u]) {
-                            if (x == cand) {
+                        if (!prioritize_ood) {
+                            for (uint32_t x : adj[u]) {
+                                if (x == cand) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!dup) {
+                            if (prioritize_ood)
+                                ood_first.push_back(cand);
+                            else
+                                adj[u].push_back(cand);
+                            ++added;
+                        }
+                    }
+                }
+                if (prioritize_ood && !ood_first.empty()) {
+                    const size_t base_lim = static_cast<size_t>(max_total_deg);
+                    for (uint32_t x : adj[u]) {
+                        if (ood_first.size() >= base_lim) break;
+                        bool dup = false;
+                        for (uint32_t ox : ood_first) {
+                            if (ox == x) {
                                 dup = true;
                                 break;
                             }
                         }
-                        if (!dup) {
-                            adj[u].push_back(cand);
-                            ++added;
-                        }
+                        if (!dup) ood_first.push_back(x);
                     }
+                    adj[u].swap(ood_first);
                 }
             }
             if (adj[u].size() > max_deg) max_deg = adj[u].size();
@@ -1017,7 +1088,7 @@ void ArcFlareIndex::injectOodBridgeEdges(const float* learn_data, const int32_t*
 
     const int per_node = (max_extra_deg > 0) ? max_extra_deg : std::max(1, prop_.max_edges / 4);
     const int total_cap = (max_total_deg > 0) ? max_total_deg : std::max(64, prop_.max_edges * 2);
-    const int k_check = std::min(k_nbrs, 10);
+    const int k_check = std::min(k_nbrs, 32);
     const size_t max_samples = std::min<size_t>(n_learn, 50000);
 
     auto valid_id = [&](int32_t id) -> bool {
@@ -1105,6 +1176,8 @@ void ArcFlareIndex::injectOodBridgeEdges(const float* learn_data, const int32_t*
     std::vector<std::vector<uint32_t>> adj(N);
     const bool has_raw = (raw_flat_.size() >= N * static_cast<size_t>(prop_.dimension));
     const float alpha_ood = (prop_.alpha > 1.0f) ? prop_.alpha : 1.2f;
+    const float alpha_ood_sq = alpha_ood * alpha_ood;
+    const int D_ood = prop_.dimension;
     size_t max_deg = 0;
 
 #ifdef _OPENMP
@@ -1131,6 +1204,7 @@ void ArcFlareIndex::injectOodBridgeEdges(const float* learn_data, const int32_t*
         };
         std::vector<CandScore> ranked;
         std::vector<std::pair<uint32_t, float>> added_bridge;
+        std::vector<float> added_vecs;
         std::vector<uint32_t> occluded_keep;
 
         size_t p_idx = 0;
@@ -1173,21 +1247,29 @@ void ArcFlareIndex::injectOodBridgeEdges(const float* learn_data, const int32_t*
                 // with keep-pruned backfill so budget is still met when clusters are tight.
                 const size_t cand_lim = std::min<size_t>(ranked.size(), static_cast<size_t>(budget) * 3);
                 added_bridge.clear();
+                added_vecs.clear();
                 occluded_keep.clear();
+                added_vecs.reserve(static_cast<size_t>(budget) * static_cast<size_t>(D_ood));
                 for (size_t ci = 0; ci < cand_lim; ++ci) {
                     if (static_cast<int>(added_bridge.size()) >= budget) break;
                     const uint32_t cand = ranked[ci].id;
                     const float d_uc = ranked[ci].dist;
+                    const uint16_t* cand_row =
+                        raw_flat_.data() + static_cast<size_t>(cand) * static_cast<size_t>(D_ood);
                     bool occluded = false;
-                    for (const auto& [prev_id, prev_d] : added_bridge) {
-                        (void)prev_d;
-                        if (alpha_ood * rawDistNodes(prev_id, cand) < d_uc) {
+                    for (size_t pi = 0; pi < added_bridge.size(); ++pi) {
+                        const float d_pc = eval_fp16_metric(added_vecs.data() + pi * static_cast<size_t>(D_ood),
+                                                            cand_row, D_ood, is_angular_, is_inner_product_);
+                        if (((d_uc > 0.0f) ? (alpha_ood_sq * d_pc) : d_pc) < d_uc) {
                             occluded = true;
                             break;
                         }
                     }
                     if (!occluded) {
                         added_bridge.emplace_back(cand, d_uc);
+                        const size_t off = added_vecs.size();
+                        added_vecs.resize(off + static_cast<size_t>(D_ood));
+                        decode_fp16_row(cand_row, added_vecs.data() + off, D_ood);
                     } else {
                         occluded_keep.push_back(cand);
                     }
@@ -2375,10 +2457,27 @@ void ArcFlareIndex::buildSQ4U(int pca_dim, const float* pca_train_data, size_t p
         decode_fp16_row(raw_flat_.data() + static_cast<size_t>(id) * Draw, out, Draw);
     };
 
+    const sq42u::Sq4uLayout req_layout = sq42u::pending_build_layout_ref();
     const bool use_pca = (pca_dim != 0);
+    const sq42u::LayoutSpec spec = use_pca ? sq42u::resolve_layout(req_layout, pca_dim)
+                                           : ((req_layout == sq42u::Sq4uLayout::Compact2b)
+                                                  ? sq42u::make_spec(sq42u::Sq4uLayout::Compact2b, 0, d_eff_)
+                                                  : sq42u::make_spec(sq42u::Sq4uLayout::Uniform4b, d_eff_, 0));
+    const bool is_uniform4b = spec.is_uniform4b();
+
     if (use_pca) {
-        if (pca_dim < 16 || !std::has_single_bit(static_cast<unsigned>(pca_dim)) || pca_dim > Draw)
-            throw std::invalid_argument("buildSQ4U: pca_dim must be a power of 2 in [16, D]");
+        if (is_uniform4b) {
+            if (pca_dim < 16 || !std::has_single_bit(static_cast<unsigned>(pca_dim)) || pca_dim > Draw)
+                throw std::invalid_argument("buildSQ4U: pca_dim must be a power of 2 in [16, D]");
+        } else if (spec.layout == sq42u::Sq4uLayout::Compact2b) {
+            if (spec.d_lo < 16 || !std::has_single_bit(static_cast<unsigned>(spec.d_lo)) || spec.d_lo > Draw)
+                throw std::invalid_argument("buildSQ4U(Compact2b): pca_dim must be a power of 2 in [16, D]");
+        } else {
+            if (spec.d_hi < 16 || spec.d_lo < 16 || !std::has_single_bit(static_cast<unsigned>(spec.d_hi)) ||
+                !std::has_single_bit(static_cast<unsigned>(spec.d_lo)) || spec.udim() > Draw)
+                throw std::invalid_argument(
+                    "buildSQ4U(Mixed42b): tier dims must each be a power of 2 >= 16 with d_hi + d_lo <= D");
+        }
         if (live.size() <= static_cast<size_t>(Draw))
             throw std::runtime_error("buildSQ4U(pca_dim): need more live nodes than dimension");
 
@@ -2398,21 +2497,39 @@ void ArcFlareIndex::buildSQ4U(int pca_dim, const float* pca_train_data, size_t p
                 recover_raw(live[k * live.size() / nsamp_pca], pca_sample.data() + k * static_cast<size_t>(Draw));
         }
 
-        PCAProjector pca_fit(Draw, pca_dim, 42ULL);
+        const int udim_pca = spec.udim();
+        PCAProjector pca_fit(Draw, udim_pca, 42ULL);
         pca_fit.fit(pca_sample.data(), nsamp_pca);
         pca_sample.clear();
         pca_sample.shrink_to_fit();
 
-        const SRHT srht_pca(pca_dim, 42ULL);
         const std::vector<float>& comp = pca_fit.components();
-        sq4u_dim_ = pca_dim;
+        sq4u_dim_ = udim_pca;
         has_sq4u_proj_ = true;
-        sq4u_proj_mat_.assign(static_cast<size_t>(pca_dim) * Draw, 0.f);
-        std::vector<float> col_in(static_cast<size_t>(pca_dim)), col_out(static_cast<size_t>(pca_dim));
-        for (int c = 0; c < Draw; ++c) {
-            for (int r = 0; r < pca_dim; ++r) col_in[r] = comp[static_cast<size_t>(r) * Draw + c];
-            srht_pca.apply(col_in.data(), col_out.data());
-            for (int r = 0; r < pca_dim; ++r) sq4u_proj_mat_[static_cast<size_t>(r) * Draw + c] = col_out[r];
+        sq4u_proj_mat_.assign(static_cast<size_t>(udim_pca) * Draw, 0.f);
+        if (spec.layout == sq42u::Sq4uLayout::Mixed42b) {
+            // Fold two independent intra-tier SRHTs into sq4u_proj_mat_ (zero extra query projection cost).
+            const SRHT srht_hi(spec.d_hi, 42ULL);
+            const SRHT srht_lo(spec.d_lo, 42ULL ^ 0x9E3779B97F4A7C15ULL);
+            std::vector<float> hi_in(static_cast<size_t>(spec.d_hi)), hi_out(static_cast<size_t>(spec.d_hi));
+            std::vector<float> lo_in(static_cast<size_t>(spec.d_lo)), lo_out(static_cast<size_t>(spec.d_lo));
+            for (int c = 0; c < Draw; ++c) {
+                for (int r = 0; r < spec.d_hi; ++r) hi_in[r] = comp[static_cast<size_t>(r) * Draw + c];
+                srht_hi.apply(hi_in.data(), hi_out.data());
+                for (int r = 0; r < spec.d_hi; ++r) sq4u_proj_mat_[static_cast<size_t>(r) * Draw + c] = hi_out[r];
+                for (int r = 0; r < spec.d_lo; ++r) lo_in[r] = comp[static_cast<size_t>(spec.d_hi + r) * Draw + c];
+                srht_lo.apply(lo_in.data(), lo_out.data());
+                for (int r = 0; r < spec.d_lo; ++r)
+                    sq4u_proj_mat_[static_cast<size_t>(spec.d_hi + r) * Draw + c] = lo_out[r];
+            }
+        } else {
+            const SRHT srht_pca(udim_pca, 42ULL);
+            std::vector<float> col_in(static_cast<size_t>(udim_pca)), col_out(static_cast<size_t>(udim_pca));
+            for (int c = 0; c < Draw; ++c) {
+                for (int r = 0; r < udim_pca; ++r) col_in[r] = comp[static_cast<size_t>(r) * Draw + c];
+                srht_pca.apply(col_in.data(), col_out.data());
+                for (int r = 0; r < udim_pca; ++r) sq4u_proj_mat_[static_cast<size_t>(r) * Draw + c] = col_out[r];
+            }
         }
     } else {
         if (!srht_) throw std::runtime_error("buildSQ4U: SRHT must be built first (call buildMultiTier/loadMultiTier)");
@@ -2448,15 +2565,81 @@ void ArcFlareIndex::buildSQ4U(int pca_dim, const float* pca_train_data, size_t p
             recover_transformed(live[k * live.size() / nsamp], tmp.data(), &sample[k * static_cast<size_t>(udim)]);
         }
     }
-    const sq4u::Codebook cb = sq4u::train(sample.data(), nsamp, udim);
+    if (is_uniform4b) {
+        const sq4u::Codebook cb = sq4u::train(sample.data(), nsamp, udim);
+        sample.clear();
+        sample.shrink_to_fit();
+        if (!(cb.step > 0.f) || !std::isfinite(cb.step))
+            throw std::runtime_error("buildSQ4U: degenerate training sample (step <= 0)");
+
+        sq4u_stride_ = sq4u::stride_for(udim);
+        sq4u_step_ = cb.step;
+        sq4u_lo_ = cb.lo;
+        sq4u_rec_.assign(N * static_cast<size_t>(sq4u_stride_), uint8_t(0));
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+            std::vector<float> tmp(static_cast<size_t>(std::max(udim, Draw)), 0.f);
+            std::vector<float> x(static_cast<size_t>(udim));
+#ifdef _OPENMP
+#pragma omp for schedule(static, 256)
+#endif
+            for (int64_t li = 0; li < static_cast<int64_t>(live.size()); ++li) {
+                const uint32_t id = live[static_cast<size_t>(li)];
+                recover_transformed(id, tmp.data(), x.data());
+                sq4u::encode(x.data(), cb, sq4u_rec_.data() + static_cast<size_t>(id) * sq4u_stride_, sq4u_stride_);
+            }
+        }
+        has_sq4u_ = true;
+        sq4u_nbr_once_ = std::make_unique<std::once_flag>();
+        freeVecMem(sq4u_nbr_blocks_);
+        invalidateUpperCaches();
+        fprintf(stderr, "[buildSQ4U] N=%zu live=%zu pca_dim=%d stride=%d step=%g sigma_ratio=%.3f isa=%s\n", N,
+                live.size(), pca_dim, sq4u_stride_, (double)cb.step, (double)cb.sigma_ratio, sq4u::kernel_isa());
+        return;
+    }
+
+    // Compact2b (SQ2U) or Mixed42b (SQ42U) path.
+    float step_hi = 0.f, step_lo = 0.f, sigma_ratio = 0.f;
+    std::vector<float> lo_all(static_cast<size_t>(udim), 0.f);
+    if (spec.d_hi > 0) {
+        std::vector<float> hi_sample(nsamp * static_cast<size_t>(spec.d_hi));
+        for (size_t k = 0; k < nsamp; ++k) {
+            std::memcpy(hi_sample.data() + k * static_cast<size_t>(spec.d_hi),
+                        sample.data() + k * static_cast<size_t>(udim), static_cast<size_t>(spec.d_hi) * sizeof(float));
+        }
+        const sq4u::Codebook cb_hi = sq4u::train(hi_sample.data(), nsamp, spec.d_hi);
+        if (!(cb_hi.step > 0.f) || !std::isfinite(cb_hi.step))
+            throw std::runtime_error("buildSQ4U(Mixed42b): degenerate hi training sample (step <= 0)");
+        step_hi = cb_hi.step;
+        sigma_ratio = cb_hi.sigma_ratio;
+        std::memcpy(lo_all.data(), cb_hi.lo.data(), static_cast<size_t>(spec.d_hi) * sizeof(float));
+    }
+    if (spec.d_lo > 0) {
+        const sq42u::Codebook2b cb_lo =
+            sq42u::train_2b(sample.data(), nsamp, spec.d_lo, static_cast<size_t>(udim), spec.d_hi);
+        if (!(cb_lo.step > 0.f) || !std::isfinite(cb_lo.step))
+            throw std::runtime_error("buildSQ4U(SQ2U/SQ42U): degenerate lo training sample (step <= 0)");
+        step_lo = cb_lo.step;
+        if (spec.d_hi == 0) sigma_ratio = cb_lo.sigma_ratio;
+        std::memcpy(lo_all.data() + spec.d_hi, cb_lo.lo.data(), static_cast<size_t>(spec.d_lo) * sizeof(float));
+    }
     sample.clear();
     sample.shrink_to_fit();
-    if (!(cb.step > 0.f) || !std::isfinite(cb.step))
-        throw std::runtime_error("buildSQ4U: degenerate training sample (step <= 0)");
 
-    sq4u_stride_ = sq4u::stride_for(udim);
-    sq4u_step_ = cb.step;
-    sq4u_lo_ = cb.lo;
+    sq42u::Sq42uMeta meta;
+    meta.layout = spec.layout;
+    meta.d_hi = spec.d_hi;
+    meta.d_lo = spec.d_lo;
+    meta.step_hi = step_hi;
+    meta.step_lo = step_lo;
+    sq42u::compute_q10_weights(step_hi, step_lo, spec.d_hi, spec.d_lo, meta.w_hi_q10, meta.w_lo_q10);
+
+    sq4u_stride_ = spec.stride;
+    sq4u_step_ = (spec.d_hi > 0) ? step_hi : step_lo;
+    sq4u_lo_ = lo_all;
+    sq42u::append_meta_footer(sq4u_lo_, meta);
     sq4u_rec_.assign(N * static_cast<size_t>(sq4u_stride_), uint8_t(0));
 #ifdef _OPENMP
 #pragma omp parallel
@@ -2470,15 +2653,19 @@ void ArcFlareIndex::buildSQ4U(int pca_dim, const float* pca_train_data, size_t p
         for (int64_t li = 0; li < static_cast<int64_t>(live.size()); ++li) {
             const uint32_t id = live[static_cast<size_t>(li)];
             recover_transformed(id, tmp.data(), x.data());
-            sq4u::encode(x.data(), cb, sq4u_rec_.data() + static_cast<size_t>(id) * sq4u_stride_, sq4u_stride_);
+            sq42u::encode_42(x.data(), spec, lo_all.data(), step_hi, step_lo,
+                             sq4u_rec_.data() + static_cast<size_t>(id) * sq4u_stride_);
         }
     }
     has_sq4u_ = true;
     sq4u_nbr_once_ = std::make_unique<std::once_flag>();
     freeVecMem(sq4u_nbr_blocks_);
     invalidateUpperCaches();
-    fprintf(stderr, "[buildSQ4U] N=%zu live=%zu pca_dim=%d stride=%d step=%g sigma_ratio=%.3f isa=%s\n", N, live.size(),
-            pca_dim, sq4u_stride_, (double)cb.step, (double)cb.sigma_ratio, sq4u::kernel_isa());
+    fprintf(stderr,
+            "[buildSQ4U] N=%zu live=%zu layout=%u d_hi=%d d_lo=%d stride=%d step_hi=%g step_lo=%g w_hi=%d w_lo=%d "
+            "sigma_ratio=%.3f isa=%s\n",
+            N, live.size(), static_cast<unsigned>(spec.layout), spec.d_hi, spec.d_lo, sq4u_stride_, (double)step_hi,
+            (double)step_lo, meta.w_hi_q10, meta.w_lo_q10, (double)sigma_ratio, sq42u::kernel_isa());
 }
 
 } // namespace ArcFlare

@@ -3,13 +3,13 @@
 ## Repository Layout
 
 ```text
-include/arcflare/   Public C++ headers (unified ArcFlare.hpp, Index.hpp, BinaryIndex.hpp, SetIndex.hpp, SIMD kernels)
-src/                Core library implementation (Index*.cpp, UnifiedIndex.cpp, BinaryIndex.cpp, SetIndex.cpp, ScanTier.cpp, SmallN.cpp)
+include/arcflare/   Public C++ headers (unified ArcFlare.hpp, Index.hpp, BinaryIndex.hpp, SetIndex.hpp, SparseIndex.hpp, Filter.hpp, SIMD kernels)
+src/                Core library implementation (Index*.cpp, UnifiedIndex.cpp, BinaryIndex.cpp, SetIndex.cpp, SparseIndex.cpp, IndexFiltered.cpp, FilteredScan.cpp, ScanTier.cpp, SmallN.cpp)
 cmd/                arcflare CLI (main.cpp, sub_*.hpp)
 tools/              CLI and HDF5 dataset / recall evaluation helpers
 tests/              CTest unit/integration/fuzz/fixture tests and standalone tools
-sdks/               C, Go, Python (nanobind), and Rust bindings + SDK test suites
-examples/           Standalone runnable examples across all 5 languages
+sdks/               C, Go, Python (nanobind), Rust, and TypeScript (Bun FFI) bindings + SDK test suites
+examples/           Standalone runnable examples across all 6 languages
 scripts/            Benchmark runners, chart generators, and doctest runner (run_doc_code.py)
 docs/               Detailed documentation, benchmarks, architecture, and design decisions
 .github/workflows/  CI workflows (SIMD tests, benchmarks, doctests, Docker builds)
@@ -30,6 +30,7 @@ python3 -m unittest discover -s scripts -p test_bench_isa.py
   - Go: `make -C sdks/go/arcflare test`
   - Rust: `cargo test` inside `sdks/rust`
   - Python: `pytest sdks/python/tests`
+  - TypeScript: `cmake --build sdks/c/build --target arcflare_c_shared && (cd sdks/typescript && bun test)`
 
 ## Documentation Code Tests (`make doctest`)
 

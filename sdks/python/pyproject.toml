@@ -1,0 +1,44 @@
+[build-system]
+requires = ["scikit-build-core>=1.2.0", "nanobind>=3.1.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "arcflare"
+version = "0.1.0"
+description = "ArcFlare: high-performance C++23 AVX-512/AVX2 quantized graph ANN index (nanobind)"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+authors = [{name = "Yusuke Kato", email = "kpango@vdaas.org"}]
+keywords = ["ann", "vector-search", "nearest-neighbor", "hnsw", "quantization", "simd", "avx512"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy"]
+
+[project.urls]
+Homepage = "https://github.com/vdaas/ArcFlare"
+Repository = "https://github.com/vdaas/ArcFlare"
+Documentation = "https://github.com/vdaas/ArcFlare/blob/main/docs/quickstart.md"
+Issues = "https://github.com/vdaas/ArcFlare/issues"
+
+[project.optional-dependencies]
+dev = ["pytest", "h5py"]
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+wheel.packages = ["arcflare"]
+wheel.expand-macos-universal-tags = false
+
+[tool.scikit-build.cmake.define]
+CMAKE_BUILD_TYPE = "Release"

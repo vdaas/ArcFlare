@@ -1,0 +1,7 @@
+docs/benchmarks/**/results.json
+tests/data/
+*.svg
+Cargo.lock
+build*/
+_*
+sdks/rust/target/

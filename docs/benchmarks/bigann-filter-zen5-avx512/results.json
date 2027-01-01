@@ -1,0 +1,522 @@
+{
+  "dataset": "yfcc-10M",
+  "count": 10,
+  "algorithms": {
+    "parlayivf": [
+      {
+        "file": "",
+        "algo": "parlayivf",
+        "name": "ParlayIVF(metric=Euclidian, dtype=uint8, T=8, cluster_size=5,000, cutoff=10,000, target_points=5,000, tiny_cutoff=30,000, max_iter=10, weight_classes=(100000, 400000), max_degrees=(8, 10, 12), beam_widths=[85, 50, 95], search_limits=[500, 500, 500])",
+        "nq": 100000,
+        "recall": 0.903609,
+        "qps": 68603.3972413096,
+        "best_search_time": 0.0,
+        "build_time": -1.0,
+        "index_size": 12018596.0
+      },
+      {
+        "file": "",
+        "algo": "parlayivf",
+        "name": "ParlayIVF(metric=Euclidian, dtype=uint8, T=8, cluster_size=5,000, cutoff=10,000, target_points=7,500, tiny_cutoff=35,000, max_iter=10, weight_classes=(100000, 400000), max_degrees=(8, 10, 12), beam_widths=[55, 55, 55], search_limits=[100000, 400000, 3000000])",
+        "nq": 100000,
+        "recall": 0.9041589999999999,
+        "qps": 64750.545530892065,
+        "best_search_time": 0.0,
+        "build_time": -1.0,
+        "index_size": 12018596.0
+      },
+      {
+        "file": "",
+        "algo": "parlayivf",
+        "name": "ParlayIVF(metric=Euclidian, dtype=uint8, T=8, cluster_size=5,000, cutoff=10,000, target_points=15,000, tiny_cutoff=100,000, max_iter=10, weight_classes=(100000, 400000), max_degrees=(8, 10, 12), beam_widths=[60, 60, 60], search_limits=[100000, 400000, 3000000])",
+        "nq": 100000,
+        "recall": 0.929911,
+        "qps": 58591.62044098663,
+        "best_search_time": 0.0,
+        "build_time": -1.0,
+        "index_size": 12018596.0
+      },
+      {
+        "file": "",
+        "algo": "parlayivf",
+        "name": "ParlayIVF(metric=Euclidian, dtype=uint8, T=8, cluster_size=5,000, cutoff=10,000, target_points=15,000, tiny_cutoff=100,000, max_iter=10, weight_classes=(100000, 400000), max_degrees=(8, 10, 12), beam_widths=[90, 90, 90], search_limits=[100000, 400000, 3000000])",
+        "nq": 100000,
+        "recall": 0.948455,
+        "qps": 54697.58042693623,
+        "best_search_time": 0.0,
+        "build_time": -1.0,
+        "index_size": 12018596.0
+      },
+      {
+        "file": "",
+        "algo": "parlayivf",
+        "name": "ParlayIVF(metric=Euclidian, dtype=uint8, T=8, cluster_size=5,000, cutoff=10,000, target_points=15,000, tiny_cutoff=60,000, max_iter=10, weight_classes=(100000, 400000), max_degrees=(8, 10, 12), beam_widths=[50, 50, 50], search_limits=[100000, 400000, 3000000])",
+        "nq": 100000,
+        "recall": 0.920031,
+        "qps": 59894.81610382615,
+        "best_search_time": 0.0,
+        "build_time": -1.0,
+        "index_size": 12018596.0
+      },
+      {
+        "file": "",
+        "algo": "parlayivf",
+        "name": "ParlayIVF(metric=Euclidian, dtype=uint8, T=8, cluster_size=5,000, cutoff=10,000, target_points=15,000, tiny_cutoff=60,000, max_iter=10, weight_classes=(100000, 400000), max_degrees=(8, 10, 12), beam_widths=[40, 40, 40], search_limits=[100000, 400000, 3000000])",
+        "nq": 100000,
+        "recall": 0.9057169999999999,
+        "qps": 62588.36197505839,
+        "best_search_time": 0.0,
+        "build_time": -1.0,
+        "index_size": 12018596.0
+      }
+    ],
+    "pyanns": [
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "Pyanns(('IVF16384,SQ8', {'nprobe': 16, 'mt_threshold': 0.0032}))",
+        "nq": 100000,
+        "recall": 0.899089,
+        "qps": 16688.017212955376,
+        "best_search_time": 0.0,
+        "build_time": 597.8002977371216,
+        "index_size": 5571572.0
+      },
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "Pyanns(('IVF16384,SQ8', {'nprobe': 16, 'mt_threshold': 0.0035}))",
+        "nq": 100000,
+        "recall": 0.9020250000000001,
+        "qps": 16486.931908835682,
+        "best_search_time": 0.0,
+        "build_time": 597.8002977371216,
+        "index_size": 5571572.0
+      },
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "Pyanns(('IVF16384,SQ8', {'nprobe': 32, 'mt_threshold': 0.001}))",
+        "nq": 100000,
+        "recall": 0.910675,
+        "qps": 14633.40006270903,
+        "best_search_time": 0.0,
+        "build_time": 597.8002977371216,
+        "index_size": 5571572.0
+      }
+    ],
+    "cufe": [
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 4, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.762003,
+        "qps": 18120.22785420642,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 16, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.896015,
+        "qps": 11206.756184898182,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 4, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.721955,
+        "qps": 20406.567246758575,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 16, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.870327,
+        "qps": 11379.722863329043,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 10, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.826379,
+        "qps": 14649.929607544816,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 8, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.8361879999999999,
+        "qps": 14921.805834558198,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 32, 'mt_threshold': 0.00033}))",
+        "nq": 100000,
+        "recall": 0.9411630000000001,
+        "qps": 6919.85209352012,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 30, 'mt_threshold': 0.00033}))",
+        "nq": 100000,
+        "recall": 0.937862,
+        "qps": 7282.517914233853,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 12, 'mt_threshold': 0.0002}))",
+        "nq": 100000,
+        "recall": 0.8609640000000001,
+        "qps": 13180.622658519282,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "Faiss(('IVF4096,SQ8', {'nprobe': 16, 'mt_threshold': 0.00033}))",
+        "nq": 100000,
+        "recall": 0.8986319999999999,
+        "qps": 11092.754705529998,
+        "best_search_time": 0.0,
+        "build_time": 314.61339497566223,
+        "index_size": 5544140.0
+      }
+    ],
+    "faiss": [
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 1, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.5379240000000001,
+        "qps": 19052.410682058664,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 4, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.673125,
+        "qps": 18254.17757094111,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 16, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.8174239999999999,
+        "qps": 16191.787668087161,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 32, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.877257,
+        "qps": 12920.443468700954,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 64, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.9240959999999999,
+        "qps": 9421.136060387576,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 96, 'mt_threshold': 0.0003}))",
+        "nq": 100000,
+        "recall": 0.9448719999999999,
+        "qps": 7219.926447811797,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 1, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.482366,
+        "qps": 22508.28799311728,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 4, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.6253599999999999,
+        "qps": 20674.341841780784,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 16, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.78061,
+        "qps": 16836.61490391642,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 32, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.847014,
+        "qps": 13416.034171879184,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 64, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.901073,
+        "qps": 9505.820419873431,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 96, 'mt_threshold': 0.0001}))",
+        "nq": 100000,
+        "recall": 0.926014,
+        "qps": 7124.496478224597,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 1, 'mt_threshold': 0.01}))",
+        "nq": 100000,
+        "recall": 0.7835880000000001,
+        "qps": 4031.89953042349,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 4, 'mt_threshold': 0.01}))",
+        "nq": 100000,
+        "recall": 0.862773,
+        "qps": 3957.762431231431,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 16, 'mt_threshold': 0.01}))",
+        "nq": 100000,
+        "recall": 0.9367110000000001,
+        "qps": 3934.55576329976,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 32, 'mt_threshold': 0.01}))",
+        "nq": 100000,
+        "recall": 0.9623430000000001,
+        "qps": 3883.0391183114593,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 64, 'mt_threshold': 0.01}))",
+        "nq": 100000,
+        "recall": 0.979552,
+        "qps": 3751.0708982846177,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      },
+      {
+        "file": "",
+        "algo": "faiss",
+        "name": "Faiss(('IVF16384,SQ8', {'nprobe': 96, 'mt_threshold': 0.01}))",
+        "nq": 100000,
+        "recall": 0.9861280000000001,
+        "qps": 3591.8426823903183,
+        "best_search_time": 0.0,
+        "build_time": 636.1998620033264,
+        "index_size": 5571236.0
+      }
+    ],
+    "arcflare": [
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef12_rr0",
+        "nq": 100000,
+        "recall": 0.843729,
+        "qps": 476675.28878019063,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef16_rr0",
+        "nq": 100000,
+        "recall": 0.893244,
+        "qps": 452115.6487076725,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef20_rr0",
+        "nq": 100000,
+        "recall": 0.919001,
+        "qps": 431053.76476694056,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef24_rr0",
+        "nq": 100000,
+        "recall": 0.934809,
+        "qps": 412647.7095973484,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef32_rr0",
+        "nq": 100000,
+        "recall": 0.952971,
+        "qps": 378892.67292387463,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef64_rr0",
+        "nq": 100000,
+        "recall": 0.978666,
+        "qps": 278740.1909703762,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef128_rr0",
+        "nq": 100000,
+        "recall": 0.989046,
+        "qps": 208645.0594898764,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef256_rr0",
+        "nq": 100000,
+        "recall": 0.993604,
+        "qps": 134490.66874277333,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc200_sq4u_pca128_sg1_ef512_rr0",
+        "nq": 100000,
+        "recall": 0.995492,
+        "qps": 79081.27566914898,
+        "best_search_time": 0.0,
+        "build_time": 270.4237656593323,
+        "index_size": 0.0
+      }
+    ]
+  }
+}

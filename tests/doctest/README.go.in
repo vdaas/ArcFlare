@@ -1,0 +1,26 @@
+// Fixture for the README.md Go block (see scripts/run_doc_code.py).
+package main
+
+import (
+	"math/rand"
+
+	"github.com/vdaas/arcflare-go"
+)
+
+func main() {
+	const dim, n = 32, 500
+	rng := rand.New(rand.NewSource(7))
+	data := make([]float32, dim*n)
+	for i := range data {
+		data[i] = rng.Float32()
+	}
+	query := data[:dim]
+{{BLOCKS}}
+	// The README leaves most errors unchecked; check what it produced.
+	if err != nil {
+		panic(err)
+	}
+	if len(results) != 10 {
+		panic("doctest: unexpected result count")
+	}
+}

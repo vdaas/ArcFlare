@@ -1,0 +1,641 @@
+{
+  "dataset": "sparse-1M",
+  "count": 10,
+  "algorithms": {
+    "arcflare": [
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr24",
+        "nq": 6980,
+        "recall": 0.6473638968481376,
+        "qps": 180545.91265093678,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr32",
+        "nq": 6980,
+        "recall": 0.6917908309455587,
+        "qps": 151284.33489391167,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr24",
+        "nq": 6980,
+        "recall": 0.7453438395415473,
+        "qps": 112506.16565277708,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr48",
+        "nq": 6980,
+        "recall": 0.7534670487106018,
+        "qps": 117554.96809787868,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr24",
+        "nq": 6980,
+        "recall": 0.7794842406876791,
+        "qps": 102913.23286756306,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr32",
+        "nq": 6980,
+        "recall": 0.7886389684813754,
+        "qps": 96070.83482095978,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.45_rr64",
+        "nq": 6980,
+        "recall": 0.7912464183381089,
+        "qps": 98770.08015977977,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr32",
+        "nq": 6980,
+        "recall": 0.8231661891117479,
+        "qps": 90354.30941681893,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr48",
+        "nq": 6980,
+        "recall": 0.8392263610315186,
+        "qps": 79240.62664429167,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr24",
+        "nq": 6980,
+        "recall": 0.8662320916905444,
+        "qps": 70133.65414974786,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.45_rr64",
+        "nq": 6980,
+        "recall": 0.8693982808022923,
+        "qps": 68864.04877555389,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr48",
+        "nq": 6980,
+        "recall": 0.8729369627507163,
+        "qps": 76492.19935464486,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr24",
+        "nq": 6980,
+        "recall": 0.8988538681948424,
+        "qps": 62257.952666824036,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr32",
+        "nq": 6980,
+        "recall": 0.9003295128939828,
+        "qps": 64616.76746675495,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.5_hr0.55_rr64",
+        "nq": 6980,
+        "recall": 0.9020343839541547,
+        "qps": 68114.53906269994,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr24",
+        "nq": 6980,
+        "recall": 0.9245558739255014,
+        "qps": 53863.05826162629,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr32",
+        "nq": 6980,
+        "recall": 0.9276934097421203,
+        "qps": 57864.475229521,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr48",
+        "nq": 6980,
+        "recall": 0.9353724928366762,
+        "qps": 57355.81217478528,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr32",
+        "nq": 6980,
+        "recall": 0.9473352435530086,
+        "qps": 50755.34606656253,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr24",
+        "nq": 6980,
+        "recall": 0.9498710601719198,
+        "qps": 46156.43477753621,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.55_rr64",
+        "nq": 6980,
+        "recall": 0.9523209169054442,
+        "qps": 52880.805885551104,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr48",
+        "nq": 6980,
+        "recall": 0.954785100286533,
+        "qps": 52712.18463156151,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr32",
+        "nq": 6980,
+        "recall": 0.9668481375358167,
+        "qps": 43687.40680166535,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr48",
+        "nq": 6980,
+        "recall": 0.9675071633237823,
+        "qps": 46419.90020343025,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.6_hr0.6_rr64",
+        "nq": 6980,
+        "recall": 0.9677363896848138,
+        "qps": 49128.877358379745,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.55_rr64",
+        "nq": 6980,
+        "recall": 0.9768481375358167,
+        "qps": 43515.32732839858,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr48",
+        "nq": 6980,
+        "recall": 0.9814756446991404,
+        "qps": 41259.13147399129,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm0.85_qmr0.7_hr0.6_rr64",
+        "nq": 6980,
+        "recall": 0.9876361031518625,
+        "qps": 39430.76899869625,
+        "best_search_time": 0.0,
+        "build_time": 0.6493990421295166,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.7_hr0.6_rr64",
+        "nq": 6980,
+        "recall": 0.9885959885386819,
+        "qps": 28135.62373383051,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.7_hr0.6_rr128",
+        "nq": 6980,
+        "recall": 0.9954441260744986,
+        "qps": 25571.22686022238,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.85_hr0.75_rr64",
+        "nq": 6980,
+        "recall": 0.9999140401146132,
+        "qps": 15667.801008369543,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.85_hr0.75_rr128",
+        "nq": 6980,
+        "recall": 0.9999570200573066,
+        "qps": 15132.843892534745,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr1.0_hr1.0_rr256",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 6371.328544647898,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr1.0_hr1.0_rr128",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 6584.507624547622,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.95_hr0.92_rr256",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 9131.316300992847,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.95_hr0.92_rr128",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 9756.929265513527,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.9_hr0.85_rr128",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 11887.7478434449,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_sparse_bs4096_ikm1.0_qmr0.9_hr0.85_rr64",
+        "nq": 6980,
+        "recall": 0.9999856733524355,
+        "qps": 12577.969110419788,
+        "best_search_time": 0.0,
+        "build_time": 0.49310994148254395,
+        "index_size": 0.0
+      }
+    ],
+    "linscan": [
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.4311461318051576,
+        "qps": 11786.52456606092,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      },
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.5360028653295129,
+        "qps": 9907.679545596067,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      },
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.6673065902578796,
+        "qps": 7693.485088937119,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      },
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.7950716332378224,
+        "qps": 5347.447301795296,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      },
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.8636389684813753,
+        "qps": 4070.1628663408264,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      },
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.9036819484240688,
+        "qps": 3285.1817287682748,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      },
+      {
+        "file": "",
+        "algo": "linscan",
+        "name": "linscan",
+        "nq": 6980,
+        "recall": 0.9299856733524356,
+        "qps": 2760.8813170339954,
+        "best_search_time": 0.0,
+        "build_time": 21.025655508041382,
+        "index_size": 1225440.0
+      }
+    ],
+    "cufe": [
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.4097277936962751,
+        "qps": 11861.368632457405,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.5044269340974212,
+        "qps": 10323.326597156278,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.6613753581661891,
+        "qps": 8192.754224161597,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.8047564469914039,
+        "qps": 5527.839951511902,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.865243553008596,
+        "qps": 4151.85161465077,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.8997134670487107,
+        "qps": 3329.7266430295485,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "cufe_linscan",
+        "nq": 6980,
+        "recall": 0.9225931232091691,
+        "qps": 2795.678510323232,
+        "best_search_time": 0.0,
+        "build_time": 27.427491188049316,
+        "index_size": 694944.0
+      }
+    ],
+    "spmat": [
+      {
+        "file": "",
+        "algo": "spmat",
+        "name": "spmat",
+        "nq": 6980,
+        "recall": 0.6923209169054442,
+        "qps": 1831.7173872878386,
+        "best_search_time": 0.0,
+        "build_time": 0.7847657203674316,
+        "index_size": 991156.0
+      },
+      {
+        "file": "",
+        "algo": "spmat",
+        "name": "spmat",
+        "nq": 6980,
+        "recall": 0.841160458452722,
+        "qps": 882.0696516525549,
+        "best_search_time": 0.0,
+        "build_time": 0.7847657203674316,
+        "index_size": 991156.0
+      },
+      {
+        "file": "",
+        "algo": "spmat",
+        "name": "spmat",
+        "nq": 6980,
+        "recall": 0.9248424068767909,
+        "qps": 569.5944548620845,
+        "best_search_time": 0.0,
+        "build_time": 0.7847657203674316,
+        "index_size": 991156.0
+      },
+      {
+        "file": "",
+        "algo": "spmat",
+        "name": "spmat",
+        "nq": 6980,
+        "recall": 0.9725787965616046,
+        "qps": 429.195023355062,
+        "best_search_time": 0.0,
+        "build_time": 0.7847657203674316,
+        "index_size": 991156.0
+      },
+      {
+        "file": "",
+        "algo": "spmat",
+        "name": "spmat",
+        "nq": 6980,
+        "recall": 0.9999570200573066,
+        "qps": 410.6311855229438,
+        "best_search_time": 0.0,
+        "build_time": 0.7847657203674316,
+        "index_size": 991156.0
+      }
+    ]
+  }
+}

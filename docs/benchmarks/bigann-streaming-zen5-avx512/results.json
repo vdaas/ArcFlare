@@ -1,0 +1,214 @@
+{
+  "dataset": "msturing-10M-clustered",
+  "count": 10,
+  "algorithms": {
+    "arcflare": [
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_rb1500k-4500k_ef64",
+        "nq": 10000,
+        "recall": 0.8422237499999999,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0036771297454833984,
+        "index_size": 78216.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_rb1500k-4500k_ef128",
+        "nq": 10000,
+        "recall": 0.9060818749999999,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.003615140914916992,
+        "index_size": 78224.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m24_efc128_sq4u_rb1500k-4500k_ef256",
+        "nq": 10000,
+        "recall": 0.94668875,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0035729408264160156,
+        "index_size": 78232.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m32_efc200_sq4u_rb800k-1800k-3500k-6000k-8500k_ef768",
+        "nq": 10000,
+        "recall": 0.9839890625000001,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0034847259521484375,
+        "index_size": 78220.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m32_efc200_sq4u_rb800k-1800k-3500k-6000k-8500k_ef1024",
+        "nq": 10000,
+        "recall": 0.9875859375,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.003484010696411133,
+        "index_size": 78264.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m48_efc256_sq4u_db1_rb4000km48e256_ef1536_rr1536",
+        "nq": 10000,
+        "recall": 0.99814,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0039017200469970703,
+        "index_size": 78248.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m48_efc256_sq4u_db1_rb4000km48e256_ef1792_rr1792",
+        "nq": 10000,
+        "recall": 0.9983265625,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.003639698028564453,
+        "index_size": 78272.0
+      },
+      {
+        "file": "",
+        "algo": "arcflare",
+        "name": "arcflare_m48_efc256_sq4u_db1_rb4000km48e256_ef2048_rr2048",
+        "nq": 10000,
+        "recall": 0.99847,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.0035152435302734375,
+        "index_size": 78204.0
+      }
+    ],
+    "diskann": [
+      {
+        "file": "",
+        "algo": "diskann",
+        "name": "diskann(('R64_L50', {'Ls': 50, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.7650600000000001,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7523941993713379,
+        "index_size": 4748032.0
+      },
+      {
+        "file": "",
+        "algo": "diskann",
+        "name": "diskann(('R64_L50', {'Ls': 100, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.4996403125,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7523941993713379,
+        "index_size": 4748032.0
+      },
+      {
+        "file": "",
+        "algo": "diskann",
+        "name": "diskann(('R64_L50', {'Ls': 200, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.5193515625,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7523941993713379,
+        "index_size": 4748032.0
+      }
+    ],
+    "pyanns": [
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "pyanns(('R32_L100', {'Ls': 100, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.82041875,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.2048661708831787,
+        "index_size": 1936956.0
+      },
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "pyanns(('R32_L100', {'Ls': 200, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.50942,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.2048661708831787,
+        "index_size": 1936956.0
+      },
+      {
+        "file": "",
+        "algo": "pyanns",
+        "name": "pyanns(('R32_L100', {'Ls': 300, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.51910625,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.2048661708831787,
+        "index_size": 1936956.0
+      }
+    ],
+    "cufe": [
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "diskann(('R64_L50', {'Ls': 50, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.6883775,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7429623603820801,
+        "index_size": 4748192.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "diskann(('R64_L50', {'Ls': 100, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.473114375,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7429623603820801,
+        "index_size": 4748192.0
+      },
+      {
+        "file": "",
+        "algo": "cufe",
+        "name": "diskann(('R64_L50', {'Ls': 200, 'T': 16}))",
+        "nq": 10000,
+        "recall": 0.501315,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.7429623603820801,
+        "index_size": 4748192.0
+      }
+    ],
+    "scann": [
+      {
+        "file": "",
+        "algo": "scann",
+        "name": "ScaNN,tree=700/5000,AH2,reorder=317",
+        "nq": 10000,
+        "recall": 0.996686875,
+        "qps": 0.0,
+        "best_search_time": 0.0,
+        "build_time": 0.009086132049560547,
+        "index_size": 18988.0
+      }
+    ]
+  }
+}

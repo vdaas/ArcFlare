@@ -1,6 +1,8 @@
 #pragma once
+#include "arcflare/ArcFlare.hpp"
 #include "arcflare/Index.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -62,7 +64,7 @@ inline float parse_float_arg(const std::string& s, const char* name = "value") {
     try {
         size_t pos = 0;
         float v = std::stof(s, &pos);
-        if (pos == s.size()) return v;
+        if (pos == s.size() && std::isfinite(v)) return v;
     } catch (const std::exception&) {
     }
     throw std::invalid_argument(std::string("invalid ") + name + ": " + s);
@@ -113,4 +115,68 @@ inline ArcFlare::BeamMode parse_beam_mode(const std::string& s) {
         fprintf(stderr, "[warn] unknown beam_mode '%s', falling back to auto\n", s.c_str());
     }
     return ArcFlare::BeamMode::Auto;
+}
+
+inline bool is_unified_index_dir(const std::string& dir) {
+    namespace fs = std::filesystem;
+    return fs::exists(fs::path(dir) / "arcflare_unified.meta") || fs::exists(fs::path(dir) / "binary.afidx");
+}
+
+inline bool is_legacy_index_dir(const std::string& dir) {
+    return std::filesystem::exists(std::filesystem::path(dir) / "aqindex");
+}
+
+inline const char* metric_name_unified(ArcFlare::Metric m) noexcept {
+    switch (m) {
+    case ArcFlare::Metric::L2:
+        return "l2";
+    case ArcFlare::Metric::Cosine:
+        return "cosine";
+    case ArcFlare::Metric::InnerProduct:
+        return "inner_product";
+    case ArcFlare::Metric::Hamming:
+        return "hamming";
+    }
+    return "l2";
+}
+
+inline const char* quant_name_unified(ArcFlare::Quantization q) noexcept {
+    switch (q) {
+    case ArcFlare::Quantization::Auto:
+        return "auto";
+    case ArcFlare::Quantization::SQ4U:
+        return "sq4u";
+    case ArcFlare::Quantization::PerDimSQ8:
+        return "perdim_sq8";
+    case ArcFlare::Quantization::FP16:
+        return "fp16";
+    case ArcFlare::Quantization::RaBitQFS:
+        return "rabitq_fs";
+    }
+    return "auto";
+}
+
+inline ArcFlare::Metric parse_unified_metric(const std::string& s) {
+    if (s == "angular" || s == "cosine") return ArcFlare::Metric::Cosine;
+    if (s == "ip" || s == "inner_product" || s == "dot") return ArcFlare::Metric::InnerProduct;
+    if (s == "hamming" || s == "binary") return ArcFlare::Metric::Hamming;
+    if (s == "l2" || s == "euclidean" || s.empty()) return ArcFlare::Metric::L2;
+    throw std::invalid_argument("unknown metric '" + s + "' (expected l2|cosine|ip|hamming)");
+}
+
+inline ArcFlare::Quantization parse_unified_quant(const std::string& s) {
+    if (s == "auto" || s.empty()) return ArcFlare::Quantization::Auto;
+    if (s == "sq4u") return ArcFlare::Quantization::SQ4U;
+    if (s == "perdim-sq8" || s == "perdim_sq8" || s == "sq8") return ArcFlare::Quantization::PerDimSQ8;
+    if (s == "fp16") return ArcFlare::Quantization::FP16;
+    if (s == "rabitq" || s == "rabitq_fs" || s == "rabitq-fs") return ArcFlare::Quantization::RaBitQFS;
+    throw std::invalid_argument("unknown quantization '" + s + "' (expected auto|sq4u|perdim-sq8|fp16|rabitq-fs)");
+}
+
+inline ArcFlare::ReorderMode parse_unified_reorder(const std::string& s) {
+    if (s == "auto" || s.empty()) return ArcFlare::ReorderMode::Auto;
+    if (s == "none") return ArcFlare::ReorderMode::None;
+    if (s == "bfs") return ArcFlare::ReorderMode::BFS;
+    if (s == "gorder") return ArcFlare::ReorderMode::Gorder;
+    throw std::invalid_argument("unknown reorder mode '" + s + "' (expected auto|gorder|bfs|none)");
 }

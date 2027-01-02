@@ -1,0 +1,31 @@
+{
+  "name": "@vdaas/arcflare-wasm",
+  "version": "0.1.0",
+  "description": "WebAssembly SIMD128 SDK for ArcFlare C++23 ANN search library (single-threaded + pthreads dual build)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./threads": {
+      "types": "./dist/threads.d.ts",
+      "import": "./dist/threads.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "./scripts/build.sh",
+    "build:ts": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/index.test.mjs",
+    "test:threads": "node --test tests/threads.test.mjs"
+  },
+  "license": "Apache-2.0"
+}

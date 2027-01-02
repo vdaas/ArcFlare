@@ -38,12 +38,16 @@ jobs:
           py_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/python/pyproject.toml", "rb"))["project"]["version"])')"
           rs_sys_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/rust/arcflare-sys/Cargo.toml", "rb"))["package"]["version"])')"
           rs_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/rust/arcflare/Cargo.toml", "rb"))["package"]["version"])')"
+          ts_ver="$(python3 -c 'import json; print(json.load(open("sdks/typescript/package.json"))["version"])')"
+          wasm_ver="$(python3 -c 'import json; print(json.load(open("sdks/wasm/package.json"))["version"])')"
           arch_ver="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n1)"
           nix_ver="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' nix/package.nix | head -n1)"
-          echo "Tag: ${tag_ver}, Python: ${py_ver}, Rust sys: ${rs_sys_ver}, Rust: ${rs_ver}, Arch: ${arch_ver}, Nix: ${nix_ver}"
+          echo "Tag: ${tag_ver}, Python: ${py_ver}, Rust sys: ${rs_sys_ver}, Rust: ${rs_ver}, TS: ${ts_ver}, WASM: ${wasm_ver}, Arch: ${arch_ver}, Nix: ${nix_ver}"
           test "${py_ver}" = "${tag_ver}"
           test "${rs_sys_ver}" = "${tag_ver}"
           test "${rs_ver}" = "${tag_ver}"
+          test "${ts_ver}" = "${tag_ver}"
+          test "${wasm_ver}" = "${tag_ver}"
           test "${arch_ver}" = "${tag_ver}"
           test "${nix_ver}" = "${tag_ver}"
 
@@ -88,10 +92,15 @@ jobs:
         env:
           TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
         run: |
+          export LC_ALL=C
+          if [[ "${TAG_NAME}" == *$'\n'* || "${TAG_NAME}" == *$'\r'* ]] || ! [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid TAG_NAME format: ${TAG_NAME}" >&2
+            exit 1
+          fi
           mkdir -p artifacts
           tar -C dist-pkg -czf "artifacts/arcflare-${TAG_NAME}-linux-x86_64.tar.gz" .
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux-lib
           path: artifacts/arcflare-*-linux-x86_64.tar.gz
@@ -123,6 +132,11 @@ jobs:
           CXX: clang++-23
           TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
         run: |
+          export LC_ALL=C
+          if [[ "${TAG_NAME}" == *$'\n'* || "${TAG_NAME}" == *$'\r'* ]] || ! [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid TAG_NAME format: ${TAG_NAME}" >&2
+            exit 1
+          fi
           cmake -S . -B build-deb -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-23" \
@@ -145,7 +159,7 @@ jobs:
           pkg-config --cflags --libs arcflare_c
           test -x /usr/bin/arcflare
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ubuntu-deb
           path: artifacts/arcflare_*.deb
@@ -170,25 +184,34 @@ jobs:
         env:
           TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
         run: |
+          export LC_ALL=C
+          if [[ "${TAG_NAME}" == *$'\n'* || "${TAG_NAME}" == *$'\r'* ]] || ! [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid TAG_NAME format: ${TAG_NAME}" >&2
+            exit 1
+          fi
           ver="${TAG_NAME#v}"
           useradd -m builder
           work="/tmp/pkgwork"
-          mkdir -p "${work}" artifacts
+          srcinfo_work="/tmp/srcinfowork"
+          mkdir -p "${work}" "${srcinfo_work}" artifacts
           git config --global --add safe.directory "${PWD}"
           git archive --format=tar.gz --prefix="ArcFlare-${ver}/" -o "${work}/arcflare-${ver}.tar.gz" HEAD
           tar_sha="$(sha256sum "${work}/arcflare-${ver}.tar.gz" | awk '{print $1}')"
           sed -e "s/^pkgver=.*/pkgver=${ver}/" \
               -e "s|^source=.*|source=(\"arcflare-${ver}.tar.gz\")|" \
+              -e "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" \
               packaging/arch/PKGBUILD > "${work}/PKGBUILD"
           chown -R builder:builder "${work}"
           su - builder -c "cd '${work}' && makepkg --noconfirm"
           cp "${work}"/arcflare-*.pkg.tar.zst artifacts/
           sed -e "s/^pkgver=.*/pkgver=${ver}/" \
-              -e "s/^sha256sums=.*/sha256sums=('${tar_sha}')/" \
+              -e "s/^sha256sums=.*/sha256sums=('SKIP')/" \
               packaging/arch/PKGBUILD > artifacts/PKGBUILD
-          su - builder -c "cd '${work}' && makepkg --printsrcinfo" > artifacts/.SRCINFO
+          cp artifacts/PKGBUILD "${srcinfo_work}/PKGBUILD"
+          chown -R builder:builder "${srcinfo_work}"
+          su - builder -c "cd '${srcinfo_work}' && makepkg --printsrcinfo" > artifacts/.SRCINFO
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: arch-pkg
           path: artifacts/*
@@ -203,7 +226,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: DeterminateSystems/nix-installer-action@cd46bde16ab981b0a7b2dce0574509104543276e # v9
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
 
       - name: Check flake & build package
         run: |
@@ -236,7 +259,7 @@ jobs:
           package-dir: sdks/python
           output-dir: wheelhouse
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-wheel-${{ matrix.python_tag }}
           path: wheelhouse/*.whl
@@ -262,7 +285,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-23 lld-23 libomp-23-dev libclang-23-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
@@ -307,6 +330,66 @@ jobs:
           CXX: clang++-23
           OMP_LIB: "-L/usr/lib/llvm-23/lib -lomp"
         run: make -C sdks/go/arcflare test
+
+  build-wasm-sdk:
+    name: Build & test WASM SDK (SIMD128 + pthreads)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - uses: mymindstorm/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
+        with:
+          version: "4.0.9"
+
+      - name: Install TypeScript compiler
+        run: npm install --no-save --ignore-scripts typescript@5.8.3
+
+      - name: Build & test single-threaded and pthreads WASM SDK
+        run: |
+          cd sdks/wasm
+          ./scripts/build.sh
+          test -f dist/index.js
+          test -f dist/index.d.ts
+          test -f dist/threads.js
+          test -f dist/threads.d.ts
+          test -f dist/wasm/arcflare.mjs
+          test -f dist/wasm/arcflare.wasm
+          test -f dist/wasm-threads/arcflare-threads.mjs
+          test -f dist/wasm-threads/arcflare-threads.wasm
+          npx --no-install tsc --noEmit -p tsconfig.json
+          node --test tests/index.test.mjs
+          node --test tests/threads.test.mjs
+
+      - name: Package WASM SDK tarball
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          export LC_ALL=C
+          if [[ "${TAG_NAME}" == *$'\n'* || "${TAG_NAME}" == *$'\r'* ]] || ! [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid TAG_NAME format: ${TAG_NAME}" >&2
+            exit 1
+          fi
+          mkdir -p artifacts stage-wasm
+          cp -r sdks/wasm/dist sdks/wasm/package.json sdks/wasm/README.md LICENSE stage-wasm/
+          tar -C stage-wasm -czf "artifacts/arcflare-${TAG_NAME}-wasm.tar.gz" .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wasm-sdk
+          path: artifacts/arcflare-*-wasm.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wasm-sdk-pkg
+          path: stage-wasm/**
 
   publish-go-module:
     name: Tag Go SDK submodule & warm proxy
@@ -365,6 +448,7 @@ jobs:
       - verify-rust-crate
       - verify-go-sdk
       - verify-nix
+      - build-wasm-sdk
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -374,16 +458,42 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: linux-lib
+          path: release-assets
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: python-wheel-*
           path: release-assets
           merge-multiple: true
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ubuntu-deb
+          path: release-assets
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arch-pkg
+          path: release-assets
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wasm-sdk
+          path: release-assets
 
       - name: Generate SHA256SUMS and create release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          export LC_ALL=C
+          if [[ "${TAG_NAME}" == *$'\n'* || "${TAG_NAME}" == *$'\r'* ]] || ! [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid TAG_NAME format: ${TAG_NAME}" >&2
+            exit 1
+          fi
           cd release-assets
           sha256sum ./* > SHA256SUMS
           gh release create "${TAG_NAME}" ./* \
@@ -399,13 +509,40 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Determine publish authentication mode
+        id: auth_mode
+        env:
+          PIP_TOKEN: ${{ secrets.PIP_TOKEN }}
+          ENABLE_OIDC: ${{ vars.ENABLE_PYPI_PUBLISH }}
+        run: |
+          if [ -n "${PIP_TOKEN}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "${ENABLE_OIDC}" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping PyPI publish: neither secrets.PIP_TOKEN nor vars.ENABLE_PYPI_PUBLISH=true is configured."
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.auth_mode.outputs.mode != 'skip'
         with:
           pattern: python-wheel-*
           path: wheelhouse
           merge-multiple: true
 
-      - uses: pypa/gh-action-pypi-publish@ec4db0b4ddc65acdf4bff5fa45ac92d78b56bdf0 # v1.9.0
+      - name: Publish to PyPI (token, vald-client-python compatible)
+        if: steps.auth_mode.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: wheelhouse/
+          user: ${{ secrets.PIP_USERNAME || '__token__' }}
+          password: ${{ secrets.PIP_TOKEN }}
+          attestations: false
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: steps.auth_mode.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: wheelhouse/
 
@@ -419,11 +556,28 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Determine publish authentication mode
+        id: auth_mode
+        env:
+          CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          ENABLE_OIDC: ${{ vars.ENABLE_CRATES_PUBLISH }}
+        run: |
+          if [ -n "${CARGO_TOKEN}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "${ENABLE_OIDC}" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping crates.io publish: neither secrets.CARGO_REGISTRY_TOKEN nor vars.ENABLE_CRATES_PUBLISH=true is configured."
+          fi
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.auth_mode.outputs.mode != 'skip'
         with:
           persist-credentials: false
 
       - name: Install Clang-23 and Rust build dependencies
+        if: steps.auth_mode.outputs.mode != 'skip'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg cmake ninja-build
@@ -434,25 +588,30 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-23 lld-23 libomp-23-dev libclang-23-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        if: steps.auth_mode.outputs.mode != 'skip'
         with:
           toolchain: stable
 
       - name: Prepare vendored C/C++ sources
+        if: steps.auth_mode.outputs.mode != 'skip'
         run: ./scripts/prepare-rust-crate.sh
 
       - id: auth
+        if: steps.auth_mode.outputs.mode == 'oidc'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish arcflare-sys
+        if: steps.auth_mode.outputs.mode != 'skip'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth_mode.outputs.mode == 'token' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
           CC: clang-23
           CXX: clang++-23
           ARCFLARE_MARCH: x86-64-v3
         run: cargo publish --manifest-path sdks/rust/arcflare-sys/Cargo.toml --allow-dirty
 
       - name: Wait for arcflare-sys on crates.io index
+        if: steps.auth_mode.outputs.mode != 'skip'
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
@@ -473,9 +632,62 @@ jobs:
           exit 1
 
       - name: Publish arcflare
+        if: steps.auth_mode.outputs.mode != 'skip'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth_mode.outputs.mode == 'token' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
           CC: clang-23
           CXX: clang++-23
           ARCFLARE_MARCH: x86-64-v3
         run: cargo publish --manifest-path sdks/rust/arcflare/Cargo.toml
+
+  publish-npm:
+    name: Publish WASM SDK to npm
+    needs: [check-versions, build-wasm-sdk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Determine publish authentication mode
+        id: auth_mode
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_AUTH_TOKEN }}
+          ENABLE_OIDC: ${{ vars.ENABLE_NPM_PUBLISH }}
+        run: |
+          if [ -n "${NPM_TOKEN}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "${ENABLE_OIDC}" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping npm publish: neither secrets.NPM_AUTH_TOKEN nor vars.ENABLE_NPM_PUBLISH=true is configured."
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.auth_mode.outputs.mode == 'token'
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.auth_mode.outputs.mode == 'oidc'
+        with:
+          node-version: "24"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.auth_mode.outputs.mode != 'skip'
+        with:
+          name: wasm-sdk-pkg
+          path: pkg-npm
+
+      - name: Publish @vdaas/arcflare-wasm to npm (token, vald-client-node compatible)
+        if: steps.auth_mode.outputs.mode == 'token'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTH_TOKEN }}
+        run: npm publish ./pkg-npm --access public
+
+      - name: Publish @vdaas/arcflare-wasm to npm (OIDC Trusted Publishing)
+        if: steps.auth_mode.outputs.mode == 'oidc'
+        run: npm publish ./pkg-npm --provenance --access public

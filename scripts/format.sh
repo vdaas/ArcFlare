@@ -26,7 +26,7 @@ filter_files() {
   for f in "${ALL_FILES[@]}"; do
     [[ -f "$f" ]] || continue
     case "$f" in
-      include/arcflare/unordered_dense.h | tests/data/* | *.svg | *.lock | build*/* | sdks/rust/target/* | sdks/go/arcflare/_cbuild/*)
+      include/arcflare/unordered_dense.h | tests/data/* | *.svg | *.lock | build*/* | sdks/rust/target/* | sdks/go/arcflare/_cbuild/* | sdks/wasm/build-*/* | sdks/wasm/dist/*)
         continue
         ;;
       docs/benchmarks/*/results.json)

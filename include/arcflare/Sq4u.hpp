@@ -25,6 +25,8 @@
 #include <emmintrin.h>
 #elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+#include <wasm_simd128.h>
 #endif
 #include "arcflare/AlignedAlloc.hpp"
 #include "arcflare/Compiler.hpp"
@@ -866,6 +868,33 @@ inline int32_t S_kernel_impl(const uint8_t* rec, const int8_t* qperm, int stride
         eval16(rec + o, qperm + 2 * o, qperm + 2 * o + 16);
     }
     return vaddvq_s32(acc);
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    const v128_t m0F = wasm_u8x16_splat(0x0F);
+    v128_t acc = wasm_i32x4_splat(0);
+    auto eval16 = [&](const uint8_t* rp, const int8_t* qep, const int8_t* qop) __attribute__((always_inline)) {
+        const v128_t v = wasm_v128_load(rp);
+        const v128_t lo = wasm_v128_and(v, m0F);
+        const v128_t hi = wasm_u8x16_shr(v, 4);
+        const v128_t qe = wasm_v128_load(qep);
+        const v128_t qo = wasm_v128_load(qop);
+        const v128_t lo0 = wasm_u16x8_extend_low_u8x16(lo);
+        const v128_t lo1 = wasm_u16x8_extend_high_u8x16(lo);
+        const v128_t hi0 = wasm_u16x8_extend_low_u8x16(hi);
+        const v128_t hi1 = wasm_u16x8_extend_high_u8x16(hi);
+        acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(lo0, wasm_i16x8_sub(lo0, wasm_i16x8_extend_low_i8x16(qe))));
+        acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(lo1, wasm_i16x8_sub(lo1, wasm_i16x8_extend_high_i8x16(qe))));
+        acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(hi0, wasm_i16x8_sub(hi0, wasm_i16x8_extend_low_i8x16(qo))));
+        acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(hi1, wasm_i16x8_sub(hi1, wasm_i16x8_extend_high_i8x16(qo))));
+    };
+    int o = 0;
+    for (; o + 32 <= stride; o += 32) {
+        eval16(rec + o, qperm + 2 * o, qperm + 2 * o + 32);
+        eval16(rec + o + 16, qperm + 2 * o + 16, qperm + 2 * o + 48);
+    }
+    if (o < stride) {
+        eval16(rec + o, qperm + 2 * o, qperm + 2 * o + 16);
+    }
+    return hsum_i32x4(acc);
 #else
     int32_t S = 0;
     for (int o = 0; o < stride;) {
@@ -1268,6 +1297,47 @@ inline __attribute__((always_inline)) void S4x_kernel_impl(
     out[1] = vaddvq_s32(a1);
     out[2] = vaddvq_s32(a2);
     out[3] = vaddvq_s32(a3);
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    const v128_t m0F = wasm_u8x16_splat(0x0F);
+    v128_t a0 = wasm_i32x4_splat(0), a1 = wasm_i32x4_splat(0);
+    v128_t a2 = wasm_i32x4_splat(0), a3 = wasm_i32x4_splat(0);
+    auto eval16_4x = [&](int off, const int8_t* qep, const int8_t* qop) __attribute__((always_inline)) {
+        const v128_t qe = wasm_v128_load(qep);
+        const v128_t qo = wasm_v128_load(qop);
+        const v128_t qe0 = wasm_i16x8_extend_low_i8x16(qe);
+        const v128_t qe1 = wasm_i16x8_extend_high_i8x16(qe);
+        const v128_t qo0 = wasm_i16x8_extend_low_i8x16(qo);
+        const v128_t qo1 = wasm_i16x8_extend_high_i8x16(qo);
+        auto eval16 = [&](const uint8_t* rp, v128_t acc) __attribute__((always_inline)) -> v128_t {
+            const v128_t v = wasm_v128_load(rp);
+            const v128_t lo = wasm_v128_and(v, m0F);
+            const v128_t hi = wasm_u8x16_shr(v, 4);
+            const v128_t lo0 = wasm_u16x8_extend_low_u8x16(lo);
+            const v128_t lo1 = wasm_u16x8_extend_high_u8x16(lo);
+            const v128_t hi0 = wasm_u16x8_extend_low_u8x16(hi);
+            const v128_t hi1 = wasm_u16x8_extend_high_u8x16(hi);
+            acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(lo0, wasm_i16x8_sub(lo0, qe0)));
+            acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(lo1, wasm_i16x8_sub(lo1, qe1)));
+            acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(hi0, wasm_i16x8_sub(hi0, qo0)));
+            return wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(hi1, wasm_i16x8_sub(hi1, qo1)));
+        };
+        a0 = eval16(r0 + off, a0);
+        a1 = eval16(r1 + off, a1);
+        a2 = eval16(r2 + off, a2);
+        a3 = eval16(r3 + off, a3);
+    };
+    int o = 0;
+    for (; o + 32 <= stride; o += 32) {
+        eval16_4x(o, qperm + 2 * o, qperm + 2 * o + 32);
+        eval16_4x(o + 16, qperm + 2 * o + 16, qperm + 2 * o + 48);
+    }
+    if (o < stride) {
+        eval16_4x(o, qperm + 2 * o, qperm + 2 * o + 16);
+    }
+    out[0] = hsum_i32x4(a0);
+    out[1] = hsum_i32x4(a1);
+    out[2] = hsum_i32x4(a2);
+    out[3] = hsum_i32x4(a3);
 #else
     out[0] = S_kernel_impl(r0, qperm, stride);
     out[1] = S_kernel_impl(r1, qperm, stride);

@@ -1,7 +1,10 @@
 #pragma once
 // cmd/sub_bench.hpp — arcflare bench subcommand
+#include "cli_args.hpp"
 #include "cli_common.hpp"
+#ifdef ARCFLARE_HAS_HDF5
 #include "hdf5_io.hpp"
+#endif
 #include "arcflare/SearchContext.hpp"
 #include "arcflare/Index.hpp"
 #include <algorithm>
@@ -18,6 +21,21 @@
 #endif
 
 inline int run_bench(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "-h" || a == "--help") {
+            printf("Usage: %s <idx_dir> <hdf5_path> [k=10] [ef=60] [n_threads=4] [beam_mode=auto] [term_eps=-1.0]\n"
+                   "  Flags: --hnsw-seed=1 --pf2hop=1 --sq4u=1 --perdim-sq8=1 --rerank-factor=N --rerank-n=N\n"
+                   "         --save-dir=DIR --contend=N --batch=0|1 --help\n",
+                   argv[0]);
+            return 0;
+        }
+    }
+#ifndef ARCFLARE_HAS_HDF5
+    fprintf(stderr,
+            "[Error] 'bench' requires HDF5 support (rebuild with libhdf5-dev and ARCFLARE_CLI_ENABLE_HDF5=ON)\n");
+    return 1;
+#else
     // Parse `--key=val` flags up front so positional parsing below sees only positional slots.
     //   --hnsw-seed=1          seed beam from HNSW upper layers (needs mt_hnsw_upper.bin)
     //   --pf2hop=1             hop-end prefetch when hnsw_seed is active
@@ -358,4 +376,5 @@ inline int run_bench(int argc, char** argv) {
     }
 
     return (recall >= 0.99) ? 0 : 1;
+#endif
 }

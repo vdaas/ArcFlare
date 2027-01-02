@@ -8,13 +8,15 @@
 // Builds the native HNSW upper layers from an existing index and writes ONLY <out_dir>/mt_hnsw_upper.bin,
 // so <out_dir> may be a directory of symlinks to a read-only index. Opt-in at search time via bench --hnsw-seed=1.
 inline int run_upper_build(int argc, char** argv) {
-    if (argc < 2) {
+    if (argc < 2 || std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help") {
+        const bool is_help =
+            (argc >= 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help"));
         fprintf(
-            stderr,
+            is_help ? stdout : stderr,
             "Usage: %s <idx_dir> [out_dir=<idx_dir>] [--m=32] [--efc=200] [--seed=42]\n"
             "  Writes <out_dir>/mt_hnsw_upper.bin (replaces any existing hierarchy; insert()/remove() maintain it).\n",
             argv[0]);
-        return 1;
+        return is_help ? 0 : 1;
     }
     const std::string idx_dir = argv[1];
     std::string out_dir = idx_dir;

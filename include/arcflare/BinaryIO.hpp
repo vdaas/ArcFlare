@@ -143,8 +143,15 @@ public:
     void commit() {
         if (::fsync(fd_) != 0) {
             const int err = errno;
+#ifdef __EMSCRIPTEN__
+            if (err != EINVAL && err != ENOSYS && err != EROFS) {
+                cleanup();
+                throw std::runtime_error(ctx_ + ": fsync failed: " + std::strerror(err));
+            }
+#else
             cleanup();
             throw std::runtime_error(ctx_ + ": fsync failed: " + std::strerror(err));
+#endif
         }
         if (::close(fd_) != 0) {
             const int err = errno;
@@ -253,7 +260,11 @@ public:
         const int serr = errno;
         const int cr = ::close(fd);
         const int cerr = errno;
+#ifdef __EMSCRIPTEN__
+        if (sr != 0 && serr != EINVAL && serr != ENOSYS && serr != EROFS) {
+#else
         if (sr != 0 && serr != EINVAL && serr != EROFS) {
+#endif
             cleanup();
             throw std::runtime_error(ctx_ + ": fsync failed on " + tmp_path_.string() + ": " + std::strerror(serr));
         }

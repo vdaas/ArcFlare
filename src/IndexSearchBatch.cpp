@@ -567,7 +567,11 @@ void ArcFlareIndex::searchBatchFlat(const float* queries, int nq, int dim, const
             }
             return;
         }
+#ifdef __EMSCRIPTEN__
+        const size_t default_coloc_limit = 256ULL << 20;
+#else
         const size_t default_coloc_limit = 12ULL << 30;
+#endif
         const bool env_coloc = (std::getenv("ARCFLARE_COLOC_RAM_CAP_GB") != nullptr);
         const size_t coloc_limit = (coloc_ram_cap_bytes_ > 0) ? coloc_ram_cap_bytes_ : default_coloc_limit;
         const int coloc_max_stride = (coloc_ram_cap_bytes_ > 0 || env_coloc) ? 512 : 64;

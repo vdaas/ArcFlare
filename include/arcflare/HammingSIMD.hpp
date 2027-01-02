@@ -13,6 +13,8 @@
 #include <emmintrin.h>
 #elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+#include <wasm_simd128.h>
 #endif
 
 namespace ArcFlare {
@@ -113,6 +115,37 @@ inline uint32_t hamming_neon(const uint64_t* __restrict__ a, const uint64_t* __r
         acc32 = vpadalq_u16(acc32, vpaddlq_u8(c));
     }
     uint32_t total = vaddvq_u32(acc32);
+    for (size_t w = i / sizeof(uint64_t); w < words; ++w) {
+        total += static_cast<uint32_t>(std::popcount(a[w] ^ b[w]));
+    }
+    return total;
+}
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+inline uint32_t hamming_wasm_simd128(const uint64_t* __restrict__ a, const uint64_t* __restrict__ b,
+                                     size_t words) noexcept {
+    const uint8_t* __restrict__ pa = reinterpret_cast<const uint8_t*>(a);
+    const uint8_t* __restrict__ pb = reinterpret_cast<const uint8_t*>(b);
+    const size_t nbytes = words * sizeof(uint64_t);
+    v128_t acc32 = wasm_i32x4_splat(0);
+    size_t i = 0;
+    for (; i + 64 <= nbytes; i += 64) {
+        const v128_t c0 = wasm_i8x16_popcnt(wasm_v128_xor(wasm_v128_load(pa + i), wasm_v128_load(pb + i)));
+        const v128_t c1 = wasm_i8x16_popcnt(wasm_v128_xor(wasm_v128_load(pa + i + 16), wasm_v128_load(pb + i + 16)));
+        const v128_t c2 = wasm_i8x16_popcnt(wasm_v128_xor(wasm_v128_load(pa + i + 32), wasm_v128_load(pb + i + 32)));
+        const v128_t c3 = wasm_i8x16_popcnt(wasm_v128_xor(wasm_v128_load(pa + i + 48), wasm_v128_load(pb + i + 48)));
+        const v128_t s16 =
+            wasm_i16x8_add(wasm_i16x8_add(wasm_u16x8_extadd_pairwise_u8x16(c0), wasm_u16x8_extadd_pairwise_u8x16(c1)),
+                           wasm_i16x8_add(wasm_u16x8_extadd_pairwise_u8x16(c2), wasm_u16x8_extadd_pairwise_u8x16(c3)));
+        acc32 = wasm_i32x4_add(acc32, wasm_u32x4_extadd_pairwise_u16x8(s16));
+    }
+    for (; i + 16 <= nbytes; i += 16) {
+        const v128_t c = wasm_i8x16_popcnt(wasm_v128_xor(wasm_v128_load(pa + i), wasm_v128_load(pb + i)));
+        acc32 = wasm_i32x4_add(acc32, wasm_u32x4_extadd_pairwise_u16x8(wasm_u16x8_extadd_pairwise_u8x16(c)));
+    }
+    uint32_t total = static_cast<uint32_t>(wasm_i32x4_extract_lane(acc32, 0)) +
+                     static_cast<uint32_t>(wasm_i32x4_extract_lane(acc32, 1)) +
+                     static_cast<uint32_t>(wasm_i32x4_extract_lane(acc32, 2)) +
+                     static_cast<uint32_t>(wasm_i32x4_extract_lane(acc32, 3));
     for (size_t w = i / sizeof(uint64_t); w < words; ++w) {
         total += static_cast<uint32_t>(std::popcount(a[w] ^ b[w]));
     }
@@ -308,6 +341,10 @@ inline uint32_t hammingDist(const uint64_t* __restrict__ a, const uint64_t* __re
 #elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
     if (words >= 2) {
         return detail::hamming_neon(a, b, words);
+    }
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    if (words >= 2) {
+        return detail::hamming_wasm_simd128(a, b, words);
     }
 #endif
     uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;

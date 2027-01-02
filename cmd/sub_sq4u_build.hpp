@@ -9,12 +9,14 @@
 // memory, writes ONLY <out_dir>/mt_sq4u.bin. Nothing else is modified, so <out_dir> may be a directory of symlinks
 // to a read-only index.
 inline int run_sq4u_build(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr,
+    if (argc < 2 || std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help") {
+        const bool is_help =
+            (argc >= 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help"));
+        fprintf(is_help ? stdout : stderr,
                 "Usage: %s <idx_dir> [out_dir=<idx_dir>] [--pca-dim=N]\n"
                 "  Writes <out_dir>/mt_sq4u.bin (meta-less global-scale SQ4, opt-in via bench --sq4u=1).\n",
                 argv[0]);
-        return 1;
+        return is_help ? 0 : 1;
     }
     const std::string idx_dir = argv[1];
     std::string out_dir = idx_dir;

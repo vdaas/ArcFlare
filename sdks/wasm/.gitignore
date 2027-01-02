@@ -1,0 +1,8 @@
+build-st/
+build-mt/
+dist/
+node_modules/
+LICENSE
+*.tgz
+.npmrc
+.env*

@@ -51,7 +51,9 @@ static constexpr uint32_t kPropMagicFp16 = 0xAE17AE18u;
 static constexpr char kChecksumMagic[8] = {'A', 'F', 'I', 'X', 'S', 'U', 'M', '1'};
 static constexpr size_t kChecksumTrailerBytes = sizeof(kChecksumMagic) + sizeof(uint64_t);
 
+#ifndef __EMSCRIPTEN__
 static_assert(sizeof(std::streamsize) >= 8, "ArcFlare index I/O assumes 64-bit streamsize");
+#endif
 
 namespace {
 using detail::HashingInBuf;
@@ -124,7 +126,12 @@ ArcFlareIndex ArcFlareIndex::load(const std::string& path) {
         if (!is) throw std::runtime_error("ArcFlareIndex::load: failed to read property from " + path);
         if (stored_size > static_cast<uint32_t>(sizeof(prop))) {
             // Read (not seek) over the excess so it is covered by the checksum.
-            const std::streamsize excess = static_cast<std::streamsize>(stored_size - sizeof(prop));
+            const uint32_t excess_u32 = stored_size - static_cast<uint32_t>(sizeof(prop));
+#ifdef __EMSCRIPTEN__
+            if (excess_u32 > static_cast<uint32_t>(std::numeric_limits<std::streamsize>::max()))
+                throw std::runtime_error("ArcFlareIndex::load: property block exceeds streamsize in " + path);
+#endif
+            const std::streamsize excess = static_cast<std::streamsize>(excess_u32);
             is.ignore(excess);
             if (!is || is.gcount() != excess)
                 throw std::runtime_error("ArcFlareIndex::load: property block truncated in " + path);
@@ -162,8 +169,13 @@ ArcFlareIndex ArcFlareIndex::load(const std::string& path) {
     const uint64_t expected_elems = static_cast<uint64_t>(graph->size()) * static_cast<uint64_t>(prop.dimension);
     if (n_elems != expected_elems)
         throw std::runtime_error("ArcFlareIndex::load: raw_flat_ size mismatch with graph size (file corrupt?)");
-    std::vector<uint16_t, AlignedAlloc<uint16_t, 64>> raw_flat(n_elems);
-    if (!io::read_span(is, raw_flat.data(), n_elems))
+#ifdef __EMSCRIPTEN__
+    if (n_elems > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint16_t)) ||
+        n_elems > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max() / sizeof(uint16_t)))
+        throw std::runtime_error("ArcFlareIndex::load: raw_flat_ exceeds wasm32 addressable size");
+#endif
+    std::vector<uint16_t, AlignedAlloc<uint16_t, 64>> raw_flat(static_cast<size_t>(n_elems));
+    if (!io::read_span(is, raw_flat.data(), static_cast<size_t>(n_elems)))
         throw std::runtime_error("ArcFlareIndex::load: stream error reading " + path);
 
     // Optional integrity trailer (see the layout comment above). Read past the hash: the magic is

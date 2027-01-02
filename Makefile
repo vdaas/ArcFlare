@@ -40,7 +40,8 @@ BUILD_DIRS := $(wildcard build Build build-* build_*)
 # Regenerable tool caches / indexes / per-SDK build outputs
 CACHE_DIRS := .cache .gocache .codegraph graphify-out vcpkg_installed Testing \
               sdks/go/arcflare/_cbuild sdks/rust/target \
-              sdks/python/_build sdks/python/dist
+              sdks/python/_build sdks/python/dist \
+              sdks/wasm/build-st sdks/wasm/build-mt sdks/wasm/dist
 
 # Paths that must never be traversed/deleted by clean (git/CI metadata,
 # git worktrees, session/history data).

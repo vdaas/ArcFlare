@@ -109,6 +109,7 @@ endif()
 
 option(ARCFLARE_BUILD_CLI "Build ArcFlare CLI binary" ${_ARCFLARE_TOP_LEVEL})
 if(ARCFLARE_BUILD_CLI)
+  option(ARCFLARE_CLI_ENABLE_HDF5 "Enable HDF5 dataset support in arcflare CLI when available" ON)
   add_subdirectory(cmd)
 endif()
 

@@ -21,6 +21,8 @@
 #include <emmintrin.h>
 #elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(ARCFLARE_DISABLE_SIMD)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+#include <wasm_simd128.h>
 #endif
 
 namespace ArcFlare {
@@ -33,6 +35,21 @@ inline __attribute__((always_inline)) void af_cpu_relax() noexcept {
     asm volatile("yield" ::: "memory");
 #endif
 }
+
+#if defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+inline __attribute__((always_inline)) float hsum_f32x4(v128_t v) noexcept {
+    const v128_t sh1 = wasm_i32x4_shuffle(v, v, 2, 3, 0, 1);
+    const v128_t s1 = wasm_f32x4_add(v, sh1);
+    const v128_t sh2 = wasm_i32x4_shuffle(s1, s1, 1, 0, 3, 2);
+    return wasm_f32x4_extract_lane(wasm_f32x4_add(s1, sh2), 0);
+}
+inline __attribute__((always_inline)) int32_t hsum_i32x4(v128_t v) noexcept {
+    const v128_t sh1 = wasm_i32x4_shuffle(v, v, 2, 3, 0, 1);
+    const v128_t s1 = wasm_i32x4_add(v, sh1);
+    const v128_t sh2 = wasm_i32x4_shuffle(s1, s1, 1, 0, 3, 2);
+    return wasm_i32x4_extract_lane(wasm_i32x4_add(s1, sh2), 0);
+}
+#endif
 
 // Portable prefetch hints (L1/T0 and L2/T1). Note: af_pf_l1 is defined in IndexSearchInternal.hpp.
 inline __attribute__((always_inline)) void af_pf_t0(const void* p) noexcept {
@@ -316,6 +333,31 @@ inline float l2_sq(const float* __restrict__ a, const float* __restrict__ b, int
         tail += d * d;
     }
     return vaddvq_f32(s0) + tail;
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    v128_t s0 = wasm_f32x4_splat(0.0f), s1 = wasm_f32x4_splat(0.0f);
+    v128_t s2 = wasm_f32x4_splat(0.0f), s3 = wasm_f32x4_splat(0.0f);
+    int i = 0;
+    for (; i + 16 <= D; i += 16) {
+        const v128_t d0 = wasm_f32x4_sub(wasm_v128_load(a + i), wasm_v128_load(b + i));
+        const v128_t d1 = wasm_f32x4_sub(wasm_v128_load(a + i + 4), wasm_v128_load(b + i + 4));
+        const v128_t d2 = wasm_f32x4_sub(wasm_v128_load(a + i + 8), wasm_v128_load(b + i + 8));
+        const v128_t d3 = wasm_f32x4_sub(wasm_v128_load(a + i + 12), wasm_v128_load(b + i + 12));
+        s0 = wasm_f32x4_add(s0, wasm_f32x4_mul(d0, d0));
+        s1 = wasm_f32x4_add(s1, wasm_f32x4_mul(d1, d1));
+        s2 = wasm_f32x4_add(s2, wasm_f32x4_mul(d2, d2));
+        s3 = wasm_f32x4_add(s3, wasm_f32x4_mul(d3, d3));
+    }
+    s0 = wasm_f32x4_add(wasm_f32x4_add(s0, s1), wasm_f32x4_add(s2, s3));
+    for (; i + 4 <= D; i += 4) {
+        const v128_t d = wasm_f32x4_sub(wasm_v128_load(a + i), wasm_v128_load(b + i));
+        s0 = wasm_f32x4_add(s0, wasm_f32x4_mul(d, d));
+    }
+    float tail = 0.f;
+    for (; i < D; ++i) {
+        const float d = a[i] - b[i];
+        tail += d * d;
+    }
+    return hsum_f32x4(s0) + tail;
 #else
     float r = 0.f;
     for (int i = 0; i < D; ++i) {
@@ -401,6 +443,23 @@ inline float ip_f32(const float* __restrict__ a, const float* __restrict__ b, in
     float tail = 0.f;
     for (; i < D; ++i) tail += a[i] * b[i];
     return vaddvq_f32(s0) + tail;
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    v128_t s0 = wasm_f32x4_splat(0.0f), s1 = wasm_f32x4_splat(0.0f);
+    v128_t s2 = wasm_f32x4_splat(0.0f), s3 = wasm_f32x4_splat(0.0f);
+    int i = 0;
+    for (; i + 16 <= D; i += 16) {
+        s0 = wasm_f32x4_add(s0, wasm_f32x4_mul(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+        s1 = wasm_f32x4_add(s1, wasm_f32x4_mul(wasm_v128_load(a + i + 4), wasm_v128_load(b + i + 4)));
+        s2 = wasm_f32x4_add(s2, wasm_f32x4_mul(wasm_v128_load(a + i + 8), wasm_v128_load(b + i + 8)));
+        s3 = wasm_f32x4_add(s3, wasm_f32x4_mul(wasm_v128_load(a + i + 12), wasm_v128_load(b + i + 12)));
+    }
+    s0 = wasm_f32x4_add(wasm_f32x4_add(s0, s1), wasm_f32x4_add(s2, s3));
+    for (; i + 4 <= D; i += 4) {
+        s0 = wasm_f32x4_add(s0, wasm_f32x4_mul(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+    }
+    float tail = 0.f;
+    for (; i < D; ++i) tail += a[i] * b[i];
+    return hsum_f32x4(s0) + tail;
 #else
     float r = 0.f;
     for (int i = 0; i < D; ++i) r += a[i] * b[i];
@@ -556,6 +615,17 @@ inline __attribute__((always_inline)) float l2_sq_s8_s8(const int8_t* __restrict
         acc1 = vmlal_s16(acc1, vget_high_s16(dhi), vget_high_s16(dhi));
     }
     sum = vaddvq_s32(vaddq_s32(acc0, acc1));
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    v128_t acc = wasm_i32x4_splat(0);
+    for (; i + 16 <= D; i += 16) {
+        const v128_t va = wasm_v128_load(a + i);
+        const v128_t vb = wasm_v128_load(b + i);
+        const v128_t dlo = wasm_i16x8_sub(wasm_i16x8_extend_low_i8x16(va), wasm_i16x8_extend_low_i8x16(vb));
+        const v128_t dhi = wasm_i16x8_sub(wasm_i16x8_extend_high_i8x16(va), wasm_i16x8_extend_high_i8x16(vb));
+        acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(dlo, dlo));
+        acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(dhi, dhi));
+    }
+    sum = hsum_i32x4(acc);
 #endif
     for (; i < D; ++i) {
         const int32_t d = static_cast<int32_t>(a[i]) - static_cast<int32_t>(b[i]);
@@ -1867,6 +1937,19 @@ inline int32_t dot_u8_s8(const uint8_t* __restrict__ q_u8, const int8_t* __restr
         }
     }
     dot = hsum_i32_avx2(_mm256_add_epi32(acc_lo, _mm256_slli_epi32(acc_hi, 7)));
+#elif defined(__wasm_simd128__) && !defined(ARCFLARE_DISABLE_SIMD)
+    v128_t acc = wasm_i32x4_splat(0);
+    int i = 0;
+    for (; i + 16 <= d_pad; i += 16) {
+        const v128_t vq = wasm_v128_load(q_u8 + i);
+        const v128_t vs = wasm_v128_load(x_s8 + i);
+        acc =
+            wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(wasm_u16x8_extend_low_u8x16(vq), wasm_i16x8_extend_low_i8x16(vs)));
+        acc = wasm_i32x4_add(acc,
+                             wasm_i32x4_dot_i16x8(wasm_u16x8_extend_high_u8x16(vq), wasm_i16x8_extend_high_i8x16(vs)));
+    }
+    dot = hsum_i32x4(acc);
+    for (; i < d_pad; ++i) dot += static_cast<int32_t>(q_u8[i]) * static_cast<int32_t>(x_s8[i]);
 #else
     for (int i = 0; i < d_pad; ++i) dot += static_cast<int32_t>(q_u8[i]) * static_cast<int32_t>(x_s8[i]);
 #endif

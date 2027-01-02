@@ -1580,7 +1580,11 @@ void ArcFlareIndex::ensureSq4uNbrBlocks() const {
         // batch BW regression and 5-13% 1T regression vs compact sq4u_rec_ + kMultiPop; opt in
         // explicitly via coloc_ram_cap_bytes or ARCFLARE_COLOC_RAM_CAP_GB.
         const bool tiny_l3_skip = (sq4u_rec_.size() <= (8ULL << 20) && n_edges * stride > (8ULL << 20));
+#ifdef __EMSCRIPTEN__
+        const size_t default_cap = 256ULL << 20;
+#else
         const size_t default_cap = (sq4u_stride_ == 128) ? (6ULL << 30) : (12ULL << 30);
+#endif
         const size_t max_bytes =
             (coloc_ram_cap_bytes_ > 0) ? coloc_ram_cap(coloc_ram_cap_bytes_) : coloc_ram_cap(default_cap);
         if (!tiny_l3_skip && n_edges <= max_bytes / stride) {
@@ -1622,7 +1626,11 @@ void ArcFlareIndex::ensurePdsq8NbrBlocks() const {
         const size_t stride = static_cast<size_t>(raw_pdsq8_dmain_);
         if (n_nodes == 0 || n_edges == 0 || raw_pdsq8_codes_.size() < n_nodes * stride) return;
 
+#ifdef __EMSCRIPTEN__
+        size_t cap = (coloc_ram_cap_bytes_ > 0) ? coloc_ram_cap_bytes_ : (256ULL << 20);
+#else
         size_t cap = (coloc_ram_cap_bytes_ > 0) ? coloc_ram_cap_bytes_ : (12ULL << 30);
+#endif
         if (env_cap) {
             char* end = nullptr;
             const double gb = std::strtod(env_cap, &end);

@@ -100,6 +100,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/arcflare_c.pc.in")
   else()
     set(ARCFLARE_OMP_LINK_FLAG "")
   endif()
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(ARCFLARE_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+  else()
+    set(ARCFLARE_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+  endif()
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(ARCFLARE_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+  else()
+    set(ARCFLARE_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+  endif()
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/arcflare_c.pc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/arcflare_c.pc"

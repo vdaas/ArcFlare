@@ -43,15 +43,16 @@ More languages (`C++`, `C`, `Go`, `Rust`, `TypeScript`, `CLI`, `Hamming`, `SetIn
 
 ## Language & SDK Matrix
 
-| Target         | Binding / Entry                                    | Key Features                                                               |
-| -------------- | -------------------------------------------------- | -------------------------------------------------------------------------- |
-| **C++23**      | [`include/arcflare/`](include/arcflare/)           | Full unified `Index`, `SparseIndex`, `SetIndex`, `FilterView`              |
-| **Python**     | [`sdks/python/`](sdks/python/) (`nanobind`)        | Zero-copy NumPy `search` / `search_batch` / `prepare_query` + `FilterView` |
-| **C**          | [`sdks/c/`](sdks/c/) (`arcflare_c.h`)              | Stable ABI for FFI consumers, unified `Config` + `FilterView`              |
-| **Go**         | [`sdks/go/`](sdks/go/) (`cgo`)                     | Idiomatic `Index` / `Config` / `SearchConfig` / `Filter`                   |
-| **Rust**       | [`sdks/rust/`](sdks/rust/)                         | Safe wrappers over C ABI (`Config`, `SearchConfig`, `Filter`)              |
-| **TypeScript** | [`sdks/typescript/`](sdks/typescript/) (`bun:ffi`) | Zero-dependency Bun FFI bindings (`Index`, `Filter`, `BitsetFilter`)       |
-| **CLI**        | [`cmd/`](cmd/) (`arcflare`)                        | Index build, search, `arcflare bench`, and graph tools                     |
+| Target          | Binding / Entry                                     | Key Features                                                                    |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **C++23**       | [`include/arcflare/`](include/arcflare/)            | Full unified `Index`, `SparseIndex`, `SetIndex`, `FilterView`                   |
+| **Python**      | [`sdks/python/`](sdks/python/) (`nanobind`)         | Zero-copy NumPy `search` / `search_batch` / `prepare_query` + `FilterView`      |
+| **C**           | [`sdks/c/`](sdks/c/) (`arcflare_c.h`)               | Stable ABI for FFI consumers, unified `Config` + `FilterView`                   |
+| **Go**          | [`sdks/go/`](sdks/go/) (`cgo`)                      | Idiomatic `Index` / `Config` / `SearchConfig` / `Filter`                        |
+| **Rust**        | [`sdks/rust/`](sdks/rust/)                          | Safe wrappers over C ABI (`Config`, `SearchConfig`, `Filter`)                   |
+| **TypeScript**  | [`sdks/typescript/`](sdks/typescript/) (`bun:ffi`)  | Zero-dependency Bun FFI bindings (`Index`, `Filter`, `BitsetFilter`)            |
+| **WebAssembly** | [`sdks/wasm/`](sdks/wasm/) (`@vdaas/arcflare-wasm`) | Universal SIMD128 single-threaded + pthreads dual build, in-memory save/load    |
+| **CLI**         | [`cmd/`](cmd/) (`arcflare`)                         | Unified & legacy commands, filter queries, REPL `shell`, `completions`, `bench` |
 
 ## Benchmark Highlights (Zen 5 AVX-512)
 

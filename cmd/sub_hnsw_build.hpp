@@ -6,8 +6,10 @@
 #include <string>
 
 inline int run_hnsw_build(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr,
+    if (argc < 2 || std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help") {
+        const bool is_help =
+            (argc >= 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help"));
+        fprintf(is_help ? stdout : stderr,
                 "Usage: %s <idx_dir> [M=32] [ef_construction=200] [reorder=none] [n_threads=0] [seed=42] [--alpha=1.0] "
                 "[--keep-pruned=0] [--m0=0] [--upper-m=0]\n"
                 "  Loads <idx_dir>/aqindex + multi-tier files, builds a native HNSW graph (level 0 + upper\n"
@@ -15,7 +17,7 @@ inline int run_hnsw_build(int argc, char** argv) {
                 "  and saves in place. Replaces the graph edges: run it before 'sq4u-build'.\n"
                 "  Note: reordering remaps internal IDs.\n",
                 argv[0]);
-        return 1;
+        return is_help ? 0 : 1;
     }
     const char* idx_dir = argv[1];
     ArcFlare::HnswBuildParams bp;
